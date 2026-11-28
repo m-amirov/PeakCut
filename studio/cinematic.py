@@ -24,11 +24,11 @@ import numpy as np
 import soundfile as sf
 
 from . import config, ctx, media
-from . import cinematic_contract
+from . import cinematic_contract, cinematic_stage6c
 
 
 ANALYZER_VERSION = "cinematic-audio-1"
-PLANNER_VERSION = "cinematic-planner-4"
+PLANNER_VERSION = "cinematic-planner-5"
 SEMANTIC_VERSION = "cinematic-semantic-3"
 TIMELINE_VERSION = "cinematic-timeline-1"
 FPS = 30
@@ -77,6 +77,14 @@ DEFAULT_OPTIONS = {
     "caption_color": "FFF8EE",
     "caption_highlight_color": "FFD27A",
     "audio_mode": "music_only",
+    "audio_language": "",
+    "audio_track_index": -1,
+    "speech_volume_db": 0.0,
+    "music_volume_db": -15.0,
+    "ducking_depth_db": 15.0,
+    "ducking_attack_ms": 35,
+    "ducking_release_ms": 450,
+    "target_character": "",
     "transition_style": "auto",
 }
 ALLOWED_ATMOSPHERES = set(ATMOSPHERE_TAGS)
@@ -86,7 +94,7 @@ EDIT_MODES = {"cinematic_story", "character_edit", "action_edit", "emotional_edi
 CAPTION_MODES = {"off", "dialogue_only", "key_dialogue", "all_dialogue"}
 CAPTION_STYLES = {"cinematic", "aura_phonk", "dynamic", "movie_original"}
 CAPTION_POSITIONS = {"top", "middle", "bottom"}
-AUDIO_MODES = {"music_only", "dialogue_intro_music", "music_key_dialogue", "original_audio"}
+AUDIO_MODES = {"music_only", "dialogue_intro_music", "music_key_dialogue", "dialogue_music", "original_audio"}
 TRANSITION_STYLES = {"auto", "hard_cut", "selective_crossfade"}
 CAPTION_LANGUAGES = {"en", "ru", "ar"}
 PACING_PROFILES = {
@@ -105,6 +113,7 @@ MUSIC_FILES = MUSIC_DIR / "tracks"
 MUSIC_ANALYSIS = MUSIC_DIR / "analysis"
 MUSIC_INDEX = MUSIC_DIR / "library.json"
 TEMP_MUSIC = config.TMP_DIR / "cinematic-music"
+FACE_MODEL_PATH = Path(__file__).resolve().parent / "models" / "face_detection_yunet_2023mar.onnx"
 for _d in (MUSIC_DIR, MUSIC_FILES, MUSIC_ANALYSIS, TEMP_MUSIC):
     _d.mkdir(parents=True, exist_ok=True)
 
@@ -112,6 +121,8 @@ _lock = threading.RLock()
 _jobs: dict[str, dict] = {}
 _queue: queue.Queue[str] = queue.Queue()
 _started = False
+_yunet_lock = threading.Lock()
+_yunet = None
 
 
 class Cancelled(RuntimeError):
@@ -204,20 +215,31 @@ def _probe(path: Path) -> dict:
         raise ValueError(f"FFprobe could not read this file: {str(e)[:180]}") from e
     streams = data.get("streams") or []
     video = next((s for s in streams if s.get("codec_type") == "video"), None)
-    audio = next((s for s in streams if s.get("codec_type") == "audio"), None)
+    audio_streams = [s for s in streams if s.get("codec_type") == "audio"]
+    audio = audio_streams[0] if audio_streams else None
     try:
         duration = float((data.get("format") or {}).get("duration") or video and video.get("duration") or 0)
     except (TypeError, ValueError):
         duration = 0.0
     if duration <= 0:
         raise ValueError("This file has no usable duration.")
+    tracks = []
+    for ordinal, stream in enumerate(audio_streams):
+        tags = stream.get("tags") or {}
+        tracks.append({"audio_ordinal": ordinal, "index": stream.get("index"),
+                       "language": str(tags.get("language") or "").lower(),
+                       "title": str(tags.get("title") or tags.get("handler_name") or "")[:160],
+                       "channels": int(stream.get("channels") or 0),
+                       "codec": str(stream.get("codec_name") or ""),
+                       "duration": cinematic_contract.stream_duration(stream)})
     return {"duration": duration, "has_video": bool(video), "has_audio": bool(audio),
             "width": int(video.get("width") or 0) if video else 0,
             "height": int(video.get("height") or 0) if video else 0,
             "audio_codec": audio.get("codec_name", "") if audio else "",
             "video_duration": cinematic_contract.stream_duration(video),
             "audio_duration": cinematic_contract.stream_duration(audio),
-            "sample_aspect_ratio": video.get("sample_aspect_ratio") if video else None}
+            "sample_aspect_ratio": video.get("sample_aspect_ratio") if video else None,
+            "audio_streams": tracks}
 
 
 def normalize_options(options: dict | None) -> dict:
@@ -286,6 +308,7 @@ def normalize_options(options: dict | None) -> dict:
             raise ValueError("Caption colours must be six-digit hexadecimal values.")
         out[key] = value
     out["audio_mode"] = str(out.get("audio_mode") or "music_only").lower()
+    out["audio_mode"] = {"dialogue_plus_music": "dialogue_music", "dialogue_music": "dialogue_music"}.get(out["audio_mode"], out["audio_mode"])
     if out["audio_mode"] not in AUDIO_MODES:
         raise ValueError("Choose a supported cinematic audio mode.")
     if out["keep_original_dialogue"] and out["audio_mode"] == "music_only":
@@ -295,6 +318,27 @@ def normalize_options(options: dict | None) -> dict:
     if out["audio_mode"] == "original_audio":
         out["music_source"] = "original_audio"
         out["keep_original_dialogue"] = True
+    out["audio_language"] = str(out.get("audio_language") or "").strip().lower()[:12]
+    try:
+        out["audio_track_index"] = int(out.get("audio_track_index", -1))
+    except (TypeError, ValueError):
+        raise ValueError("Audio track must be an integer or Auto.")
+    if out["audio_track_index"] < -1 or out["audio_track_index"] > 32:
+        raise ValueError("Audio track is outside the supported range.")
+    for key, default, low, high in (("speech_volume_db", 0.0, -12.0, 6.0), ("music_volume_db", -15.0, -30.0, 6.0),
+                                    ("ducking_depth_db", 15.0, 12.0, 18.0)):
+        try:
+            out[key] = max(low, min(high, float(out.get(key, default))))
+        except (TypeError, ValueError):
+            raise ValueError("Audio volume controls must be numeric.")
+    for key, default, low, high in (("ducking_attack_ms", 35, 20, 50), ("ducking_release_ms", 450, 300, 600)):
+        try:
+            out[key] = max(low, min(high, int(out.get(key, default))))
+        except (TypeError, ValueError):
+            raise ValueError("Ducking timing controls must be numeric.")
+    out["target_character"] = str(out.get("target_character") or "").strip()[:160]
+    if out.get("edit_mode") == "character_edit" and not out["target_character"]:
+        out["target_character"] = str(out.get("edit_focus_text") or "").strip()[:160]
     out["transition_style"] = str(out.get("transition_style") or "auto").lower()
     if out["transition_style"] not in TRANSITION_STYLES:
         raise ValueError("Choose a supported transition style.")
@@ -394,6 +438,16 @@ def validate_video(path: Path) -> dict:
     if not info["has_video"]:
         raise ValueError("This file has no video stream.")
     return info
+
+
+def _selected_audio_stream(source_info: dict, options: dict) -> dict | None:
+    return cinematic_stage6c.select_audio_stream(source_info.get("audio_streams") or [],
+                                                  options.get("audio_track_index", -1),
+                                                  options.get("audio_language", ""))
+
+
+def _audio_input_ref(input_index: int, audio_ordinal: int) -> str:
+    return f"[{input_index}:a:{max(0, int(audio_ordinal))}]"
 
 
 def _license(meta: dict) -> dict:
@@ -532,14 +586,20 @@ def _saliency_center(path: Path) -> tuple[float, float, str]:
 
 
 def _focus_center(path: Path) -> tuple[float, float, str, bool, dict | None]:
-    """Use a light OpenCV face detector when available, then saliency/center fallback."""
+    """Use local YuNet first, then Haar only as a compatibility fallback."""
     saliency_x, saliency_y, saliency_mode = _saliency_center(path)
     try:
         import cv2
-        image = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
+        image = cv2.imread(str(path), cv2.IMREAD_COLOR)
         if image is not None:
+            boxes = _detect_face_boxes(image)
+            if boxes:
+                face = max(boxes, key=lambda x: float(x.get("confidence") or 0) * float(x.get("w") or 0) * float(x.get("h") or 0))
+                return (round(float(face["x"]) + float(face["w"]) / 2, 4), round(float(face["y"]) + float(face["h"]) / 2, 4),
+                        "face_yunet", True, {k: face[k] for k in ("x", "y", "w", "h")})
+            gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
             cascade = cv2.CascadeClassifier(str(Path(cv2.data.haarcascades) / "haarcascade_frontalface_default.xml"))
-            faces = cascade.detectMultiScale(image, scaleFactor=1.1, minNeighbors=4, minSize=(18, 18))
+            faces = cascade.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=4, minSize=(18, 18))
             if len(faces):
                 face = max(faces, key=lambda x: int(x[2]) * int(x[3]))
                 x, y, w, h = [int(v) for v in face]
@@ -550,6 +610,44 @@ def _focus_center(path: Path) -> tuple[float, float, str, bool, dict | None]:
     except Exception:  # noqa: BLE001 - optional local detector, never a hard dependency
         pass
     return saliency_x, saliency_y, saliency_mode, False, None
+
+
+def _detect_face_boxes(image) -> list[dict]:
+    """Detect faces with the bundled MIT-licensed YuNet model."""
+    global _yunet
+    import cv2
+    if image is None or not FACE_MODEL_PATH.is_file():
+        return []
+    height, width = image.shape[:2]
+    try:
+        with _yunet_lock:
+            if _yunet is None:
+                _yunet = cv2.FaceDetectorYN.create(str(FACE_MODEL_PATH), "", (320, 320), 0.55, 0.3, 5000)
+            _yunet.setInputSize((int(width), int(height)))
+            _result = _yunet.detect(image)[1]
+        if _result is None:
+            return []
+        out = []
+        for row in _result:
+            values = [float(v) for v in row]
+            x, y, w, h = values[:4]
+            score = values[-1]
+            if w <= 0 or h <= 0 or score < 0.55:
+                continue
+            left, top = max(0, int(x)), max(0, int(y))
+            right, bottom = min(width, int(x + w)), min(height, int(y + h))
+            crop = image[top:bottom, left:right]
+            appearance = []
+            if crop.size:
+                thumb = cv2.resize(crop, (8, 8), interpolation=cv2.INTER_AREA).astype(np.float32)
+                thumb = thumb / max(1.0, float(np.linalg.norm(thumb)))
+                appearance = [round(float(value), 5) for value in thumb.reshape(-1)]
+            out.append({"x": round(max(0.0, min(1.0, x / width)), 4), "y": round(max(0.0, min(1.0, y / height)), 4),
+                        "w": round(max(0.0, min(1.0, w / width)), 4), "h": round(max(0.0, min(1.0, h / height)), 4),
+                        "confidence": round(score, 4), "appearance": appearance})
+        return out
+    except Exception:  # noqa: BLE001 - the Haar/saliency fallback remains explicit
+        return []
 
 
 def _frame_features(path: Path, out_dir: Path, cancel=None) -> list[dict]:
@@ -609,6 +707,13 @@ def _frame_features(path: Path, out_dir: Path, cancel=None) -> list[dict]:
             except Exception:
                 frame_name = ""
         reframe_x, reframe_y, reframe_mode, face_detected, face_box = _focus_center(frame_dir / frame_name) if frame_name else (0.5, 0.5, "center_fallback", False, None)
+        subject_detections = []
+        if frame_name:
+            try:
+                import cv2
+                subject_detections = _detect_face_boxes(cv2.imread(str(frame_dir / frame_name), cv2.IMREAD_COLOR))
+            except Exception:  # noqa: BLE001
+                subject_detections = []
         scenes.append({"id": f"scene-{n:04d}", "start": round(a, 3), "end": round(b, 3), "duration": round(b - a, 3),
                        "representative_frame": str((Path("frames") / frame_name).as_posix()) if frame_name else "",
                        "motion_intensity": round(float(np.mean([x["motion"] for x in rows])), 6),
@@ -616,6 +721,7 @@ def _frame_features(path: Path, out_dir: Path, cancel=None) -> list[dict]:
                        "brightness": round(float(np.mean([x["brightness"] for x in rows])), 6),
                        "reframe_center_x": reframe_x, "reframe_center_y": reframe_y, "reframe_mode": reframe_mode,
                        "focus_mode": reframe_mode, "face_detected": face_detected, "face_box": face_box,
+                       "subject_detections": subject_detections, "subject_detector": "yunet" if subject_detections else "none",
                        "black_frame": black >= 0.94, "excluded": excluded,
                        "exclusion_reason": "black-frame" if black >= 0.94 else "too-short" if b - a < 0.65 else ""})
     return scenes
@@ -673,7 +779,7 @@ def analyze_scenes(path: Path, output_dir: Path, cancel=None) -> list[dict]:
 def _read_existing_dialogue(job: dict) -> list[dict]:
     """Use already persisted words/captions when present; never trigger ASR here."""
     root = Path(job.get("dir") or "")
-    for name in ("words.json", "transcript.json", "captions.json"):
+    for name in ("dialogue-search.json", "words.json", "transcript.json", "captions.json"):
         data = _json_read(root / name, None)
         rows = data.get("words") if isinstance(data, dict) else data
         if isinstance(data, dict) and not isinstance(rows, list):
@@ -703,6 +809,34 @@ def _dialogue_between(words: list[dict], start: float, end: float) -> str:
 
 def analyze_events(scenes: list[dict], output_dir: Path, dialogue: list[dict] | None = None, cancel=None) -> list[dict]:
     """Group adjacent detected shots into bounded events with several frame anchors."""
+    # Upgrade older cached scene analysis in place with the bundled YuNet
+    # detector. Cache reuse remains bounded, but a legacy Haar flag is never
+    # treated as a named-character identity signal.
+    try:
+        import cv2
+        root = Path(output_dir).resolve()
+        for scene in scenes:
+            if cancel and cancel():
+                raise Cancelled()
+            rel = str(scene.get("representative_frame") or "")
+            frame = (root / rel).resolve() if rel else None
+            if not frame or root not in frame.parents or not frame.is_file():
+                continue
+            image = cv2.imread(str(frame), cv2.IMREAD_COLOR)
+            detections = _detect_face_boxes(image)
+            scene["subject_detections"] = detections
+            scene["subject_detector"] = "yunet" if detections else "none"
+            if detections:
+                best = max(detections, key=lambda x: float(x.get("confidence") or 0) * float(x.get("w") or 0) * float(x.get("h") or 0))
+                scene["face_detected"] = True
+                scene["focus_mode"] = "face_yunet"
+                scene["reframe_mode"] = "face_yunet"
+                scene["reframe_center_x"] = round(float(best.get("x") or 0) + float(best.get("w") or 0) / 2, 4)
+                scene["reframe_center_y"] = round(float(best.get("y") or 0) + float(best.get("h") or 0) / 2, 4)
+    except Cancelled:
+        raise
+    except Exception:
+        pass
     usable = [s for s in scenes if not s.get("excluded") and float(s.get("duration") or 0) >= 0.65]
     events, current = [], []
 
@@ -723,7 +857,10 @@ def analyze_events(scenes: list[dict], output_dir: Path, dialogue: list[dict] | 
         dialogue_text = _dialogue_between(dialogue or [], start, end)
         focus_x = [float(x["reframe_center_x"]) for x in shots if x.get("reframe_center_x") is not None]
         focus_y = [float(x["reframe_center_y"]) for x in shots if x.get("reframe_center_y") is not None]
-        face_count = sum(1 for x in shots if x.get("focus_mode") == "face_haar")
+        face_count = sum(1 for x in shots if x.get("focus_mode") in {"face_haar", "face_yunet"})
+        subject_frames = [{"time": round((float(x["start"]) + float(x["end"])) / 2, 3),
+                           "detections": x.get("subject_detections") or []} for x in shots if x.get("subject_detections")]
+        subject_tracks = cinematic_stage6c.assign_subject_tracks(subject_frames)
         group_ids = [str(x.get("visual_group_id") or "") for x in shots if x.get("visual_group_id")]
         group_counts = {group: group_ids.count(group) for group in set(group_ids)}
         dominant_group = max(group_counts, key=group_counts.get) if group_counts else ""
@@ -740,7 +877,8 @@ def analyze_events(scenes: list[dict], output_dir: Path, dialogue: list[dict] | 
                        "reframe_center_x": round(float(np.median(focus_x)) if focus_x else 0.5, 4),
                        "reframe_center_y": round(float(np.median(focus_y)) if focus_y else 0.5, 4),
                        "face_box": boxes[len(boxes) // 2] if boxes else None,
-                       "focus_mode": "face_haar" if face_count else "saliency_or_center",
+                       "focus_mode": "face_or_subject_track" if face_count else "saliency_or_center",
+                       "subject_tracks": subject_tracks, "subject_track_count": len(subject_tracks),
                        "visual_group_ids": sorted(group_counts), "dominant_visual_group": dominant_group,
                        "local_discovery_score": round(local_score, 6), "shot_count": len(shots)})
         current.clear()
@@ -756,6 +894,69 @@ def analyze_events(scenes: list[dict], output_dir: Path, dialogue: list[dict] | 
               "events": events}
     _json_write(output_dir / "event-analysis.json", result)
     return events
+
+
+def _discover_dialogue(source: Path, output_dir: Path, source_info: dict, events: list[dict], options: dict,
+                       existing: list[dict] | None = None, cancel=None) -> list[dict]:
+    """Bounded whole-film dialogue discovery before Director/plan selection.
+
+    Visual discovery covers the whole source.  ASR is then spent only on a
+    spread of approved event windows, cached by source/audio/language, so long
+    films do not require a second full decode while still searching beyond one
+    scene.  Captions and mixing consume the resulting words, not a new ASR
+    decision later in the pipeline.
+    """
+    if existing:
+        return list(existing)
+    language = str(options.get("audio_language") or options.get("caption_language") or "en").lower()
+    cache_path = output_dir / "dialogue-search.json"
+    cached = _json_read(cache_path, {})
+    if isinstance(cached, dict) and cached.get("language") == language and isinstance(cached.get("words"), list):
+        return cinematic_stage6c.normalize_words(cached.get("words"))
+    track = _selected_audio_stream(source_info, options)
+    if not track:
+        _json_write(cache_path, {"version": "cinematic-dialogue-search-1", "status": "not_available",
+                                 "language": language, "reason": "No audio track was selected.", "words": []})
+        return []
+    candidates = _event_candidates(events, 16)
+    words = []
+    attempts = []
+    try:
+        from . import transcribe
+        for event in candidates:
+            if cancel and cancel():
+                raise Cancelled()
+            start = max(0.0, float(event.get("start") or 0) - 0.35)
+            end = min(float(source_info["duration"]), float(event.get("end") or start) + 0.35)
+            if end - start < 0.5:
+                continue
+            wav = config.TMP_DIR / f"cinematic-dialogue-search-{uuid.uuid4().hex}.wav"
+            row = {"event_id": event.get("id"), "start": round(start, 3), "end": round(end, 3), "status": "started"}
+            attempts.append(row)
+            try:
+                media.run(["ffmpeg", "-y", "-v", "error", "-ss", f"{start:.3f}", "-t", f"{end - start:.3f}",
+                           "-i", str(source), "-map", f"0:a:{int(track['audio_ordinal'])}", "-vn", "-ac", "1", "-ar", "16000",
+                           "-c:a", "pcm_s16le", str(wav)], timeout=300)
+                pcm = media.load_audio(wav)
+                local = cinematic_stage6c.normalize_words(transcribe.transcribe(pcm, lang=language))
+                shifted = [{**word, "s": round(start + float(word["s"]), 3), "e": round(min(end, start + float(word["e"])), 3)}
+                           for word in local if float(word["e"]) > float(word["s"])]
+                words.extend(shifted)
+                row.update(status="success", words=len(shifted))
+            except Exception as exc:  # noqa: BLE001 - the report records a bounded ASR gap
+                row.update(status="failed", error=str(exc)[:180])
+            finally:
+                wav.unlink(missing_ok=True)
+    except Cancelled:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        attempts.append({"status": "failed", "error": str(exc)[:180]})
+    words = cinematic_stage6c.normalize_words(words)
+    _json_write(cache_path, {"version": "cinematic-dialogue-search-1", "status": "available" if words else "not_available",
+                             "language": language, "audio_track": track, "candidate_event_ids": [x.get("id") for x in candidates],
+                             "attempts": attempts, "words": words,
+                             "phrases": cinematic_stage6c.merge_dialogue_phrases(words)})
+    return words
 
 
 def _event_candidates(events: list[dict], limit: int = 8) -> list[dict]:
@@ -804,6 +1005,21 @@ def _validated_event_recommendations(notes: dict | None, events: list[dict]) -> 
         out[event_id] = {"score": score, "rank": rank, "phase": phase,
                          "reason": str(item.get("reason") or "AI event recommendation")[:240]}
         seen.add(event_id)
+    return out
+
+
+def _validated_director_shot_ids(notes: dict | None, scenes: list[dict]) -> list[str]:
+    if not isinstance(notes, dict) or notes.get("status") != "available":
+        return []
+    known = {str(x.get("id")) for x in scenes}
+    raw = notes.get("approved_shot_ids") or notes.get("shot_ids") or []
+    if not isinstance(raw, list):
+        return []
+    out = []
+    for value in raw:
+        shot_id = str(value or "")
+        if shot_id in known and shot_id not in out:
+            out.append(shot_id)
     return out
 
 
@@ -1208,6 +1424,8 @@ def _select_paced_shots(events: list[dict], scenes: list[dict], arc: list[dict],
     """Select expressive approved shots, rather than rendering every detected shot."""
     by_id = {str(x.get("id")): x for x in scenes}
     recommendations = _validated_event_recommendations(notes, events)
+    director_shot_ids = _validated_director_shot_ids(notes, scenes)
+    director_rank = {shot_id: rank for rank, shot_id in enumerate(director_shot_ids)}
     candidates = []
     seen = set()
     for event in arc:
@@ -1221,7 +1439,17 @@ def _select_paced_shots(events: list[dict], scenes: list[dict], arc: list[dict],
             event_shots.append((score, shot))
             seen.add(shot["id"])
         if event_shots:
-            event_shots.sort(key=lambda x: (x[0], float(x[1].get("duration") or 0)), reverse=True)
+            if director_shot_ids and not options.get("_allow_director_pool_expansion"):
+                approved = [item for item in event_shots if str(item[1].get("id")) in director_rank]
+                if approved:
+                    event_shots = approved
+                else:
+                    event_shots = []
+            if not event_shots:
+                continue
+            event_shots.sort(key=lambda x: (0 if x[1].get("id") in director_rank else 1,
+                                            director_rank.get(str(x[1].get("id")), 999999), -x[0],
+                                            -float(x[1].get("duration") or 0)))
             candidates.append((event, event_shots))
     if not candidates:
         return []
@@ -1254,13 +1482,20 @@ def _select_event_arc(events: list[dict], notes: dict | None, duration: float, o
     if not events:
         return [], "", "fallback_local"
     recommendations = _validated_event_recommendations(notes, events)
+    director_event_order = [str(x) for x in ((notes or {}).get("scene_order") or []) if str(x) in {str(e.get("id")) for e in events}]
+    event_order_rank = {event_id: rank for rank, event_id in enumerate(director_event_order)}
     mode = str(options.get("edit_mode") or "cinematic_story")
     if mode == "character_edit":
         target_events = max(3, min(10, int(math.ceil(duration / 4.0))))
-        ranked = sorted(events, key=lambda event: (
-            float(recommendations.get(str(event.get("id")), {}).get("score") or 0),
-            float(event.get("face_shot_count") or 0),
-            float(event.get("local_discovery_score") or 0)), reverse=True)
+        relevant_events = [event for event in events if float(event.get("face_shot_count") or 0) > 0 or
+                           float(event.get("subject_track_count") or 0) > 0 or bool(event.get("dialogue"))]
+        event_pool = relevant_events if len(relevant_events) >= 3 else events
+        ranked = sorted(event_pool, key=lambda event: (
+            0 if str(event.get("id")) in event_order_rank else 1,
+            event_order_rank.get(str(event.get("id")), 999999),
+            -float(recommendations.get(str(event.get("id")), {}).get("score") or 0),
+            -float(event.get("face_shot_count") or 0),
+            -float(event.get("local_discovery_score") or 0)))
         chosen = []
         groups = []
         for event in ranked:
@@ -1333,8 +1568,27 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
             f"{float(source_info['duration']):.1f} seconds long. Choose a shorter edit or change the edit focus."
         )
     duration = requested_duration
+    target_character = str(options.get("target_character") or options.get("edit_focus_text") or "").strip()
+    if (options.get("edit_mode") == "character_edit" and options.get("ai_scene_selector") and
+            (not isinstance(semantic_notes, dict) or semantic_notes.get("status") != "available" or
+             semantic_notes.get("target_character_present") is not True or
+             semantic_notes.get("identity_track_evidence") is not True)):
+        raise InsufficientSuitableFootage(
+            f"The requested character could not be confirmed by the bounded visual director: {target_character or 'target character'}. "
+            "No character edit was substituted from generic face detections without temporal subject evidence."
+        )
     arc, concept, semantic_status = _select_event_arc(events, semantic_notes, duration, options)
     shots = _select_paced_shots(events, scenes, arc, semantic_notes, options, duration)
+    director_pool_expanded = False
+    if (_selection_capacity(shots, options) < duration - 2 / 30 and
+            isinstance(semantic_notes, dict) and semantic_notes.get("status") == "available" and
+            _validated_director_shot_ids(semantic_notes, scenes)):
+        expanded_options = {**options, "_allow_director_pool_expansion": True}
+        expanded_shots = _select_paced_shots(events, scenes, arc, semantic_notes, expanded_options, duration)
+        if _selection_capacity(expanded_shots, expanded_options) > _selection_capacity(shots, options):
+            shots = expanded_shots
+            director_pool_expanded = True
+            warnings.append("The Director-approved shot pool was insufficient for the requested duration; a bounded expansion within Director-ranked events was used.")
     if (_selection_capacity(shots, options) < duration - 2 / 30 and
             _selection_capacity(shots, options, include_transitions=False) >= duration - 2 / 30):
         # A crossfade consumes source capacity.  Preserve the requested edit
@@ -1526,6 +1780,13 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
                             "dropped_short_shots": capacity_details["dropped_short_shots"],
                             "selected_shots": len(segments),
                             "selected_source_duration": round(selected_source_duration, 3),
+                            "selected_event_count": len({str(x.get("event_id") or "") for x in segments if x.get("event_id")}),
+                            "selected_shot_count": len(segments),
+                            "selected_event_concentration": round(max((sum(1 for x in segments if x.get("event_id") == event_id)
+                                                                        for event_id in {str(x.get("event_id") or "") for x in segments}), default=0)
+                                                                / max(1, len(segments)), 4),
+                            "target_character_confirmation": semantic_notes.get("target_character_present") if isinstance(semantic_notes, dict) else None,
+                            "director_pool_expanded": director_pool_expanded,
                             "planned_duration": total,
                             "playback_speed": sorted({float(x.get("playback_speed") or 1.0) for x in segments})}
     return {"planner_version": PLANNER_VERSION, "semantic_version": SEMANTIC_VERSION, "source_name": source.name,
@@ -1538,7 +1799,11 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
             "total_duration": total, "transition_overlap": transition_max, "selection_reason": reason,
             "timeline_version": TIMELINE_VERSION, "timeline_diagnostics": timeline_diagnostics,
             "edit_mode": options.get("edit_mode"), "pacing_profile": profile,
-            "semantic_concept": concept, "target_character": (semantic_notes or {}).get("target_character", "") if isinstance(semantic_notes, dict) else "",
+            "semantic_concept": concept, "target_character": target_character or ((semantic_notes or {}).get("target_character", "") if isinstance(semantic_notes, dict) else ""),
+            "target_character_present": (semantic_notes or {}).get("target_character_present") if isinstance(semantic_notes, dict) else None,
+            "target_subject_id": (semantic_notes or {}).get("target_subject_id", "") if isinstance(semantic_notes, dict) else "",
+            "approved_director_shot_ids": _validated_director_shot_ids(semantic_notes, scenes),
+            "director_scene_order": [str(x) for x in ((semantic_notes or {}).get("scene_order") or [])] if isinstance(semantic_notes, dict) else [],
             "semantic_status": semantic_status, "selected_event_ids": [x["id"] for x in arc],
             "warnings": warnings, "segments": segments, "beat_sync": bool(options["beat_sync"]),
             "sync_mode": sync_profile.get("mode", "none") if options["beat_sync"] else "off",
@@ -1823,7 +2088,9 @@ def _extract_selected_words(source: Path, plan: dict, options: dict, job: dict, 
     if options.get("caption_mode") == "off" and options.get("audio_mode") == "original_audio":
         return [], "disabled", warnings
     words = _normalise_words(existing_words)
-    source_kind = "existing_local_words" if words else "local_asr_selected_intervals"
+    source_kind = "dialogue_first_local_words" if words else "local_asr_selected_intervals"
+    source_info = _probe(source)
+    audio_track = _selected_audio_stream(source_info, options)
     cache_path = _job_file(job, "caption-asr-cache.json")
     cache = _json_read(cache_path, {})
     cache = cache if isinstance(cache, dict) else {}
@@ -1834,17 +2101,20 @@ def _extract_selected_words(source: Path, plan: dict, options: dict, job: dict, 
                 if cancel and cancel():
                     raise Cancelled()
                 a, b = float(segment["source_in"]), float(segment["source_out"])
-                key = f"{options.get('caption_language')}:{a:.3f}:{b:.3f}"
+                key = f"{options.get('audio_language') or options.get('caption_language')}:{(audio_track or {}).get('audio_ordinal', 0)}:{a:.3f}:{b:.3f}"
                 cached = _normalise_words(cache.get(key))
                 if cached:
                     words.extend(cached)
                     continue
                 wav = config.TMP_DIR / f"cinematic-caption-{uuid.uuid4().hex}.wav"
                 try:
+                    if not audio_track:
+                        raise ValueError("No selected audio track is available for dialogue ASR.")
                     media.run(["ffmpeg", "-y", "-v", "error", "-ss", f"{a:.3f}", "-t", f"{max(0.1, b - a):.3f}",
-                               "-i", str(source), "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(wav)], timeout=300)
+                               "-i", str(source), "-map", f"0:a:{int(audio_track['audio_ordinal'])}", "-vn", "-ac", "1", "-ar", "16000",
+                               "-c:a", "pcm_s16le", str(wav)], timeout=300)
                     pcm = media.load_audio(wav)
-                    local = _normalise_words(transcribe.transcribe(pcm, lang=options.get("caption_language") or "en"))
+                    local = _normalise_words(transcribe.transcribe(pcm, lang=options.get("audio_language") or options.get("caption_language") or "en"))
                     shifted = [{"w": x["w"], "s": round(a + x["s"], 3), "e": round(min(b, a + x["e"]), 3)} for x in local]
                     cache[key] = shifted
                     words.extend(shifted)
@@ -1864,31 +2134,57 @@ def remap_caption_words(words: list[dict], plan: dict) -> list[dict]:
     """Map source word stamps into the final timeline, excluding transition overlap."""
     remapped, seen = [], set()
     segments = list(plan.get("segments") or [])
-    for index, segment in enumerate(segments):
-        source_in, source_out = float(segment["source_in"]), float(segment["source_out"])
-        timeline_in, timeline_out = float(segment["timeline_in"]), float(segment["timeline_out"])
+    def span_for(start, end):
+        for first, segment in enumerate(segments):
+            source_in = float(segment["source_in"])
+            source_out = float(segment["source_out"])
+            if start < source_in - 0.01 or start >= source_out + 0.01:
+                continue
+            covered = source_out
+            last = first
+            while covered < end - 0.01 and last + 1 < len(segments):
+                following = segments[last + 1]
+                following_in = float(following["source_in"])
+                if following_in > covered + 0.02:
+                    break
+                last += 1
+                covered = max(covered, float(following["source_out"]))
+            if end <= covered + 0.01:
+                return first, last
+        return None
+
+    def map_source_time(value, index):
+        segment = segments[index]
+        source_in = float(segment["source_in"])
         speed = max(0.01, float(segment.get("playback_speed") or 1.0))
-        incoming = float((segment.get("transition") or {}).get("duration") or 0.0) if index else 0.0
-        outgoing = float((segments[index + 1].get("transition") or {}).get("duration") or 0.0) if index + 1 < len(segments) else 0.0
-        lower = timeline_in + incoming
-        upper = timeline_out - outgoing
-        for word in words:
-            start, end = float(word.get("s") or 0), float(word.get("e") or 0)
-            if end <= source_in or start >= source_out:
-                continue
-            clip_start, clip_end = max(source_in, start), min(source_out, end)
-            mapped_start = max(lower, timeline_in + (clip_start - source_in) / speed)
-            mapped_end = min(upper, timeline_in + (clip_end - source_in) / speed)
-            if mapped_end - mapped_start < 0.02:
-                continue
-            text_value = str(word.get("w", word.get("text", "")) or "").strip()
-            identity = (text_value.lower(), round(mapped_start, 2))
-            if not text_value or identity in seen:
-                continue
-            seen.add(identity)
-            remapped.append({"w": text_value, "s": round(mapped_start, 3), "e": round(mapped_end, 3),
-                             "source_segment": str(segment.get("source_id") or ""), "source_s": round(clip_start, 3),
-                             "source_e": round(clip_end, 3)})
+        return float(segment["timeline_in"]) + (float(value) - source_in) / speed
+
+    for word in words:
+        start, end = float(word.get("s") or 0), float(word.get("e") or 0)
+        text_value = str(word.get("w", word.get("text", "")) or "").strip()
+        if not text_value or end <= start:
+            continue
+        span = span_for(start, end)
+        if span is None:
+            continue
+        first, last = span
+        first_segment, last_segment = segments[first], segments[last]
+        incoming = float((first_segment.get("transition") or {}).get("duration") or 0.0) if first else 0.0
+        outgoing = float((segments[last + 1].get("transition") or {}).get("duration") or 0.0) if last + 1 < len(segments) else 0.0
+        lower = float(first_segment["timeline_in"]) + incoming
+        upper = float(last_segment["timeline_out"]) - outgoing
+        mapped_start = max(lower, map_source_time(start, first))
+        mapped_end = min(upper, map_source_time(end, last))
+        if mapped_end - mapped_start < 0.02:
+            continue
+        identity = (text_value.lower(), round(mapped_start, 2))
+        if identity in seen:
+            continue
+        seen.add(identity)
+        source_segments = [str(segments[index].get("source_id") or "") for index in range(first, last + 1)]
+        remapped.append({"w": text_value, "s": round(mapped_start, 3), "e": round(mapped_end, 3),
+                         "source_segment": source_segments[0], "source_segments": source_segments,
+                         "source_s": round(start, 3), "source_e": round(end, 3)})
     return sorted(remapped, key=lambda x: (x["s"], x["e"]))
 
 
@@ -1914,6 +2210,8 @@ def _retained_dialogue_words(words: list[dict], plan: dict, options: dict) -> tu
         return [], "none"
     if mode == "original_audio":
         return list(words), "all_source_audio"
+    if mode == "dialogue_music":
+        return list(words), "all_retained_dialogue"
     segments = list(plan.get("segments") or [])
     if mode == "dialogue_intro_music":
         first_id = str(segments[0].get("source_id")) if segments else ""
@@ -1924,16 +2222,91 @@ def _retained_dialogue_words(words: list[dict], plan: dict, options: dict) -> tu
 
 def _dialogue_timeline(words: list[dict], plan: dict, options: dict) -> dict:
     retained, selection = _retained_dialogue_words(words, plan, options)
+    # Group on the final timeline, not per shot.  Shot boundaries are editing
+    # decisions and must not turn one finished sentence into fragments merely
+    # because its words happen to cross two approved source shots.
+    valid = [word for word in retained if word.get("source_segment") and
+             word.get("source_s") is not None and word.get("source_e") is not None]
+    phrases = []
     windows = []
-    for word in retained:
-        if not word.get("source_segment") or word.get("source_s") is None or word.get("source_e") is None:
+    # A montage can put unrelated source moments next to each other.  Keep
+    # phrase continuity across a shot boundary only when the source audio is
+    # also locally continuous; otherwise a final-timeline gap alone would
+    # incorrectly join two different conversations.
+    phrase_groups = []
+    current_group = []
+    for word in valid:
+        if current_group:
+            previous = current_group[-1]
+            source_gap = float(word.get("source_s") or 0) - float(previous.get("source_e") or 0)
+            source_changed = str(word.get("source_segment")) != str(previous.get("source_segment"))
+            if source_changed and (source_gap < -0.05 or source_gap > 1.05):
+                phrase_groups.extend(cinematic_stage6c.merge_dialogue_phrases(current_group))
+                current_group = []
+        current_group.append(word)
+    if current_group:
+        phrase_groups.extend(cinematic_stage6c.merge_dialogue_phrases(current_group))
+    accepted_word_keys = set()
+    dropped_incomplete = 0
+    has_terminal_phrase = any(
+        len(phrase.get("words") or []) >= 2 and
+        str((phrase.get("words") or [])[-1].get("w") or "").rstrip().endswith(tuple(".?!。！？…"))
+        for phrase in phrase_groups
+    )
+    for phrase in phrase_groups:
+        phrase_words = list(phrase.get("words") or [])
+        last_word = str(phrase_words[-1].get("w") or "").rstrip() if phrase_words else ""
+        terminal = last_word.endswith(tuple(".?!。！？…"))
+        single_word_sentence = len(phrase_words) == 1 and terminal and (
+            last_word[0:1].isupper() or len(last_word.rstrip(".?!。！？…")) >= 6)
+        if not phrase_words or (has_terminal_phrase and
+                                (not terminal or (len(phrase_words) < 2 and not single_word_sentence))):
+            dropped_incomplete += 1
             continue
-        windows.append({"start": word["s"], "end": word["e"], "source_segment": word["source_segment"],
-                        "source_s": word["source_s"], "source_e": word["source_e"]})
+        matches = []
+        for normalized in phrase_words:
+            match = next((word for word in valid
+                          if str(word.get("w") or "") == str(normalized.get("w") or "") and
+                          abs(float(word.get("s") or 0) - float(normalized.get("s") or 0)) < 0.002 and
+                          abs(float(word.get("e") or 0) - float(normalized.get("e") or 0)) < 0.002), None)
+            if match:
+                matches.append(match)
+                accepted_word_keys.add((str(match.get("source_segment") or ""),
+                                        round(float(match.get("s") or 0), 3),
+                                        round(float(match.get("e") or 0), 3),
+                                        str(match.get("w") or "")))
+        source_segments = []
+        for word in matches:
+            source_id = str(word.get("source_segment") or "")
+            if source_id and source_id not in source_segments:
+                source_segments.append(source_id)
+        phrase["source_segments"] = source_segments
+        phrase["source_segment"] = source_segments[0] if len(source_segments) == 1 else ""
+        phrase["source_s"] = round(min((float(word.get("source_s")) for word in matches), default=phrase["start"]), 3)
+        phrase["source_e"] = round(max((float(word.get("source_e")) for word in matches), default=phrase["end"]), 3)
+        phrases.append(phrase)
+        # The renderer needs source-local windows for each shot, while the
+        # phrase/caption remains one canonical cross-shot interval.
+        for source_segment in source_segments:
+            segment_words = [word for word in matches if str(word.get("source_segment")) == source_segment]
+            if not segment_words:
+                continue
+            windows.append({"start": round(min(float(word["s"]) for word in segment_words), 3),
+                            "end": round(max(float(word["e"]) for word in segment_words), 3),
+                            "source_segment": source_segment,
+                            "source_s": round(min(float(word["source_s"]) for word in segment_words), 3),
+                            "source_e": round(max(float(word["source_e"]) for word in segment_words), 3)})
+    retained = [word for word in retained
+                if (str(word.get("source_segment") or ""), round(float(word.get("s") or 0), 3),
+                    round(float(word.get("e") or 0), 3), str(word.get("w") or "")) in accepted_word_keys]
     intro_end = max((float(word.get("e") or 0) for word in retained), default=0.0) if selection == "intro_segment_only" else 0.0
     return {"version": "cinematic-dialogue-1", "audio_mode": options.get("audio_mode"), "selection": selection,
             "all_source_audio": selection == "all_source_audio", "music_start_after_intro": round(intro_end + 0.12, 3) if intro_end else 0.0,
-            "words": retained, "windows": windows}
+            "words": retained, "phrases": phrases, "windows": windows,
+            "dropped_incomplete_phrases": dropped_incomplete,
+            "ducking": cinematic_stage6c.ducking_profile(phrases, float(plan.get("total_duration") or 0),
+                                                          options.get("ducking_depth_db", 15), options.get("ducking_attack_ms", 35),
+                                                          options.get("ducking_release_ms", 450)) if phrases else {"windows": []}}
 
 
 def _write_captions_srt(path: Path, words: list[dict]):
@@ -2013,6 +2386,107 @@ def _audio_samples(path: Path, start: float = 0.0, duration: float | None = None
     return np.frombuffer(raw, dtype=np.float32)
 
 
+def _audio_metrics(path: Path) -> dict:
+    """Measure a component without treating loudness/RMS as intelligibility."""
+    if not path or not path.is_file():
+        return {"status": "NOT_AVAILABLE"}
+    try:
+        samples = _audio_samples(path)
+        rms = float(np.sqrt(np.mean(samples * samples) + 1e-12)) if len(samples) else 0.0
+        dbfs = round(20 * math.log10(max(rms, 1e-6)), 3)
+    except Exception as exc:  # noqa: BLE001
+        return {"status": "NOT_AVAILABLE", "error": str(exc)[:180]}
+    return {"status": "MEASURED", "duration": round(len(samples) / 8000, 3), "rms_dbfs": dbfs,
+            "note": "RMS and loudness are component diagnostics; they do not prove speech intelligibility."}
+
+
+def _audio_window_metrics(path: Path, windows: list[dict]) -> dict:
+    try:
+        samples = _audio_samples(path)
+        if not len(samples):
+            return {"status": "NOT_AVAILABLE"}
+        inside, outside = [], []
+        mask = np.zeros(len(samples), dtype=bool)
+        for window in windows or []:
+            a = max(0, int(float(window.get("start") or 0) * 8000))
+            b = min(len(samples), int(float(window.get("end") or 0) * 8000))
+            if b > a:
+                mask[a:b] = True
+        inside = samples[mask]
+        outside = samples[~mask]
+        def dbfs(values):
+            if len(values) == 0:
+                return None
+            return round(20 * math.log10(max(float(np.sqrt(np.mean(values * values) + 1e-12)), 1e-6)), 3)
+        return {"status": "MEASURED", "speech_window_rms_dbfs": dbfs(inside), "pause_rms_dbfs": dbfs(outside),
+                "windows": len(windows or [])}
+    except Exception as exc:  # noqa: BLE001
+        return {"status": "NOT_AVAILABLE", "error": str(exc)[:180]}
+
+
+def _write_contact_sheet(video: Path, destination: Path, planned_duration: float) -> dict:
+    """Create a small decoded-frame contact sheet for human visual review."""
+    try:
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        media.run(["ffmpeg", "-y", "-v", "error", "-i", str(video), "-vf",
+                   "fps=1/3,scale=270:-2:flags=lanczos,tile=5x2:padding=4:margin=4",
+                   "-frames:v", "1", "-q:v", "3", str(destination)], timeout=180)
+        return {"status": "MEASURED", "file": destination.name, "sample_interval_seconds": 3,
+                "planned_duration": round(float(planned_duration), 3)}
+    except Exception as exc:  # noqa: BLE001 - visual review remains an explicit gate
+        destination.unlink(missing_ok=True)
+        return {"status": "NOT_AVAILABLE", "error": str(exc)[:180]}
+
+
+def _verify_caption_pixels(output: Path, captions_timeline: Path | None, position: str = "bottom") -> dict:
+    """Check decoded MP4 pixels at retained caption timestamps, not ASS text alone."""
+    data = _json_read(captions_timeline, {}) if captions_timeline and captions_timeline.is_file() else {}
+    words = data.get("words") if isinstance(data, dict) else []
+    if not words:
+        return {"status": "NOT_APPLICABLE", "checked_frames": 0}
+    try:
+        import cv2
+        times = []
+        for word in words:
+            try:
+                times.append((float(word.get("s") or 0) + float(word.get("e") or 0)) / 2)
+            except (TypeError, ValueError):
+                continue
+        times = sorted({round(max(0.05, x), 3) for x in times})[:8]
+        if not times:
+            return {"status": "NOT_AVAILABLE", "checked_frames": 0}
+        checked, detected, fractions = 0, 0, []
+        with tempfile.TemporaryDirectory(prefix="caption-pixels-", dir=config.TMP_DIR) as tmp:
+            for index, timestamp in enumerate(times):
+                frame = Path(tmp) / f"{index}.jpg"
+                media.run(["ffmpeg", "-y", "-v", "error", "-ss", f"{timestamp:.3f}", "-i", str(output),
+                           "-frames:v", "1", "-vf", "scale=540:-2", "-q:v", "3", str(frame)], timeout=30)
+                image = cv2.imread(str(frame), cv2.IMREAD_COLOR)
+                if image is None:
+                    continue
+                height = image.shape[0]
+                if position == "top":
+                    roi = image[int(height * 0.08):int(height * 0.36)]
+                elif position == "middle":
+                    roi = image[int(height * 0.38):int(height * 0.72)]
+                else:
+                    roi = image[int(height * 0.62):int(height * 0.96)]
+                gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+                hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+                mask = ((gray >= 190) & (hsv[:, :, 1] <= 100)) | ((gray >= 155) & (hsv[:, :, 1] > 100))
+                fraction = float(np.mean(mask)) if mask.size else 0.0
+                checked += 1
+                fractions.append(fraction)
+                if fraction >= 0.001:
+                    detected += 1
+        return {"status": "PASS" if checked and detected == checked else "FAIL", "checked_frames": checked,
+                "detected_frames": detected, "pixel_fraction_min": round(min(fractions), 6) if fractions else 0.0,
+                "pixel_fraction_max": round(max(fractions), 6) if fractions else 0.0,
+                "note": "Pixel presence only; this does not establish caption readability or artistic acceptance."}
+    except Exception as exc:  # noqa: BLE001
+        return {"status": "NOT_AVAILABLE", "checked_frames": 0, "error": str(exc)[:180]}
+
+
 def verify_rendered_music(output: Path, music_path: Path, music_start: float, duration: float, rendered_start: float = 0.0) -> dict:
     """Confirm that the selected track's decoded spectrum is present in the result."""
     selected = _audio_samples(music_path, music_start, duration)
@@ -2073,33 +2547,92 @@ def _music_filter(plan: dict, options: dict, music_index: int, planned_duration:
     delay = max(0.0, min(planned_duration, delay))
     # The music contract already requires enough source samples. Do not pad
     # music to conceal missing content; only the planned intro delay is silence.
-    chain = f"[{music_index}:a]{cinematic_contract.canonical_audio()},atrim=duration={planned_duration:.3f}"
-    if delay > 0.0:
-        delay_ms = int(round(delay * 1000))
-        chain += f",adelay={delay_ms}:all=1,atrim=duration={planned_duration:.3f}"
-    chain += (f",afade=t=in:st={delay:.3f}:d={min(0.35, max(0.01, planned_duration - delay)):.3f},"
-              f"afade=t=out:st={max(0.0, planned_duration - 0.5):.3f}:d=0.5,"
-              f"{cinematic_contract.normalized_audio()}[music]")
+    content_duration = max(0.01, planned_duration - delay)
+    chain = f"[{music_index}:a]{cinematic_contract.canonical_audio()},atrim=duration={content_duration:.3f}"
+    chain += (f",afade=t=in:st=0:d={min(0.35, content_duration):.3f},"
+              f"afade=t=out:st={max(0.0, content_duration - 0.5):.3f}:d={min(0.5, content_duration):.3f}"
+              + (f",adelay={int(round(delay * 1000))}:all=1" if delay > 0.0 else "") +
+              f",atrim=duration={planned_duration:.3f},"
+              "aresample=192000,aformat=sample_fmts=dbl:sample_rates=192000:channel_layouts=stereo,"
+              "loudnorm=I=-16:TP=-3:print_format=none,"
+              f"volume={float(options.get('music_volume_db', -15.0)):.2f}dB,"
+              "aresample=48000,aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[music]")
     return chain
 
 
-def _sample_segment_crop(source: Path, segment: dict, info: dict, cancel=None):
-    """Require unambiguous single-face evidence at three positions in the shot.
+def _render_dialogue_component(source: Path, plan: dict, options: dict, output: Path, cancel=None):
+    """Render the retained dialogue path independently for auditable comparison."""
+    source_info = _probe(source)
+    audio_ordinal = int((_selected_audio_stream(source_info, options) or {}).get("audio_ordinal") or 0)
+    segments = plan.get("segments") or []
+    cmd = ["ffmpeg", "-y", "-v", "error"]
+    for segment in segments:
+        cmd += ["-ss", f"{float(segment['source_in']):.3f}", "-t",
+                f"{float(segment['source_out']) - float(segment['source_in']):.3f}", "-i", str(source)]
+    filters, labels = [], []
+    all_source_audio = bool((plan.get("retained_dialogue_timeline") or {}).get("all_source_audio"))
+    for i, segment in enumerate(segments):
+        clip_duration = max(0.25, float(segment["timeline_out"]) - float(segment["timeline_in"]))
+        speed = float(segment.get("playback_speed") or 1.0)
+        audio_format = cinematic_contract.canonical_audio()
+        fit_segment = cinematic_contract.fit_audio_segment(clip_duration)
+        windows = _segment_dialogue_windows(plan, segment, i, speed)
+        audio_ref = _audio_input_ref(i, audio_ordinal)
+        if windows and not all_source_audio:
+            window_labels = []
+            for wi, (start, end) in enumerate(windows):
+                label = f"stem_dw{i}_{wi}"
+                filters.append(f"{audio_ref}{audio_format},atempo={speed:.5f},asetpts=N/SR/TB,"
+                               f"atrim=start={start:.3f}:end={end:.3f},asetpts=N/SR/TB,"
+                               f"adelay={max(0, int(round(start * 1000)))}:all=1[{label}]")
+                window_labels.append(label)
+            mix = window_labels[0]
+            if len(window_labels) > 1:
+                mix = f"stem_dm{i}"
+                filters.append("".join(f"[{label}]" for label in window_labels) +
+                               f"amix=inputs={len(window_labels)}:duration=longest:dropout_transition=0:normalize=0[{mix}]")
+            filters.append(f"[{mix}]{audio_format},{fit_segment}[stem_a{i}]")
+        elif (plan.get("retained_dialogue_timeline") or {}).get("selection") in {"none", "intro_segment_only", "key_music_phases_only"}:
+            filters.append(f"anullsrc=r=48000:cl=stereo,{audio_format},{fit_segment},volume=0[stem_a{i}]")
+        elif source_info.get("has_audio"):
+            filters.append(f"{audio_ref}{audio_format},atempo={speed:.5f},asetpts=N/SR/TB,{fit_segment}[stem_a{i}]")
+        else:
+            filters.append(f"anullsrc=r=48000:cl=stereo,{audio_format},{fit_segment}[stem_a{i}]")
+        labels.append((f"stem_a{i}", clip_duration))
+    current = labels[0][0]
+    for i in range(1, len(labels)):
+        trans = _transition_from_segment(segments[i], i)
+        out = f"stem_ax{i}"
+        if trans:
+            filters.append(f"[{current}][{labels[i][0]}]acrossfade=d={trans:.3f}:c1=tri:c2=tri[{out}]")
+        else:
+            filters.append(f"[{current}][{labels[i][0]}]concat=n=2:v=0:a=1[{out}]")
+        current = out
+    filters.append(f"[{current}]volume={float(options.get('speech_volume_db', 0.0)):.2f}dB,"
+                   "aresample=192000,aformat=sample_fmts=dbl:sample_rates=192000:channel_layouts=stereo,"
+                   "loudnorm=I=-17:TP=-1.5:print_format=none,alimiter=limit=-1dB," + cinematic_contract.canonical_audio() + "[stem_out]")
+    cmd += ["-filter_complex", ";".join(filters), "-map", "[stem_out]", "-t", f"{float(plan.get('total_duration') or 0):.3f}",
+            "-c:a", "pcm_s16le", str(output)]
+    _ffmpeg_cancel(cmd, cancel=cancel)
 
-    This is conservative sampled containment, not character identification or
-    continuous tracking. A missed/ambiguous detection keeps the full frame.
-    """
+
+def _render_music_component(music_path: Path, plan: dict, options: dict, output: Path, cancel=None):
+    cmd = ["ffmpeg", "-y", "-v", "error", "-ss", f"{float(plan.get('music_offset') or 0):.3f}", "-i", str(music_path),
+           "-filter_complex", _music_filter(plan, options, 0, float(plan.get("total_duration") or 0)),
+           "-map", "[music]", "-t", f"{float(plan.get('total_duration') or 0):.3f}", "-c:a", "pcm_s16le", str(output)]
+    _ffmpeg_cancel(cmd, cancel=cancel)
+
+
+def _sample_segment_crop(source: Path, segment: dict, info: dict, cancel=None):
+    """Build a short YuNet subject trajectory and prove a safe crop window."""
     if info.get("sample_aspect_ratio") not in ("1:1", "0:1", None, "N/A"):
-        return None, "non-square-pixel source"
+        return None, "non-square-pixel source", []
     try:
         import cv2
-        cascade = cv2.CascadeClassifier(str(Path(cv2.data.haarcascades) / "haarcascade_frontalface_default.xml"))
-        if cascade.empty():
-            return None, "face detector unavailable"
     except Exception:
-        return None, "face detector unavailable"
+        return None, "face detector unavailable", []
     a, b = float(segment["source_in"]), float(segment["source_out"])
-    boxes = []
+    observations = []
     with tempfile.TemporaryDirectory(prefix="ce-crop-", dir=config.TMP_DIR) as tmp:
         for index, fraction in enumerate((0.08, 0.5, 0.92)):
             if cancel and cancel():
@@ -2109,27 +2642,34 @@ def _sample_segment_crop(source: Path, segment: dict, info: dict, cancel=None):
                 media.run(["ffmpeg", "-y", "-v", "error", "-ss", f"{a+(b-a)*fraction:.6f}",
                            "-i", str(source), "-frames:v", "1", "-vf", "scale=640:-2",
                            "-q:v", "3", str(frame)], timeout=30)
-                gray = cv2.imread(str(frame), cv2.IMREAD_GRAYSCALE)
-                if gray is None:
-                    return None, "missing sampled frame"
-                faces = cascade.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=5, minSize=(24, 24))
-                if len(faces) != 1:
-                    return None, "missing or ambiguous face"
-                x, y, w, h = map(int, faces[0])
-                ih, iw = gray.shape[:2]
-                boxes.append({"x": x/iw, "y": y/ih, "w": w/iw, "h": h/ih})
+                image = cv2.imread(str(frame), cv2.IMREAD_COLOR)
+                if image is None:
+                    return None, "missing sampled frame", []
+                faces = _detect_face_boxes(image)
+                observations.append({"time": round(a + (b - a) * fraction, 3), "detections": faces})
             except Cancelled:
                 raise
             except Exception:
-                return None, "sampled face analysis failed"
+                return None, "sampled face analysis failed", []
+    tracks = cinematic_stage6c.assign_subject_tracks(observations)
+    if not tracks:
+        return None, "no YuNet subject track", []
+    tracks.sort(key=lambda x: (x.get("observation_count", 0), x.get("confidence", 0)), reverse=True)
+    if len(tracks) > 1 and tracks[0]["observation_count"] == tracks[1]["observation_count"]:
+        all_observations = [{"id": track["id"], "time": observation["time"], "box": observation["box"],
+                             "confidence": observation["confidence"]}
+                            for track in tracks for observation in track.get("observations", [])]
+        return None, "multiple subject tracks without identity confirmation", all_observations
+    boxes = [x["box"] for x in tracks[0]["observations"]]
     center = cinematic_contract.safe_face_center(boxes, info["width"], info["height"])
-    return center, "sampled face containment" if center else "face movement or size exceeds safe crop"
+    trajectory = [{"time": x["time"], "box": x["box"], "confidence": x["confidence"]} for x in tracks[0]["observations"]]
+    return center, "YuNet temporal subject containment" if center else "subject trajectory exceeds safe crop", trajectory
 
 
 def _require_dialogue_and_captions(plan: dict, options: dict, captions_ass: Path | None):
     mode = options.get("audio_mode")
     dialogue = plan.get("retained_dialogue_timeline") or {}
-    if mode in {"dialogue_intro_music", "music_key_dialogue"} and (not dialogue.get("words") or not dialogue.get("windows")):
+    if mode in {"dialogue_intro_music", "music_key_dialogue", "dialogue_music"} and (not dialogue.get("words") or not dialogue.get("windows")):
         raise ValueError("No retained dialogue was found. Choose another focus or explicitly select Music Only.")
     if mode != "music_only" and options.get("caption_mode") != "off":
         if not dialogue.get("words") or not cinematic_contract.ass_dialogue_count(captions_ass):
@@ -2153,6 +2693,8 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
         music_path = None
     source_info = _probe(source)
     source_has_audio = bool(source_info.get("has_audio"))
+    selected_audio = _selected_audio_stream(source_info, options)
+    audio_ordinal = int((selected_audio or {}).get("audio_ordinal") or 0)
     _require_dialogue_and_captions(plan, options, captions_ass)
     planned_duration = float(plan.get("total_duration") or 0)
     cmd = ["ffmpeg", "-y", "-v", "error"]
@@ -2164,6 +2706,9 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
         # a short track.  The plan owns the effective output duration.
         cmd += ["-ss", f"{float(plan.get('music_offset') or 0):.3f}", "-i", str(music_path)]
     filters, video_labels, audio_labels = [], [], []
+    voice_component_label = None
+    music_component_label = None
+    audio_filter_parts = []
     crop_diagnostics = []
     grading = {"dramatic": (1.08, 0.94, -0.015), "dark_cinematic": (1.12, 0.82, -0.05), "emotional": (1.03, 0.92, 0.01),
                "epic": (1.10, 1.10, 0.0), "natural_film": (1.02, 1.0, 0.0), "phonk": (1.15, 1.16, -0.01)}[options["atmosphere"]]
@@ -2184,8 +2729,9 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
         center_y = float(crop_meta.get("center_y") or 0.5)
         safe_letterbox = crop_meta.get("mode") == "letterbox_safe"
         crop_reason = "saved full-frame composition" if safe_letterbox else "manual crop"
+        trajectory = []
         if options["smart_reframe"] and not safe_letterbox:
-            sampled_center, crop_reason = _sample_segment_crop(source, seg, source_info, cancel=cancel)
+            sampled_center, crop_reason, trajectory = _sample_segment_crop(source, seg, source_info, cancel=cancel)
             safe_letterbox = sampled_center is None
             if sampled_center is not None:
                 center_x, center_y = sampled_center
@@ -2197,22 +2743,32 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
         else:
             crop = cinematic_contract.crop_filter(center_x, center_y)
         crop_diagnostics.append({"source_id": seg.get("source_id"), "mode": "letterbox_safe" if safe_letterbox else "crop",
-                                 "reason": crop_reason, "center_x": center_x, "center_y": center_y})
+                                 "reason": crop_reason, "center_x": center_x, "center_y": center_y,
+                                 "trajectory": trajectory, "confidence": round(float(np.mean([x.get("confidence", 0) for x in trajectory])), 4) if trajectory else 0.0,
+                                 "subject_coverage": round(len(trajectory) / 3.0, 4),
+                                 "fallback_reason": crop_reason if safe_letterbox else "none"})
         eq = f"eq=contrast={grading[0]:.3f}:saturation={grading[1]:.3f}:brightness={grading[2]:.3f}" if options["color_grading"] else "null"
-        filters.append(f"[{i}:v]setpts=PTS/{speed:.5f},fps={FPS},{scale},{crop},{eq},setsar=1[v{i}]")
+        video_chain = f"[{i}:v]setpts=PTS/{speed:.5f},fps={FPS}"
+        if safe_letterbox:
+            # Keep the source aspect ratio but replace dominant black bars by
+            # a blurred, dimmed version of the same frame.
+            filters.append(video_chain + f",split=2[bg{i}][fg{i}];[bg{i}]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=20:10,eq=brightness=-0.08[bgf{i}];[fg{i}]scale=1080:1920:force_original_aspect_ratio=decrease,format=rgba[fgf{i}];[bgf{i}][fgf{i}]overlay=(W-w)/2:(H-h)/2,{eq},setsar=1[v{i}]")
+        else:
+            filters.append(video_chain + f",{scale},{crop},{eq},setsar=1[v{i}]")
         video_labels.append((f"v{i}", float(seg["timeline_out"]) - float(seg["timeline_in"])))
-        retain_audio = options.get("audio_mode") in {"dialogue_intro_music", "music_key_dialogue", "original_audio"} or options["keep_original_dialogue"]
+        retain_audio = options.get("audio_mode") in {"dialogue_intro_music", "music_key_dialogue", "dialogue_music", "original_audio"} or options["keep_original_dialogue"]
         if retain_audio and source_has_audio:
             audio_format = cinematic_contract.canonical_audio()
             fit_segment = cinematic_contract.fit_audio_segment(clip_duration)
             intro_silence = ",volume=0" if options.get("audio_mode") == "dialogue_intro_music" and i > 0 else ""
             windows = _segment_dialogue_windows(plan, seg, i, speed)
+            audio_ref = _audio_input_ref(i, audio_ordinal)
             if windows and not (plan.get("retained_dialogue_timeline") or {}).get("all_source_audio"):
                 window_labels = []
                 for wi, (start, end) in enumerate(windows):
                     label = f"dw{i}_{wi}"
                     delay_ms = max(0, int(round(start * 1000)))
-                    filters.append(f"[{i}:a]{audio_format},atempo={speed:.5f},asetpts=N/SR/TB,"
+                    filters.append(f"{audio_ref}{audio_format},atempo={speed:.5f},asetpts=N/SR/TB,"
                                   f"atrim=start={start:.3f}:end={end:.3f},"
                                   f"asetpts=N/SR/TB,adelay={delay_ms}:all=1[{label}]")
                     window_labels.append(label)
@@ -2225,7 +2781,7 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
             elif (plan.get("retained_dialogue_timeline") or {}).get("selection") in {"none", "intro_segment_only", "key_music_phases_only"}:
                 filters.append(f"anullsrc=r=48000:cl=stereo,{audio_format},{fit_segment}{intro_silence}[a{i}]")
             else:
-                filters.append(f"[{i}:a]{audio_format},atempo={speed:.5f},asetpts=N/SR/TB,{fit_segment}{intro_silence}[a{i}]")
+                filters.append(f"{audio_ref}{audio_format},atempo={speed:.5f},asetpts=N/SR/TB,{fit_segment}{intro_silence}[a{i}]")
             audio_labels.append((f"a{i}", float(seg["timeline_out"]) - float(seg["timeline_in"])))
     current = video_labels[0][0]
     accumulated = video_labels[0][1]
@@ -2257,20 +2813,37 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
             audio_accumulated = audio_accumulated + length - trans
         if music_path:
             filters.append(_music_filter(plan, options, music_index, planned_duration))
-            if options["audio_ducking"]:
-                filters.append(f"[{audio}]asplit=2[voice_sidechain][voice_mix]")
-                filters.append("[music][voice_sidechain]sidechaincompress=threshold=0.03:ratio=8:attack=20:release=250[duck]")
-                filters.append("[duck][voice_mix]amix=inputs=2:duration=longest:dropout_transition=0," + cinematic_contract.normalized_audio() + "[aout]")
+            filters.append(f"[{audio}]volume={float(options.get('speech_volume_db', 0.0)):.2f}dB,"
+                           "aresample=192000,aformat=sample_fmts=dbl:sample_rates=192000:channel_layouts=stereo,"
+                           "loudnorm=I=-17:TP=-1.5:print_format=none," + cinematic_contract.canonical_audio() + "[voice_mixed]")
+            filters.append("[voice_mixed]anull[voice_priority]")
+            voice_component_label = "voice_priority"
+            music_component_label = "music"
+            if options.get("audio_mode") == "dialogue_intro_music":
+                filters.append("[music][voice_priority]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0,alimiter=limit=-1dB," + cinematic_contract.canonical_audio() + "[aout]")
+            elif options["audio_ducking"]:
+                filters.append(f"[music][voice_priority]sidechaincompress=threshold=0.015:ratio=12:attack={int(options.get('ducking_attack_ms', 35))}:release={int(options.get('ducking_release_ms', 450))}:makeup=1[ducked_music]")
+                music_mix = "ducked_music"
+                intro_delay = float((plan.get("retained_dialogue_timeline") or {}).get("music_start_after_intro") or 0.0)
+                if options.get("audio_mode") == "dialogue_intro_music" and intro_delay > 0:
+                    filters.append(f"[ducked_music]volume=0:enable='lt(t,{intro_delay:.3f})'[ducked_music_gated]")
+                    music_mix = "ducked_music_gated"
+                filters.append(f"[{music_mix}][voice_priority]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0,alimiter=limit=-1dB," + cinematic_contract.canonical_audio() + "[aout]")
             else:
-                filters.append(f"[music][{audio}]amix=inputs=2:duration=longest:dropout_transition=0,{cinematic_contract.normalized_audio()}[aout]")
+                filters.append("[music][voice_priority]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0,alimiter=limit=-1dB," + cinematic_contract.canonical_audio() + "[aout]")
             audio = "aout"
         else:
-            filters.append(f"[{audio}]{cinematic_contract.normalized_audio()}[aout]")
-            audio = "aout"
+            filters.append(f"[{audio}]volume={float(options.get('speech_volume_db', 0.0)):.2f}dB,"
+                           "aresample=192000,aformat=sample_fmts=dbl:sample_rates=192000:channel_layouts=stereo,"
+                           "loudnorm=I=-17:TP=-1.5:print_format=none,alimiter=limit=-1dB," + cinematic_contract.canonical_audio() + "[aout]")
+            voice_component_label = "aout"
+        audio = "aout"
     elif music_path:
         filters.append(_music_filter(plan, options, music_index, planned_duration).replace("[music]", "[aout]"))
+        music_component_label = "aout"
         audio = "aout"
-    cmd += ["-filter_complex", ";".join(filters), "-map", "[vout]"]
+    filter_graph = ";".join(filters)
+    cmd += ["-filter_complex", filter_graph, "-map", "[vout]"]
     if audio:
         cmd += ["-map", f"[{audio}]"]
     else:
@@ -2281,6 +2854,8 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
                        "transition_source": "edit-plan.json",
                        "output_trim": round(planned_duration, 3),
                        "crop_diagnostics": crop_diagnostics,
+                       "audio_selection": selected_audio,
+                       "ducking": (plan.get("retained_dialogue_timeline") or {}).get("ducking", {}),
                        "segments": [{"source_id": str(seg.get("source_id") or ""),
                                      "source_in": seg.get("source_in"), "source_out": seg.get("source_out"),
                                      "timeline_in": seg.get("timeline_in"), "timeline_out": seg.get("timeline_out"),
@@ -2288,6 +2863,9 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
                                      "transition_overlap": _transition_from_segment(seg, index)}
                                     for index, seg in enumerate(segments)]}
     _json_write(output.parent / "render-contract.json", render_contract)
+    _json_write(output.parent / "crop-diagnostics.json", {"version": "cinematic-crop-6c", "segments": crop_diagnostics,
+                                                            "detector": "YuNet temporal association with Haar/saliency compatibility fallback",
+                                                            "identity_note": "A face/body track is not a named-character identity proof; Director confirmation remains required."})
     # Render into a unique candidate and publish only after the complete
     # encode, caption pass and music fingerprint check succeed.  A repeat
     # render must never destroy the last successful result while it is being
@@ -2312,6 +2890,34 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
                            "-pix_fmt", "yuv420p", "-r", str(FPS), "-fps_mode", "cfr", "-t", f"{planned_duration:.3f}",
                            "-c:a", "copy", "-movflags", "+faststart", str(candidate)]
             _ffmpeg_cancel(caption_cmd, cancel=cancel)
+        audio_stems = {"status": "NOT_APPLICABLE", "speech_component": None, "music_component": None}
+        stem_errors = []
+        if voice_component_label:
+            stem_path = output.parent / "dialogue-component.wav"
+            try:
+                _render_dialogue_component(source, plan, options, stem_path, cancel=cancel)
+                audio_stems["speech_component"] = {"file": stem_path.name, **_audio_metrics(stem_path)}
+            except Exception as exc:  # noqa: BLE001
+                stem_errors.append(f"speech_component: {str(exc)[:180]}")
+        if music_component_label and music_path:
+            stem_path = output.parent / "music-component.wav"
+            try:
+                _render_music_component(music_path, plan, options, stem_path, cancel=cancel)
+                audio_stems["music_component"] = {"file": stem_path.name, **_audio_metrics(stem_path)}
+            except Exception as exc:  # noqa: BLE001
+                stem_errors.append(f"music_component: {str(exc)[:180]}")
+            audio_stems["status"] = "MEASURED" if not stem_errors else "PARTIAL"
+            if stem_errors:
+                audio_stems["errors"] = stem_errors
+        _json_write(output.parent / "audio-metrics.json", {"version": "cinematic-audio-6c", "stems": audio_stems,
+                                                            "final_mix": _audio_metrics(candidate),
+                                                            "final_mix_windows": _audio_window_metrics(candidate, (plan.get("retained_dialogue_timeline") or {}).get("windows") or []),
+                                                            "speech_priority": {"target_speech_lufs": "-16..-18 approximate",
+                                                                                 "music_below_speech_db": [12, 18],
+                                                                                 "attack_ms": options.get("ducking_attack_ms", 35),
+                                                                                 "release_ms": options.get("ducking_release_ms", 450),
+                                                                                 "true_peak_limit": "-1 dBTP",
+                                                                                 "intelligibility": "NOT_VERIFIED_BY_RMS"}})
         if music_path:
             selected_duration = max(0.0, float(validate_music(music_path)["duration"]) - float(plan.get("music_offset") or 0))
             # A deliberately short explicit track may be followed by silence, but
@@ -2332,6 +2938,7 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
             raise RuntimeError(f"The audio stream duration does not match the edit timeline: "
                                f"actual={output_info.get('audio_duration')!r}s, planned={planned_duration:.3f}s.")
         candidate.replace(output)
+        contact_sheet = _write_contact_sheet(output, output.parent / "contact-sheet.jpg", planned_duration)
     finally:
         candidate.unlink(missing_ok=True)
         if render_output != candidate:
@@ -2344,6 +2951,7 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
             "crop_diagnostics": crop_diagnostics, "caption_event_count": caption_events,
             "captions": bool(caption_events),
             "caption_file": str(captions_ass.name) if caption_events else "",
+            "contact_sheet": contact_sheet if "contact_sheet" in locals() else {"status": "NOT_AVAILABLE"},
             "cpu_ram_vram": "NOT AVAILABLE: runtime metrics are not recorded"}
 
 
@@ -2413,7 +3021,9 @@ def _load_all():
 
 def public_job(job: dict) -> dict:
     out = {k: v for k, v in job.items() if k not in ("dir", "user", "source_path", "cancel_requested", "selected_music")}
-    out["source"] = {"name": (job.get("source") or {}).get("name", ""), "duration": (job.get("source") or {}).get("duration", 0)}
+    source_meta = job.get("source") or {}
+    out["source"] = {"name": source_meta.get("name", ""), "duration": source_meta.get("duration", 0),
+                      "audio_streams": source_meta.get("audio_streams") or []}
     selected = dict(job.get("selected_music") or {})
     selected.pop("path", None)
     out["selected_music"] = selected
@@ -2437,7 +3047,10 @@ def public_job(job: dict) -> dict:
                               ("scene-analysis.json", "scenes"), ("event-analysis.json", "events"), ("ai-scene-selection.json", "ai_scene_selection"),
                               ("license.json", "license"), ("metrics.json", "metrics"), ("captions-timeline.json", "captions_timeline"),
                               ("captions.ass", "captions_ass"), ("captions.srt", "captions_srt"), ("quality-gate.json", "quality_gate"),
-                              ("error.json", "error"), ("render-contract.json", "render_contract")):
+                              ("error.json", "error"), ("render-contract.json", "render_contract"),
+                              ("director-report.json", "director_report"), ("crop-diagnostics.json", "crop_diagnostics"),
+                              ("audio-metrics.json", "audio_metrics"), ("contact-sheet.jpg", "contact_sheet"),
+                              ("dialogue-component.wav", "dialogue_component"), ("music-component.wav", "music_component")):
         if _job_file(job, name).is_file():
             out["files"][public_name] = f"/media/cinematic/{job['id']}/{name}"
     return out
@@ -2483,7 +3096,8 @@ def create_job(uid: str, source_path: Path, filename: str, options: dict | None 
     effective = _effective_options(opts, music)
     job = {"id": jid, "user": uid, "dir": str(root), "created": _now(), "kind": "cinematic_edit", "status": "music_required" if music_required else "queued",
            "stage": "Music required" if music_required else "Waiting", "progress": 0.0, "error": "", "options": opts, "effective_options": effective,
-           "source": {"name": _clean_name(filename, "source"), "duration": round(info["duration"], 3)}, "source_path": str(dest),
+           "source": {"name": _clean_name(filename, "source"), "duration": round(info["duration"], 3),
+                      "audio_streams": info.get("audio_streams") or []}, "source_path": str(dest),
            "warnings": warnings, "selection_reason": reason, "selected_music": selected, "repeat": False,
            "music_required": music_required}
     with _lock:
@@ -2554,6 +3168,7 @@ def rerender(uid: str, jid: str, changes: dict | None = None) -> dict:
                 timeline["language"] = job["effective_options"].get("caption_language")
                 timeline["audio_mode"] = job["effective_options"].get("audio_mode")
                 timeline["source_words"] = source_words
+                timeline["words"] = timeline_words
                 timeline["retained_dialogue"] = dialogue
                 _json_write(timeline_path, timeline)
                 plan.setdefault("captions", {}).update({"mode": timeline["mode"], "style": timeline["style"],
@@ -2608,6 +3223,8 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
         raise Cancelled()
     rows, images, event_images = [], [], {}
     job_dir = Path(job["dir"]).resolve()
+    scene_data = _json_read(job_dir / "scene-analysis.json", {})
+    scene_by_id = {str(x.get("id")): x for x in (scene_data.get("scenes") or [])} if isinstance(scene_data, dict) else {}
     for event in candidates:
         frame_labels = []
         local_images = []
@@ -2625,9 +3242,19 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                 local_images.append((raw, "image/jpeg" if frame.suffix.lower() in (".jpg", ".jpeg") else "image/png"))
         images.extend(local_images)
         event_images[str(event["id"])] = local_images
+        shot_rows = []
+        for shot_id in event.get("shot_ids") or []:
+            shot = scene_by_id.get(str(shot_id))
+            if not shot:
+                continue
+            shot_rows.append({"shot_id": str(shot_id), "start": shot.get("start"), "end": shot.get("end"),
+                              "duration": shot.get("duration"), "face_detected": bool(shot.get("face_detected")),
+                              "focus_mode": shot.get("focus_mode"), "visual_group_id": shot.get("visual_group_id"),
+                              "subject_detections": shot.get("subject_detections") or []})
         rows.append({"event_id": event["id"], "start": event["start"], "end": event["end"], "duration": event["duration"],
                      "shot_count": event["shot_count"], "dialogue": event.get("dialogue", ""),
-                     "focus_mode": event.get("focus_mode"), "frame_labels": frame_labels})
+                     "focus_mode": event.get("focus_mode"), "subject_track_count": event.get("subject_track_count", 0),
+                     "subject_tracks": event.get("subject_tracks") or [], "shots": shot_rows, "frame_labels": frame_labels})
     if any(not row["frame_labels"] for row in rows):
         return {"status": "fallback_local", "model": primary_model, "calls": 0,
                 "estimated_cost_usd": None, "semantic": False, "error": "Grouped-event frames were not available for the bounded AI request."}
@@ -2645,8 +3272,9 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                      "target_duration": options.get("duration", 30)}
     prompt_base = ("Create a bounded cinematic edit director plan from the event batches below. Music was selected and analyzed before this request. Do not invent content, "
               "do not use local paths, and do not select an event unless its attached frames support the decision. "
-              "Return an object with concept, target_character (only a neutral visual description unless the frames/dialogue prove a name), emotional_direction, opening_hook, build_up, climax, resolution, "
-              "recommendations (event_id, score 0-100, phase hook/build_up/climax/resolution, reason), scene_order and caption_intent. "
+              "Return an object with concept, target_character (only a neutral visual description unless the frames/dialogue prove a name), target_character_present (boolean), target_subject_id (subject-XXX only when temporal observations support it), "
+              "emotional_direction, opening_hook, build_up, climax, resolution, "
+              "recommendations (event_id, score 0-100, phase hook/build_up/climax/resolution, reason), scene_order, approved_shot_ids, structure and caption_intent. "
               "Prefer character/event continuity over motion or sharpness. Character Edit may select related events across the whole source, not only one event arc. "
               "The attached images are in the frame_labels order in each row. Atmosphere=" + options["atmosphere"] + "; Edit Mode=" + options.get("edit_mode", "cinematic_story") +
               "; Edit Focus=" + focus + (f" ({focus_text})" if focus_text else "") + ". Music context:\n" + json.dumps(music_context, ensure_ascii=False) +
@@ -2661,12 +3289,14 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
         discovery_images.extend(local[:1])
     prompt = prompt_base + "Discovery event batches:\n" + json.dumps(discovery_rows, ensure_ascii=False)
     schema = {"type": "object", "properties": {"concept": {"type": "string"}, "target_character": {"type": "string"},
+                                                   "target_character_present": {"type": "boolean"}, "target_subject_id": {"type": "string"},
                                                    "emotional_direction": {"type": "string"}, "opening_hook": {"type": "string"},
                                                    "build_up": {"type": "string"}, "climax": {"type": "string"}, "resolution": {"type": "string"},
                                                    "recommendations": {"type": "array", "items": {"type": "object", "properties": {
                                                        "event_id": {"type": "string"}, "score": {"type": "number"},
                                                        "phase": {"type": "string"}, "reason": {"type": "string"}}}},
-                                                   "scene_order": {"type": "array"}, "caption_intent": {"type": "string"}}}
+                                                   "scene_order": {"type": "array"}, "approved_shot_ids": {"type": "array", "items": {"type": "string"}},
+                                                   "structure": {"type": "array"}, "caption_intent": {"type": "string"}}}
     try:
         from . import brain
         audit = {}
@@ -2730,6 +3360,11 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
             except Exception as e:  # noqa: BLE001 - primary review remains usable
                 attempts[-1].update(status="failed", error=str(e)[:240])
                 final_error = f"Final semantic model unavailable: {str(e)[:180]}"
+        allowed_director_shots = {str(shot.get("shot_id")) for row in director_rows for shot in (row.get("shots") or [])}
+        raw_approved_shots = (answer or {}).get("approved_shot_ids", []) if isinstance(answer, dict) else []
+        approved_shots = [str(x) for x in raw_approved_shots if str(x) in allowed_director_shots]
+        identity_track_evidence = any(int(row.get("subject_track_count") or 0) > 0 or any(shot.get("subject_detections") for shot in (row.get("shots") or []))
+                                      for row in director_rows)
         result = {"status": "available", "model": director_used_model or discovery_used_model,
                   "discovery_model": discovery_used_model, "director_model": director_used_model or final_model,
                   "calls": len(attempts), "tokens": spent,
@@ -2742,6 +3377,10 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                   "director_candidate_event_ids": director_ids,
                   "candidate_event_ids": [x["id"] for x in candidates], "recommendations": (answer or {}).get("recommendations", []),
                   "structure": (answer or {}).get("structure", []), "scene_order": (answer or {}).get("scene_order", []),
+                  "approved_shot_ids": approved_shots,
+                  "target_character_present": (answer or {}).get("target_character_present") is True,
+                  "target_subject_id": str((answer or {}).get("target_subject_id") or "")[:80],
+                  "identity_track_evidence": bool(identity_track_evidence),
                   "target_character": str((answer or {}).get("target_character") or "")[:160],
                   "emotional_direction": str((answer or {}).get("emotional_direction") or "")[:240],
                   "opening_hook": str((answer or {}).get("opening_hook") or "")[:240],
@@ -2830,6 +3469,44 @@ def quality_gate(plan: dict, output: Path, captions_timeline: Path | None = None
     caption_data = _json_read(captions_timeline, {}) if has_timeline else {}
     checks["caption_artifacts"] = captions_disabled or bool(has_timeline and has_ass and
         isinstance(caption_data, dict) and caption_data.get("words") and cinematic_contract.ass_dialogue_count(captions_ass))
+    render_contract = _json_read(output.parent / "render-contract.json", {}) if output else {}
+    crop_rows = render_contract.get("crop_diagnostics") if isinstance(render_contract, dict) else None
+    crop_valid = isinstance(crop_rows, list) and bool(crop_rows)
+    if crop_valid:
+        for row in crop_rows:
+            try:
+                center_ok = 0.0 <= float(row.get("center_x")) <= 1.0 and 0.0 <= float(row.get("center_y")) <= 1.0
+                trajectory = row.get("trajectory") or []
+                boxes_ok = all(0.0 <= float(point["box"].get("x")) <= 1.0 and 0.0 <= float(point["box"].get("y")) <= 1.0 and
+                               0.0 < float(point["box"].get("w")) <= 1.0 and 0.0 < float(point["box"].get("h")) <= 1.0 and
+                               float(point["box"].get("x")) + float(point["box"].get("w")) <= 1.001 and
+                               float(point["box"].get("y")) + float(point["box"].get("h")) <= 1.001 for point in trajectory)
+                crop_valid = crop_valid and center_ok and boxes_ok
+            except (TypeError, ValueError, KeyError):
+                crop_valid = False
+    checks["crop_trajectory"] = crop_valid
+    audio_metrics_path = output.parent / "audio-metrics.json" if output else None
+    audio_metrics = _json_read(audio_metrics_path, {}) if audio_metrics_path else {}
+    checks["audio_component_diagnostics"] = isinstance(audio_metrics, dict) and audio_metrics.get("version") == "cinematic-audio-6c"
+    caption_pixel_check = {"status": "NOT_APPLICABLE", "checked_frames": 0}
+    if not captions_disabled:
+        caption_pixel_check = _verify_caption_pixels(output, captions_timeline, str(caption_meta.get("position") or "bottom"))
+    checks["caption_burned_pixels"] = caption_pixel_check.get("status") in {"PASS", "NOT_APPLICABLE"}
+    try:
+        media.run(["ffmpeg", "-v", "error", "-i", str(output), "-f", "null", "-"], timeout=180)
+        checks["full_decode"] = True
+    except Exception:
+        checks["full_decode"] = False
+    diagnostics = plan.get("timeline_diagnostics") or {}
+    artistic_diagnostics = {
+        "character_consistency": "MEASURED_WITH_AI_AND_TEMPORAL_TRACK" if plan.get("target_character_present") is True else "NOT_RUN",
+        "episode_diversity": {"status": "MEASURED", "selected_event_count": diagnostics.get("selected_event_count", 0)},
+        "montage_pacing": {"status": "MEASURED", "selected_shot_count": diagnostics.get("selected_shot_count", 0)},
+        "subject_visibility": {"status": "MEASURED", "crop_modes": sorted({str(x.get("mode") or "") for x in (crop_rows or [])})},
+        "vertical_frame_utilization": "MEASURED_FROM_CROP_DIAGNOSTICS",
+        "concept_coherence": "AI_REPORTED" if plan.get("semantic_concept") else "NOT_RUN",
+        "acceptance": "NOT_RUN",
+    }
     for key, value in checks.items():
         if not value and key not in technical_errors:
             technical_errors.append(key)
@@ -2841,6 +3518,7 @@ def quality_gate(plan: dict, output: Path, captions_timeline: Path | None = None
             "timeline_duration": timeline_duration,
             "actual_duration": actual_duration,
             "technical_errors": technical_errors, "artistic_warnings": artistic_warnings,
+            "caption_pixel_check": caption_pixel_check, "artistic_diagnostics": artistic_diagnostics,
             "errors": technical_errors,
             "artistic_acceptance": "NOT_RUN", "listening_acceptance": "NOT_RUN", "rights_acceptance": "SEPARATE_LICENSE_GATE",
             "note": "Mechanical media and plan checks only; a contact sheet or decoded MP4 does not establish artistic, listening, owner or publication acceptance."}
@@ -2875,6 +3553,14 @@ def _run_job(job: dict):
         if cancelled():
             raise Cancelled()
         source_info = validate_video(source)
+        audio_track = _selected_audio_stream(source_info, options)
+        if options.get("audio_mode") != "music_only" and not audio_track and source_info.get("has_audio"):
+            raise ValueError("The requested audio language/track was not found in the source.")
+        if audio_track:
+            options["audio_track_index"] = int(audio_track["audio_ordinal"])
+            options["audio_track_title"] = audio_track.get("title", "")
+            options["audio_track_language"] = audio_track.get("language", "")
+            _update(job, audio_track=audio_track, effective_options=dict(options))
         fallback_original = options["music_source"] == "original_audio"
         options["keep_original_dialogue"] = (options["keep_original_dialogue"] or fallback_original) and source_info["has_audio"]
         saved_plan_path = _job_file(job, "edit-plan.json")
@@ -2911,6 +3597,7 @@ def _run_job(job: dict):
             ai_notes = _json_read(_job_file(job, "ai-scene-selection.json"), {"status": "not_requested"})
             if not isinstance(ai_notes, dict):
                 ai_notes = {"status": "not_requested"}
+            _json_write(_job_file(job, "director-report.json"), {"version": "cinematic-director-6c", **ai_notes})
             reason = job.get("selection_reason") or "Saved local music and scene analysis reused."
             warnings = [x for x in (job.get("warnings") or [])
                         if "selected event sequence ended" not in str(x).lower()]
@@ -2980,11 +3667,26 @@ def _run_job(job: dict):
                 _json_write(_job_file(job, "music-analysis.json"), {"source": "original_audio", "reason": reason, "analysis": "NOT APPLICABLE"})
             _update(job, stage="Discovering bounded scenes", progress=0.24, warnings=warnings, selection_reason=reason,
                     selected_music={k: v for k, v in (music or selected or {}).items() if k != "analysis"})
-            scenes = analyze_scenes(source, Path(job["dir"]), cancel=cancelled)
+            cached_scene_data = _json_read(_job_file(job, "scene-analysis.json"), {})
+            cached_scenes = cached_scene_data.get("scenes") if isinstance(cached_scene_data, dict) else None
+            cached_frames_ok = isinstance(cached_scenes, list) and bool(cached_scenes) and all(
+                not scene.get("representative_frame") or (_job_file(job, str(scene["representative_frame"])).is_file()) or bool(scene.get("excluded"))
+                for scene in cached_scenes)
+            if cached_frames_ok:
+                scenes = cached_scenes
+                _update(job, stage="Reusing cached bounded scene analysis", progress=0.28)
+            else:
+                scenes = analyze_scenes(source, Path(job["dir"]), cancel=cancelled)
             dialogue = _read_existing_dialogue(job)
             events = analyze_events(scenes, Path(job["dir"]), dialogue=dialogue, cancel=cancelled)
+            if not dialogue and options.get("audio_mode") != "music_only" and source_info.get("has_audio"):
+                _update(job, stage="Finding complete dialogue", progress=0.34)
+                dialogue = _discover_dialogue(source, Path(job["dir"]), source_info, events, options, cancel=cancelled)
+                events = analyze_events(scenes, Path(job["dir"]), dialogue=dialogue, cancel=cancelled)
+            _json_write(_job_file(job, "scene-analysis.json"), {"version": "cinematic-scenes-6c", "source": source.name, "scenes": scenes})
             ai_notes = _ai_scene_notes(job, events, options, music_analysis=music_analysis, music=music, cancel=cancelled)
             _json_write(_job_file(job, "ai-scene-selection.json"), ai_notes)
+            _json_write(_job_file(job, "director-report.json"), {"version": "cinematic-director-6c", **ai_notes})
             _update(job, stage="Building music-aligned edit plan", progress=0.48)
             plan = make_plan(source, source_info, scenes, options, music, music_analysis, reason, warnings, ai_notes=ai_notes, events=events)
             if music:

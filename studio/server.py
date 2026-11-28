@@ -1493,13 +1493,15 @@ def music_media(tid: str):
 
 @app.get("/media/cinematic/{jid}/{name}")
 def cinematic_media(jid: str, name: str):
-    if not re.fullmatch(r"(?:result\.mp4|edit-plan\.json|music-analysis\.json|scene-analysis\.json|event-analysis\.json|ai-scene-selection\.json|license\.json|metrics\.json|captions-timeline\.json|captions\.ass|captions\.srt|quality-gate\.json)", name):
+    if not re.fullmatch(r"(?:result\.mp4|edit-plan\.json|music-analysis\.json|scene-analysis\.json|event-analysis\.json|ai-scene-selection\.json|license\.json|metrics\.json|captions-timeline\.json|captions\.ass|captions\.srt|quality-gate\.json|render-contract\.json|director-report\.json|crop-diagnostics\.json|audio-metrics\.json|contact-sheet\.jpg|dialogue-component\.wav|music-component\.wav)", name):
         raise HTTPException(404)
     job = _cinematic_or_404(jid)
     path = Path(job["dir"]) / name
     if not path.is_file():
         raise HTTPException(404)
-    media_type = "video/mp4" if name == "result.mp4" else "application/json" if name.endswith(".json") else "text/plain; charset=utf-8"
+    media_type = ("video/mp4" if name == "result.mp4" else "audio/wav" if name.endswith(".wav") else
+                  "image/jpeg" if name.endswith(".jpg") else "application/json" if name.endswith(".json") else
+                  "text/plain; charset=utf-8")
     return FileResponse(path, filename=name if name == "result.mp4" else None,
                         media_type=media_type,
                         headers={"Cache-Control": "private, max-age=300"})

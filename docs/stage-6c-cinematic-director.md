@@ -51,6 +51,12 @@ detections; temporal association по IoU и appearance descriptor строит 
 tracks. Траектория сглаживается, проверяется headroom/safe zone и сохраняется в
 `crop-diagnostics.json`. При отсутствии доказанного безопасного crop используется
 blurred-background letterbox, а не растяжение исходника или доминирующие чёрные поля.
+Adaptive foreground использует упорядоченные FFmpeg bounds для случаев, когда
+foreground меньше, равен или больше canvas. После рендера он дополнительно
+проверяется по декодированным пикселям: geometry-visible area, отсутствие
+blur-only кадров и положение target сохраняются в `foreground-pixel-verification.json`.
+Adaptive foreground не получает автоматический зачёт полной vertical composition;
+зачёт возможен только при фактическом покрытии canvas и подтверждённых пикселях.
 
 ## Gates и артефакты
 
@@ -63,7 +69,8 @@ Global discovery сохраняет `global-discovery.json` с охватом и
 `speech-music-balance.json` и `captions-timeline-report.json`.
 Отдельно сохраняются `director-report.json`, `edit-plan.json`, `crop-diagnostics.json`,
 `audio-metrics.json`, `captions-timeline.json`, `contact-sheet.jpg`, MP4 и диагностические
-WAV stems. Artistic, listening, owner и rights acceptance не выводятся из технического
+WAV stems, а для сравнительного replay доступны `pixel-verification-report.json` и
+`comparative-contact-sheet.jpg`. Artistic, listening, owner и rights acceptance не выводятся из технического
 PASS: их значения остаются `NOT_RUN` или `BLOCKED`, пока нет соответствующего
 фактического доказательства.
 

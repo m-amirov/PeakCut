@@ -2876,6 +2876,177 @@ def _write_contact_sheet(video: Path, destination: Path, planned_duration: float
         return {"status": "NOT_AVAILABLE", "error": str(exc)[:180]}
 
 
+def _ordered_clip_expression(position: str, canvas: str, foreground: str) -> str:
+    """Return an FFmpeg clip expression whose bounds are always ordered.
+
+    FFmpeg's ``clip(value, low, high)`` is undefined for a reversed interval.
+    Adaptive foregrounds deliberately allow either side of the canvas to be
+    larger, so the lower and upper bounds must be derived from the same delta.
+    """
+    return f"clip({position},min(0,{canvas}-{foreground}),max(0,{canvas}-{foreground}))"
+
+
+def _ordered_clip_position(position: float, canvas: float, foreground: float) -> float:
+    """Apply the ordered clip contract numerically for diagnostics and tests."""
+    low, high = sorted((0.0, float(canvas) - float(foreground)))
+    return max(low, min(high, float(position)))
+
+
+def _scaled_foreground_dimensions(source_width: int | float, source_height: int | float,
+                                  max_width: int, max_height: int, divisible_by: int = 2) -> tuple[int, int]:
+    """Mirror FFmpeg's aspect-preserving ``force_original_aspect_ratio=decrease``."""
+    width, height = float(source_width or 0), float(source_height or 0)
+    if width <= 0 or height <= 0:
+        return 0, 0
+    scale = min(float(max_width) / width, float(max_height) / height)
+    unit = max(1, int(divisible_by))
+    out_width = max(unit, int(width * scale) // unit * unit)
+    out_height = max(unit, int(height * scale) // unit * unit)
+    return out_width, out_height
+
+
+def _adaptive_foreground_geometry(source_width: int | float, source_height: int | float,
+                                  center_x: float, center_y: float,
+                                  canvas_width: int = 1080, canvas_height: int = 1920,
+                                  foreground_max_width: int = 1188, foreground_max_height: int = 1920) -> dict:
+    """Describe the visible foreground rectangle and target position.
+
+    This is geometry evidence only.  The final decoded pixel verification below
+    is still required before the crop is accepted by Quality Gate.
+    """
+    foreground_width, foreground_height = _scaled_foreground_dimensions(
+        source_width, source_height, foreground_max_width, foreground_max_height)
+    raw_x = (canvas_width - foreground_width) / 2.0 + (0.5 - float(center_x)) * foreground_width
+    raw_y = (canvas_height - foreground_height) / 2.0 + (0.5 - float(center_y)) * foreground_height
+    overlay_x = _ordered_clip_position(raw_x, canvas_width, foreground_width)
+    overlay_y = _ordered_clip_position(raw_y, canvas_height, foreground_height)
+    visible_left = max(0.0, overlay_x)
+    visible_top = max(0.0, overlay_y)
+    visible_right = min(float(canvas_width), overlay_x + foreground_width)
+    visible_bottom = min(float(canvas_height), overlay_y + foreground_height)
+    visible_width = max(0.0, visible_right - visible_left)
+    visible_height = max(0.0, visible_bottom - visible_top)
+    subject_x = overlay_x + float(center_x) * foreground_width
+    subject_y = overlay_y + float(center_y) * foreground_height
+    return {"canvas_width": int(canvas_width), "canvas_height": int(canvas_height),
+            "foreground_width": int(foreground_width), "foreground_height": int(foreground_height),
+            "raw_overlay_x": round(raw_x, 3), "raw_overlay_y": round(raw_y, 3),
+            "overlay_x": round(overlay_x, 3), "overlay_y": round(overlay_y, 3),
+            "visible_rectangle": {"x": round(visible_left, 3), "y": round(visible_top, 3),
+                                   "w": round(visible_width, 3), "h": round(visible_height, 3)},
+            "visible_area_fraction": round((visible_width * visible_height) /
+                                            max(1.0, float(canvas_width * canvas_height)), 6),
+            "character_center": {"x": round(subject_x, 3), "y": round(subject_y, 3),
+                                 "x_normalized": round(subject_x / max(1.0, canvas_width), 6),
+                                 "y_normalized": round(subject_y / max(1.0, canvas_height), 6)},
+            "character_position_status": ("VISIBLE" if 0.0 <= subject_x <= canvas_width and
+                                           0.0 <= subject_y <= canvas_height else "OUTSIDE_CANVAS")}
+
+
+def _foreground_pixel_verification(video: Path, plan: dict, crop_rows: list[dict], sample_fps: int = 2) -> dict:
+    """Verify adaptive foreground visibility from decoded final-MP4 pixels.
+
+    The adaptive foreground is sharp while the fill is intentionally blurred.
+    A low-pass residual measured inside the expected visible rectangle detects
+    the original failure without treating a geometry string as proof.  This is
+    intentionally a conservative mechanical check, not a character identity
+    or artistic acceptance decision.
+    """
+    segments = plan.get("segments") or []
+    adaptive = []
+    for index, row in enumerate(crop_rows or []):
+        if str(row.get("mode") or "") != "adaptive_foreground":
+            continue
+        segment = segments[index] if index < len(segments) else {}
+        item = {"segment_index": index, "source_id": row.get("source_id"),
+                "event_id": row.get("event_id"), "timeline_in": float(segment.get("timeline_in") or 0),
+                "timeline_out": float(segment.get("timeline_out") or 0),
+                "geometry_visible_area_fraction": float(
+                    ((row.get("foreground_geometry") or {}).get("visible_area_fraction") or 0)),
+                "geometry": row.get("foreground_geometry") or {}}
+        adaptive.append(item)
+    if not adaptive:
+        return {"version": "cinematic-foreground-pixels-1", "status": "NOT_APPLICABLE",
+                "sample_fps": sample_fps, "adaptive_segments": 0, "segments": [],
+                "blur_only_frame_count": 0,
+                "note": "No adaptive foreground segments were rendered."}
+    try:
+        import cv2
+        width, height = 540, 960
+        frame_size = width * height
+        command = ["ffmpeg", "-v", "error", "-i", str(video), "-an", "-sn",
+                   "-vf", f"fps={int(sample_fps)},scale={width}:{height}:flags=bilinear,format=gray",
+                   "-f", "rawvideo", "pipe:1"]
+        proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=_NO_WINDOW)
+        frames = []
+        try:
+            while True:
+                raw = proc.stdout.read(frame_size)
+                if len(raw) != frame_size:
+                    break
+                frames.append(np.frombuffer(raw, dtype=np.uint8).reshape(height, width).copy())
+        finally:
+            stderr = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
+            return_code = proc.wait(timeout=30)
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
+        if return_code != 0 or not frames:
+            raise RuntimeError(stderr[-240:] or "FFmpeg returned no decoded verification frames")
+        per_segment = []
+        total_blur_only = 0
+        for item in adaptive:
+            evidence = []
+            samples = []
+            geometry = item.get("geometry") or {}
+            visible = geometry.get("visible_rectangle") or {}
+            x0 = max(0, int(float(visible.get("x") or 0) / 1080.0 * width))
+            y0 = max(0, int(float(visible.get("y") or 0) / 1920.0 * height))
+            x1 = min(width, int((float(visible.get("x") or 0) + float(visible.get("w") or 0)) / 1080.0 * width))
+            y1 = min(height, int((float(visible.get("y") or 0) + float(visible.get("h") or 0)) / 1920.0 * height))
+            inset_x = max(1, int((x1 - x0) * 0.04))
+            inset_y = max(1, int((y1 - y0) * 0.06))
+            x0, x1 = min(width - 1, x0 + inset_x), max(1, x1 - inset_x)
+            y0, y1 = min(height - 1, y0 + inset_y), max(1, y1 - inset_y)
+            for frame_index, frame in enumerate(frames):
+                timestamp = frame_index / max(1, int(sample_fps))
+                if timestamp < item["timeline_in"] - 1e-6 or timestamp >= item["timeline_out"] - 1e-6:
+                    continue
+                blurred = cv2.GaussianBlur(frame, (0, 0), 4.0)
+                roi = frame[y0:y1, x0:x1]
+                low_roi = blurred[y0:y1, x0:x1]
+                if not roi.size:
+                    continue
+                residual = np.abs(roi.astype(np.int16) - low_roi.astype(np.int16))
+                fraction = float(np.mean(residual >= 8))
+                row = {"time": round(timestamp, 3), "evidence_fraction": round(fraction, 6),
+                       "residual_mean": round(float(residual.mean()), 4),
+                       "blur_only": fraction < 0.001}
+                samples.append(row)
+                if row["blur_only"]:
+                    total_blur_only += 1
+                evidence.append(fraction)
+            status = "PASS" if samples and not any(x["blur_only"] for x in samples) and item["geometry_visible_area_fraction"] > 0 else "FAIL"
+            per_segment.append({**item, "sample_count": len(samples), "blur_only_frame_count": sum(1 for x in samples if x["blur_only"]),
+                                "evidence_fraction_min": round(min(evidence), 6) if evidence else 0.0,
+                                "evidence_fraction_median": round(float(np.median(evidence)), 6) if evidence else 0.0,
+                                "evidence_fraction_max": round(max(evidence), 6) if evidence else 0.0,
+                                "decoded_samples": samples, "status": status,
+                                "note": "Decoded high-frequency residual inside the geometry-proven visible foreground rectangle."})
+        overall = "PASS" if per_segment and all(x["status"] == "PASS" for x in per_segment) and total_blur_only == 0 else "FAIL"
+        return {"version": "cinematic-foreground-pixels-1", "status": overall, "sample_fps": sample_fps,
+                "decoded_frame_count": len(frames), "adaptive_segments": len(per_segment),
+                "blur_only_frame_count": total_blur_only, "segments": per_segment,
+                "threshold": {"residual_luma": 8, "minimum_evidence_fraction": 0.001},
+                "note": "Mechanical decoded-pixel visibility check; it does not prove character identity or artistic acceptance."}
+    except Exception as exc:  # noqa: BLE001 - Quality Gate must fail closed on unavailable evidence
+        return {"version": "cinematic-foreground-pixels-1", "status": "NOT_AVAILABLE",
+                "sample_fps": sample_fps, "adaptive_segments": len(adaptive), "segments": adaptive,
+                "blur_only_frame_count": None, "error": str(exc)[:240],
+                "note": "Foreground visibility evidence was unavailable; character-edit Quality Gate must reject it."}
+
+
 def _verify_caption_pixels(output: Path, captions_timeline: Path | None, position: str = "bottom") -> dict:
     """Check decoded MP4 pixels at retained caption timestamps, not ASS text alone."""
     data = _json_read(captions_timeline, {}) if captions_timeline and captions_timeline.is_file() else {}
@@ -3299,8 +3470,14 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
         crop_mode = ("adaptive_foreground" if adaptive_foreground else
                      "letterbox_safe" if safe_letterbox else
                      "crop_dynamic" if trajectory else "crop_static")
+        foreground_geometry = None
+        if adaptive_foreground:
+            foreground_geometry = _adaptive_foreground_geometry(
+                source_info.get("width"), source_info.get("height"), center_x, center_y)
         crop_diagnostics.append({"source_id": seg.get("source_id"), "event_id": seg.get("event_id"),
                                  "mode": crop_mode,
+                                 "timeline_in": round(float(seg.get("timeline_in") or 0), 6),
+                                 "timeline_out": round(float(seg.get("timeline_out") or 0), 6),
                                  "reason": crop_reason, "center_x": center_x, "center_y": center_y,
                                  "trajectory": trajectory, "confidence": round(float(np.mean([x.get("confidence", 0) for x in trajectory])), 4) if trajectory else 0.0,
                                  "subject_coverage": crop_details.get("coverage", 0.0),
@@ -3311,6 +3488,7 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
                                  "target_reference_id": crop_details.get("target_reference_id", ""),
                                  "trajectory_applied": bool(trajectory),
                                  "fallback_reason": crop_reason if safe_letterbox else "none",
+                                 "foreground_geometry": foreground_geometry,
                                  "target_subject": crop_meta.get("target_subject") or {}})
         eq = f"eq=contrast={grading[0]:.3f}:saturation={grading[1]:.3f}:brightness={grading[2]:.3f}" if options["color_grading"] else "null"
         video_chain = f"[{i}:v]setpts=PTS/{speed:.5f},fps={FPS}"
@@ -3320,9 +3498,9 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
             foreground_scale = ("scale=1188:1920:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos"
                                 if adaptive_foreground else
                                 "scale=1080:1920:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos")
-            overlay_x = (f"clip((W-w)/2+(0.5-{center_x:.6f})*w,0,W-w)"
+            overlay_x = (_ordered_clip_expression(f"(W-w)/2+(0.5-{center_x:.6f})*w", "W", "w")
                          if adaptive_foreground else "(W-w)/2")
-            overlay_y = (f"clip((H-h)/2+(0.5-{center_y:.6f})*h,0,H-h)"
+            overlay_y = (_ordered_clip_expression(f"(H-h)/2+(0.5-{center_y:.6f})*h", "H", "h")
                          if adaptive_foreground else "(H-h)/2")
             filters.append(video_chain + f",split=2[bg{i}][fg{i}];[bg{i}]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=20:10,eq=brightness=-0.08[bgf{i}];[fg{i}]{foreground_scale},format=rgba[fgf{i}];[bgf{i}][fgf{i}]overlay=x='{overlay_x}':y='{overlay_y}',{eq},setsar=1[v{i}]")
         else:
@@ -3564,6 +3742,20 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
         if audio and not cinematic_contract.duration_matches(output_info.get("audio_duration"), planned_duration, DURATION_TOLERANCE):
             raise RuntimeError(f"The audio stream duration does not match the edit timeline: "
                                f"actual={output_info.get('audio_duration')!r}s, planned={planned_duration:.3f}s.")
+        foreground_pixels = _foreground_pixel_verification(candidate, plan, crop_diagnostics)
+        for item in foreground_pixels.get("segments") or []:
+            index = int(item.get("segment_index") or 0)
+            if 0 <= index < len(crop_diagnostics):
+                crop_diagnostics[index]["foreground_pixel_verification"] = item
+        render_contract["crop_diagnostics"] = crop_diagnostics
+        _json_write(output.parent / "render-contract.json", render_contract)
+        _json_write(output.parent / "crop-diagnostics.json", {"version": "cinematic-crop-6c3",
+                                                                  "segments": crop_diagnostics,
+                                                                  "detector": "YuNet frequent sampling with cross-event target appearance matching",
+                                                                  "trajectory_renderer": "ffmpeg dynamic crop window from smoothed normalized centres",
+                                                                  "foreground_renderer": "ordered adaptive overlay bounds with decoded pixel verification",
+                                                                  "identity_note": "Every character-edit crop is tied to the Director-approved target reference; arbitrary face tracks are rejected."})
+        _json_write(output.parent / "foreground-pixel-verification.json", foreground_pixels)
         candidate.replace(output)
         contact_sheet = _write_contact_sheet(output, output.parent / "contact-sheet.jpg", planned_duration)
     finally:
@@ -3576,6 +3768,7 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
             "fps": FPS, "audio": bool(audio), "music_verification": music_verification,
             "video_stream_duration": output_info.get("video_duration"), "audio_stream_duration": output_info.get("audio_duration"),
             "crop_diagnostics": crop_diagnostics, "caption_event_count": caption_events,
+            "foreground_pixel_verification": foreground_pixels,
             "captions": bool(caption_events),
             "caption_file": str(captions_ass.name) if caption_events else "",
             "contact_sheet": contact_sheet if "contact_sheet" in locals() else {"status": "NOT_AVAILABLE"},
@@ -3680,10 +3873,15 @@ def public_job(job: dict) -> dict:
                               ("global-discovery.json", "global_discovery"), ("director-shot-report.json", "director_shot_report"),
                               ("selection-audit.json", "selection_audit"), ("target-material-blocker.json", "target_material_blocker"),
                               ("character-coverage.json", "character_coverage"), ("crop-trajectory.json", "crop_trajectory"),
+                              ("foreground-pixel-verification.json", "foreground_pixel_verification"),
                               ("speech-music-balance.json", "speech_music_balance"), ("captions-timeline-report.json", "captions_timeline_report"),
                               ("render-metrics.json", "render_metrics"), ("artifact-hash.json", "artifact_hash"),
                               ("final-decode.json", "final_decode"), ("stage6c-comparison.json", "stage6c_comparison"),
-                             ("dialogue-component.wav", "dialogue_component"), ("music-component.wav", "music_component")):
+                              ("stage6c3-comparison.json", "stage6c3_comparison"), ("stage6c3-regression.json", "stage6c3_regression"),
+                              ("pixel-verification-report.json", "pixel_verification_report"),
+                              ("comparative-contact-sheet.jpg", "comparative_contact_sheet"),
+                              ("comparative-contact-sheet.json", "comparative_contact_sheet_meta"),
+                              ("dialogue-component.wav", "dialogue_component"), ("music-component.wav", "music_component")):
         if _job_file(job, name).is_file():
             out["files"][public_name] = f"/media/cinematic/{job['id']}/{name}"
     return out
@@ -4198,6 +4396,10 @@ def character_coverage_report(plan: dict, crop_rows: list[dict] | None) -> dict:
     target_seconds = 0.0
     mode_seconds = {}
     fallback_rows = 0
+    adaptive_seconds = 0.0
+    adaptive_verified_seconds = 0.0
+    adaptive_full_frame_seconds = 0.0
+    adaptive_area_equivalent_seconds = 0.0
     for segment, crop in zip(segments, rows):
         length = max(0.0, float(segment.get("timeline_out") or 0) - float(segment.get("timeline_in") or 0))
         mode = str(crop.get("mode") or "unknown")
@@ -4205,12 +4407,25 @@ def character_coverage_report(plan: dict, crop_rows: list[dict] | None) -> dict:
         target_seconds += length * max(0.0, min(1.0, float(crop.get("target_time_coverage") or 0)))
         if mode not in {"crop_dynamic", "crop_static"}:
             fallback_rows += 1
-    # adaptive_foreground still fills the 1080x1920 frame; its fallback is
-    # about crop safety, not a letterboxed composition.
-    vertical_modes = {"crop_dynamic", "crop_static", "adaptive_foreground"}
-    vertical_seconds = sum(seconds for mode, seconds in mode_seconds.items() if mode in vertical_modes)
+        if mode == "adaptive_foreground":
+            adaptive_seconds += length
+            pixel_verified = (crop.get("foreground_pixel_verification") or {}).get("status") == "PASS"
+            visible_area = float((crop.get("foreground_geometry") or {}).get("visible_area_fraction") or 0)
+            if pixel_verified:
+                adaptive_verified_seconds += length
+                adaptive_area_equivalent_seconds += length * max(0.0, min(1.0, visible_area))
+                if visible_area >= 0.999:
+                    adaptive_full_frame_seconds += length
+    # An adaptive foreground has a sharp source rectangle over a blurred fill;
+    # it is not equivalent to a fully sharp vertical composition.  Keep it in
+    # the fallback audit, even when its pixel-presence check passes.
+    vertical_modes = {"crop_dynamic", "crop_static"}
+    base_vertical_seconds = sum(seconds for mode, seconds in mode_seconds.items() if mode in vertical_modes)
+    vertical_seconds = base_vertical_seconds + adaptive_full_frame_seconds
     denominator = max(total, 0.001)
-    return {"version": "cinematic-character-coverage-6c2", "total_edit_seconds": round(total, 3),
+    foreground_status = ("NOT_APPLICABLE" if not adaptive_seconds else
+                         "PASS" if adaptive_verified_seconds >= adaptive_seconds else "BLOCKED")
+    return {"version": "cinematic-character-coverage-6c3", "total_edit_seconds": round(total, 3),
             "target_presence_seconds": round(target_seconds, 3),
             "target_presence_share": round(target_seconds / denominator, 4), "target_presence_target": 0.80,
             "target_presence_status": "PASS" if target_seconds / denominator >= 0.80 else "BLOCKED",
@@ -4218,9 +4433,15 @@ def character_coverage_report(plan: dict, crop_rows: list[dict] | None) -> dict:
             "vertical_composition_share": round(vertical_seconds / denominator, 4),
             "vertical_composition_target": 0.70,
             "vertical_composition_status": "PASS" if vertical_seconds / denominator >= 0.70 else "BLOCKED",
+            "adaptive_foreground_seconds": round(adaptive_seconds, 3),
+            "adaptive_foreground_verified_seconds": round(adaptive_verified_seconds, 3),
+            "adaptive_foreground_full_frame_seconds": round(adaptive_full_frame_seconds, 3),
+            "vertical_composition_equivalent_seconds": round(base_vertical_seconds + adaptive_area_equivalent_seconds, 3),
+            "vertical_composition_equivalent_share": round((base_vertical_seconds + adaptive_area_equivalent_seconds) / denominator, 4),
+            "adaptive_foreground_visibility_status": foreground_status,
             "composition_modes_seconds": mode_seconds, "sampled_shot_count": len(rows),
             "fallback_rows": fallback_rows,
-            "measurement": "decoded crop diagnostics tied to multi-view reference; not a human identity judgement"}
+            "measurement": "decoded crop diagnostics and final-MP4 foreground pixels tied to multi-view reference; adaptive foreground is not full vertical composition and this is not a human identity judgement"}
 
 
 def quality_gate(plan: dict, output: Path, captions_timeline: Path | None = None, captions_ass: Path | None = None) -> dict:
@@ -4288,6 +4509,11 @@ def quality_gate(plan: dict, output: Path, captions_timeline: Path | None = None
     if character_edit:
         checks["character_presence_target"] = coverage["target_presence_status"] == "PASS"
         checks["vertical_composition_target"] = coverage["vertical_composition_status"] == "PASS"
+        adaptive_rows = [row for row in (crop_rows or []) if str(row.get("mode") or "") == "adaptive_foreground"]
+        foreground_pixels = _json_read(output.parent / "foreground-pixel-verification.json", {}) if output else {}
+        checks["foreground_pixel_verification"] = not adaptive_rows or foreground_pixels.get("status") == "PASS"
+        if adaptive_rows and foreground_pixels.get("status") != "PASS":
+            coverage["adaptive_foreground_visibility_status"] = "BLOCKED"
     audio_metrics_path = output.parent / "audio-metrics.json" if output else None
     audio_metrics = _json_read(audio_metrics_path, {}) if audio_metrics_path else {}
     checks["audio_component_diagnostics"] = isinstance(audio_metrics, dict) and audio_metrics.get("version") in {"cinematic-audio-6c", "cinematic-audio-6c1"}
@@ -4542,6 +4768,7 @@ def _run_job(job: dict):
             render_candidate = _job_file(job, f"result.candidate-{uuid.uuid4().hex}.mp4")
             metrics = render_plan(source, Path(music["path"]) if music else None, plan, options, render_candidate,
                                   captions_ass=_job_file(job, "captions.ass"), cancel=cancelled)
+        _update(job, stage="Verifying decoded crop and foreground pixels", progress=0.84)
         gate = quality_gate(plan, render_candidate, _job_file(job, "captions-timeline.json"), _job_file(job, "captions.ass"))
         _json_write(_job_file(job, "quality-gate.json"), gate)
         _json_write(_job_file(job, "metrics.json"), {**metrics, "ai_usage": _json_read(_job_file(job, "ai-scene-selection.json"), {"status": "not_requested"}),

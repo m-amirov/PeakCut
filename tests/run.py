@@ -53,6 +53,7 @@ def main() -> int:
                 ("cinematic Stage 6B: director modes, pacing and caption remap", ["tests/test_cinematic_stage6b.py"]),
                 ("cinematic Stage 6B.4: duration capacity, timeline contract and fail-closed gate", ["tests/test_cinematic_duration.py"]),
                 ("cinematic Stage 6B.5: crop, speech and stream contracts", ["tests/test_cinematic_contract.py"]),
+                ("cinematic Stage 6C.3: adaptive foreground pixel regression", ["tests/test_cinematic_foreground.py"]),
                 ("cinematic Stage 6C: director, dialogue and subject contracts", ["tests/test_cinematic_stage6c.py"]),
                 ("cinematic Stage 6C: retained audio and artifact integration", ["tests/test_cinematic_stage6c_integration.py"]),
                 ("cinematic Stage 6B.2: Russian locale and runtime UI provenance", ["tests/test_ui_i18n.py"]),

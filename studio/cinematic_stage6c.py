@@ -102,13 +102,13 @@ def merge_windows(windows, duration, padding=0.08, gap=0.35):
     return out
 
 
-def ducking_profile(phrases, duration, music_drop_db=15.0, attack_ms=35, release_ms=450):
+def ducking_profile(phrases, duration, music_drop_db=6.0, attack_ms=80, release_ms=350):
     """Return the auditable ASR/VAD-informed music envelope contract."""
     windows = merge_windows([(x.get("start"), x.get("end")) for x in (phrases or [])], duration)
     return {"windows": [{"start": start, "end": end} for start, end in windows],
-            "music_drop_db": max(12.0, min(18.0, float(music_drop_db))),
-            "attack_ms": max(20, min(50, int(attack_ms))),
-            "release_ms": max(300, min(600, int(release_ms))),
+            "music_drop_db": max(0.0, min(12.0, float(music_drop_db))),
+            "attack_ms": max(20, min(250, int(attack_ms))),
+            "release_ms": max(100, min(1000, int(release_ms))),
             "source": "retained_dialogue_phrases_and_vad_windows"}
 
 

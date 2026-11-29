@@ -80,10 +80,10 @@ DEFAULT_OPTIONS = {
     "audio_language": "",
     "audio_track_index": -1,
     "speech_volume_db": 0.0,
-    "music_volume_db": -15.0,
-    "ducking_depth_db": 15.0,
-    "ducking_attack_ms": 35,
-    "ducking_release_ms": 450,
+    "music_volume_db": -6.0,
+    "ducking_depth_db": 6.0,
+    "ducking_attack_ms": 80,
+    "ducking_release_ms": 350,
     "target_character": "",
     "target_reference_times": [],
     "target_reference_shot_ids": [],
@@ -331,18 +331,18 @@ def normalize_options(options: dict | None) -> dict:
         raise ValueError("Audio track must be an integer or Auto.")
     if out["audio_track_index"] < -1 or out["audio_track_index"] > 32:
         raise ValueError("Audio track is outside the supported range.")
-    for key, default, low, high in (("speech_volume_db", 0.0, -12.0, 6.0), ("music_volume_db", -15.0, -30.0, 6.0),
-                                     ("ducking_depth_db", 15.0, 12.0, 18.0)):
+    for key, default, low, high in (("speech_volume_db", 0.0, -12.0, 6.0), ("music_volume_db", -8.0, -30.0, 6.0),
+                                     ("ducking_depth_db", 6.0, 0.0, 12.0)):
         try:
             out[key] = max(low, min(high, float(out.get(key, default))))
         except (TypeError, ValueError):
             raise ValueError("Audio volume controls must be numeric.")
     if out["edit_mode"] == "character_edit" and "music_volume_db" not in raw:
         # The music branch is loudness-normalized to -16 LUFS before this
-        # control. A small base trim plus the 12–18 dB speech envelope keeps
-        # the decoded component balance inside the audible dialogue target.
-        out["music_volume_db"] = -3.8
-    for key, default, low, high in (("ducking_attack_ms", 35, 20, 50), ("ducking_release_ms", 450, 300, 600)):
+        # control. With the balanced 6 dB envelope this base trim keeps both
+        # the decoded music and dialogue inside the audibility target.
+        out["music_volume_db"] = -6.0
+    for key, default, low, high in (("ducking_attack_ms", 80, 20, 250), ("ducking_release_ms", 350, 100, 1000)):
         try:
             out[key] = max(low, min(high, int(out.get(key, default))))
         except (TypeError, ValueError):
@@ -2712,7 +2712,9 @@ def _retained_dialogue_words(words: list[dict], plan: dict, options: dict) -> tu
     if mode == "original_audio":
         return list(words), "all_source_audio"
     if mode == "dialogue_music":
-        return list(words), "all_retained_dialogue"
+        # ASR/VAD decides captions and the music envelope only.  It is never
+        # allowed to turn a selected source shot into silence.
+        return list(words), "all_source_audio"
     segments = list(plan.get("segments") or [])
     if mode == "dialogue_intro_music":
         first_id = str(segments[0].get("source_id")) if segments else ""
@@ -2749,21 +2751,13 @@ def _dialogue_timeline(words: list[dict], plan: dict, options: dict) -> dict:
         phrase_groups.extend(cinematic_stage6c.merge_dialogue_phrases(current_group))
     accepted_word_keys = set()
     dropped_incomplete = 0
-    has_terminal_phrase = any(
-        len(phrase.get("words") or []) >= 2 and
-        str((phrase.get("words") or [])[-1].get("w") or "").rstrip().endswith(tuple(".?!。！？…"))
-        for phrase in phrase_groups
-    )
     for phrase in phrase_groups:
         phrase_words = list(phrase.get("words") or [])
-        last_word = str(phrase_words[-1].get("w") or "").rstrip() if phrase_words else ""
-        terminal = last_word.endswith(tuple(".?!。！？…"))
-        # A lone lower-case ASR token is usually the tail of a sentence that
-        # the context pass could not recover.  Do not burn that fragment in
-        # captions or retain its audio as if it were a finished utterance.
-        single_word_sentence = len(phrase_words) == 1 and terminal and last_word[0:1].isupper()
-        if not phrase_words or (has_terminal_phrase and
-                                (not terminal or (len(phrase_words) < 2 and not single_word_sentence))):
+        # A missing full stop, a short answer, or an ASR confidence issue is
+        # not evidence that the source audio is not a real utterance.  Keep
+        # every recovered word; ASR/VAD only informs caption grouping and
+        # music ducking, never source-audio retention.
+        if not phrase_words:
             dropped_incomplete += 1
             continue
         matches = []
@@ -2803,21 +2797,33 @@ def _dialogue_timeline(words: list[dict], plan: dict, options: dict) -> dict:
                 if (str(word.get("source_segment") or ""), round(float(word.get("s") or 0), 3),
                     round(float(word.get("e") or 0), 3), str(word.get("w") or "")) in accepted_word_keys]
     intro_end = max((float(word.get("e") or 0) for word in retained), default=0.0) if selection == "intro_segment_only" else 0.0
-    return {"version": "cinematic-dialogue-1", "audio_mode": options.get("audio_mode"), "selection": selection,
+    return {"version": "cinematic-dialogue-2", "audio_mode": options.get("audio_mode"), "selection": selection,
             "all_source_audio": selection == "all_source_audio", "music_start_after_intro": round(intro_end + 0.12, 3) if intro_end else 0.0,
             "words": retained, "phrases": phrases, "windows": windows,
             "dropped_incomplete_phrases": dropped_incomplete,
             "ducking": cinematic_stage6c.ducking_profile(phrases, float(plan.get("total_duration") or 0),
-                                                          options.get("ducking_depth_db", 15), options.get("ducking_attack_ms", 35),
-                                                          options.get("ducking_release_ms", 450)) if phrases else {"windows": []}}
+                                                          options.get("ducking_depth_db", 6), options.get("ducking_attack_ms", 80),
+                                                          options.get("ducking_release_ms", 350)) if phrases else {"windows": []}}
 
 
 def _attach_vad_audio_windows(source: Path, plan: dict, options: dict, dialogue: dict) -> dict:
     """Expand retained ASR intervals to source-audio boundaries using VAD."""
+    full_source_audio = options.get("audio_mode") in {"dialogue_music", "original_audio"}
+    dialogue["source_audio_policy"] = "full_selected_segment" if full_source_audio else "selected_dialogue_windows"
+    dialogue["immutable_source_intervals"] = [
+        {"segment_index": index, "source_segment": str(segment.get("source_id") or ""),
+         "source_s": round(float(segment.get("source_in") or 0), 3),
+         "source_e": round(float(segment.get("source_out") or 0), 3),
+         "start": round(float(segment.get("timeline_in") or 0), 3),
+         "end": round(float(segment.get("timeline_out") or 0), 3),
+         "policy": "full_selected_segment"}
+        for index, segment in enumerate(plan.get("segments") or [])
+    ] if full_source_audio else []
     source_info = _probe(source)
     selected = _selected_audio_stream(source_info, options)
     if not selected:
         dialogue["audio_windows"] = []
+        dialogue["immutable_speech_intervals"] = []
         dialogue["source_audio_verification"] = {"status": "NOT_AVAILABLE", "reason": "selected audio track missing"}
         return dialogue
     ordinal = int(selected.get("audio_ordinal") or 0)
@@ -2847,6 +2853,9 @@ def _attach_vad_audio_windows(source: Path, plan: dict, options: dict, dialogue:
             audio_windows.append(item)
             evidence.append(vad)
     dialogue["audio_windows"] = audio_windows
+    # This copy is the acceptance contract.  No later AAC/ASR observation may
+    # mutate or shrink the set of intervals being verified.
+    dialogue["immutable_speech_intervals"] = [dict(item) for item in audio_windows]
     existing_ducking = dialogue.get("ducking") or {}
     dialogue["ducking"] = {
         **existing_ducking,
@@ -2956,6 +2965,10 @@ def _ffmpeg_cancel(cmd: list[str], cancel=None):
             raise Cancelled()
         time.sleep(0.15)
     stderr = proc.stderr.read()[-3000:]
+    if proc.stdout:
+        proc.stdout.close()
+    if proc.stderr:
+        proc.stderr.close()
     if proc.returncode:
         raise RuntimeError(f"FFmpeg render failed: {stderr[-1200:]}")
 
@@ -3141,13 +3154,76 @@ def _audio_window_metrics(path: Path, windows: list[dict]) -> dict:
         return {"status": "NOT_AVAILABLE", "error": str(exc)[:180]}
 
 
+def _verify_source_audio_preservation(source: Path, dialogue_component: Path, plan: dict,
+                                      options: dict, audio_ordinal: int) -> dict:
+    """Compare each selected source segment with the processed speech component.
+
+    This is a preservation check, not an intelligibility claim: the source
+    interval is decoded on the selected MKV track, aligned to the corresponding
+    component interval, and checked for signal and temporal similarity.
+    """
+    dialogue = plan.get("retained_dialogue_timeline") or {}
+    if dialogue.get("source_audio_policy") != "full_selected_segment":
+        return {"status": "NOT_APPLICABLE", "reason": "audio mode does not require full selected segments"}
+    if not source.is_file() or not dialogue_component.is_file():
+        return {"status": "NOT_AVAILABLE", "reason": "source or dialogue component is missing"}
+    rows = []
+    try:
+        for index, segment in enumerate(plan.get("segments") or []):
+            source_start = float(segment.get("source_in") or 0)
+            source_duration = max(0.02, float(segment.get("source_out") or 0) - source_start)
+            timeline_start = float(segment.get("timeline_in") or 0)
+            timeline_duration = max(0.02, float(segment.get("timeline_out") or 0) - timeline_start)
+            source_samples = _audio_samples(source, source_start, source_duration, audio_ordinal=audio_ordinal)
+            processed_samples = _audio_samples(dialogue_component, timeline_start, timeline_duration)
+            count = min(len(source_samples), len(processed_samples))
+            if count < 160:
+                rows.append({"segment_index": index, "source_segment": str(segment.get("source_id") or ""),
+                             "status": "NOT_ENOUGH_SAMPLES", "source_samples": len(source_samples),
+                             "processed_samples": len(processed_samples)})
+                continue
+            x = source_samples[:count].astype(np.float64)
+            y = processed_samples[:count].astype(np.float64)
+            x -= float(np.mean(x))
+            y -= float(np.mean(y))
+            source_rms = float(np.sqrt(np.mean(x * x) + 1e-12))
+            processed_rms = float(np.sqrt(np.mean(y * y) + 1e-12))
+            denom = float(np.linalg.norm(x) * np.linalg.norm(y))
+            correlation = float(np.dot(x, y) / denom) if denom > 1e-9 else 0.0
+            source_silent = source_rms < 1e-4
+            preserved = source_silent or (processed_rms >= 1e-5 and correlation >= 0.02)
+            rows.append({"segment_index": index, "source_segment": str(segment.get("source_id") or ""),
+                         "source_s": round(source_start, 3), "source_e": round(source_start + source_duration, 3),
+                         "timeline_s": round(timeline_start, 3),
+                         "timeline_e": round(timeline_start + timeline_duration, 3),
+                         "source_rms": round(source_rms, 6), "processed_rms": round(processed_rms, 6),
+                         "processed_to_source_rms": round(processed_rms / max(source_rms, 1e-9), 4),
+                         "normalized_correlation": round(correlation, 4),
+                         "source_silent": source_silent, "status": "PASS" if preserved else "FAIL"})
+        measured = [row for row in rows if row.get("status") in {"PASS", "FAIL"}]
+        return {"status": "PASS" if measured and all(row.get("status") == "PASS" for row in measured) else "FAIL",
+                "method": "decoded-selected-MKV-track-vs-same-graph-dialogue-component",
+                "audio_ordinal": int(audio_ordinal), "expected_segments": len(plan.get("segments") or []),
+                "checked_segments": len(measured), "segments": rows,
+                "immutable_source_intervals": dialogue.get("immutable_source_intervals") or []}
+    except Exception as exc:  # noqa: BLE001
+        return {"status": "NOT_AVAILABLE", "method": "decoded-selected-MKV-track-vs-same-graph-dialogue-component",
+                "error": str(exc)[:240], "segments": rows}
+
+
 def _verify_final_audio_presence(final_output: Path, dialogue_component: Path,
-                                 windows: list[dict], asr_words: list[dict] | None = None) -> dict:
+                                 windows: list[dict], asr_words: list[dict] | None = None,
+                                 music_only_reference: Path | None = None) -> dict:
     """Verify dialogue in the decoded final mix against the rendered speech component.
 
     RMS, LUFS and an audio stream are deliberately insufficient here.  The
     component and final AAC are decoded at the same rate, then each retained
     timeline window is checked for normalized signal similarity and energy.
+    When available, the graph also supplies a music-only reference passed
+    through the same final normalizer.  The difference between that reference
+    and the decoded AAC is additional evidence that the final program contains
+    the speech contribution; it is never used to shorten the immutable window
+    list.
     """
     if not final_output.is_file() or not dialogue_component.is_file():
         return {"status": "NOT_AVAILABLE", "reason": "final output or dialogue component is missing",
@@ -3158,6 +3234,8 @@ def _verify_final_audio_presence(final_output: Path, dialogue_component: Path,
     try:
         final = _audio_stereo_samples(final_output)
         stem = _audio_stereo_samples(dialogue_component)
+        reference = (_audio_stereo_samples(music_only_reference)
+                     if music_only_reference and music_only_reference.is_file() else None)
         asr_words = asr_words or []
         rows = []
         for window in windows:
@@ -3165,7 +3243,8 @@ def _verify_final_audio_presence(final_output: Path, dialogue_component: Path,
             end = max(start, float(window.get("end") or 0))
             a = int(round(start * 8000))
             b = int(round(end * 8000))
-            count = min(len(final) - a, len(stem) - a)
+            count = min(len(final) - a, len(stem) - a,
+                        len(reference) - a if reference is not None else len(final) - a)
             if count < 1600:
                 rows.append({"start": round(start, 3), "end": round(end, 3), "status": "NOT_ENOUGH_SAMPLES"})
                 continue
@@ -3179,29 +3258,52 @@ def _verify_final_audio_presence(final_output: Path, dialogue_component: Path,
             correlation = float(np.dot(x, y) / denom) if denom > 1e-9 else 0.0
             asr_count = sum(1 for word in asr_words
                             if float(word.get("e") or 0) > start and float(word.get("s") or 0) < end)
+            reference_rms = None
+            final_minus_music_rms = None
+            final_minus_music_ratio = None
+            reference_signal = False
+            if reference is not None:
+                ref = reference[a:a + count].astype(np.float64).reshape(-1)
+                ref -= float(np.mean(ref))
+                reference_rms = float(np.sqrt(np.mean(ref * ref) + 1e-12))
+                difference = y - ref
+                final_minus_music_rms = float(np.sqrt(np.mean(difference * difference) + 1e-12))
+                final_minus_music_ratio = final_minus_music_rms / max(reference_rms, 1e-6)
+                # The reference uses the same music input and final normalizer;
+                # a codec residual alone is not enough.  Require a material
+                # difference relative to the decoded music-only reference.
+                reference_signal = final_minus_music_rms >= max(0.006, x_rms * 0.12)
+            signal_match = correlation >= 0.12
+            status = "PASS" if x_rms >= 1e-4 and y_rms >= 1e-5 and (
+                signal_match or asr_count > 0 or reference_signal) else "FAIL"
             rows.append({"start": round(start, 3), "end": round(end, 3),
                          "dialogue_rms": round(x_rms, 6), "final_rms": round(y_rms, 6),
                          "final_to_dialogue_rms": round(y_rms / max(x_rms, 1e-9), 4),
                          "normalized_correlation": round(correlation, 4),
                          "final_asr_word_count": asr_count,
-                         "status": "PASS" if x_rms >= 1e-4 and y_rms >= 1e-5 and
-                         (correlation >= 0.12 or asr_count > 0) else "FAIL"})
+                         "music_only_reference_rms": round(reference_rms, 6) if reference_rms is not None else None,
+                         "final_minus_music_rms": round(final_minus_music_rms, 6) if final_minus_music_rms is not None else None,
+                         "final_minus_music_ratio": round(final_minus_music_ratio, 4) if final_minus_music_ratio is not None else None,
+                         "music_only_reference_signal": reference_signal,
+                         "status": status})
         measured = [row for row in rows if row.get("status") in {"PASS", "FAIL"}]
         passed = [row for row in measured if row.get("status") == "PASS"]
-        asr_support = bool(asr_words) and len(asr_words) >= 3
         unsupported = [row for row in measured if row.get("final_asr_word_count", 0) <= 0]
-        # A retained dialogue interval must survive into the decoded final
-        # program. A majority threshold can hide a silent retained window and
-        # recreate the false-positive acceptance this gate exists to prevent.
+        # Final ASR is supplementary timing evidence.  It must not decide
+        # whether source speech is retained, because an ASR miss is not proof
+        # that the decoded AAC signal is silent.
         minimum_passed = len(measured)
-        status = "PASS" if measured and len(passed) == minimum_passed and asr_support else "FAIL"
-        return {"status": status, "method": "decoded-final-vs-same-graph-dialogue-component-plus-final-asr-timing",
+        status = "PASS" if measured and len(passed) == minimum_passed else "FAIL"
+        return {"status": status, "method": "decoded-final-vs-same-graph-dialogue-component-plus-same-graph-music-reference-and-final-asr",
                 "sample_rate": 8000, "windows": rows, "checked_windows": len(measured),
                 "passed_windows": len(passed),
                 "asr_word_count": len(asr_words),
                 "minimum_passed_windows": minimum_passed,
-                "unsupported_windows": unsupported,
-                "note": "Signal energy/correlation and local final-ASR timing are combined evidence; this is not a human listening judgement."}
+                 "unsupported_windows": [row for row in measured if row.get("status") != "PASS"],
+                 "asr_unconfirmed_windows": unsupported,
+                 "asr_evidence": "supplementary_only",
+                 "music_only_reference": str(music_only_reference.name) if music_only_reference and music_only_reference.is_file() else "NOT_AVAILABLE",
+                 "note": "Signal comparison, same-graph music-only residual and local final-ASR timing are combined mechanical evidence; this is not a human listening judgement."}
     except Exception as exc:  # noqa: BLE001
         return {"status": "NOT_AVAILABLE", "method": "decoded-final-vs-same-graph-dialogue-component",
                 "error": str(exc)[:240]}
@@ -3564,22 +3666,41 @@ def _ducking_volume_expression(plan: dict, options: dict) -> str:
     windows = (dialogue.get("ducking") or {}).get("windows") or []
     if not windows:
         return ""
-    drop = max(12.0, min(18.0, float(options.get("ducking_depth_db") or 15.0)))
+    drop = max(0.0, min(12.0, float(options.get("ducking_depth_db") or 6.0)))
     gain = 10 ** (-drop / 20.0)
-    attack = max(0.02, float(options.get("ducking_attack_ms") or 35) / 1000.0)
-    release = max(0.3, float(options.get("ducking_release_ms") or 450) / 1000.0)
-    filters = []
-    for window in windows:
+    attack = max(0.02, float(options.get("ducking_attack_ms") or 80) / 1000.0)
+    release = max(0.1, float(options.get("ducking_release_ms") or 350) / 1000.0)
+    # Union the windows before generating the expression.  One volume filter
+    # must own the complete envelope; chaining one filter per phrase would
+    # multiply gains in overlaps and silently over-duck the music.
+    merged = []
+    for window in sorted(windows, key=lambda row: (float(row.get("start") or 0), float(row.get("end") or 0))):
         start = max(0.0, float(window.get("start") or 0))
         end = max(start, float(window.get("end") or 0))
         if end <= start:
             continue
-        expression = (f"if(lt(t,{start:.3f}),1,"
-                      f"if(lt(t,{start + attack:.3f}),1-(1-{gain:.8f})*(t-{start:.3f})/{attack:.3f},"
-                      f"if(lt(t,{end:.3f}),{gain:.8f},"
-                      f"if(lt(t,{end + release:.3f}),{gain:.8f}+(1-{gain:.8f})*(t-{end:.3f})/{release:.3f},1))))")
-        filters.append(f"volume='{expression}':eval=frame")
-    return ",".join(filters)
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    envelopes = []
+    for start, end in merged:
+        envelopes.append(
+            f"if(lt(t,{start:.3f}),1,"
+            f"if(lt(t,{start + attack:.3f}),1-(1-{gain:.8f})*(t-{start:.3f})/{attack:.3f},"
+            f"if(lt(t,{end:.3f}),{gain:.8f},"
+            f"if(lt(t,{end + release:.3f}),{gain:.8f}+(1-{gain:.8f})*(t-{end:.3f})/{release:.3f},1))))"
+        )
+    if not envelopes:
+        return ""
+    # FFmpeg's expression evaluator accepts two ``min`` operands.  Fold the
+    # union as a binary tree instead of emitting a variadic call, which older
+    # FFmpeg builds parse as a malformed filter and can leave a long render
+    # waiting without producing an artifact.
+    expression = envelopes[0]
+    for envelope in envelopes[1:]:
+        expression = f"min({expression},{envelope})"
+    return f"volume='{expression}':eval=frame"
 
 
 def _music_filter(plan: dict, options: dict, music_index: int, planned_duration: float) -> str:
@@ -3590,116 +3711,28 @@ def _music_filter(plan: dict, options: dict, music_index: int, planned_duration:
     # music to conceal missing content; only the planned intro delay is silence.
     content_duration = max(0.01, planned_duration - delay)
     chain = f"[{music_index}:a]{cinematic_contract.canonical_audio()},atrim=duration={content_duration:.3f}"
+    ducking = _ducking_volume_expression(plan, options)
     chain += (f",afade=t=in:st=0:d={min(0.35, content_duration):.3f},"
               f"afade=t=out:st={max(0.0, content_duration - 0.5):.3f}:d={min(0.5, content_duration):.3f}"
               + (f",adelay={int(round(delay * 1000))}:all=1" if delay > 0.0 else "") +
               f",atrim=duration={planned_duration:.3f},"
               "aresample=192000,aformat=sample_fmts=dbl:sample_rates=192000:channel_layouts=stereo,"
               "loudnorm=I=-16:TP=-3:print_format=none,"
-              f"volume={float(options.get('music_volume_db', -15.0)):.2f}dB,"
-              + (_ducking_volume_expression(plan, options) + "," if _ducking_volume_expression(plan, options) else "") +
+              f"volume={float(options.get('music_volume_db', -8.0)):.2f}dB," +
+              (ducking + "," if ducking else "") +
               "aresample=48000,aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[music]")
     return chain
 
 
 def _filter_dialogue_after_final_asr(plan: dict, options: dict, verification: dict,
                                      captions_ass: Path | None, output_dir: Path) -> bool:
-    """Remove only retained windows absent from the decoded final-AAC ASR.
+    """Keep the immutable source interval contract after final-AAC inspection.
 
-    This is a bounded second pass: source/VAD-selected dialogue is rendered
-    once, the actual final program is decoded and checked, and unsupported
-    windows are excluded from both audio and captions before one retry.  It is
-    deliberately fail-closed when no supported window remains.
+    Final ASR is supplementary evidence.  It may report a decode problem, but
+    it can never rewrite the selected dialogue, captions, or ducking windows.
+    The caller must repair the graph or reject the result instead.
     """
-    if not isinstance(verification, dict) or not verification.get("unsupported_windows"):
-        return False
-    dialogue = plan.get("retained_dialogue_timeline") or {}
-    old_windows = list(dialogue.get("audio_windows") or dialogue.get("windows") or [])
-    supported_rows = [row for row in verification.get("windows") or []
-                      if row.get("status") == "PASS" and int(row.get("final_asr_word_count") or 0) > 0]
-    supported = [(float(row.get("start") or 0), float(row.get("end") or 0)) for row in supported_rows]
-    if not old_windows or not supported:
-        return False
-
-    def overlaps(start, end):
-        start, end = float(start or 0), float(end or 0)
-        return any(end > left + 0.02 and start < right - 0.02 for left, right in supported)
-
-    new_windows = [row for row in old_windows if overlaps(row.get("start", 0), row.get("end", 0))]
-    if len(new_windows) == len(old_windows):
-        return False
-    new_phrases = [row for row in dialogue.get("phrases") or []
-                   if overlaps(row.get("start", 0), row.get("end", 0))]
-    new_words = [row for row in dialogue.get("words") or []
-                 if overlaps(row.get("s", 0), row.get("e", 0))]
-    source_windows = [(float(row.get("source_s") or 0), float(row.get("source_e") or 0))
-                      for row in new_windows]
-    source_evidence = (dialogue.get("source_audio_verification") or {}).get("windows") or []
-    source_evidence = [row for row in source_evidence
-                       if any(float(row.get("source_e") or 0) > left + 0.02 and
-                              float(row.get("source_s") or 0) < right - 0.02
-                              for left, right in source_windows)]
-    dialogue = {**dialogue,
-                "audio_windows": new_windows,
-                "windows": [row for row in dialogue.get("windows") or []
-                            if overlaps(row.get("start", 0), row.get("end", 0))],
-                "phrases": new_phrases,
-                "words": new_words,
-                "source_audio_verification": {**(dialogue.get("source_audio_verification") or {}),
-                                              "windows": source_evidence},
-                "selection": "final_decoded_aac_asr_supported",
-                "ducking": {**(dialogue.get("ducking") or {}),
-                            "windows": [{"start": row["start"], "end": row["end"]} for row in new_windows],
-                            "source": "final-decoded-aac-asr-supported-retained-windows"}}
-    plan["retained_dialogue_timeline"] = dialogue
-    remapped = _caption_words_for_mode(new_words, plan, options)
-    if captions_ass:
-        from . import render as caption_render
-        ass = caption_render.build_ass(
-            remapped, 0.0, float(plan.get("total_duration") or 0), "", _caption_style(options),
-            [row["w"] for row in remapped if len(str(row["w"])) >= 6][:3], 300,
-            _caption_y(options.get("caption_position")), show_hook=False,
-            script="ru" if options.get("caption_language") == "ru" else "")
-        captions_ass.write_text(ass, encoding="utf-8")
-        _write_captions_srt(captions_ass.with_name("captions.srt"), remapped, new_phrases)
-        timeline_path = output_dir / "captions-timeline.json"
-        timeline = _json_read(timeline_path, {})
-        if isinstance(timeline, dict):
-            timeline.update({"version": "cinematic-captions-4-final-aac-supported",
-                             "source": "final_decoded_aac_asr_supported", "words": remapped,
-                             "phrases": new_phrases, "audio_windows": new_windows,
-                             "retained_dialogue": dialogue})
-            _json_write(timeline_path, timeline)
-        report_path = output_dir / "captions-timeline-report.json"
-        report = _json_read(report_path, {})
-        if isinstance(report, dict):
-            report.update({"version": "cinematic-captions-report-2-final-aac-supported",
-                           "phrase_count": len(new_phrases),
-                           "retained_word_count": len(new_words),
-                           "audio_window_count": len(new_windows),
-                           "punctuated_phrase_count": sum(
-                               1 for row in new_phrases
-                               if str(row.get("text") or "").rstrip().endswith(tuple(".?!…" "。！？"))),
-                           "short_fragment_count": sum(
-                               1 for row in new_phrases
-                               if len(str(row.get("text") or "").split()) <= 1),
-                           "source_audio_verification": dialogue.get("source_audio_verification", {}),
-                           "speech_duration_seconds": round(sum(max(0.0, float(row.get("end") or 0) -
-                                                                    float(row.get("start") or 0))
-                                                               for row in new_windows), 3),
-                           "source": "final_decoded_aac_asr_supported"})
-            _json_write(report_path, report)
-    plan["captions"] = {**(plan.get("captions") or {}),
-                         "status": "ready" if remapped else "not_available",
-                         "source": "final_decoded_aac_asr_supported",
-                         "word_count": len(remapped), "retained_dialogue_words": len(new_words),
-                         "warnings": ["Unsupported retained windows were removed after final-AAC ASR verification."],
-                         "timeline_file": "captions-timeline.json", "ass_file": "captions.ass",
-                         "srt_file": "captions.srt"}
-    plan_path = output_dir / "edit-plan.json"
-    if plan_path.is_file():
-        _json_write(plan_path, plan)
-    return bool(new_windows)
+    return False
 
 
 def _render_dialogue_component(source: Path, plan: dict, options: dict, output: Path, cancel=None):
@@ -3919,6 +3952,7 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
     filters, video_labels, audio_labels = [], [], []
     voice_component_label = None
     music_component_label = None
+    music_only_reference_label = None
     audio_filter_parts = []
     crop_diagnostics = []
     target_reference = plan.get("target_subject_reference") if options.get("edit_mode") == "character_edit" else None
@@ -4096,22 +4130,23 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
                                       + ",volume=-2.4dB,alimiter=limit=-4dB"
                                       if options.get("edit_mode") == "character_edit" else
                                       "alimiter=limit=-1dB," + cinematic_contract.canonical_audio())
+            music_mix = "music_for_mix"
             if options.get("audio_mode") == "dialogue_intro_music":
-                filters.append("[music_for_mix][voice_for_mix]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0," + final_audio_normalizer + "[aout]")
+                pass
             elif options["audio_ducking"]:
-                # The music input already carries the deterministic 12–18 dB
+                # The music input already carries the deterministic 0–12 dB
                 # VAD/phrase envelope.  It is the same labelled stream used
                 # by the final graph and by music-component.wav; an unrelated
                 # sidechain reconstruction could pass stem-only checks while
                 # leaving the AAC result speech-free.
-                music_mix = "music_for_mix"
                 intro_delay = float((plan.get("retained_dialogue_timeline") or {}).get("music_start_after_intro") or 0.0)
                 if options.get("audio_mode") == "dialogue_intro_music" and intro_delay > 0:
                     filters.append(f"[music_for_mix]volume=0:enable='lt(t,{intro_delay:.3f})'[ducked_music_gated]")
                     music_mix = "ducked_music_gated"
-                filters.append(f"[{music_mix}][voice_for_mix]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0," + final_audio_normalizer + "[aout]")
-            else:
-                filters.append("[music_for_mix][voice_for_mix]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0," + final_audio_normalizer + "[aout]")
+            filters.append(f"[{music_mix}]asplit=2[music_for_program][music_for_reference]")
+            filters.append(f"[music_for_reference]{final_audio_normalizer}[music_only_reference]")
+            filters.append(f"[music_for_program][voice_for_mix]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0,{final_audio_normalizer}[aout]")
+            music_only_reference_label = "music_only_reference"
             audio = "aout"
         else:
             filters.append(f"[{audio}]volume={float(options.get('speech_volume_db', 0.0)):.2f}dB,"
@@ -4164,6 +4199,7 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
     render_output = candidate.with_name(candidate.stem + ".base.mp4") if caption_events else candidate
     graph_speech_stem = output.parent / "dialogue-component.wav"
     graph_music_stem = output.parent / "music-component.wav"
+    graph_music_only_reference = output.parent / "music-only-reference.wav"
     planned_duration = planned_duration or accumulated
     cmd += ["-t", f"{planned_duration:.3f}", "-c:v", "libx264", "-preset", "medium", "-crf", "19", "-r", "30", "-pix_fmt", "yuv420p"]
     if audio:
@@ -4174,6 +4210,9 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
         cmd += ["-map", f"[{voice_label}]", "-t", f"{planned_duration:.3f}", "-c:a", "pcm_s16le", str(graph_speech_stem)]
     if music_path and music_component_label == "music_stem":
         cmd += ["-map", "[music_stem]", "-t", f"{planned_duration:.3f}", "-c:a", "pcm_s16le", str(graph_music_stem)]
+    if music_only_reference_label:
+        cmd += ["-map", f"[{music_only_reference_label}]", "-t", f"{planned_duration:.3f}",
+                "-c:a", "pcm_s16le", str(graph_music_only_reference)]
     began = time.monotonic()
     try:
         _ffmpeg_cancel(cmd, cancel=cancel)
@@ -4211,8 +4250,15 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
             audio_stems["status"] = "MEASURED" if not stem_errors else "PARTIAL"
             if stem_errors:
                 audio_stems["errors"] = stem_errors
+        if music_only_reference_label and graph_music_only_reference.is_file():
+            audio_stems["music_only_reference"] = {
+                "file": graph_music_only_reference.name,
+                "graph": "same-final-filter-graph-same-final-normalizer",
+                **_audio_metrics(graph_music_only_reference),
+            }
         retained_dialogue = plan.get("retained_dialogue_timeline") or {}
-        retained_windows = retained_dialogue.get("audio_windows") or retained_dialogue.get("windows") or []
+        retained_windows = (retained_dialogue.get("immutable_speech_intervals") or
+                            retained_dialogue.get("audio_windows") or retained_dialogue.get("windows") or [])
         speech_window_metrics = {"status": "NOT_APPLICABLE"}
         music_window_metrics = {"status": "NOT_APPLICABLE"}
         speech_stem = output.parent / "dialogue-component.wav"
@@ -4228,50 +4274,109 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
             if speech_db is not None and music_db is not None:
                 difference = round(float(speech_db) - float(music_db), 3)
                 balance = {"status": "MEASURED", "active_speech_minus_music_db": difference,
-                           "target_db": [12, 18], "within_default_target": 12.0 <= difference <= 18.0,
-                           "method": "decoded component WAV stems over canonical retained-dialogue windows"}
+                           "target_db": [6, 10], "within_default_target": 6.0 <= difference <= 10.0,
+                           "method": "decoded component WAV stems over immutable retained-dialogue windows"}
         final_mix_metrics = _audio_metrics(candidate)
         final_mix_metrics["true_peak"] = _true_peak_metrics(candidate)
         final_mix_metrics["loudness"] = _loudness_metrics(candidate)
         final_audio_asr = _final_audio_asr(candidate, str(options.get("audio_language") or options.get("caption_language") or "")) \
             if options.get("audio_mode") in {"dialogue_intro_music", "music_key_dialogue", "dialogue_music", "original_audio"} else {"status": "NOT_APPLICABLE"}
         final_audio_verification = _verify_final_audio_presence(
-            candidate, speech_stem, retained_windows, final_audio_asr.get("words") or []) \
+            candidate, speech_stem, retained_windows, final_audio_asr.get("words") or [],
+            graph_music_only_reference) \
             if speech_stem.is_file() else {"status": "NOT_AVAILABLE", "reason": "dialogue component was not rendered"}
-        _json_write(output.parent / "audio-metrics.json", {"version": "cinematic-audio-6c4", "stems": audio_stems,
-                                                            "final_mix": final_mix_metrics,
-                                                            "final_mix_windows": _audio_window_metrics(candidate, retained_windows),
-                                                            "speech_component_windows": speech_window_metrics,
-                                                            "music_component_windows": music_window_metrics,
-                                                            "source_audio_verification": retained_dialogue.get("source_audio_verification", {}),
-                                                            "final_audio_verification": final_audio_verification,
-                                                            "final_audio_asr": final_audio_asr,
-                                                            "speech_music_balance": balance,
-                                                            "gain_settings": {"speech_volume_db": options.get("speech_volume_db", 0.0),
-                                                                              "music_volume_db": options.get("music_volume_db", -15.0),
-                                                                              "ducking": bool(options.get("audio_ducking")),
-                                                                              "attack_ms": options.get("ducking_attack_ms", 35),
-                                                                              "release_ms": options.get("ducking_release_ms", 450)},
-                                                            "speech_priority": {"target_speech_lufs": "-16..-18 approximate",
-                                                                                 "music_below_speech_db": [12, 18],
-                                                                                 "attack_ms": options.get("ducking_attack_ms", 35),
-                                                                                 "release_ms": options.get("ducking_release_ms", 450),
-                                                                                 "true_peak_limit": "-1 dBTP",
-                                                                                 "intelligibility": "NOT_VERIFIED_BY_RMS"}})
-        if (final_audio_verification.get("status") == "FAIL" and
-                final_audio_verification.get("unsupported_windows") and
-                not options.get("_final_audio_retry") and
-                _filter_dialogue_after_final_asr(plan, options, final_audio_verification,
-                                                 captions_ass, output.parent)):
-            # The first render is diagnostic only. Rebuild the same graph once
-            # with the unsupported windows removed from both captions and
-            # retained dialogue; the outer finally block cleans its temporary
-            # candidate while the retry owns the final output path.
-            candidate.unlink(missing_ok=True)
-            render_output.unlink(missing_ok=True)
-            retry_options = {**options, "_final_audio_retry": True}
-            return render_plan(source, music_path, plan, retry_options, output,
-                               captions_ass=captions_ass, cancel=cancel)
+        source_audio_preservation = _verify_source_audio_preservation(
+            source, speech_stem, plan, options, audio_ordinal) if speech_stem.is_file() else {
+                "status": "NOT_AVAILABLE", "reason": "dialogue component was not rendered"}
+        final_mix_wav = output.parent / "final-mix.wav"
+        try:
+            media.run(["ffmpeg", "-y", "-v", "error", "-i", str(candidate), "-vn", "-ac", "2", "-ar", "48000",
+                       "-c:a", "pcm_s16le", str(final_mix_wav)], timeout=180)
+        except Exception as exc:  # noqa: BLE001
+            stem_errors.append(f"final_mix: {str(exc)[:180]}")
+        if speech_stem.is_file():
+            try:
+                shutil.copyfile(speech_stem, output.parent / "original-audio-component.wav")
+            except OSError as exc:
+                stem_errors.append(f"original_audio_component: {str(exc)[:180]}")
+        _json_write(output.parent / "audio-metrics.json", {"version": "cinematic-audio-6c5", "stems": audio_stems,
+                                                             "final_mix": final_mix_metrics,
+                                                             "final_mix_windows": _audio_window_metrics(candidate, retained_windows),
+                                                             "speech_component_windows": speech_window_metrics,
+                                                             "music_component_windows": music_window_metrics,
+                                                             "source_audio_verification": retained_dialogue.get("source_audio_verification", {}),
+                                                             "source_audio_preservation": source_audio_preservation,
+                                                             "final_audio_verification": final_audio_verification,
+                                                             "final_audio_asr": final_audio_asr,
+                                                             "speech_music_balance": balance,
+                                                             "gain_settings": {"speech_volume_db": options.get("speech_volume_db", 0.0),
+                                                                               "music_volume_db": options.get("music_volume_db", -8.0),
+                                                                               "ducking": bool(options.get("audio_ducking")),
+                                                                               "ducking_depth_db": options.get("ducking_depth_db", 6),
+                                                                               "attack_ms": options.get("ducking_attack_ms", 80),
+                                                                               "release_ms": options.get("ducking_release_ms", 350)},
+                                                             "speech_priority": {"target_speech_lufs": "-16..-18 approximate",
+                                                                                  "music_below_speech_db": [6, 10],
+                                                                                  "attack_ms": options.get("ducking_attack_ms", 80),
+                                                                                  "release_ms": options.get("ducking_release_ms", 350),
+                                                                                  "true_peak_limit": "-1 dBTP",
+                                                                                  "intelligibility": "NOT_VERIFIED_BY_RMS"}})
+        ducking_expression = _ducking_volume_expression(plan, options)
+        ducking_windows = (retained_dialogue.get("ducking") or {}).get("windows") or []
+        ducking_merged = []
+        for row in sorted(ducking_windows, key=lambda item: (float(item.get("start") or 0), float(item.get("end") or 0))):
+            start, end = float(row.get("start") or 0), float(row.get("end") or 0)
+            if end <= start:
+                continue
+            if ducking_merged and start <= ducking_merged[-1][1]:
+                ducking_merged[-1][1] = max(ducking_merged[-1][1], end)
+            else:
+                ducking_merged.append([start, end])
+        _json_write(output.parent / "ducking-envelope-report.json", {
+            "version": "cinematic-ducking-6c5", "profile": {
+                "depth_db": options.get("ducking_depth_db", 6),
+                "attack_ms": options.get("ducking_attack_ms", 80),
+                "release_ms": options.get("ducking_release_ms", 350),
+                "target_speech_music_db": [6, 10]},
+            "input_windows": ducking_windows, "union_windows": [
+                {"start": round(row[0], 3), "end": round(row[1], 3)} for row in ducking_merged],
+            "single_envelope_filter": ducking_expression.count("volume=") == 1,
+            "expression": ducking_expression,
+            "overlap_policy": "union_minimum_gain_no_multiplication",
+            "status": "PASS" if not ducking_windows or ducking_expression.count("volume=") == 1 else "FAIL"})
+        caption_timeline = _json_read(output.parent / "captions-timeline.json", {})
+        caption_phrases = caption_timeline.get("phrases") if isinstance(caption_timeline, dict) else []
+        final_words = final_audio_asr.get("words") or []
+        covered_final_words = sum(
+            1 for word in final_words
+            if any(float(phrase.get("end") or 0) > float(word.get("s") or 0) and
+                   float(phrase.get("start") or 0) < float(word.get("e") or 0)
+                   for phrase in caption_phrases or []))
+        uncovered_intervals = [row for row in retained_windows if not any(
+            float(phrase.get("end") or 0) > float(row.get("start") or 0) and
+            float(phrase.get("start") or 0) < float(row.get("end") or 0)
+            for phrase in caption_phrases or [])]
+        caption_coverage = {"version": "cinematic-caption-coverage-6c5",
+                            "status": "PASS" if not uncovered_intervals and (not retained_windows or caption_phrases) else "FAIL",
+                            "speech_intervals": len(retained_windows), "caption_phrases": len(caption_phrases or []),
+                            "uncovered_intervals": uncovered_intervals,
+                            "final_asr_word_count": len(final_words), "final_asr_words_covered": covered_final_words,
+                            "final_asr_coverage_fraction": round(covered_final_words / len(final_words), 4) if final_words else None,
+                            "source": "decoded-final-AAC-ASR-plus-immutable-source-VAD-intervals"}
+        _json_write(output.parent / "caption-coverage-report.json", caption_coverage)
+        _json_write(output.parent / "speech-preservation-report.json", {
+            "version": "cinematic-speech-preservation-6c5",
+            "policy": retained_dialogue.get("source_audio_policy"),
+            "immutable_source_intervals": retained_dialogue.get("immutable_source_intervals") or [],
+            "immutable_speech_intervals": retained_windows,
+            "source_audio_preservation": source_audio_preservation,
+            "same_graph_final_verification": final_audio_verification,
+            "final_aac_asr": final_audio_asr,
+            "status": "PASS" if source_audio_preservation.get("status") in {"PASS", "NOT_APPLICABLE"} and
+                              final_audio_verification.get("status") in {"PASS", "NOT_APPLICABLE"} else "FAIL",
+            "note": "Signal comparison is mechanical evidence; human listening remains a separate acceptance gate."})
+        if final_audio_verification.get("status") == "FAIL":
+            raise RuntimeError("Final AAC speech verification failed; immutable dialogue intervals were preserved and the mix was rejected.")
         if music_path:
             selected_duration = max(0.0, float(validate_music(music_path)["duration"]) - float(plan.get("music_offset") or 0))
             # A deliberately short explicit track may be followed by silence, but
@@ -4432,13 +4537,17 @@ def public_job(job: dict) -> dict:
                               ("character-coverage.json", "character_coverage"), ("crop-trajectory.json", "crop_trajectory"),
                               ("foreground-pixel-verification.json", "foreground_pixel_verification"),
                               ("speech-music-balance.json", "speech_music_balance"), ("captions-timeline-report.json", "captions_timeline_report"),
+                              ("speech-preservation-report.json", "speech_preservation_report"), ("caption-coverage-report.json", "caption_coverage_report"),
+                              ("ducking-envelope-report.json", "ducking_envelope_report"),
                               ("render-metrics.json", "render_metrics"), ("artifact-hash.json", "artifact_hash"),
                               ("final-decode.json", "final_decode"), ("stage6c-comparison.json", "stage6c_comparison"),
                               ("stage6c3-comparison.json", "stage6c3_comparison"), ("stage6c3-regression.json", "stage6c3_regression"),
                               ("pixel-verification-report.json", "pixel_verification_report"),
                               ("comparative-contact-sheet.jpg", "comparative_contact_sheet"),
                               ("comparative-contact-sheet.json", "comparative_contact_sheet_meta"),
-                              ("dialogue-component.wav", "dialogue_component"), ("music-component.wav", "music_component"),
+                              ("dialogue-component.wav", "dialogue_component"), ("original-audio-component.wav", "original_audio_component"),
+                              ("music-component.wav", "music_component"), ("music-only-reference.wav", "music_only_reference"),
+                              ("final-mix.wav", "final_mix"),
                               ("render-filter-graph.txt", "render_filter_graph"),
                               ("source-dialogue-excerpts.json", "source_dialogue_excerpts")):
         if _job_file(job, name).is_file():
@@ -5075,17 +5184,25 @@ def quality_gate(plan: dict, output: Path, captions_timeline: Path | None = None
             coverage["adaptive_foreground_visibility_status"] = "BLOCKED"
     audio_metrics_path = output.parent / "audio-metrics.json" if output else None
     audio_metrics = _json_read(audio_metrics_path, {}) if audio_metrics_path else {}
-    checks["audio_component_diagnostics"] = isinstance(audio_metrics, dict) and audio_metrics.get("version") in {"cinematic-audio-6c", "cinematic-audio-6c1", "cinematic-audio-6c4"}
+    checks["audio_component_diagnostics"] = isinstance(audio_metrics, dict) and audio_metrics.get("version") in {"cinematic-audio-6c", "cinematic-audio-6c1", "cinematic-audio-6c4", "cinematic-audio-6c5"}
     true_peak = ((audio_metrics.get("final_mix") or {}).get("true_peak") or {}) if isinstance(audio_metrics, dict) else {}
     checks["true_peak_measured"] = true_peak.get("status") == "MEASURED"
     balance = audio_metrics.get("speech_music_balance") if isinstance(audio_metrics, dict) else None
     checks["speech_music_balance"] = ((balance or {}).get("status") in {"MEASURED", "NOT_APPLICABLE"} and
-                                       (balance or {}).get("within_default_target", True))
+                                       (balance or {}).get("within_default_target", True) and
+                                       ((balance or {}).get("target_db") in ([6, 10], [6.0, 10.0]) or
+                                        (balance or {}).get("status") == "NOT_APPLICABLE"))
     dialogue_mode = str(((plan.get("captions") or {}).get("audio_mode") or
                          ((plan.get("retained_dialogue_timeline") or {}).get("audio_mode") or "")))
     if dialogue_mode in {"dialogue_intro_music", "music_key_dialogue", "dialogue_music"}:
         final_audio_verification = audio_metrics.get("final_audio_verification") if isinstance(audio_metrics, dict) else None
         checks["final_mix_speech_presence"] = isinstance(final_audio_verification, dict) and final_audio_verification.get("status") == "PASS"
+        preservation = audio_metrics.get("source_audio_preservation") if isinstance(audio_metrics, dict) else None
+        if dialogue_mode == "dialogue_music":
+            checks["source_audio_preservation"] = isinstance(preservation, dict) and preservation.get("status") == "PASS" and \
+                int(preservation.get("checked_segments") or 0) == int(preservation.get("expected_segments") or 0)
+        else:
+            checks["source_audio_preservation"] = True
         if caption_meta.get("mode") not in {None, "off"}:
             phrases = caption_data.get("phrases") if isinstance(caption_data, dict) else []
             verified_windows = (final_audio_verification or {}).get("windows") if isinstance(final_audio_verification, dict) else []
@@ -5096,6 +5213,10 @@ def quality_gate(plan: dict, output: Path, captions_timeline: Path | None = None
                 for phrase in phrases)
         else:
             checks["caption_audio_alignment"] = True
+        coverage_report = _json_read(output.parent / "caption-coverage-report.json", {}) if output else {}
+        checks["caption_coverage"] = caption_meta.get("mode") in {None, "off"} or coverage_report.get("status") == "PASS"
+        ducking_report = _json_read(output.parent / "ducking-envelope-report.json", {}) if output else {}
+        checks["ducking_envelope"] = not bool(plan.get("track_id")) or ducking_report.get("status") == "PASS"
     else:
         checks["final_mix_speech_presence"] = True
         checks["caption_audio_alignment"] = True

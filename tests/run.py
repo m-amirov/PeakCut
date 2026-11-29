@@ -57,6 +57,7 @@ def main() -> int:
                 ("cinematic Stage 6C: director, dialogue and subject contracts", ["tests/test_cinematic_stage6c.py"]),
                 ("cinematic Stage 6C: retained audio and artifact integration", ["tests/test_cinematic_stage6c_integration.py"]),
                 ("cinematic Stage 6C.4: strict vertical and final audio gates", ["tests/test_cinematic_stage6c4.py"]),
+                ("cinematic Stage 6C.5: dialogue preservation and balanced ducking", ["tests/test_cinematic_stage6c5.py"]),
                 ("cinematic Stage 6B.2: Russian locale and runtime UI provenance", ["tests/test_ui_i18n.py"]),
                 ("abuse and limits", ["tests/test_abuse.py", BASE, str(ROOT)]),
                 ("queue under load", ["tests/test_load_queue.py", str(ROOT)]),

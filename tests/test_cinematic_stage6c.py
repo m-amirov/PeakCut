@@ -42,7 +42,7 @@ words = [{"w": "Гай", "s": 0.10, "e": 0.35}, {"w": "говорит", "s": 0.3
 phrases = c.merge_dialogue_phrases(words)
 check("dialogue is grouped into completed phrases", len(phrases) == 2 and phrases[0]["text"].endswith("правду."))
 profile = c.ducking_profile(phrases, 4.0)
-check("ducking profile carries bounded attack release and speech windows", profile["attack_ms"] == 35 and profile["release_ms"] == 450 and len(profile["windows"]) == 2)
+check("ducking profile carries balanced attack release and speech windows", profile["attack_ms"] == 80 and profile["release_ms"] == 350 and profile["music_drop_db"] == 6.0 and len(profile["windows"]) == 2)
 
 cross_shot_words = [{"w": "Это", "s": 0.10, "e": 0.28, "source_segment": "s1", "source_s": 10.10, "source_e": 10.28},
                     {"w": "законченная", "s": 0.30, "e": 0.64, "source_segment": "s2", "source_s": 10.30, "source_e": 10.64},

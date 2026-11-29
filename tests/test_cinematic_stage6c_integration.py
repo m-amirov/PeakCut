@@ -44,7 +44,11 @@ with tempfile.TemporaryDirectory(prefix="peakcut-cinematic-6c-") as temp:
     metrics = cinematic.render_plan(source, music, plan, options, output, captions_ass=root / "captions.ass")
     check("dialogue music render has requested components", metrics["audio"] and (root / "dialogue-component.wav").is_file() and
           (root / "music-component.wav").is_file() and (root / "audio-metrics.json").is_file())
-    check("component metrics retain speech priority disclosure", json.loads((root / "audio-metrics.json").read_text())["speech_priority"]["intelligibility"] == "NOT_VERIFIED_BY_RMS")
+    audio_data = json.loads((root / "audio-metrics.json").read_text())
+    check("component metrics retain speech priority disclosure", audio_data["speech_priority"]["intelligibility"] == "NOT_VERIFIED_BY_RMS")
+    check("dialogue and music stems come from the final filter graph",
+          audio_data["stems"]["speech_component"]["graph"] == "same-final-filter-graph" and
+          audio_data["stems"]["music_component"]["graph"] == "same-final-filter-graph")
     check("captions are sourced from retained dialogue", caption["retained_dialogue_words"] == 3 and "Гай" in (root / "captions.srt").read_text(encoding="utf-8"))
     check("crop and contact-sheet diagnostics are written", (root / "crop-diagnostics.json").is_file() and (root / "contact-sheet.jpg").is_file())
     probe = cinematic._probe(output)

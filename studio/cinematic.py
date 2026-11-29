@@ -98,6 +98,7 @@ CAPTION_STYLES = {"cinematic", "aura_phonk", "dynamic", "movie_original"}
 CAPTION_POSITIONS = {"top", "middle", "bottom"}
 AUDIO_MODES = {"music_only", "dialogue_intro_music", "music_key_dialogue", "dialogue_music", "original_audio"}
 TRANSITION_STYLES = {"auto", "hard_cut", "selective_crossfade"}
+STRICT_VERTICAL_MODES = {"crop_dynamic", "crop_static"}
 CAPTION_LANGUAGES = {"en", "ru", "ar"}
 PACING_PROFILES = {
     "cinematic_story": {"name": "Cinematic", "min": 2.0, "max": 5.0, "target": 3.3},
@@ -338,8 +339,9 @@ def normalize_options(options: dict | None) -> dict:
             raise ValueError("Audio volume controls must be numeric.")
     if out["edit_mode"] == "character_edit" and "music_volume_db" not in raw:
         # The music branch is loudness-normalized to -16 LUFS before this
-        # control. Ducking, not a blanket -15 dB cut, creates speech headroom.
-        out["music_volume_db"] = 0.0
+        # control. A small base trim plus the 12–18 dB speech envelope keeps
+        # the decoded component balance inside the audible dialogue target.
+        out["music_volume_db"] = -3.8
     for key, default, low, high in (("ducking_attack_ms", 35, 20, 50), ("ducking_release_ms", 450, 300, 600)):
         try:
             out[key] = max(low, min(high, int(out.get(key, default))))
@@ -1664,6 +1666,7 @@ def _select_paced_shots(events: list[dict], scenes: list[dict], arc: list[dict],
     director_shot_ids = _validated_director_shot_ids(notes, scenes)
     global_shot_ids = {str(x) for x in ((notes or {}).get("global_candidate_shot_ids") or [])}
     character_pool_ids = set(director_shot_ids) | global_shot_ids if options.get("edit_mode") == "character_edit" else set(director_shot_ids)
+    strict_vertical_ids = {str(x) for x in (options.get("_strict_vertical_candidate_ids") or [])}
     director_rank = {shot_id: rank for rank, shot_id in enumerate(director_shot_ids)}
     target_only = options.get("edit_mode") == "character_edit" and any(
         isinstance(scene, dict) and "target_subject_evidence" in scene for scene in scenes)
@@ -1675,6 +1678,8 @@ def _select_paced_shots(events: list[dict], scenes: list[dict], arc: list[dict],
         for shot_id in event.get("shot_ids") or []:
             shot = by_id.get(str(shot_id))
             if not shot or shot.get("excluded") or float(shot.get("duration") or 0) < 0.65 or shot["id"] in seen:
+                continue
+            if strict_vertical_ids and str(shot.get("id")) not in strict_vertical_ids:
                 continue
             if target_only and (shot.get("target_subject_evidence") or {}).get("status") != "confirmed":
                 continue
@@ -1889,6 +1894,71 @@ def _select_event_arc(events: list[dict], notes: dict | None, duration: float, o
     return arc, "Local coherent event sequence; semantic AI review was not used.", "fallback_local"
 
 
+def _strict_vertical_preflight(source: Path, source_info: dict, scenes: list[dict], events: list[dict],
+                               current_shots: list[dict], notes: dict | None, target_reference: dict,
+                               cancel=None) -> tuple[list[dict], dict]:
+    """Reject unsafe Character Edit shots before timeline construction.
+
+    The reserve is limited to Director/global-index candidates with confirmed
+    target evidence.  A crop that would need bars or an adaptive foreground
+    is rejected here, before it can become a render fallback.
+    """
+    approved_ids = set(_validated_director_shot_ids(notes, scenes))
+    approved_ids.update(str(x) for x in ((notes or {}).get("global_candidate_shot_ids") or []))
+    by_id = {str(row.get("id")): row for row in scenes}
+    ordered_ids = []
+    for row in current_shots:
+        shot_id = str(row.get("id"))
+        if shot_id not in ordered_ids:
+            ordered_ids.append(shot_id)
+    reserve = [row for row in scenes if str(row.get("id")) in approved_ids and not row.get("excluded")
+               and float(row.get("duration") or 0) >= 0.65
+               and (row.get("target_subject_evidence") or {}).get("status") == "confirmed"]
+    reserve.sort(key=lambda row: (
+        -float(row.get("dialogue_complete_overlap_seconds") or 0),
+        -float(row.get("target_subject_vertical_candidate_ratio") or 0),
+        -float(row.get("duration") or 0), float(row.get("start") or 0)))
+    for row in reserve:
+        shot_id = str(row.get("id"))
+        if shot_id not in ordered_ids:
+            ordered_ids.append(shot_id)
+    accepted, rejected = [], []
+    for shot_id in ordered_ids:
+        if cancel and cancel():
+            raise Cancelled()
+        shot = by_id.get(shot_id)
+        if not shot:
+            continue
+        segment = {"source_in": float(shot.get("start") or 0),
+                   "source_out": float(shot.get("end") or 0)}
+        try:
+            center, reason, trajectory, details = _sample_segment_crop(
+                source, segment, source_info, cancel=cancel,
+                target_reference=target_reference, require_target=True)
+            safe = bool(center is not None and trajectory and
+                        not details.get("source_letterbox_detected"))
+        except Exception as exc:  # noqa: BLE001
+            center, reason, trajectory, details = None, str(exc)[:180], [], {}
+            safe = False
+        record = {"source_id": shot_id, "event_id": shot.get("event_id"),
+                  "status": "accepted" if safe else "rejected", "reason": reason,
+                  "coverage": details.get("coverage", 0.0),
+                  "source_letterbox_detected": bool(details.get("source_letterbox_detected")),
+                  "trajectory_points": len(trajectory or [])}
+        if safe:
+            accepted.append(shot)
+        else:
+            rejected.append(record)
+        if len(accepted) >= max(len(current_shots), 1) + 10:
+            break
+    report = {"version": "cinematic-strict-vertical-preflight-1",
+              "candidate_count": len(ordered_ids), "accepted_count": len(accepted),
+              "rejected_count": len(rejected), "accepted_shot_ids": [str(x.get("id")) for x in accepted],
+              "rejected": rejected,
+              "method": "pre-render YuNet target trajectory, safe 9:16 crop containment and source-bar rejection"}
+    return accepted, report
+
+
 def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], events: list[dict], options: dict,
                         music: dict | None, music_analysis: dict | None, reason: str, warnings: list[str],
                         semantic_notes: dict | None, _planning_diagnostics: dict | None = None) -> dict:
@@ -1981,6 +2051,29 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
             if _selection_capacity(shots, options) >= duration - 2 / 30:
                 break
         shots.sort(key=lambda row: float(row.get("start") or 0))
+    strict_vertical_preflight = None
+    if options.get("edit_mode") == "character_edit" and target_identity_available and isinstance(target_reference, dict):
+        accepted, strict_vertical_preflight = _strict_vertical_preflight(
+            source, source_info, scenes, events, shots, semantic_notes, target_reference)
+        accepted_ids = {str(row.get("id")) for row in accepted}
+        if not accepted_ids:
+            raise InsufficientSuitableFootage(
+                "Strict vertical composition is unavailable: no Director/global-index target shot has a safe full-frame 9:16 crop.")
+        options = {**options, "_strict_vertical_candidate_ids": sorted(accepted_ids)}
+        accepted_event_ids = {str(row.get("event_id")) for row in accepted if row.get("event_id")}
+        for event in events:
+            if str(event.get("id")) in accepted_event_ids and event not in arc:
+                arc.append(event)
+        shots = _select_paced_shots(events, scenes, arc, semantic_notes, options, duration)
+        selected_ids = {str(row.get("id")) for row in shots}
+        for row in accepted:
+            if str(row.get("id")) not in selected_ids:
+                shots.append(row)
+                if _selection_capacity(shots, options) >= duration - 2 / 30:
+                    break
+        shots.sort(key=lambda row: float(row.get("start") or 0))
+        if strict_vertical_preflight.get("rejected_count"):
+            warnings.append("Unsafe letterbox/adaptive candidates were rejected during strict vertical preflight; only safe target crops remain eligible.")
     if _selection_capacity(shots, options) < duration - 2 / 30:
         capacity = _selection_capacity(shots, options)
         raise InsufficientSuitableFootage(
@@ -1998,6 +2091,7 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
     if not options["beat_sync"]:
         sync_profile = {"mode": "off", "confidence": sync_profile.get("confidence", 0.0), "markers": []}
     markers = list(sync_profile.get("markers") or [])
+    dialogue_mode = options.get("audio_mode") in {"dialogue_intro_music", "music_key_dialogue", "dialogue_music"}
     # First build visible timeline boundaries.  With Beat Sync enabled a
     # usable marker is the boundary itself; the following segment begins at
     # exactly that frame.  The preceding segment gets the crossfade overlap,
@@ -2009,7 +2103,9 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
             break
         phase = _phase_at(phases, rendered)
         speed = 1.0
-        if options["speed_ramp"] and options["effects_intensity"] == "strong":
+        if options["speed_ramp"] and options["effects_intensity"] == "strong" and not (
+                dialogue_mode and (float(shot.get("dialogue_complete_overlap_seconds") or 0) > 0 or
+                                   float(shot.get("dialogue_overlap_seconds") or 0) > 0)):
             speed = 1.04 if phase["name"] == "climax" else 0.98
         source_length = float(shot["duration"])
         target_pace = min(profile["max"], max(profile["min"], source_length))
@@ -2168,6 +2264,7 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
                                                                 / max(1, len(segments)), 4),
                             "target_character_confirmation": semantic_notes.get("target_character_present") if isinstance(semantic_notes, dict) else None,
                             "character_capacity": character_capacity,
+                            "strict_vertical_preflight": strict_vertical_preflight,
                             "director_pool_expanded": director_pool_expanded,
                             "planned_duration": total,
                             "playback_speed": sorted({float(x.get("playback_speed") or 1.0) for x in segments})}
@@ -2180,6 +2277,7 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
             "atmosphere": options["atmosphere"], "intensity": options["effects_intensity"], "requested_duration": options["duration"],
             "total_duration": total, "transition_overlap": transition_max, "selection_reason": reason,
             "character_capacity": character_capacity,
+            "strict_vertical_required": bool(options.get("edit_mode") == "character_edit" and target_reference),
             "timeline_version": TIMELINE_VERSION, "timeline_diagnostics": timeline_diagnostics,
             "edit_mode": options.get("edit_mode"), "pacing_profile": profile,
             "semantic_concept": concept, "target_character": target_character or ((semantic_notes or {}).get("target_character", "") if isinstance(semantic_notes, dict) else ""),
@@ -2473,45 +2571,63 @@ def _extract_selected_words(source: Path, plan: dict, options: dict, job: dict, 
     if options.get("caption_mode") == "off" and options.get("audio_mode") == "original_audio":
         return [], "disabled", warnings
     words = _normalise_words(existing_words)
-    source_kind = "dialogue_first_local_words" if words else "local_asr_selected_intervals"
+    source_kind = "persisted_words_refreshed_with_context_asr" if words else "local_asr_selected_context_intervals"
     source_info = _probe(source)
     audio_track = _selected_audio_stream(source_info, options)
     cache_path = _job_file(job, "caption-asr-cache.json")
     cache = _json_read(cache_path, {})
     cache = cache if isinstance(cache, dict) else {}
-    if not words:
-        try:
-            from . import transcribe
-            for index, segment in enumerate(plan.get("segments") or []):
-                if cancel and cancel():
-                    raise Cancelled()
-                a, b = float(segment["source_in"]), float(segment["source_out"])
-                key = f"{options.get('audio_language') or options.get('caption_language')}:{(audio_track or {}).get('audio_ordinal', 0)}:{a:.3f}:{b:.3f}"
-                cached = _normalise_words(cache.get(key))
-                if cached:
-                    words.extend(cached)
-                    continue
-                wav = config.TMP_DIR / f"cinematic-caption-{uuid.uuid4().hex}.wav"
-                try:
-                    if not audio_track:
-                        raise ValueError("No selected audio track is available for dialogue ASR.")
-                    media.run(["ffmpeg", "-y", "-v", "error", "-ss", f"{a:.3f}", "-t", f"{max(0.1, b - a):.3f}",
-                               "-i", str(source), "-map", f"0:a:{int(audio_track['audio_ordinal'])}", "-vn", "-ac", "1", "-ar", "16000",
-                               "-c:a", "pcm_s16le", str(wav)], timeout=300)
-                    pcm = media.load_audio(wav)
-                    local = _normalise_words(transcribe.transcribe(pcm, lang=options.get("audio_language") or options.get("caption_language") or "en"))
-                    shifted = [{"w": x["w"], "s": round(a + x["s"], 3), "e": round(min(b, a + x["e"]), 3)} for x in local]
-                    cache[key] = shifted
-                    words.extend(shifted)
-                except Exception as e:  # noqa: BLE001 - captions remain optional; the evidence records the gap
-                    warnings.append(f"ASR was unavailable for selected scene {index + 1}: {str(e)[:160]}")
-                finally:
-                    wav.unlink(missing_ok=True)
-            _json_write(cache_path, cache)
-        except Cancelled:
-            raise
-        except Exception as e:  # noqa: BLE001
-            warnings.append(f"Local ASR could not start: {str(e)[:160]}")
+    source_stat = source.stat()
+    cache_meta = cache.get("_meta") if isinstance(cache.get("_meta"), dict) else {}
+    cache_entries = cache.get("entries") if isinstance(cache.get("entries"), dict) else {}
+    expected_meta = {"source_size": int(source_stat.st_size), "source_mtime_ns": int(source_stat.st_mtime_ns),
+                     "audio_ordinal": int((audio_track or {}).get("audio_ordinal") or 0),
+                     "language": options.get("audio_language") or options.get("caption_language") or "en",
+                     "context_seconds": 1.5}
+    cache_valid = all(cache_meta.get(key) == value for key, value in expected_meta.items())
+    if not cache_valid:
+        cache_entries = {}
+        warnings.append("The persisted ASR cache lacked matching source/track/language/context provenance; selected intervals were refreshed.")
+    try:
+        from . import transcribe
+        for index, segment in enumerate(plan.get("segments") or []):
+            if cancel and cancel():
+                raise Cancelled()
+            segment_start, segment_end = float(segment["source_in"]), float(segment["source_out"])
+            a = max(0.0, segment_start - 1.5)
+            b = min(float(source_info.get("duration") or segment_end), segment_end + 1.5)
+            key = f"{expected_meta['language']}:{expected_meta['audio_ordinal']}:{a:.3f}:{b:.3f}"
+            cached = _normalise_words(cache_entries.get(key)) if cache_valid else []
+            if cached:
+                words.extend(cached)
+                continue
+            wav = config.TMP_DIR / f"cinematic-caption-{uuid.uuid4().hex}.wav"
+            try:
+                if not audio_track:
+                    raise ValueError("No selected audio track is available for dialogue ASR.")
+                media.run(["ffmpeg", "-y", "-v", "error", "-ss", f"{a:.3f}", "-t", f"{max(0.1, b - a):.3f}",
+                           "-i", str(source), "-map", f"0:a:{int(audio_track['audio_ordinal'])}", "-vn", "-ac", "1", "-ar", "16000",
+                           "-c:a", "pcm_s16le", str(wav)], timeout=300)
+                pcm = media.load_audio(wav)
+                local = _normalise_words(transcribe.transcribe(pcm, lang=expected_meta["language"]))
+                shifted = [{"w": x["w"], "s": round(a + x["s"], 3), "e": round(min(b, a + x["e"]), 3)}
+                           for x in local if a + x["e"] > a and a + x["s"] < b]
+                cache_entries[key] = shifted
+                words.extend(shifted)
+            except Exception as e:  # noqa: BLE001 - the evidence records an unavailable ASR refresh
+                warnings.append(f"ASR was unavailable for selected context {index + 1}: {str(e)[:160]}")
+            finally:
+                wav.unlink(missing_ok=True)
+        dedup = {}
+        for row in words:
+            dedup[(str(row.get("w") or "").lower(), round(float(row.get("s") or 0), 3),
+                   round(float(row.get("e") or 0), 3))] = row
+        words = sorted(dedup.values(), key=lambda row: (row["s"], row["e"]))
+        _json_write(cache_path, {"_meta": expected_meta, "entries": cache_entries})
+    except Cancelled:
+        raise
+    except Exception as e:  # noqa: BLE001
+        warnings.append(f"Local ASR could not start: {str(e)[:160]}")
     return _normalise_words(words), source_kind, warnings
 
 
@@ -2642,8 +2758,10 @@ def _dialogue_timeline(words: list[dict], plan: dict, options: dict) -> dict:
         phrase_words = list(phrase.get("words") or [])
         last_word = str(phrase_words[-1].get("w") or "").rstrip() if phrase_words else ""
         terminal = last_word.endswith(tuple(".?!。！？…"))
-        single_word_sentence = len(phrase_words) == 1 and terminal and (
-            last_word[0:1].isupper() or len(last_word.rstrip(".?!。！？…")) >= 6)
+        # A lone lower-case ASR token is usually the tail of a sentence that
+        # the context pass could not recover.  Do not burn that fragment in
+        # captions or retain its audio as if it were a finished utterance.
+        single_word_sentence = len(phrase_words) == 1 and terminal and last_word[0:1].isupper()
         if not phrase_words or (has_terminal_phrase and
                                 (not terminal or (len(phrase_words) < 2 and not single_word_sentence))):
             dropped_incomplete += 1
@@ -2694,7 +2812,71 @@ def _dialogue_timeline(words: list[dict], plan: dict, options: dict) -> dict:
                                                           options.get("ducking_release_ms", 450)) if phrases else {"windows": []}}
 
 
-def _write_captions_srt(path: Path, words: list[dict]):
+def _attach_vad_audio_windows(source: Path, plan: dict, options: dict, dialogue: dict) -> dict:
+    """Expand retained ASR intervals to source-audio boundaries using VAD."""
+    source_info = _probe(source)
+    selected = _selected_audio_stream(source_info, options)
+    if not selected:
+        dialogue["audio_windows"] = []
+        dialogue["source_audio_verification"] = {"status": "NOT_AVAILABLE", "reason": "selected audio track missing"}
+        return dialogue
+    ordinal = int(selected.get("audio_ordinal") or 0)
+    segment_by_id = {str(row.get("source_id")): row for row in plan.get("segments") or []}
+    audio_windows, evidence = [], []
+    retained_windows = dialogue.get("audio_windows") or dialogue.get("windows") or []
+    for window in retained_windows:
+        segment = segment_by_id.get(str(window.get("source_segment") or ""))
+        if not segment:
+            continue
+        source_in = float(segment.get("source_in") or 0)
+        source_out = float(segment.get("source_out") or 0)
+        focus_start = float(window.get("source_s") or source_in)
+        focus_end = float(window.get("source_e") or focus_start)
+        vad = _source_vad_window(source, ordinal, source_in, source_out, focus_start, focus_end)
+        vad_start, vad_end = float(vad["source_s"]), float(vad["source_e"])
+        speed = max(0.01, float(segment.get("playback_speed") or 1.0))
+        timeline_start = float(segment.get("timeline_in") or 0) + (vad_start - source_in) / speed
+        timeline_end = float(segment.get("timeline_in") or 0) + (vad_end - source_in) / speed
+        item = {"start": round(max(float(segment.get("timeline_in") or 0), timeline_start), 3),
+                "end": round(min(float(segment.get("timeline_out") or timeline_end), timeline_end), 3),
+                "source_segment": str(window.get("source_segment") or ""),
+                "source_s": round(vad_start, 3), "source_e": round(vad_end, 3),
+                "asr_source_s": window.get("source_s"), "asr_source_e": window.get("source_e"),
+                "vad": vad}
+        if item["end"] > item["start"]:
+            audio_windows.append(item)
+            evidence.append(vad)
+    dialogue["audio_windows"] = audio_windows
+    existing_ducking = dialogue.get("ducking") or {}
+    dialogue["ducking"] = {
+        **existing_ducking,
+        "windows": [{"start": item["start"], "end": item["end"]} for item in audio_windows],
+        "source": "retained-phrase-ASR-with-source-audio-VAD-boundaries",
+    }
+    dialogue["source_audio_verification"] = {
+        "status": "PASS" if audio_windows else "BLOCKED",
+        "track": selected,
+        "windows": evidence,
+        "method": "selected-source-audio energy VAD plus ASR phrase focus; ASR words do not define the retained interval alone",
+    }
+    return dialogue
+
+
+def _write_captions_srt(path: Path, words: list[dict], phrases: list[dict] | None = None):
+    if phrases:
+        def stamp(value):
+            value = max(0.0, float(value))
+            h, m, sec = int(value // 3600), int(value % 3600 // 60), value % 60
+            return f"{h:02d}:{m:02d}:{sec:06.3f}".replace(".", ",")
+        payload = []
+        for index, phrase in enumerate(phrases, 1):
+            text_value = str(phrase.get("text") or "").strip()
+            if not text_value:
+                continue
+            payload.extend([str(index), f"{stamp(phrase.get('start', 0))} --> {stamp(phrase.get('end', 0))}",
+                            text_value, ""])
+        path.write_text("\n".join(payload), encoding="utf-8")
+        return
     lines, current = [], []
     for word in words:
         if current and (float(word["s"]) - float(current[-1]["e"]) > 0.45 or len(current) >= 8 or str(current[-1]["w"]).endswith((".", "?", "!"))):
@@ -2718,6 +2900,7 @@ def prepare_captions(job: dict, source: Path, plan: dict, options: dict, existin
     words, source_kind, warnings = _extract_selected_words(source, plan, options, job, existing_words or [], cancel=cancel)
     source_words = remap_caption_words(words, plan)
     dialogue = _dialogue_timeline(source_words, plan, options)
+    dialogue = _attach_vad_audio_windows(source, plan, options, dialogue)
     plan["retained_dialogue_timeline"] = dialogue
     remapped = _caption_words_for_mode(dialogue["words"], plan, options)
     try:
@@ -2730,12 +2913,30 @@ def prepare_captions(job: dict, source: Path, plan: dict, options: dict, existin
         warnings.append(f"Caption ASS generation failed: {str(e)[:160]}")
         ass = ""
     _job_file(job, "captions.ass").write_text(ass, encoding="utf-8")
-    _json_write(_job_file(job, "captions-timeline.json"), {"version": "cinematic-captions-2", "mode": options.get("caption_mode"),
+    _json_write(_job_file(job, "captions-timeline.json"), {"version": "cinematic-captions-3", "mode": options.get("caption_mode"),
                                                             "style": options.get("caption_style"), "language": options.get("caption_language"),
                                                             "audio_mode": options.get("audio_mode"), "source": source_kind,
                                                             "source_words": source_words, "words": remapped,
+                                                            "phrases": dialogue.get("phrases") or [],
+                                                            "audio_windows": dialogue.get("audio_windows") or [],
                                                             "retained_dialogue": dialogue, "warnings": warnings})
-    _write_captions_srt(_job_file(job, "captions.srt"), remapped)
+    _json_write(_job_file(job, "captions-timeline-report.json"), {
+        "version": "cinematic-captions-report-1",
+        "phrase_count": len(dialogue.get("phrases") or []),
+        "retained_word_count": len(dialogue.get("words") or []),
+        "audio_window_count": len(dialogue.get("audio_windows") or []),
+        "max_lines": 2,
+        "punctuated_phrase_count": sum(1 for phrase in dialogue.get("phrases") or []
+                                        if str(phrase.get("text") or "").rstrip().endswith(tuple(".?!…" "。！？"))),
+        "short_fragment_count": sum(1 for phrase in dialogue.get("phrases") or []
+                                     if len(str(phrase.get("text") or "").split()) <= 1),
+        "speech_duration_seconds": round(sum(max(0.0, float(row.get("end") or 0) - float(row.get("start") or 0))
+                                          for row in dialogue.get("audio_windows") or []), 3),
+        "target_speech_duration_seconds": [6, 12] if float(plan.get("total_duration") or 0) == 30 else None,
+        "source_audio_verification": dialogue.get("source_audio_verification", {}),
+        "note": "Mechanical phrase/timing report; readability and human listening acceptance remain separate gates.",
+    })
+    _write_captions_srt(_job_file(job, "captions.srt"), remapped, dialogue.get("phrases") or None)
     return {"status": "ready" if remapped or options.get("caption_mode") == "off" else "not_available", "mode": options.get("caption_mode"),
             "style": options.get("caption_style"), "language": options.get("caption_language"), "source": source_kind,
             "word_count": len(remapped), "retained_dialogue_words": len(dialogue["words"]), "warnings": warnings,
@@ -2759,16 +2960,94 @@ def _ffmpeg_cancel(cmd: list[str], cancel=None):
         raise RuntimeError(f"FFmpeg render failed: {stderr[-1200:]}")
 
 
-def _audio_samples(path: Path, start: float = 0.0, duration: float | None = None) -> np.ndarray:
+def _audio_samples(path: Path, start: float = 0.0, duration: float | None = None,
+                   audio_ordinal: int | None = None) -> np.ndarray:
     cmd = ["ffmpeg", "-v", "error", "-ss", f"{max(0.0, start):.3f}", "-i", str(path)]
     if duration is not None:
         cmd += ["-t", f"{max(0.0, duration):.3f}"]
+    if audio_ordinal is not None:
+        cmd += ["-map", f"0:a:{int(audio_ordinal)}"]
     cmd += ["-vn", "-ac", "1", "-ar", "8000", "-f", "f32le", "pipe:1"]
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=_NO_WINDOW)
     raw, err = proc.communicate(timeout=180)
     if proc.returncode:
         raise RuntimeError(f"Audio verification failed: {err.decode('utf-8', 'replace')[-800:]}")
     return np.frombuffer(raw, dtype=np.float32)
+
+
+def _audio_stereo_samples(path: Path, start: float = 0.0, duration: float | None = None) -> np.ndarray:
+    """Decode the final/stem signal without mono downmix cancellation."""
+    cmd = ["ffmpeg", "-v", "error", "-ss", f"{max(0.0, start):.3f}", "-i", str(path)]
+    if duration is not None:
+        cmd += ["-t", f"{max(0.0, duration):.3f}"]
+    cmd += ["-vn", "-ac", "2", "-ar", "8000", "-f", "f32le", "pipe:1"]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=_NO_WINDOW)
+    raw, err = proc.communicate(timeout=180)
+    if proc.returncode:
+        raise RuntimeError(f"Stereo audio verification failed: {err.decode('utf-8', 'replace')[-800:]}")
+    values = np.frombuffer(raw, dtype=np.float32)
+    return values[:len(values) - (len(values) % 2)].reshape(-1, 2)
+
+
+def _energy_vad_windows(samples: np.ndarray, sample_rate: int = 8000,
+                        origin: float = 0.0, frame_seconds: float = 0.02) -> list[dict]:
+    """Find bounded active source-audio runs for dialogue retention.
+
+    This is intentionally an audio-boundary detector, not an intelligibility
+    gate: ASR supplies words while this signal analysis prevents one ASR word
+    from being the only definition of the audible source interval.
+    """
+    if samples is None or len(samples) < int(sample_rate * frame_seconds):
+        return []
+    frame = max(80, int(round(sample_rate * frame_seconds)))
+    count = len(samples) // frame
+    rms = np.sqrt(np.mean(samples[:count * frame].reshape(count, frame) ** 2, axis=1) + 1e-12)
+    floor = float(np.percentile(rms, 20))
+    threshold = max(10 ** (-48 / 20), floor * 2.0)
+    active = rms >= threshold
+    # Close short gaps caused by consonants and AAC frame boundaries.
+    gap_frames = max(1, int(round(0.12 / frame_seconds)))
+    run = 0
+    for index, value in enumerate(active):
+        if value:
+            run = 0
+            continue
+        run += 1
+        if run <= gap_frames:
+            active[index] = True
+    windows = []
+    start = None
+    for index, value in enumerate(np.r_[active, False]):
+        if value and start is None:
+            start = index
+        elif not value and start is not None:
+            end = index
+            if end - start >= max(4, int(round(0.08 / frame_seconds))):
+                windows.append({"start": round(origin + start * frame_seconds, 3),
+                                "end": round(origin + min(len(samples) / sample_rate, end * frame_seconds), 3),
+                                "rms_dbfs": round(20 * math.log10(max(float(np.sqrt(np.mean(rms[start:end] ** 2))), 1e-6)), 3)})
+            start = None
+    return windows
+
+
+def _source_vad_window(source: Path, audio_ordinal: int, source_start: float, source_end: float,
+                       focus_start: float, focus_end: float) -> dict:
+    context = 0.75
+    decode_start = max(source_start, focus_start - context)
+    decode_end = min(source_end, focus_end + context)
+    samples = _audio_samples(source, decode_start, max(0.05, decode_end - decode_start), audio_ordinal=audio_ordinal)
+    candidates = _energy_vad_windows(samples, origin=decode_start)
+    overlapping = [row for row in candidates if float(row["end"]) > focus_start - 0.05 and
+                   float(row["start"]) < focus_end + 0.05]
+    if overlapping:
+        return {"status": "PASS", "method": "energy_vad_source_audio",
+                "source_s": round(max(source_start, min(row["start"] for row in overlapping)), 3),
+                "source_e": round(min(source_end, max(row["end"] for row in overlapping)), 3),
+                "candidate_count": len(candidates), "selected_count": len(overlapping)}
+    return {"status": "FALLBACK_ASR_INTERVAL", "method": "energy_vad_source_audio",
+            "source_s": round(max(source_start, focus_start), 3),
+            "source_e": round(min(source_end, focus_end), 3),
+            "candidate_count": len(candidates), "selected_count": 0}
 
 
 def _audio_metrics(path: Path) -> dict:
@@ -2860,6 +3139,92 @@ def _audio_window_metrics(path: Path, windows: list[dict]) -> dict:
                 "windows": len(windows or [])}
     except Exception as exc:  # noqa: BLE001
         return {"status": "NOT_AVAILABLE", "error": str(exc)[:180]}
+
+
+def _verify_final_audio_presence(final_output: Path, dialogue_component: Path,
+                                 windows: list[dict], asr_words: list[dict] | None = None) -> dict:
+    """Verify dialogue in the decoded final mix against the rendered speech component.
+
+    RMS, LUFS and an audio stream are deliberately insufficient here.  The
+    component and final AAC are decoded at the same rate, then each retained
+    timeline window is checked for normalized signal similarity and energy.
+    """
+    if not final_output.is_file() or not dialogue_component.is_file():
+        return {"status": "NOT_AVAILABLE", "reason": "final output or dialogue component is missing",
+                "method": "decoded-final-vs-same-graph-dialogue-component"}
+    if not windows:
+        return {"status": "NOT_APPLICABLE", "reason": "no retained dialogue windows",
+                "method": "decoded-final-vs-same-graph-dialogue-component"}
+    try:
+        final = _audio_stereo_samples(final_output)
+        stem = _audio_stereo_samples(dialogue_component)
+        asr_words = asr_words or []
+        rows = []
+        for window in windows:
+            start = max(0.0, float(window.get("start") or 0))
+            end = max(start, float(window.get("end") or 0))
+            a = int(round(start * 8000))
+            b = int(round(end * 8000))
+            count = min(len(final) - a, len(stem) - a)
+            if count < 1600:
+                rows.append({"start": round(start, 3), "end": round(end, 3), "status": "NOT_ENOUGH_SAMPLES"})
+                continue
+            x = stem[a:a + count].astype(np.float64).reshape(-1)
+            y = final[a:a + count].astype(np.float64).reshape(-1)
+            x -= float(np.mean(x))
+            y -= float(np.mean(y))
+            x_rms = float(np.sqrt(np.mean(x * x) + 1e-12))
+            y_rms = float(np.sqrt(np.mean(y * y) + 1e-12))
+            denom = float(np.linalg.norm(x) * np.linalg.norm(y))
+            correlation = float(np.dot(x, y) / denom) if denom > 1e-9 else 0.0
+            asr_count = sum(1 for word in asr_words
+                            if float(word.get("e") or 0) > start and float(word.get("s") or 0) < end)
+            rows.append({"start": round(start, 3), "end": round(end, 3),
+                         "dialogue_rms": round(x_rms, 6), "final_rms": round(y_rms, 6),
+                         "final_to_dialogue_rms": round(y_rms / max(x_rms, 1e-9), 4),
+                         "normalized_correlation": round(correlation, 4),
+                         "final_asr_word_count": asr_count,
+                         "status": "PASS" if x_rms >= 1e-4 and y_rms >= 1e-5 and
+                         (correlation >= 0.12 or asr_count > 0) else "FAIL"})
+        measured = [row for row in rows if row.get("status") in {"PASS", "FAIL"}]
+        passed = [row for row in measured if row.get("status") == "PASS"]
+        asr_support = bool(asr_words) and len(asr_words) >= 3
+        unsupported = [row for row in measured if row.get("final_asr_word_count", 0) <= 0]
+        # A retained dialogue interval must survive into the decoded final
+        # program. A majority threshold can hide a silent retained window and
+        # recreate the false-positive acceptance this gate exists to prevent.
+        minimum_passed = len(measured)
+        status = "PASS" if measured and len(passed) == minimum_passed and asr_support else "FAIL"
+        return {"status": status, "method": "decoded-final-vs-same-graph-dialogue-component-plus-final-asr-timing",
+                "sample_rate": 8000, "windows": rows, "checked_windows": len(measured),
+                "passed_windows": len(passed),
+                "asr_word_count": len(asr_words),
+                "minimum_passed_windows": minimum_passed,
+                "unsupported_windows": unsupported,
+                "note": "Signal energy/correlation and local final-ASR timing are combined evidence; this is not a human listening judgement."}
+    except Exception as exc:  # noqa: BLE001
+        return {"status": "NOT_AVAILABLE", "method": "decoded-final-vs-same-graph-dialogue-component",
+                "error": str(exc)[:240]}
+
+
+def _final_audio_asr(path: Path, language: str) -> dict:
+    """Run a supplementary local ASR pass over the decoded final audio."""
+    if not path or not path.is_file() or not language:
+        return {"status": "NOT_AVAILABLE", "reason": "final audio or language is missing",
+                "method": "local-asr-on-decoded-final-audio"}
+    wav = config.TMP_DIR / f"cinematic-final-asr-{uuid.uuid4().hex}.wav"
+    try:
+        from . import transcribe
+        media.run(["ffmpeg", "-y", "-v", "error", "-i", str(path), "-vn", "-ac", "1", "-ar", "16000",
+                   "-c:a", "pcm_s16le", str(wav)], timeout=300)
+        rows = _normalise_words(transcribe.transcribe(media.load_audio(wav), lang=language))
+        return {"status": "MEASURED", "method": "local-asr-on-decoded-final-audio",
+                "language": language, "word_count": len(rows), "words": rows[:200]}
+    except Exception as exc:  # noqa: BLE001 - supplementary evidence must not replace signal verification
+        return {"status": "NOT_AVAILABLE", "method": "local-asr-on-decoded-final-audio",
+                "language": language, "error": str(exc)[:240]}
+    finally:
+        wav.unlink(missing_ok=True)
 
 
 def _write_contact_sheet(video: Path, destination: Path, planned_duration: float) -> dict:
@@ -3178,7 +3543,7 @@ def _segment_dialogue_windows(plan: dict, segment: dict, segment_index: int, spe
     duration = max(0.01, (source_out - source_in) / max(0.01, speed))
     source_id = str(segment.get("source_id") or "")
     out = []
-    for window in dialogue.get("windows") or []:
+    for window in dialogue.get("audio_windows") or dialogue.get("windows") or []:
         if str(window.get("source_segment") or "") != source_id:
             continue
         try:
@@ -3190,6 +3555,31 @@ def _segment_dialogue_windows(plan: dict, segment: dict, segment_index: int, spe
         if end - start >= 0.02:
             out.append((start, end))
     return cinematic_contract.merge_speech_windows(out, duration)
+
+
+def _ducking_volume_expression(plan: dict, options: dict) -> str:
+    dialogue = plan.get("retained_dialogue_timeline") or {}
+    if not options.get("audio_ducking"):
+        return ""
+    windows = (dialogue.get("ducking") or {}).get("windows") or []
+    if not windows:
+        return ""
+    drop = max(12.0, min(18.0, float(options.get("ducking_depth_db") or 15.0)))
+    gain = 10 ** (-drop / 20.0)
+    attack = max(0.02, float(options.get("ducking_attack_ms") or 35) / 1000.0)
+    release = max(0.3, float(options.get("ducking_release_ms") or 450) / 1000.0)
+    filters = []
+    for window in windows:
+        start = max(0.0, float(window.get("start") or 0))
+        end = max(start, float(window.get("end") or 0))
+        if end <= start:
+            continue
+        expression = (f"if(lt(t,{start:.3f}),1,"
+                      f"if(lt(t,{start + attack:.3f}),1-(1-{gain:.8f})*(t-{start:.3f})/{attack:.3f},"
+                      f"if(lt(t,{end:.3f}),{gain:.8f},"
+                      f"if(lt(t,{end + release:.3f}),{gain:.8f}+(1-{gain:.8f})*(t-{end:.3f})/{release:.3f},1))))")
+        filters.append(f"volume='{expression}':eval=frame")
+    return ",".join(filters)
 
 
 def _music_filter(plan: dict, options: dict, music_index: int, planned_duration: float) -> str:
@@ -3207,8 +3597,109 @@ def _music_filter(plan: dict, options: dict, music_index: int, planned_duration:
               "aresample=192000,aformat=sample_fmts=dbl:sample_rates=192000:channel_layouts=stereo,"
               "loudnorm=I=-16:TP=-3:print_format=none,"
               f"volume={float(options.get('music_volume_db', -15.0)):.2f}dB,"
+              + (_ducking_volume_expression(plan, options) + "," if _ducking_volume_expression(plan, options) else "") +
               "aresample=48000,aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[music]")
     return chain
+
+
+def _filter_dialogue_after_final_asr(plan: dict, options: dict, verification: dict,
+                                     captions_ass: Path | None, output_dir: Path) -> bool:
+    """Remove only retained windows absent from the decoded final-AAC ASR.
+
+    This is a bounded second pass: source/VAD-selected dialogue is rendered
+    once, the actual final program is decoded and checked, and unsupported
+    windows are excluded from both audio and captions before one retry.  It is
+    deliberately fail-closed when no supported window remains.
+    """
+    if not isinstance(verification, dict) or not verification.get("unsupported_windows"):
+        return False
+    dialogue = plan.get("retained_dialogue_timeline") or {}
+    old_windows = list(dialogue.get("audio_windows") or dialogue.get("windows") or [])
+    supported_rows = [row for row in verification.get("windows") or []
+                      if row.get("status") == "PASS" and int(row.get("final_asr_word_count") or 0) > 0]
+    supported = [(float(row.get("start") or 0), float(row.get("end") or 0)) for row in supported_rows]
+    if not old_windows or not supported:
+        return False
+
+    def overlaps(start, end):
+        start, end = float(start or 0), float(end or 0)
+        return any(end > left + 0.02 and start < right - 0.02 for left, right in supported)
+
+    new_windows = [row for row in old_windows if overlaps(row.get("start", 0), row.get("end", 0))]
+    if len(new_windows) == len(old_windows):
+        return False
+    new_phrases = [row for row in dialogue.get("phrases") or []
+                   if overlaps(row.get("start", 0), row.get("end", 0))]
+    new_words = [row for row in dialogue.get("words") or []
+                 if overlaps(row.get("s", 0), row.get("e", 0))]
+    source_windows = [(float(row.get("source_s") or 0), float(row.get("source_e") or 0))
+                      for row in new_windows]
+    source_evidence = (dialogue.get("source_audio_verification") or {}).get("windows") or []
+    source_evidence = [row for row in source_evidence
+                       if any(float(row.get("source_e") or 0) > left + 0.02 and
+                              float(row.get("source_s") or 0) < right - 0.02
+                              for left, right in source_windows)]
+    dialogue = {**dialogue,
+                "audio_windows": new_windows,
+                "windows": [row for row in dialogue.get("windows") or []
+                            if overlaps(row.get("start", 0), row.get("end", 0))],
+                "phrases": new_phrases,
+                "words": new_words,
+                "source_audio_verification": {**(dialogue.get("source_audio_verification") or {}),
+                                              "windows": source_evidence},
+                "selection": "final_decoded_aac_asr_supported",
+                "ducking": {**(dialogue.get("ducking") or {}),
+                            "windows": [{"start": row["start"], "end": row["end"]} for row in new_windows],
+                            "source": "final-decoded-aac-asr-supported-retained-windows"}}
+    plan["retained_dialogue_timeline"] = dialogue
+    remapped = _caption_words_for_mode(new_words, plan, options)
+    if captions_ass:
+        from . import render as caption_render
+        ass = caption_render.build_ass(
+            remapped, 0.0, float(plan.get("total_duration") or 0), "", _caption_style(options),
+            [row["w"] for row in remapped if len(str(row["w"])) >= 6][:3], 300,
+            _caption_y(options.get("caption_position")), show_hook=False,
+            script="ru" if options.get("caption_language") == "ru" else "")
+        captions_ass.write_text(ass, encoding="utf-8")
+        _write_captions_srt(captions_ass.with_name("captions.srt"), remapped, new_phrases)
+        timeline_path = output_dir / "captions-timeline.json"
+        timeline = _json_read(timeline_path, {})
+        if isinstance(timeline, dict):
+            timeline.update({"version": "cinematic-captions-4-final-aac-supported",
+                             "source": "final_decoded_aac_asr_supported", "words": remapped,
+                             "phrases": new_phrases, "audio_windows": new_windows,
+                             "retained_dialogue": dialogue})
+            _json_write(timeline_path, timeline)
+        report_path = output_dir / "captions-timeline-report.json"
+        report = _json_read(report_path, {})
+        if isinstance(report, dict):
+            report.update({"version": "cinematic-captions-report-2-final-aac-supported",
+                           "phrase_count": len(new_phrases),
+                           "retained_word_count": len(new_words),
+                           "audio_window_count": len(new_windows),
+                           "punctuated_phrase_count": sum(
+                               1 for row in new_phrases
+                               if str(row.get("text") or "").rstrip().endswith(tuple(".?!…" "。！？"))),
+                           "short_fragment_count": sum(
+                               1 for row in new_phrases
+                               if len(str(row.get("text") or "").split()) <= 1),
+                           "source_audio_verification": dialogue.get("source_audio_verification", {}),
+                           "speech_duration_seconds": round(sum(max(0.0, float(row.get("end") or 0) -
+                                                                    float(row.get("start") or 0))
+                                                               for row in new_windows), 3),
+                           "source": "final_decoded_aac_asr_supported"})
+            _json_write(report_path, report)
+    plan["captions"] = {**(plan.get("captions") or {}),
+                         "status": "ready" if remapped else "not_available",
+                         "source": "final_decoded_aac_asr_supported",
+                         "word_count": len(remapped), "retained_dialogue_words": len(new_words),
+                         "warnings": ["Unsupported retained windows were removed after final-AAC ASR verification."],
+                         "timeline_file": "captions-timeline.json", "ass_file": "captions.ass",
+                         "srt_file": "captions.srt"}
+    plan_path = output_dir / "edit-plan.json"
+    if plan_path.is_file():
+        _json_write(plan_path, plan)
+    return bool(new_windows)
 
 
 def _render_dialogue_component(source: Path, plan: dict, options: dict, output: Path, cancel=None):
@@ -3243,13 +3734,16 @@ def _render_dialogue_component(source: Path, plan: dict, options: dict, output: 
                 filters.append("".join(f"[{label}]" for label in window_labels) +
                                f"amix=inputs={len(window_labels)}:duration=longest:dropout_transition=0:normalize=0[{mix}]")
             filters.append(f"[{mix}]{audio_format},{fit_segment}[stem_a{i}]")
-        elif ((plan.get("retained_dialogue_timeline") or {}).get("selection") in {"none", "intro_segment_only", "key_music_phases_only"} or
-              ((plan.get("retained_dialogue_timeline") or {}).get("selection") is not None and
-               options.get("audio_mode") in {"dialogue_music", "music_key_dialogue"} and not all_source_audio)):
-            filters.append(f"anullsrc=r=48000:cl=stereo,{audio_format},{fit_segment},volume=0[stem_a{i}]")
-        elif source_info.get("has_audio"):
+        elif source_info.get("has_audio") and (all_source_audio or
+                                                options.get("audio_mode") not in
+                                                {"dialogue_intro_music", "music_key_dialogue", "dialogue_music"}):
             filters.append(f"{audio_ref}{audio_format},atempo={speed:.5f},asetpts=N/SR/TB,{fit_segment}[stem_a{i}]")
         else:
+            # In dialogue modes, an unselected segment must not leak original
+            # speech into the final mix without a retained, VAD-expanded
+            # phrase/caption window.  Selected windows above preserve the
+            # complete source utterance; this branch is only the non-dialogue
+            # remainder of the montage.
             filters.append(f"anullsrc=r=48000:cl=stereo,{audio_format},{fit_segment}[stem_a{i}]")
         labels.append((f"stem_a{i}", clip_duration))
     current = labels[0][0]
@@ -3287,6 +3781,15 @@ def _source_has_cinematic_bars(image) -> bool:
         return rows >= max(8, int(gray.shape[0] * 0.035)) or cols >= max(8, int(gray.shape[1] * 0.035))
     except Exception:
         return False
+
+
+def _trajectory_for_render(points: list[dict], maximum: int = 4) -> list[dict]:
+    """Keep a compact dynamic path in FFmpeg while preserving full diagnostics."""
+    rows = list(points or [])
+    if len(rows) <= maximum:
+        return rows
+    indices = sorted({int(round(value)) for value in np.linspace(0, len(rows) - 1, maximum)})
+    return [rows[index] for index in indices]
 
 
 def _sample_segment_crop(source: Path, segment: dict, info: dict, cancel=None, target_reference: dict | None = None,
@@ -3420,6 +3923,9 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
     crop_diagnostics = []
     target_reference = plan.get("target_subject_reference") if options.get("edit_mode") == "character_edit" else None
     require_target = options.get("edit_mode") == "character_edit" and bool(target_reference)
+    strict_vertical = require_target
+    if strict_vertical and not options.get("smart_reframe"):
+        raise ValueError("Strict vertical Character Edit requires smart reframe with target YuNet/SFace tracking.")
     grading = {"dramatic": (1.08, 0.94, -0.015), "dark_cinematic": (1.12, 0.82, -0.05), "emotional": (1.03, 0.92, 0.01),
                "epic": (1.10, 1.10, 0.0), "natural_film": (1.02, 1.0, 0.0), "phonk": (1.15, 1.16, -0.01)}[options["atmosphere"]]
     for i, seg in enumerate(segments):
@@ -3437,17 +3943,19 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
         crop_meta = seg.get("crop") or {}
         center_x = float(crop_meta.get("center_x") or 0.5)
         center_y = float(crop_meta.get("center_y") or 0.5)
-        safe_letterbox = crop_meta.get("mode") == "letterbox_safe"
+        safe_letterbox = crop_meta.get("mode") == "letterbox_safe" and not strict_vertical
         crop_reason = "saved full-frame composition" if safe_letterbox else "manual crop"
         trajectory = []
         adaptive_foreground = False
         crop_details = {"sample_count": 0, "matched_count": 0, "coverage": 0.0,
                         "source_letterbox_detected": False, "target_reference_id": (target_reference or {}).get("id", "")}
-        if options["smart_reframe"] and not safe_letterbox:
+        if options["smart_reframe"] and (strict_vertical or not safe_letterbox):
             sampled_center, crop_reason, trajectory, crop_details = _sample_segment_crop(
                 source, seg, source_info, cancel=cancel, target_reference=target_reference,
                 require_target=require_target)
-            safe_letterbox = sampled_center is None
+            if strict_vertical and sampled_center is None:
+                raise ValueError(f"Strict vertical crop unavailable for segment {seg.get('source_id')}: {crop_reason}")
+            safe_letterbox = sampled_center is None and not strict_vertical
             if sampled_center is not None:
                 center_x, center_y = sampled_center
                 # The sampler has proved a named target track at frequent
@@ -3460,12 +3968,14 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
                 # foreground enlargement, but it is not promoted to a crop
                 # unless the full containment proof passed.
                 adaptive_foreground = True
+        if strict_vertical and (safe_letterbox or adaptive_foreground):
+            raise ValueError(f"Strict vertical composition rejected fallback for segment {seg.get('source_id')}")
         if safe_letterbox:
             scale = "scale=1080:1920:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos"
             crop = "pad=1080:1920:(ow-iw)/2:(oh-ih)/2:color=black"
         else:
             crop = (cinematic_contract.crop_filter_trajectory(
-                trajectory, source_in=float(seg.get("source_in") or 0), playback_speed=speed)
+                _trajectory_for_render(trajectory), source_in=float(seg.get("source_in") or 0), playback_speed=speed)
                     if trajectory else cinematic_contract.crop_filter(center_x, center_y))
         crop_mode = ("adaptive_foreground" if adaptive_foreground else
                      "letterbox_safe" if safe_letterbox else
@@ -3528,13 +4038,13 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
                     filters.append("".join(f"[{label}]" for label in window_labels) +
                                   f"amix=inputs={len(window_labels)}:duration=longest:dropout_transition=0:normalize=0[{mix}]")
                 filters.append(f"[{mix}]{audio_format},{fit_segment}{intro_silence}[a{i}]")
-            elif ((plan.get("retained_dialogue_timeline") or {}).get("selection") in {"none", "intro_segment_only", "key_music_phases_only"} or
-                  ((plan.get("retained_dialogue_timeline") or {}).get("selection") is not None and
-                   options.get("audio_mode") in {"dialogue_music", "music_key_dialogue"} and
-                   not (plan.get("retained_dialogue_timeline") or {}).get("all_source_audio"))):
-                filters.append(f"anullsrc=r=48000:cl=stereo,{audio_format},{fit_segment}{intro_silence}[a{i}]")
-            else:
+            elif (plan.get("retained_dialogue_timeline") or {}).get("all_source_audio") or options.get("audio_mode") not in {
+                    "dialogue_intro_music", "music_key_dialogue", "dialogue_music"}:
                 filters.append(f"{audio_ref}{audio_format},atempo={speed:.5f},asetpts=N/SR/TB,{fit_segment}{intro_silence}[a{i}]")
+            else:
+                # Keep non-dialogue montage shots silent in dialogue modes so
+                # uncaptioned source speech cannot survive into the final MP4.
+                filters.append(f"anullsrc=r=48000:cl=stereo,{audio_format},{fit_segment}{intro_silence}[a{i}]")
             audio_labels.append((f"a{i}", float(seg["timeline_out"]) - float(seg["timeline_in"])))
     current = video_labels[0][0]
     accumulated = video_labels[0][1]
@@ -3566,46 +4076,60 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
             audio_accumulated = audio_accumulated + length - trans
         if music_path:
             filters.append(_music_filter(plan, options, music_index, planned_duration))
+            filters.append("[music]asplit=2[music_for_mix][music_stem]")
             filters.append(f"[{audio}]volume={float(options.get('speech_volume_db', 0.0)):.2f}dB,"
                            "aresample=192000,aformat=sample_fmts=dbl:sample_rates=192000:channel_layouts=stereo,"
                            "loudnorm=I=-17:TP=-1.5:print_format=none," + cinematic_contract.canonical_audio() + "[voice_mixed]")
             filters.append("[voice_mixed]anull[voice_priority]")
-            voice_component_label = "voice_priority"
-            music_component_label = "music"
+            filters.append("[voice_priority]asplit=2[voice_for_mix][voice_stem]")
+            voice_component_label = "voice_stem"
+            music_component_label = "music_stem"
             character_audio_normalizer = cinematic_contract.normalized_audio().replace(
-                "I=-14:TP=-1.0", "I=-13.8:TP=-2.0")
+                "I=-14:TP=-1.0", "I=-17:TP=-4.0")
             final_audio_normalizer = (character_audio_normalizer
+                                      # The decoded AAC measurement is the
+                                      # acceptance signal.  Keep explicit
+                                      # post-normalization headroom for the
+                                      # final mix instead of assuming the
+                                      # single-pass loudnorm target survives
+                                      # amix and codec quantisation unchanged.
+                                      + ",volume=-2.4dB,alimiter=limit=-4dB"
                                       if options.get("edit_mode") == "character_edit" else
                                       "alimiter=limit=-1dB," + cinematic_contract.canonical_audio())
             if options.get("audio_mode") == "dialogue_intro_music":
-                filters.append("[music][voice_priority]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0," + final_audio_normalizer + "[aout]")
+                filters.append("[music_for_mix][voice_for_mix]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0," + final_audio_normalizer + "[aout]")
             elif options["audio_ducking"]:
-                # The dialogue stream is both the sidechain and a program
-                # input. Split it explicitly; reusing one labelled stream as
-                # two filter inputs can otherwise leave the final mix with
-                # only the quiet music branch.
-                filters.append("[voice_priority]asplit=2[voice_for_ducking][voice_for_mix]")
-                filters.append(f"[music][voice_for_ducking]sidechaincompress=threshold=0.015:ratio=12:attack={int(options.get('ducking_attack_ms', 35))}:release={int(options.get('ducking_release_ms', 450))}:makeup=1[ducked_music]")
-                music_mix = "ducked_music"
+                # The music input already carries the deterministic 12–18 dB
+                # VAD/phrase envelope.  It is the same labelled stream used
+                # by the final graph and by music-component.wav; an unrelated
+                # sidechain reconstruction could pass stem-only checks while
+                # leaving the AAC result speech-free.
+                music_mix = "music_for_mix"
                 intro_delay = float((plan.get("retained_dialogue_timeline") or {}).get("music_start_after_intro") or 0.0)
                 if options.get("audio_mode") == "dialogue_intro_music" and intro_delay > 0:
-                    filters.append(f"[ducked_music]volume=0:enable='lt(t,{intro_delay:.3f})'[ducked_music_gated]")
+                    filters.append(f"[music_for_mix]volume=0:enable='lt(t,{intro_delay:.3f})'[ducked_music_gated]")
                     music_mix = "ducked_music_gated"
                 filters.append(f"[{music_mix}][voice_for_mix]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0," + final_audio_normalizer + "[aout]")
             else:
-                filters.append("[music][voice_priority]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0," + final_audio_normalizer + "[aout]")
+                filters.append("[music_for_mix][voice_for_mix]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0," + final_audio_normalizer + "[aout]")
             audio = "aout"
         else:
             filters.append(f"[{audio}]volume={float(options.get('speech_volume_db', 0.0)):.2f}dB,"
                            "aresample=192000,aformat=sample_fmts=dbl:sample_rates=192000:channel_layouts=stereo,"
-                           "loudnorm=I=-17:TP=-1.5:print_format=none,alimiter=limit=-1dB," + cinematic_contract.canonical_audio() + "[aout]")
-            voice_component_label = "aout"
+                           "loudnorm=I=-17:TP=-1.5:print_format=none,alimiter=limit=-1dB," +
+                           cinematic_contract.canonical_audio() + "[voice_normalized]")
+            # The final program and the auditable speech component must use
+            # distinct consumers of the same graph output. Mapping [aout]
+            # twice makes FFmpeg reject the original-audio branch.
+            filters.append("[voice_normalized]asplit=2[aout][voice_stem]")
+            voice_component_label = "voice_stem"
         audio = "aout"
     elif music_path:
         filters.append(_music_filter(plan, options, music_index, planned_duration).replace("[music]", "[aout]"))
         music_component_label = "aout"
         audio = "aout"
     filter_graph = ";".join(filters)
+    (output.parent / "render-filter-graph.txt").write_text(filter_graph, encoding="utf-8")
     cmd += ["-filter_complex", filter_graph, "-map", "[vout]"]
     if audio:
         cmd += ["-map", f"[{audio}]"]
@@ -3615,6 +4139,7 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
     render_contract = {"timeline_version": plan.get("timeline_version", TIMELINE_VERSION),
                        "fps": FPS, "planned_duration": round(planned_duration, 3),
                        "transition_source": "edit-plan.json",
+                       "strict_vertical_required": bool(strict_vertical),
                        "output_trim": round(planned_duration, 3),
                        "crop_diagnostics": crop_diagnostics,
                        "audio_selection": selected_audio,
@@ -3637,11 +4162,18 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
     candidate = output.with_name(f"{output.stem}.candidate-{uuid.uuid4().hex}{output.suffix}")
     caption_events = cinematic_contract.ass_dialogue_count(captions_ass) if options.get("caption_mode") != "off" and options.get("audio_mode") != "music_only" else 0
     render_output = candidate.with_name(candidate.stem + ".base.mp4") if caption_events else candidate
+    graph_speech_stem = output.parent / "dialogue-component.wav"
+    graph_music_stem = output.parent / "music-component.wav"
     planned_duration = planned_duration or accumulated
     cmd += ["-t", f"{planned_duration:.3f}", "-c:v", "libx264", "-preset", "medium", "-crf", "19", "-r", "30", "-pix_fmt", "yuv420p"]
     if audio:
         cmd += ["-c:a", "aac", "-b:a", "192k", "-ac", "2"]
     cmd += ["-movflags", "+faststart", str(render_output)]
+    if voice_component_label:
+        voice_label = "voice_stem" if voice_component_label == "voice_stem" else "aout"
+        cmd += ["-map", f"[{voice_label}]", "-t", f"{planned_duration:.3f}", "-c:a", "pcm_s16le", str(graph_speech_stem)]
+    if music_path and music_component_label == "music_stem":
+        cmd += ["-map", "[music_stem]", "-t", f"{planned_duration:.3f}", "-c:a", "pcm_s16le", str(graph_music_stem)]
     began = time.monotonic()
     try:
         _ffmpeg_cancel(cmd, cancel=cancel)
@@ -3661,23 +4193,26 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
         audio_stems = {"status": "NOT_APPLICABLE", "speech_component": None, "music_component": None}
         stem_errors = []
         if voice_component_label:
-            stem_path = output.parent / "dialogue-component.wav"
+            stem_path = graph_speech_stem
             try:
-                _render_dialogue_component(source, plan, options, stem_path, cancel=cancel)
-                audio_stems["speech_component"] = {"file": stem_path.name, **_audio_metrics(stem_path)}
+                if not stem_path.is_file():
+                    _render_dialogue_component(source, plan, options, stem_path, cancel=cancel)
+                audio_stems["speech_component"] = {"file": stem_path.name, "graph": "same-final-filter-graph", **_audio_metrics(stem_path)}
             except Exception as exc:  # noqa: BLE001
                 stem_errors.append(f"speech_component: {str(exc)[:180]}")
         if music_component_label and music_path:
-            stem_path = output.parent / "music-component.wav"
+            stem_path = graph_music_stem
             try:
-                _render_music_component(music_path, plan, options, stem_path, cancel=cancel)
-                audio_stems["music_component"] = {"file": stem_path.name, **_audio_metrics(stem_path)}
+                if not stem_path.is_file():
+                    _render_music_component(music_path, plan, options, stem_path, cancel=cancel)
+                audio_stems["music_component"] = {"file": stem_path.name, "graph": "same-final-filter-graph", **_audio_metrics(stem_path)}
             except Exception as exc:  # noqa: BLE001
                 stem_errors.append(f"music_component: {str(exc)[:180]}")
             audio_stems["status"] = "MEASURED" if not stem_errors else "PARTIAL"
             if stem_errors:
                 audio_stems["errors"] = stem_errors
-        retained_windows = (plan.get("retained_dialogue_timeline") or {}).get("windows") or []
+        retained_dialogue = plan.get("retained_dialogue_timeline") or {}
+        retained_windows = retained_dialogue.get("audio_windows") or retained_dialogue.get("windows") or []
         speech_window_metrics = {"status": "NOT_APPLICABLE"}
         music_window_metrics = {"status": "NOT_APPLICABLE"}
         speech_stem = output.parent / "dialogue-component.wav"
@@ -3698,11 +4233,19 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
         final_mix_metrics = _audio_metrics(candidate)
         final_mix_metrics["true_peak"] = _true_peak_metrics(candidate)
         final_mix_metrics["loudness"] = _loudness_metrics(candidate)
-        _json_write(output.parent / "audio-metrics.json", {"version": "cinematic-audio-6c1", "stems": audio_stems,
+        final_audio_asr = _final_audio_asr(candidate, str(options.get("audio_language") or options.get("caption_language") or "")) \
+            if options.get("audio_mode") in {"dialogue_intro_music", "music_key_dialogue", "dialogue_music", "original_audio"} else {"status": "NOT_APPLICABLE"}
+        final_audio_verification = _verify_final_audio_presence(
+            candidate, speech_stem, retained_windows, final_audio_asr.get("words") or []) \
+            if speech_stem.is_file() else {"status": "NOT_AVAILABLE", "reason": "dialogue component was not rendered"}
+        _json_write(output.parent / "audio-metrics.json", {"version": "cinematic-audio-6c4", "stems": audio_stems,
                                                             "final_mix": final_mix_metrics,
-                                                            "final_mix_windows": _audio_window_metrics(candidate, (plan.get("retained_dialogue_timeline") or {}).get("windows") or []),
+                                                            "final_mix_windows": _audio_window_metrics(candidate, retained_windows),
                                                             "speech_component_windows": speech_window_metrics,
                                                             "music_component_windows": music_window_metrics,
+                                                            "source_audio_verification": retained_dialogue.get("source_audio_verification", {}),
+                                                            "final_audio_verification": final_audio_verification,
+                                                            "final_audio_asr": final_audio_asr,
                                                             "speech_music_balance": balance,
                                                             "gain_settings": {"speech_volume_db": options.get("speech_volume_db", 0.0),
                                                                               "music_volume_db": options.get("music_volume_db", -15.0),
@@ -3715,6 +4258,20 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
                                                                                  "release_ms": options.get("ducking_release_ms", 450),
                                                                                  "true_peak_limit": "-1 dBTP",
                                                                                  "intelligibility": "NOT_VERIFIED_BY_RMS"}})
+        if (final_audio_verification.get("status") == "FAIL" and
+                final_audio_verification.get("unsupported_windows") and
+                not options.get("_final_audio_retry") and
+                _filter_dialogue_after_final_asr(plan, options, final_audio_verification,
+                                                 captions_ass, output.parent)):
+            # The first render is diagnostic only. Rebuild the same graph once
+            # with the unsupported windows removed from both captions and
+            # retained dialogue; the outer finally block cleans its temporary
+            # candidate while the retry owns the final output path.
+            candidate.unlink(missing_ok=True)
+            render_output.unlink(missing_ok=True)
+            retry_options = {**options, "_final_audio_retry": True}
+            return render_plan(source, music_path, plan, retry_options, output,
+                               captions_ass=captions_ass, cancel=cancel)
         if music_path:
             selected_duration = max(0.0, float(validate_music(music_path)["duration"]) - float(plan.get("music_offset") or 0))
             # A deliberately short explicit track may be followed by silence, but
@@ -3881,7 +4438,9 @@ def public_job(job: dict) -> dict:
                               ("pixel-verification-report.json", "pixel_verification_report"),
                               ("comparative-contact-sheet.jpg", "comparative_contact_sheet"),
                               ("comparative-contact-sheet.json", "comparative_contact_sheet_meta"),
-                              ("dialogue-component.wav", "dialogue_component"), ("music-component.wav", "music_component")):
+                              ("dialogue-component.wav", "dialogue_component"), ("music-component.wav", "music_component"),
+                              ("render-filter-graph.txt", "render_filter_graph"),
+                              ("source-dialogue-excerpts.json", "source_dialogue_excerpts")):
         if _job_file(job, name).is_file():
             out["files"][public_name] = f"/media/cinematic/{job['id']}/{name}"
     return out
@@ -4398,7 +4957,6 @@ def character_coverage_report(plan: dict, crop_rows: list[dict] | None) -> dict:
     fallback_rows = 0
     adaptive_seconds = 0.0
     adaptive_verified_seconds = 0.0
-    adaptive_full_frame_seconds = 0.0
     adaptive_area_equivalent_seconds = 0.0
     for segment, crop in zip(segments, rows):
         length = max(0.0, float(segment.get("timeline_out") or 0) - float(segment.get("timeline_in") or 0))
@@ -4414,28 +4972,25 @@ def character_coverage_report(plan: dict, crop_rows: list[dict] | None) -> dict:
             if pixel_verified:
                 adaptive_verified_seconds += length
                 adaptive_area_equivalent_seconds += length * max(0.0, min(1.0, visible_area))
-                if visible_area >= 0.999:
-                    adaptive_full_frame_seconds += length
-    # An adaptive foreground has a sharp source rectangle over a blurred fill;
-    # it is not equivalent to a fully sharp vertical composition.  Keep it in
-    # the fallback audit, even when its pixel-presence check passes.
-    vertical_modes = {"crop_dynamic", "crop_static"}
-    base_vertical_seconds = sum(seconds for mode, seconds in mode_seconds.items() if mode in vertical_modes)
-    vertical_seconds = base_vertical_seconds + adaptive_full_frame_seconds
+    # Adaptive foreground and letterbox are never equivalent to a strict,
+    # sharp 9:16 crop.  The latter must be the only credited composition in a
+    # Character Edit, even if a foreground-pixel diagnostic passes.
+    base_vertical_seconds = sum(seconds for mode, seconds in mode_seconds.items() if mode in STRICT_VERTICAL_MODES)
+    vertical_seconds = base_vertical_seconds
     denominator = max(total, 0.001)
     foreground_status = ("NOT_APPLICABLE" if not adaptive_seconds else
                          "PASS" if adaptive_verified_seconds >= adaptive_seconds else "BLOCKED")
-    return {"version": "cinematic-character-coverage-6c3", "total_edit_seconds": round(total, 3),
+    return {"version": "cinematic-character-coverage-6c4", "total_edit_seconds": round(total, 3),
             "target_presence_seconds": round(target_seconds, 3),
             "target_presence_share": round(target_seconds / denominator, 4), "target_presence_target": 0.80,
             "target_presence_status": "PASS" if target_seconds / denominator >= 0.80 else "BLOCKED",
             "vertical_composition_seconds": round(vertical_seconds, 3),
             "vertical_composition_share": round(vertical_seconds / denominator, 4),
-            "vertical_composition_target": 0.70,
-            "vertical_composition_status": "PASS" if vertical_seconds / denominator >= 0.70 else "BLOCKED",
+            "vertical_composition_target": 1.0,
+            "vertical_composition_status": "PASS" if vertical_seconds / denominator >= 1.0 - 1e-6 else "BLOCKED",
             "adaptive_foreground_seconds": round(adaptive_seconds, 3),
             "adaptive_foreground_verified_seconds": round(adaptive_verified_seconds, 3),
-            "adaptive_foreground_full_frame_seconds": round(adaptive_full_frame_seconds, 3),
+            "adaptive_foreground_full_frame_seconds": 0.0,
             "vertical_composition_equivalent_seconds": round(base_vertical_seconds + adaptive_area_equivalent_seconds, 3),
             "vertical_composition_equivalent_share": round((base_vertical_seconds + adaptive_area_equivalent_seconds) / denominator, 4),
             "adaptive_foreground_visibility_status": foreground_status,
@@ -4510,18 +5065,40 @@ def quality_gate(plan: dict, output: Path, captions_timeline: Path | None = None
         checks["character_presence_target"] = coverage["target_presence_status"] == "PASS"
         checks["vertical_composition_target"] = coverage["vertical_composition_status"] == "PASS"
         adaptive_rows = [row for row in (crop_rows or []) if str(row.get("mode") or "") == "adaptive_foreground"]
+        forbidden_rows = [row for row in (crop_rows or [])
+                          if str(row.get("mode") or "") not in STRICT_VERTICAL_MODES]
+        checks["strict_fullscreen_vertical"] = bool(crop_rows) and not forbidden_rows and all(
+            not bool(row.get("source_letterbox_detected")) for row in (crop_rows or []))
         foreground_pixels = _json_read(output.parent / "foreground-pixel-verification.json", {}) if output else {}
         checks["foreground_pixel_verification"] = not adaptive_rows or foreground_pixels.get("status") == "PASS"
         if adaptive_rows and foreground_pixels.get("status") != "PASS":
             coverage["adaptive_foreground_visibility_status"] = "BLOCKED"
     audio_metrics_path = output.parent / "audio-metrics.json" if output else None
     audio_metrics = _json_read(audio_metrics_path, {}) if audio_metrics_path else {}
-    checks["audio_component_diagnostics"] = isinstance(audio_metrics, dict) and audio_metrics.get("version") in {"cinematic-audio-6c", "cinematic-audio-6c1"}
+    checks["audio_component_diagnostics"] = isinstance(audio_metrics, dict) and audio_metrics.get("version") in {"cinematic-audio-6c", "cinematic-audio-6c1", "cinematic-audio-6c4"}
     true_peak = ((audio_metrics.get("final_mix") or {}).get("true_peak") or {}) if isinstance(audio_metrics, dict) else {}
     checks["true_peak_measured"] = true_peak.get("status") == "MEASURED"
     balance = audio_metrics.get("speech_music_balance") if isinstance(audio_metrics, dict) else None
     checks["speech_music_balance"] = ((balance or {}).get("status") in {"MEASURED", "NOT_APPLICABLE"} and
                                        (balance or {}).get("within_default_target", True))
+    dialogue_mode = str(((plan.get("captions") or {}).get("audio_mode") or
+                         ((plan.get("retained_dialogue_timeline") or {}).get("audio_mode") or "")))
+    if dialogue_mode in {"dialogue_intro_music", "music_key_dialogue", "dialogue_music"}:
+        final_audio_verification = audio_metrics.get("final_audio_verification") if isinstance(audio_metrics, dict) else None
+        checks["final_mix_speech_presence"] = isinstance(final_audio_verification, dict) and final_audio_verification.get("status") == "PASS"
+        if caption_meta.get("mode") not in {None, "off"}:
+            phrases = caption_data.get("phrases") if isinstance(caption_data, dict) else []
+            verified_windows = (final_audio_verification or {}).get("windows") if isinstance(final_audio_verification, dict) else []
+            checks["caption_audio_alignment"] = bool(phrases) and all(
+                any(float(row.get("end") or 0) > float(phrase.get("start") or 0) and
+                    float(row.get("start") or 0) < float(phrase.get("end") or 0)
+                    for row in verified_windows)
+                for phrase in phrases)
+        else:
+            checks["caption_audio_alignment"] = True
+    else:
+        checks["final_mix_speech_presence"] = True
+        checks["caption_audio_alignment"] = True
     loudness = ((audio_metrics.get("final_mix") or {}).get("loudness") or {}) if isinstance(audio_metrics, dict) else {}
     if character_edit and plan.get("track_id"):
         integrated = loudness.get("integrated_lufs")

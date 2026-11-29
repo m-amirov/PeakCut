@@ -1136,6 +1136,10 @@ def _housekeeping_loop():
             if got["bytes"]:
                 print(f"[PeakCut] housekeeping freed {got['bytes'] / 1e9:.1f} GB: {got['videos']} finished videos, "
                       f"{got['recordings']} old recordings", flush=True)
+            from . import storage
+            temp = storage.cleanup_temporary()
+            if temp["bytes"]:
+                print(f"[PeakCut] temporary cleanup freed {temp['bytes'] / 1e9:.1f} GB: {temp['files']} files", flush=True)
         except Exception:  # noqa: BLE001
             traceback.print_exc()
         time.sleep(6 * 3600)

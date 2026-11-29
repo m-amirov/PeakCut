@@ -89,11 +89,6 @@ def _startup():
     db.init()
     if config.RELEASE_NOTICE:
         threading.Thread(target=_tell_release, daemon=True).start()
-    for f in (config.TMP_DIR / "uploads").glob("*"):      # uploads cut short by a restart
-        try:
-            f.unlink()
-        except OSError:
-            pass
     render.install_fonts()
     if _tools.missing():
         print("\n  " + _tools.HELP + "\n", flush=True)
@@ -102,6 +97,8 @@ def _startup():
         threading.Thread(target=lambda: _quiet(fetch_model.ensure), daemon=True).start()
     jobs.start()
     cinematic.start()
+    from . import storage
+    storage.cleanup_temporary()
     live.start()
     posting.start()
     updates.note_version(used_before=any(config.USERS_DIR.glob("*/*")))
@@ -1665,6 +1662,16 @@ def cinematic_cancel(jid: str):
         raise HTTPException(404, str(e))
 
 
+@app.delete("/api/cinematic/jobs/{jid}")
+def cinematic_delete(jid: str):
+    try:
+        return cinematic.delete_job(ctx.uid(), jid)
+    except FileNotFoundError as e:
+        raise HTTPException(404, str(e))
+    except ValueError as e:
+        raise HTTPException(409, str(e))
+
+
 @app.post("/api/cinematic/jobs/{jid}/rebuild")
 def cinematic_rebuild(jid: str):
     try:
@@ -2657,6 +2664,22 @@ def storage_get(request: Request):
     from . import storage
     _admin(request)
     return storage.info(_on_this_computer(request))
+
+
+@app.post("/api/storage/cleanup")
+def storage_cleanup(request: Request):
+    from . import storage
+    _admin(request)
+    return storage.cleanup_temporary()
+
+
+@app.post("/api/storage/deduplicate")
+def storage_deduplicate(request: Request, body: dict = Body(default={})):
+    from . import storage
+    _admin(request)
+    if not _nothing_running():
+        raise HTTPException(409, "Stop recording and wait for all video work to finish before optimizing storage.")
+    return storage.deduplicate_sources(dry_run=not bool(body.get("apply")), uid=ctx.uid())
 
 
 @app.post("/api/storage/open")

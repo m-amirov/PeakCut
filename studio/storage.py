@@ -7,6 +7,7 @@ and the next time PeakCut starts it moves what is there and carries on from the 
 is moved while PeakCut is running, when files are open)."""
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -14,25 +15,112 @@ from pathlib import Path
 
 from . import config, load
 
-_used = {"at": 0.0, "bytes": 0}
+_used = {"at": 0.0, "bytes": 0, "logical": 0}
 
 
-def _size(folder: Path) -> int:
+def _file_key(path: Path):
+    try:
+        stat = path.stat()
+        return (int(stat.st_dev), int(stat.st_ino))
+    except OSError:
+        return ("path", str(path.resolve()))
+
+
+def _size(folder: Path, seen=None) -> int:
     total = 0
+    seen = seen if seen is not None else set()
     for root, _dirs, files in os.walk(folder):
         for f in files:
             try:
-                total += os.path.getsize(os.path.join(root, f))
+                path = Path(root) / f
+                key = _file_key(path)
+                if key in seen:
+                    continue
+                seen.add(key)
+                total += path.stat().st_size
             except OSError:
                 pass
     return total
 
 
+def _logical_size(folder: Path) -> int:
+    total = 0
+    for root, _dirs, files in os.walk(folder):
+        for f in files:
+            try:
+                total += (Path(root) / f).stat().st_size
+            except OSError:
+                pass
+    return total
+
+
+def _refresh_used():
+    seen = set()
+    _used.update(at=time.time(), bytes=_size(config.DATA_DIR, seen), logical=_logical_size(config.DATA_DIR))
+
+
 def used_bytes() -> int:
-    """How much PeakCut's folder holds. Added up at most once a minute."""
+    """How much physical data PeakCut's folder holds, counting each file ID once."""
     if time.time() - _used["at"] > 60:
-        _used.update(at=time.time(), bytes=_size(config.DATA_DIR))
+        _refresh_used()
     return _used["bytes"]
+
+
+def logical_used_bytes() -> int:
+    if time.time() - _used["at"] > 60:
+        _refresh_used()
+    return _used["logical"]
+
+
+def _cache_bytes() -> int:
+    seen = set()
+    total = _size(config.TMP_DIR, seen)
+    total += _size(config.DATA_DIR / "music" / "analysis", seen)
+    return total
+
+
+def cleanup_temporary(now: float | None = None) -> dict:
+    """Remove only stale, known temporary upload files; never touch source, clips or analysis caches."""
+    now = time.time() if now is None else float(now)
+    removed_bytes = 0
+    removed_files = 0
+    upload_root = config.TMP_DIR / "uploads"
+    if upload_root.is_dir():
+        for entry in upload_root.iterdir():
+            try:
+                files = list(entry.rglob("*")) if entry.is_dir() else [entry]
+                newest = max([entry.stat().st_mtime] + [x.stat().st_mtime for x in files if x.is_file()])
+                if now - newest < 15 * 60:
+                    continue
+                bytes_before = _size(entry) if entry.is_dir() else entry.stat().st_size
+                if entry.is_dir():
+                    shutil.rmtree(entry)
+                else:
+                    entry.unlink()
+                removed_bytes += bytes_before
+                removed_files += len([x for x in files if x.is_file()]) or 1
+            except OSError:
+                pass
+    for name in ("cinematic-incoming", "cinematic-music"):
+        folder = config.TMP_DIR / name
+        if not folder.is_dir():
+            continue
+        for path in folder.iterdir():
+            try:
+                if path.is_file() and now - path.stat().st_mtime >= 24 * 3600:
+                    removed_bytes += path.stat().st_size
+                    path.unlink()
+                    removed_files += 1
+            except OSError:
+                pass
+    if removed_files:
+        _used["at"] = 0
+    return {"files": removed_files, "bytes": removed_bytes, "gb": round(removed_bytes / 1e9, 3)}
+
+
+def deduplicate_sources(dry_run: bool = True, uid: str | None = None) -> dict:
+    from . import cinematic
+    return cinematic.deduplicate_sources(dry_run=dry_run, uid=uid)
 
 
 def drive_of(path: Path) -> str:
@@ -73,8 +161,16 @@ def info(local: bool) -> dict:
         free, total = u.free / 1e9, u.total / 1e9
     except OSError:
         free, total = 0.0, 0.0
+    from . import cinematic
+    source = cinematic.source_storage_stats()
+    physical = used_bytes()
+    logical = logical_used_bytes()
     return {"path": str(config.DATA_DIR.resolve()), "drive": drive_of(config.DATA_DIR), "free_gb": round(free, 1),
-            "total_gb": round(total, 1), "used_gb": round(used_bytes() / 1e9, 2), "min_free_gb": load.MIN_FREE_DISK_GB,
+            "total_gb": round(total, 1), "used_gb": round(physical / 1e9, 2), "physical_bytes": physical,
+            "logical_bytes": logical, "logical_gb": round(logical / 1e9, 2), "cache_bytes": _cache_bytes(),
+            "cache_gb": round(_cache_bytes() / 1e9, 2), "min_free_gb": load.MIN_FREE_DISK_GB,
+            "source": source, "duplicate_count": source["duplicate_count"], "duplicate_bytes": source["duplicate_bytes"],
+            "duplicate_gb": source["duplicate_gb"],
             "full": free < load.MIN_FREE_DISK_GB, "fixed": config.DATA_FROM == "env", "pending": pending(),
             # opening a folder or showing a "choose folder" window only makes sense on the computer PeakCut runs on
             "local": bool(local)}

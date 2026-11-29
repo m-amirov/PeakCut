@@ -213,6 +213,260 @@ def _sha256(path: Path) -> str:
     return h.hexdigest()
 
 
+SOURCE_STORE = ".sources"
+_source_lock = threading.RLock()
+
+
+def _source_store(uid: str) -> Path:
+    return config.user_dir(uid) / "cinematic" / SOURCE_STORE
+
+
+def _file_id(path: Path) -> tuple[int, int]:
+    stat = path.stat()
+    return int(stat.st_dev), int(stat.st_ino)
+
+
+def _same_file(left: Path, right: Path) -> bool:
+    try:
+        return os.path.samefile(left, right)
+    except (FileNotFoundError, OSError):
+        try:
+            return _file_id(left) == _file_id(right)
+        except OSError:
+            return False
+
+
+def _source_records(uid: str | None = None):
+    users = [config.user_dir(uid)] if uid else [x for x in config.USERS_DIR.iterdir() if x.is_dir()]
+    for user_dir in users:
+        root = user_dir / "cinematic"
+        if not root.is_dir():
+            continue
+        for job_file in root.glob("*/job.json"):
+            data = _json_read(job_file, {})
+            if not isinstance(data, dict) or not data.get("id"):
+                continue
+            source = Path(str(data.get("source_path") or ""))
+            try:
+                if not source.is_file() or source.parent.resolve() != job_file.parent.resolve():
+                    continue
+            except OSError:
+                continue
+            yield {"uid": user_dir.name, "job_file": job_file, "job": data, "path": source}
+
+
+def _find_canonical(uid: str, digest: str, size: int) -> Path | None:
+    store = _source_store(uid)
+    if not store.is_dir():
+        return None
+    for candidate in sorted(store.glob(digest + ".*")):
+        try:
+            if candidate.is_file() and candidate.stat().st_size == size and _sha256(candidate) == digest:
+                return candidate
+        except OSError:
+            continue
+    return None
+
+
+def _atomic_hardlink_replace(target: Path, source: Path):
+    """Replace one path with a verified hard link without exposing a partial path."""
+    temp = target.with_name(f".{target.name}.{uuid.uuid4().hex}.linktmp")
+    try:
+        os.link(source, temp)
+        if not _same_file(temp, source):
+            raise OSError("NTFS file ID verification failed for the new hard link")
+        os.replace(temp, target)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def _new_canonical(uid: str, digest: str, suffix: str, anchor: Path) -> Path:
+    store = _source_store(uid)
+    store.mkdir(parents=True, exist_ok=True)
+    existing = _find_canonical(uid, digest, anchor.stat().st_size)
+    if existing:
+        return existing
+    canonical = store / f"{digest}{suffix.lower()}"
+    temp = store / f".{digest}.{uuid.uuid4().hex}.linktmp"
+    try:
+        os.link(anchor, temp)
+        if not _same_file(temp, anchor):
+            raise OSError("NTFS file ID verification failed for the canonical source")
+        os.replace(temp, canonical)
+        return canonical
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def _legacy_match(uid: str, digest: str, size: int, incoming: Path) -> Path | None:
+    for row in _source_records(uid):
+        candidate = row["path"]
+        try:
+            if _same_file(candidate, incoming):
+                continue
+            if candidate.stat().st_size == size and _sha256(candidate) == digest:
+                return candidate
+        except OSError:
+            continue
+    return None
+
+
+def _store_source_link(uid: str, incoming: Path, destination: Path) -> tuple[str, Path]:
+    """Put an upload into the per-user source store and link the job path to it."""
+    incoming = Path(incoming)
+    destination = Path(destination)
+    digest = _sha256(incoming)
+    size = incoming.stat().st_size
+    suffix = incoming.suffix.lower() or ".bin"
+    canonical = _find_canonical(uid, digest, size)
+    created_canonical = False
+    moved_to_store = False
+    try:
+        if canonical is None:
+            legacy = _legacy_match(uid, digest, size, incoming)
+            if legacy is not None:
+                canonical = _new_canonical(uid, digest, legacy.suffix, legacy)
+                created_canonical = True
+            else:
+                store = _source_store(uid)
+                store.mkdir(parents=True, exist_ok=True)
+                canonical = store / f"{digest}{suffix}"
+                staged = store / f".{digest}.{uuid.uuid4().hex}.incoming"
+                os.replace(incoming, staged)
+                moved_to_store = True
+                if _sha256(staged) != digest or staged.stat().st_size != size:
+                    raise OSError("Source fingerprint changed while it was being stored")
+                os.replace(staged, canonical)
+                created_canonical = True
+        elif _sha256(canonical) != digest or canonical.stat().st_size != size:
+            raise OSError("The saved source failed SHA-256 verification")
+        _atomic_hardlink_replace(destination, canonical)
+        if incoming.exists() and not _same_file(incoming, canonical):
+            incoming.unlink()
+        return digest, canonical
+    except Exception:
+        if destination.is_file() and canonical and _same_file(destination, canonical):
+            destination.unlink(missing_ok=True)
+        if created_canonical and canonical and canonical.is_file():
+            try:
+                if canonical.stat().st_nlink <= 1:
+                    if moved_to_store and not incoming.exists():
+                        os.replace(canonical, incoming)
+                    else:
+                        canonical.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
+
+
+def source_dedup_plan(uid: str | None = None) -> dict:
+    """Hash job sources and report only byte-confirmed duplicate physical files."""
+    groups = {}
+    for row in _source_records(uid):
+        path = row["path"]
+        try:
+            size = path.stat().st_size
+            digest = _sha256(path)
+            key = (row["uid"], digest, size)
+            groups.setdefault(key, []).append({"uid": row["uid"], "job_file": str(row["job_file"]),
+                                               "job_id": str(row["job"].get("id") or ""), "path": str(path),
+                                               "file_id": _file_id(path)})
+        except OSError:
+            continue
+    rows = []
+    duplicate_count = 0
+    potential_bytes = 0
+    for (uid_value, digest, size), paths in sorted(groups.items()):
+        unique = {item["file_id"] for item in paths}
+        extra = max(0, len(unique) - 1)
+        duplicate_count += extra
+        potential_bytes += extra * size
+        rows.append({"uid": uid_value, "sha256": digest, "bytes": size, "paths": [{**item, "file_id": list(item["file_id"])} for item in paths],
+                     "physical_copies": len(unique), "duplicate_count": extra})
+    return {"version": 1, "uid": uid or "all", "groups": rows, "source_count": sum(len(x["paths"]) for x in rows),
+            "duplicate_count": duplicate_count, "potential_bytes": potential_bytes,
+            "potential_gb": round(potential_bytes / 1e9, 3)}
+
+
+def _prune_source_store(uid: str):
+    store = _source_store(uid)
+    if not store.is_dir():
+        return
+    for path in store.iterdir():
+        try:
+            if path.is_file() and path.stat().st_nlink <= 1:
+                path.unlink()
+        except OSError:
+            pass
+    try:
+        store.rmdir()
+    except OSError:
+        pass
+
+
+def deduplicate_sources(dry_run: bool = True, uid: str | None = None) -> dict:
+    """Migrate legacy cinematic sources to verified hard links; dry-run is the default."""
+    with _source_lock:
+        plan = source_dedup_plan(uid)
+        result = {**plan, "dry_run": bool(dry_run), "changed": 0, "canonical_created": 0}
+        if dry_run:
+            return result
+        for group in plan["groups"]:
+            paths = [Path(item["path"]) for item in group["paths"]]
+            anchor = next((path for path in paths if path.is_file()), None)
+            if anchor is None:
+                continue
+            canonical = _find_canonical(group["paths"][0]["uid"], group["sha256"], group["bytes"])
+            if canonical is None:
+                canonical = _new_canonical(group["paths"][0]["uid"], group["sha256"], anchor.suffix, anchor)
+                result["canonical_created"] += 1
+                result["changed"] += 1
+            for item in group["paths"]:
+                path = Path(item["path"])
+                if not path.is_file() or _sha256(path) != group["sha256"]:
+                    raise OSError(f"Source changed during deduplication: {path}")
+                if not _same_file(path, canonical):
+                    _atomic_hardlink_replace(path, canonical)
+                    result["changed"] += 1
+                job_file = Path(item["job_file"])
+                data = _json_read(job_file, {})
+                if isinstance(data, dict):
+                    data["source_sha256"] = group["sha256"]
+                    _json_write(job_file, data)
+                    loaded = _jobs.get(str(data.get("id") or item["job_id"]))
+                    if loaded:
+                        loaded["source_sha256"] = group["sha256"]
+        return result
+
+
+def source_storage_stats(uid: str | None = None) -> dict:
+    users = [config.user_dir(uid)] if uid else [x for x in config.USERS_DIR.iterdir() if x.is_dir()]
+    canonical_bytes = logical_bytes = duplicate_bytes = duplicate_count = refs = 0
+    canonical_count = 0
+    for user_dir in users:
+        store = user_dir / "cinematic" / SOURCE_STORE
+        if not store.is_dir():
+            continue
+        for path in store.iterdir():
+            try:
+                if not path.is_file():
+                    continue
+                size = path.stat().st_size
+                count = max(0, int(path.stat().st_nlink) - 1)
+                canonical_count += 1
+                canonical_bytes += size
+                refs += count
+                logical_bytes += size * count
+                duplicate_count += max(0, count - 1)
+                duplicate_bytes += size * max(0, count - 1)
+            except OSError:
+                pass
+    return {"canonical_count": canonical_count, "source_physical_bytes": canonical_bytes,
+            "source_logical_bytes": logical_bytes, "source_reference_count": refs,
+            "duplicate_count": duplicate_count, "duplicate_bytes": duplicate_bytes,
+            "duplicate_gb": round(duplicate_bytes / 1e9, 3)}
+
+
 def _probe(path: Path) -> dict:
     try:
         raw = media.run(["ffprobe", "-v", "error", "-print_format", "json", "-show_format", "-show_streams", str(path)], timeout=120)
@@ -4502,7 +4756,8 @@ def _load_all():
 
 
 def public_job(job: dict) -> dict:
-    out = {k: v for k, v in job.items() if k not in ("dir", "user", "source_path", "cancel_requested", "selected_music")}
+    out = {k: v for k, v in job.items() if k not in ("dir", "user", "source_path", "source_sha256", "source_store_path",
+                                                      "cancel_requested", "selected_music")}
     source_meta = job.get("source") or {}
     out["source"] = {"name": source_meta.get("name", ""), "duration": source_meta.get("duration", 0),
                       "audio_streams": source_meta.get("audio_streams") or []}
@@ -4587,18 +4842,23 @@ def create_job(uid: str, source_path: Path, filename: str, options: dict | None 
     root = config.user_dir(uid) / "cinematic" / jid
     root.mkdir(parents=True, exist_ok=False)
     dest = root / ("source" + source_path.suffix.lower())
-    shutil.move(str(source_path), dest)
-    if music:
-        selected = _snapshot_music(root, music)
-    elif opts["music_source"] == "original_audio":
-        selected = {"track_id": "", "title": "Original Audio", "source": "original_audio"}
-    effective = _effective_options(opts, music)
-    job = {"id": jid, "user": uid, "dir": str(root), "created": _now(), "kind": "cinematic_edit", "status": "music_required" if music_required else "queued",
-           "stage": "Music required" if music_required else "Waiting", "progress": 0.0, "error": "", "options": opts, "effective_options": effective,
-           "source": {"name": _clean_name(filename, "source"), "duration": round(info["duration"], 3),
-                      "audio_streams": info.get("audio_streams") or []}, "source_path": str(dest),
-           "warnings": warnings, "selection_reason": reason, "selected_music": selected, "repeat": False,
-           "music_required": music_required}
+    try:
+        digest, canonical = _store_source_link(uid, source_path, dest)
+        if music:
+            selected = _snapshot_music(root, music)
+        elif opts["music_source"] == "original_audio":
+            selected = {"track_id": "", "title": "Original Audio", "source": "original_audio"}
+        effective = _effective_options(opts, music)
+        job = {"id": jid, "user": uid, "dir": str(root), "created": _now(), "kind": "cinematic_edit", "status": "music_required" if music_required else "queued",
+               "stage": "Music required" if music_required else "Waiting", "progress": 0.0, "error": "", "options": opts, "effective_options": effective,
+               "source": {"name": _clean_name(filename, "source"), "duration": round(info["duration"], 3),
+                          "audio_streams": info.get("audio_streams") or []}, "source_path": str(dest),
+               "source_sha256": digest, "source_store_path": str(canonical),
+               "warnings": warnings, "selection_reason": reason, "selected_music": selected, "repeat": False,
+               "music_required": music_required}
+    except Exception:
+        shutil.rmtree(root, ignore_errors=True)
+        raise
     with _lock:
         _jobs[jid] = job
     _save_job(job)
@@ -4617,6 +4877,25 @@ def cancel_job(uid: str, jid: str) -> dict:
     job["stage"] = "Cancelling"
     _save_job(job)
     return public_job(job)
+
+
+def delete_job(uid: str, jid: str) -> dict:
+    job = get_job(uid, jid)
+    if not job:
+        raise FileNotFoundError("Cinematic edit not found.")
+    if job.get("status") in ("queued", "running"):
+        raise ValueError("This cinematic edit is still running. Stop it or wait for it to finish first.")
+    with _lock:
+        _jobs.pop(job["id"], None)
+    try:
+        shutil.rmtree(job["dir"])
+    except OSError:
+        with _lock:
+            _jobs[job["id"]] = job
+        raise
+    _prune_source_store(uid)
+    ctx.bump(uid)
+    return {"ok": True}
 
 
 def rerender(uid: str, jid: str, changes: dict | None = None) -> dict:

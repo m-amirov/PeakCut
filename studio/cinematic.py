@@ -99,7 +99,7 @@ TRANSITION_STYLES = {"auto", "hard_cut", "selective_crossfade"}
 CAPTION_LANGUAGES = {"en", "ru", "ar"}
 PACING_PROFILES = {
     "cinematic_story": {"name": "Cinematic", "min": 2.0, "max": 5.0, "target": 3.3},
-    "character_edit": {"name": "Character", "min": 2.0, "max": 5.0, "target": 3.5},
+    "character_edit": {"name": "Character", "min": 2.0, "max": 5.5, "target": 3.5},
     "emotional_edit": {"name": "Emotional", "min": 3.0, "max": 6.0, "target": 4.5},
     "action_edit": {"name": "Action", "min": 0.8, "max": 2.5, "target": 1.45},
     "phonk_aura": {"name": "Phonk / Aura", "min": 0.5, "max": 2.0, "target": 1.1},
@@ -612,6 +612,35 @@ def _focus_center(path: Path) -> tuple[float, float, str, bool, dict | None]:
     return saliency_x, saliency_y, saliency_mode, False, None
 
 
+def _detection_color_cues(image, x, y, w, h) -> dict:
+    """Return coarse clothing/context cues for a named visual reference.
+
+    This is not face recognition.  It is a fail-closed cue used alongside
+    temporal association so a description such as "blue shirt" cannot be
+    silently replaced by a similarly lit arbitrary face.
+    """
+    import cv2
+    if image is None or image.size == 0:
+        return {}
+    height, width = image.shape[:2]
+    left = max(0, int((float(x) - 0.8 * float(w)) * width))
+    top = max(0, int((float(y) + 0.8 * float(h)) * height))
+    right = min(width, int((float(x) + 1.8 * float(w)) * width))
+    bottom = min(height, int((float(y) + 4.0 * float(h)) * height))
+    if right <= left or bottom <= top:
+        return {}
+    hsv = cv2.cvtColor(image[top:bottom, left:right], cv2.COLOR_BGR2HSV)
+    pixels = max(1, hsv.shape[0] * hsv.shape[1])
+    blue = ((hsv[:, :, 0] > 90) & (hsv[:, :, 0] < 130) &
+            (hsv[:, :, 1] > 60) & (hsv[:, :, 2] > 50))
+    beige = ((hsv[:, :, 0] > 10) & (hsv[:, :, 0] < 35) &
+             (hsv[:, :, 1] > 20) & (hsv[:, :, 1] < 160) & (hsv[:, :, 2] > 80))
+    return {"blue_fraction": round(float(blue.mean()), 4),
+            "beige_fraction": round(float(beige.mean()), 4),
+            "mean_saturation": round(float(hsv[:, :, 1].mean() / 255.0), 4),
+            "mean_value": round(float(hsv[:, :, 2].mean() / 255.0), 4)}
+
+
 def _detect_face_boxes(image) -> list[dict]:
     """Detect faces with the bundled MIT-licensed YuNet model."""
     global _yunet
@@ -644,7 +673,8 @@ def _detect_face_boxes(image) -> list[dict]:
                 appearance = [round(float(value), 5) for value in thumb.reshape(-1)]
             out.append({"x": round(max(0.0, min(1.0, x / width)), 4), "y": round(max(0.0, min(1.0, y / height)), 4),
                         "w": round(max(0.0, min(1.0, w / width)), 4), "h": round(max(0.0, min(1.0, h / height)), 4),
-                        "confidence": round(score, 4), "appearance": appearance})
+                        "confidence": round(score, 4), "appearance": appearance,
+                        "color_cues": _detection_color_cues(image, x / width, y / height, w / width, h / height)})
         return out
     except Exception:  # noqa: BLE001 - the Haar/saliency fallback remains explicit
         return []
@@ -859,8 +889,27 @@ def analyze_events(scenes: list[dict], output_dir: Path, dialogue: list[dict] | 
         focus_y = [float(x["reframe_center_y"]) for x in shots if x.get("reframe_center_y") is not None]
         face_count = sum(1 for x in shots if x.get("focus_mode") in {"face_haar", "face_yunet"})
         subject_frames = [{"time": round((float(x["start"]) + float(x["end"])) / 2, 3),
+                           "shot_id": str(x.get("id") or ""),
                            "detections": x.get("subject_detections") or []} for x in shots if x.get("subject_detections")]
         subject_tracks = cinematic_stage6c.assign_subject_tracks(subject_frames)
+        shot_track_ids = {str(x.get("id")): [] for x in shots}
+        for track in subject_tracks:
+            for observation in track.get("observations") or []:
+                shot_id = str(observation.get("shot_id") or "")
+                if shot_id and shot_id in shot_track_ids and track["id"] not in shot_track_ids[shot_id]:
+                    shot_track_ids[shot_id].append(track["id"])
+                    shot = next((row for row in shots if str(row.get("id")) == shot_id), None)
+                    if shot:
+                        # Preserve the association between a concrete
+                        # event-local track and the representative detection.
+                        # The numeric subject ID alone is never identity proof;
+                        # target_shot_evidence also requires appearance match.
+                        for detection in shot.get("subject_detections") or []:
+                            if cinematic_stage6c._iou(observation.get("box") or {}, detection) >= 0.98:
+                                detection["track_id"] = track["id"]
+                                break
+        for shot in shots:
+            shot["subject_track_ids"] = shot_track_ids.get(str(shot.get("id")), [])
         group_ids = [str(x.get("visual_group_id") or "") for x in shots if x.get("visual_group_id")]
         group_counts = {group: group_ids.count(group) for group in set(group_ids)}
         dominant_group = max(group_counts, key=group_counts.get) if group_counts else ""
@@ -870,7 +919,10 @@ def analyze_events(scenes: list[dict], output_dir: Path, dialogue: list[dict] | 
         # supplies that layer when available.
         variation = min(1.0, float(np.std(brightness)) * 4 + float(np.std(motion)) * 6) if len(shots) > 1 else 0.0
         local_score = min(1.0, (0.45 if dialogue_text else 0.0) + 0.25 * variation + 0.2 * min(1.0, face_count / max(1, len(shots))) + 0.1 * min(1.0, len(shots) / 5))
-        events.append({"id": f"event-{len(events) + 1:04d}", "start": round(start, 3), "end": round(end, 3),
+        event_id = f"event-{len(events) + 1:04d}"
+        for track in subject_tracks:
+            track["event_id"] = event_id
+        events.append({"id": event_id, "start": round(start, 3), "end": round(end, 3),
                        "duration": round(end - start, 3), "shot_ids": [str(x["id"]) for x in shots],
                        "representative_frames": frames[:3], "representative_frame_times": frame_times[:3],
                        "dialogue": dialogue_text, "face_shot_count": face_count,
@@ -1426,6 +1478,8 @@ def _select_paced_shots(events: list[dict], scenes: list[dict], arc: list[dict],
     recommendations = _validated_event_recommendations(notes, events)
     director_shot_ids = _validated_director_shot_ids(notes, scenes)
     director_rank = {shot_id: rank for rank, shot_id in enumerate(director_shot_ids)}
+    target_only = options.get("edit_mode") == "character_edit" and any(
+        isinstance(scene, dict) and "target_subject_evidence" in scene for scene in scenes)
     candidates = []
     seen = set()
     for event in arc:
@@ -1434,6 +1488,8 @@ def _select_paced_shots(events: list[dict], scenes: list[dict], arc: list[dict],
         for shot_id in event.get("shot_ids") or []:
             shot = by_id.get(str(shot_id))
             if not shot or shot.get("excluded") or float(shot.get("duration") or 0) < 0.65 or shot["id"] in seen:
+                continue
+            if target_only and (shot.get("target_subject_evidence") or {}).get("status") != "confirmed":
                 continue
             score = _shot_expressiveness(shot, event, options, event_score)
             event_shots.append((score, shot))
@@ -1487,9 +1543,18 @@ def _select_event_arc(events: list[dict], notes: dict | None, duration: float, o
     mode = str(options.get("edit_mode") or "cinematic_story")
     if mode == "character_edit":
         target_events = max(3, min(10, int(math.ceil(duration / 4.0))))
-        relevant_events = [event for event in events if float(event.get("face_shot_count") or 0) > 0 or
-                           float(event.get("subject_track_count") or 0) > 0 or bool(event.get("dialogue"))]
-        event_pool = relevant_events if len(relevant_events) >= 3 else events
+        target_evidence_exists = any("target_subject_shot_count" in event for event in events)
+        relevant_events = [event for event in events if (
+            float(event.get("target_subject_shot_count") or 0) > 0 if target_evidence_exists else
+            (float(event.get("face_shot_count") or 0) > 0 or float(event.get("subject_track_count") or 0) > 0 or bool(event.get("dialogue"))))]
+        if target_evidence_exists and isinstance(notes, dict):
+            director_event_ids = {str(x) for x in (notes.get("scene_order") or [])}
+            director_event_ids.update(str(x.get("event_id") or x.get("source_id") or "")
+                                      for x in (notes.get("recommendations") or []) if isinstance(x, dict))
+            director_event_ids.discard("")
+            if director_event_ids:
+                relevant_events = [event for event in relevant_events if str(event.get("id")) in director_event_ids]
+        event_pool = relevant_events if target_evidence_exists or len(relevant_events) >= 3 else events
         ranked = sorted(event_pool, key=lambda event: (
             0 if str(event.get("id")) in event_order_rank else 1,
             event_order_rank.get(str(event.get("id")), 999999),
@@ -1569,13 +1634,34 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
         )
     duration = requested_duration
     target_character = str(options.get("target_character") or options.get("edit_focus_text") or "").strip()
+    approved_director_shots = _validated_director_shot_ids(semantic_notes, scenes)
+    target_reference = (semantic_notes or {}).get("target_subject_reference") if isinstance(semantic_notes, dict) else None
+    if not isinstance(target_reference, dict):
+        target_reference = cinematic_stage6c.build_target_subject_reference(
+            events, approved_director_shots, (semantic_notes or {}).get("target_subject_id", "") if isinstance(semantic_notes, dict) else "",
+            (semantic_notes or {}).get("target_character", target_character) if isinstance(semantic_notes, dict) else target_character)
+    target_confirmed_shots = 0
+    if isinstance(target_reference, dict):
+        for event in events:
+            confirmed = 0
+            for shot_id in event.get("shot_ids") or []:
+                shot = next((row for row in scenes if str(row.get("id")) == str(shot_id)), None)
+                if not shot:
+                    continue
+                evidence = cinematic_stage6c.target_shot_evidence(shot, event.get("id"), target_reference)
+                shot["target_subject_evidence"] = evidence
+                if evidence.get("status") == "confirmed":
+                    confirmed += 1
+            event["target_subject_shot_count"] = confirmed
+            target_confirmed_shots += confirmed
+    target_identity_available = bool(isinstance(target_reference, dict) and target_confirmed_shots >= 3)
     if (options.get("edit_mode") == "character_edit" and options.get("ai_scene_selector") and
             (not isinstance(semantic_notes, dict) or semantic_notes.get("status") != "available" or
              semantic_notes.get("target_character_present") is not True or
-             semantic_notes.get("identity_track_evidence") is not True)):
+             not target_identity_available)):
         raise InsufficientSuitableFootage(
             f"The requested character could not be confirmed by the bounded visual director: {target_character or 'target character'}. "
-            "No character edit was substituted from generic face detections without temporal subject evidence."
+            "Every selected shot needs a cross-event visual reference and a concrete temporal subject track; generic face detections are not accepted."
         )
     arc, concept, semantic_status = _select_event_arc(events, semantic_notes, duration, options)
     shots = _select_paced_shots(events, scenes, arc, semantic_notes, options, duration)
@@ -1598,7 +1684,8 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
         warnings.append("Smooth transitions were disabled because their overlap would exceed the approved source capacity.")
     if _selection_capacity(shots, options) < duration - 2 / 30:
         expanded = []
-        for event in _related_event_expansion(events, arc):
+        expansion_events = [] if options.get("edit_mode") == "character_edit" and target_identity_available else _related_event_expansion(events, arc)
+        for event in expansion_events:
             arc.append(event)
             expanded.append(str(event.get("id")))
             shots = _select_paced_shots(events, scenes, arc, semantic_notes, options, duration)
@@ -1607,6 +1694,24 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
                 break
         if expanded and _selection_capacity(shots, options) < duration - 2 / 30:
             warnings.append("Approved related events were exhausted before the requested duration could be met.")
+    if options.get("edit_mode") == "character_edit" and target_identity_available and _selection_capacity(shots, options) < duration - 2 / 30:
+        # Fill the last gap only with a remaining Director-approved shot whose
+        # target evidence is confirmed. This preserves the approved event
+        # order and never substitutes an unconfirmed face.
+        selected_ids = {str(row.get("id")) for row in shots}
+        approved_ids = set(approved_director_shots)
+        extras = []
+        for event in arc:
+            for shot_id in event.get("shot_ids") or []:
+                shot = next((row for row in scenes if str(row.get("id")) == str(shot_id)), None)
+                if (shot and str(shot.get("id")) in approved_ids and str(shot.get("id")) not in selected_ids and
+                        (shot.get("target_subject_evidence") or {}).get("status") == "confirmed"):
+                    extras.append(shot)
+        for shot in sorted(extras, key=lambda row: float(row.get("start") or 0)):
+            shots.append(shot)
+            if _selection_capacity(shots, options) >= duration - 2 / 30:
+                break
+        shots.sort(key=lambda row: float(row.get("start") or 0))
     if _selection_capacity(shots, options) < duration - 2 / 30:
         capacity = _selection_capacity(shots, options)
         raise InsufficientSuitableFootage(
@@ -1665,7 +1770,7 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
                 target_end = min(duration, rendered + target_pace, max_visible_end)
             if target_end - rendered < minimum_segment:
                 remaining = duration - rendered
-                if not has_later_usable_shot and remaining >= 0.65:
+                if not has_later_usable_shot and remaining >= 0.5:
                     target_end = duration
                 else:
                     continue
@@ -1709,7 +1814,10 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
         source_in = float(shot["start"])
         source_out = min(float(shot["end"]), float(source_info["duration"]), source_in + (timeline_out - timeline_in) * speed)
         actual = (source_out - source_in) / speed
-        if actual < 0.65:
+        # The pacing loop permits a final 0.5 s tail when that is the
+        # remaining approved source window.  Do not discard it here and turn
+        # an otherwise valid 30 s plan into a 29.5 s timeline.
+        if actual < 0.5:
             continue
         marker = boundary_refs[index]
         event_id = next((event["id"] for event in arc if shot["id"] in (event.get("shot_ids") or [])), "")
@@ -1720,13 +1828,15 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
         face_box = shot.get("face_box")
         crop_mode = "face_or_person" if options["smart_reframe"] and (shot.get("face_detected") or face_box) else "letterbox_safe"
         ai_rec = recommendations.get(event_id, {}) if semantic_status in {"ai_semantic", "ai_character"} else {}
+        target_evidence = shot.get("target_subject_evidence") or {}
         segments.append({"source_id": shot["id"], "event_id": event_id, "source_in": round(source_in, 3), "source_out": round(source_out, 3),
                          "approved_source_start": round(float(shot["start"]), 3), "approved_source_end": round(float(shot["end"]), 3),
                          "timeline_in": round(timeline_in, 3), "timeline_out": round(timeline_out, 3), "playback_speed": speed,
                          "crop": {"mode": crop_mode, "smart_reframe": options["smart_reframe"],
-                                  "reframe_limit": "Smoothed face anchor when available; letterbox fallback when a safe crop is not proven",
-                                  "center_x": round(max(0.12, min(0.88, focus_x)), 4), "center_y": round(max(0.12, min(0.88, focus_y)), 4),
-                                  "face_box": face_box, "zoom": 1.05 if options["dynamic_zoom"] and crop_mode != "letterbox_safe" else 1.0},
+                                   "reframe_limit": "Smoothed face anchor when available; letterbox fallback when a safe crop is not proven",
+                                   "center_x": round(max(0.12, min(0.88, focus_x)), 4), "center_y": round(max(0.12, min(0.88, focus_y)), 4),
+                                   "face_box": face_box, "zoom": 1.05 if options["dynamic_zoom"] and crop_mode != "letterbox_safe" else 1.0,
+                                   "target_subject": target_evidence},
                          "transition": {"type": "crossfade" if transition_in else "hard_cut", "duration": round(transition_in, 3)},
                          "effects": {"color_grading": options["color_grading"], "intensity": options["effects_intensity"],
                                      "dynamic_zoom": "time-varying-scale" if options["dynamic_zoom"] else "off",
@@ -1802,7 +1912,9 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
             "semantic_concept": concept, "target_character": target_character or ((semantic_notes or {}).get("target_character", "") if isinstance(semantic_notes, dict) else ""),
             "target_character_present": (semantic_notes or {}).get("target_character_present") if isinstance(semantic_notes, dict) else None,
             "target_subject_id": (semantic_notes or {}).get("target_subject_id", "") if isinstance(semantic_notes, dict) else "",
-            "approved_director_shot_ids": _validated_director_shot_ids(semantic_notes, scenes),
+            "target_subject_reference": target_reference,
+            "target_identity_status": "confirmed" if target_identity_available else "not_available",
+            "approved_director_shot_ids": approved_director_shots,
             "director_scene_order": [str(x) for x in ((semantic_notes or {}).get("scene_order") or [])] if isinstance(semantic_notes, dict) else [],
             "semantic_status": semantic_status, "selected_event_ids": [x["id"] for x in arc],
             "warnings": warnings, "segments": segments, "beat_sync": bool(options["beat_sync"]),
@@ -2400,6 +2512,27 @@ def _audio_metrics(path: Path) -> dict:
             "note": "RMS and loudness are component diagnostics; they do not prove speech intelligibility."}
 
 
+def _true_peak_metrics(path: Path) -> dict:
+    """Measure decoded true peak with FFmpeg's ebur128 filter."""
+    if not path or not path.is_file():
+        return {"status": "NOT_AVAILABLE"}
+    try:
+        proc = subprocess.run(["ffmpeg", "-hide_banner", "-nostats", "-i", str(path),
+                               "-af", "ebur128=peak=true", "-f", "null", "-"],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                              encoding="utf-8", errors="replace", timeout=180,
+                              creationflags=_NO_WINDOW)
+        if proc.returncode:
+            return {"status": "NOT_AVAILABLE", "error": proc.stderr[-180:]}
+        match = re.search(r"True peak:\s*Peak:\s*(-?\d+(?:\.\d+)?)\s*dBFS", proc.stderr)
+        if not match:
+            return {"status": "NOT_AVAILABLE", "error": "FFmpeg did not report true peak"}
+        value = round(float(match.group(1)), 3)
+        return {"status": "MEASURED", "dbtp": value, "unit": "dBTP", "method": "ffmpeg ebur128 peak=true"}
+    except Exception as exc:  # noqa: BLE001
+        return {"status": "NOT_AVAILABLE", "error": str(exc)[:180]}
+
+
 def _audio_window_metrics(path: Path, windows: list[dict]) -> dict:
     try:
         samples = _audio_samples(path)
@@ -2483,6 +2616,48 @@ def _verify_caption_pixels(output: Path, captions_timeline: Path | None, positio
                 "detected_frames": detected, "pixel_fraction_min": round(min(fractions), 6) if fractions else 0.0,
                 "pixel_fraction_max": round(max(fractions), 6) if fractions else 0.0,
                 "note": "Pixel presence only; this does not establish caption readability or artistic acceptance."}
+    except Exception as exc:  # noqa: BLE001
+        return {"status": "NOT_AVAILABLE", "checked_frames": 0, "error": str(exc)[:180]}
+
+
+def _compare_caption_frames(with_captions: Path, without_captions: Path | None,
+                            captions_timeline: Path | None, position: str = "bottom") -> dict:
+    """Compare decoded burned-in frames with the caption-free render at same times."""
+    if not without_captions or not without_captions.is_file():
+        return {"status": "NOT_AVAILABLE", "checked_frames": 0, "reason": "caption-free render was not retained"}
+    data = _json_read(captions_timeline, {}) if captions_timeline and captions_timeline.is_file() else {}
+    words = data.get("words") if isinstance(data, dict) else []
+    if not words:
+        return {"status": "NOT_APPLICABLE", "checked_frames": 0}
+    try:
+        import cv2
+        times = sorted({round((float(word.get("s") or 0) + float(word.get("e") or 0)) / 2, 3) for word in words})[:8]
+        if not times:
+            return {"status": "NOT_AVAILABLE", "checked_frames": 0}
+        rows = []
+        with tempfile.TemporaryDirectory(prefix="caption-compare-", dir=config.TMP_DIR) as tmp:
+            for index, timestamp in enumerate(times):
+                paths = [Path(tmp) / f"with-{index}.jpg", Path(tmp) / f"without-{index}.jpg"]
+                for video, frame in zip((with_captions, without_captions), paths):
+                    media.run(["ffmpeg", "-y", "-v", "error", "-ss", f"{max(0.05, timestamp):.3f}",
+                               "-i", str(video), "-frames:v", "1", "-vf", "scale=540:-2", "-q:v", "3", str(frame)], timeout=30)
+                first, second = cv2.imread(str(paths[0])), cv2.imread(str(paths[1]))
+                if first is None or second is None:
+                    continue
+                height = first.shape[0]
+                if position == "top":
+                    roi = slice(int(height * 0.08), int(height * 0.36))
+                elif position == "middle":
+                    roi = slice(int(height * 0.38), int(height * 0.72))
+                else:
+                    roi = slice(int(height * 0.62), int(height * 0.96))
+                delta = cv2.absdiff(first[roi], second[roi])
+                rows.append({"time": timestamp, "mean_abs_difference": round(float(delta.mean()), 4),
+                             "changed_fraction": round(float(np.mean(np.max(delta, axis=2) >= 12)), 6)})
+        changed = [row for row in rows if row["changed_fraction"] >= 0.001]
+        return {"status": "PASS" if rows and len(changed) == len(rows) else "FAIL", "checked_frames": len(rows),
+                "changed_frames": len(changed), "frames": rows,
+                "note": "Each caption timestamp was compared against the same frame before ASS burn-in."}
     except Exception as exc:  # noqa: BLE001
         return {"status": "NOT_AVAILABLE", "checked_frames": 0, "error": str(exc)[:180]}
 
@@ -2623,47 +2798,102 @@ def _render_music_component(music_path: Path, plan: dict, options: dict, output:
     _ffmpeg_cancel(cmd, cancel=cancel)
 
 
-def _sample_segment_crop(source: Path, segment: dict, info: dict, cancel=None):
-    """Build a short YuNet subject trajectory and prove a safe crop window."""
+def _source_has_cinematic_bars(image) -> bool:
+    """Detect dominant black rows/columns so a crop never treats bars as content."""
+    try:
+        gray = image.mean(axis=2)
+        row_black = np.mean(gray < 8, axis=1)
+        col_black = np.mean(gray < 8, axis=0)
+        rows = int(np.sum(row_black >= 0.96))
+        cols = int(np.sum(col_black >= 0.96))
+        return rows >= max(8, int(gray.shape[0] * 0.035)) or cols >= max(8, int(gray.shape[1] * 0.035))
+    except Exception:
+        return False
+
+
+def _sample_segment_crop(source: Path, segment: dict, info: dict, cancel=None, target_reference: dict | None = None,
+                         require_target: bool = False):
+    """Build a frequent, smoothed YuNet trajectory tied to the target reference."""
     if info.get("sample_aspect_ratio") not in ("1:1", "0:1", None, "N/A"):
-        return None, "non-square-pixel source", []
+        return None, "non-square-pixel source", [], {"sample_count": 0, "matched_count": 0, "coverage": 0.0}
     try:
         import cv2
     except Exception:
-        return None, "face detector unavailable", []
+        return None, "face detector unavailable", [], {"sample_count": 0, "matched_count": 0, "coverage": 0.0}
     a, b = float(segment["source_in"]), float(segment["source_out"])
     observations = []
+    source_bars = False
+    duration = max(0.25, b - a)
+    sample_count = max(6, min(24, int(math.ceil(duration * 6.0))))
     with tempfile.TemporaryDirectory(prefix="ce-crop-", dir=config.TMP_DIR) as tmp:
-        for index, fraction in enumerate((0.08, 0.5, 0.92)):
+        pattern = str(Path(tmp) / "frame-%03d.jpg")
+        try:
+            media.run(["ffmpeg", "-y", "-v", "error", "-ss", f"{a:.6f}", "-t", f"{duration:.6f}",
+                       "-i", str(source), "-vf", f"fps={min(8, max(6, int(math.ceil(sample_count / duration))) )},scale=640:-2",
+                       "-q:v", "3", pattern], timeout=120)
+            frames = sorted(Path(tmp).glob("frame-*.jpg"))
+        except Exception:
+            return None, "sampled face analysis failed", [], {"sample_count": sample_count, "matched_count": 0, "coverage": 0.0}
+        if not frames:
+            return None, "missing sampled frame", [], {"sample_count": sample_count, "matched_count": 0, "coverage": 0.0}
+        for index, frame in enumerate(frames):
             if cancel and cancel():
                 raise Cancelled()
-            frame = Path(tmp) / f"{index}.jpg"
             try:
-                media.run(["ffmpeg", "-y", "-v", "error", "-ss", f"{a+(b-a)*fraction:.6f}",
-                           "-i", str(source), "-frames:v", "1", "-vf", "scale=640:-2",
-                           "-q:v", "3", str(frame)], timeout=30)
                 image = cv2.imread(str(frame), cv2.IMREAD_COLOR)
                 if image is None:
-                    return None, "missing sampled frame", []
-                faces = _detect_face_boxes(image)
-                observations.append({"time": round(a + (b - a) * fraction, 3), "detections": faces})
+                    continue
+                source_bars = source_bars or _source_has_cinematic_bars(image)
+                detections = _detect_face_boxes(image)
+                point_time = a + min(duration, (index + 0.5) / max(1.0, len(frames)) * duration)
+                selected, reason = cinematic_stage6c.match_reference_detections(detections, target_reference)
+                if target_reference:
+                    if selected is not None:
+                        observations.append({"time": round(point_time, 3), "detections": [selected], "match_reason": reason})
+                else:
+                    observations.append({"time": round(point_time, 3), "detections": detections})
             except Cancelled:
                 raise
             except Exception:
-                return None, "sampled face analysis failed", []
+                continue
+    details = {"sample_count": len(frames), "matched_count": 0, "coverage": 0.0,
+               "source_letterbox_detected": bool(source_bars), "target_reference_id": (target_reference or {}).get("id", "")}
+    if not observations:
+        details["reason"] = "target reference not detected" if target_reference else "no face detections"
+        return None, details["reason"], [], details
     tracks = cinematic_stage6c.assign_subject_tracks(observations)
     if not tracks:
-        return None, "no YuNet subject track", []
-    tracks.sort(key=lambda x: (x.get("observation_count", 0), x.get("confidence", 0)), reverse=True)
-    if len(tracks) > 1 and tracks[0]["observation_count"] == tracks[1]["observation_count"]:
-        all_observations = [{"id": track["id"], "time": observation["time"], "box": observation["box"],
-                             "confidence": observation["confidence"]}
-                            for track in tracks for observation in track.get("observations", [])]
-        return None, "multiple subject tracks without identity confirmation", all_observations
-    boxes = [x["box"] for x in tracks[0]["observations"]]
-    center = cinematic_contract.safe_face_center(boxes, info["width"], info["height"])
-    trajectory = [{"time": x["time"], "box": x["box"], "confidence": x["confidence"]} for x in tracks[0]["observations"]]
-    return center, "YuNet temporal subject containment" if center else "subject trajectory exceeds safe crop", trajectory
+        return None, "no YuNet subject track", [], details
+    if target_reference:
+        selected_track = max(tracks, key=lambda x: (x.get("observation_count", 0), x.get("confidence", 0)))
+        chosen_observations = selected_track.get("observations") or []
+    else:
+        tracks.sort(key=lambda x: (x.get("observation_count", 0), x.get("confidence", 0)), reverse=True)
+        if len(tracks) > 1 and tracks[0]["observation_count"] == tracks[1]["observation_count"]:
+            all_observations = [{"id": track["id"], "time": observation["time"], "box": observation["box"],
+                                 "confidence": observation["confidence"]}
+                                for track in tracks for observation in track.get("observations", [])]
+            details.update(matched_count=len(all_observations), coverage=round(len(all_observations) / max(1, len(frames)), 4))
+            return None, "multiple subject tracks without identity confirmation", all_observations, details
+        chosen_observations = tracks[0].get("observations") or []
+    details["matched_count"] = len(chosen_observations)
+    details["coverage"] = round(len(chosen_observations) / max(1, len(frames)), 4)
+    trajectory = cinematic_stage6c.smooth_subject_trajectory([
+        {"time": x["time"], "box": x["box"], "confidence": x["confidence"]} for x in chosen_observations])
+    details["trajectory_points"] = len(trajectory)
+    details["smoothing"] = "moving-average-window-3-bounded-step-0.12"
+    if target_reference and details["coverage"] < 0.70:
+        return None, "target reference coverage below safe threshold", trajectory, details
+    if source_bars:
+        return None, "source cinematic bars detected; preserve content-safe composition", trajectory, details
+    centers = [{"x": point["box"].get("x"), "y": point["box"].get("y"),
+                "w": point["box"].get("w"), "h": point["box"].get("h")} for point in trajectory]
+    center = cinematic_contract.safe_face_center(centers, info["width"], info["height"])
+    if center is None and cinematic_contract.trajectory_crop_safe(trajectory, info["width"], info["height"]):
+        center = (round(float(np.median([x.get("center_x", 0.5) for x in trajectory])), 6),
+                  round(float(np.median([x.get("center_y", 0.5) for x in trajectory])), 6))
+        crop_reason = "YuNet target trajectory applied with per-frame containment"
+    return center, "YuNet target trajectory applied" if center else "subject trajectory exceeds safe crop", trajectory, details
 
 
 def _require_dialogue_and_captions(plan: dict, options: dict, captions_ass: Path | None):
@@ -2710,6 +2940,8 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
     music_component_label = None
     audio_filter_parts = []
     crop_diagnostics = []
+    target_reference = plan.get("target_subject_reference") if options.get("edit_mode") == "character_edit" else None
+    require_target = options.get("edit_mode") == "character_edit" and bool(target_reference)
     grading = {"dramatic": (1.08, 0.94, -0.015), "dark_cinematic": (1.12, 0.82, -0.05), "emotional": (1.03, 0.92, 0.01),
                "epic": (1.10, 1.10, 0.0), "natural_film": (1.02, 1.0, 0.0), "phonk": (1.15, 1.16, -0.01)}[options["atmosphere"]]
     for i, seg in enumerate(segments):
@@ -2730,29 +2962,62 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
         safe_letterbox = crop_meta.get("mode") == "letterbox_safe"
         crop_reason = "saved full-frame composition" if safe_letterbox else "manual crop"
         trajectory = []
+        adaptive_foreground = False
+        crop_details = {"sample_count": 0, "matched_count": 0, "coverage": 0.0,
+                        "source_letterbox_detected": False, "target_reference_id": (target_reference or {}).get("id", "")}
         if options["smart_reframe"] and not safe_letterbox:
-            sampled_center, crop_reason, trajectory = _sample_segment_crop(source, seg, source_info, cancel=cancel)
+            sampled_center, crop_reason, trajectory, crop_details = _sample_segment_crop(
+                source, seg, source_info, cancel=cancel, target_reference=target_reference,
+                require_target=require_target)
             safe_letterbox = sampled_center is None
             if sampled_center is not None:
                 center_x, center_y = sampled_center
-                # The containment proof does not cover dynamic zoom or drift.
+                # The sampler has proved a named target track at frequent
+                # points; the renderer must use that trajectory, not only its
+                # first/middle/last static centre.
                 scale = "scale=1080:1920:force_original_aspect_ratio=increase:force_divisible_by=2:flags=lanczos"
+            elif (require_target and trajectory and
+                  not crop_details.get("source_letterbox_detected")):
+                # A partial target trajectory is still useful for a restrained
+                # foreground enlargement, but it is not promoted to a crop
+                # unless the full containment proof passed.
+                adaptive_foreground = True
         if safe_letterbox:
             scale = "scale=1080:1920:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos"
             crop = "pad=1080:1920:(ow-iw)/2:(oh-ih)/2:color=black"
         else:
-            crop = cinematic_contract.crop_filter(center_x, center_y)
-        crop_diagnostics.append({"source_id": seg.get("source_id"), "mode": "letterbox_safe" if safe_letterbox else "crop",
+            crop = (cinematic_contract.crop_filter_trajectory(
+                trajectory, source_in=float(seg.get("source_in") or 0), playback_speed=speed)
+                    if trajectory else cinematic_contract.crop_filter(center_x, center_y))
+        crop_mode = ("adaptive_foreground" if adaptive_foreground else
+                     "letterbox_safe" if safe_letterbox else
+                     "crop_dynamic" if trajectory else "crop_static")
+        crop_diagnostics.append({"source_id": seg.get("source_id"), "event_id": seg.get("event_id"),
+                                 "mode": crop_mode,
                                  "reason": crop_reason, "center_x": center_x, "center_y": center_y,
                                  "trajectory": trajectory, "confidence": round(float(np.mean([x.get("confidence", 0) for x in trajectory])), 4) if trajectory else 0.0,
-                                 "subject_coverage": round(len(trajectory) / 3.0, 4),
-                                 "fallback_reason": crop_reason if safe_letterbox else "none"})
+                                 "subject_coverage": crop_details.get("coverage", 0.0),
+                                 "target_time_coverage": crop_details.get("coverage", 0.0),
+                                 "sample_count": crop_details.get("sample_count", 0),
+                                 "matched_count": crop_details.get("matched_count", 0),
+                                 "source_letterbox_detected": bool(crop_details.get("source_letterbox_detected")),
+                                 "target_reference_id": crop_details.get("target_reference_id", ""),
+                                 "trajectory_applied": bool(trajectory),
+                                 "fallback_reason": crop_reason if safe_letterbox else "none",
+                                 "target_subject": crop_meta.get("target_subject") or {}})
         eq = f"eq=contrast={grading[0]:.3f}:saturation={grading[1]:.3f}:brightness={grading[2]:.3f}" if options["color_grading"] else "null"
         video_chain = f"[{i}:v]setpts=PTS/{speed:.5f},fps={FPS}"
         if safe_letterbox:
             # Keep the source aspect ratio but replace dominant black bars by
             # a blurred, dimmed version of the same frame.
-            filters.append(video_chain + f",split=2[bg{i}][fg{i}];[bg{i}]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=20:10,eq=brightness=-0.08[bgf{i}];[fg{i}]scale=1080:1920:force_original_aspect_ratio=decrease,format=rgba[fgf{i}];[bgf{i}][fgf{i}]overlay=(W-w)/2:(H-h)/2,{eq},setsar=1[v{i}]")
+            foreground_scale = ("scale=1188:1920:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos"
+                                if adaptive_foreground else
+                                "scale=1080:1920:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos")
+            overlay_x = (f"clip((W-w)/2+(0.5-{center_x:.6f})*w,0,W-w)"
+                         if adaptive_foreground else "(W-w)/2")
+            overlay_y = (f"clip((H-h)/2+(0.5-{center_y:.6f})*h,0,H-h)"
+                         if adaptive_foreground else "(H-h)/2")
+            filters.append(video_chain + f",split=2[bg{i}][fg{i}];[bg{i}]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=20:10,eq=brightness=-0.08[bgf{i}];[fg{i}]{foreground_scale},format=rgba[fgf{i}];[bgf{i}][fgf{i}]overlay=x='{overlay_x}':y='{overlay_y}',{eq},setsar=1[v{i}]")
         else:
             filters.append(video_chain + f",{scale},{crop},{eq},setsar=1[v{i}]")
         video_labels.append((f"v{i}", float(seg["timeline_out"]) - float(seg["timeline_in"])))
@@ -2863,9 +3128,10 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
                                      "transition_overlap": _transition_from_segment(seg, index)}
                                     for index, seg in enumerate(segments)]}
     _json_write(output.parent / "render-contract.json", render_contract)
-    _json_write(output.parent / "crop-diagnostics.json", {"version": "cinematic-crop-6c", "segments": crop_diagnostics,
-                                                            "detector": "YuNet temporal association with Haar/saliency compatibility fallback",
-                                                            "identity_note": "A face/body track is not a named-character identity proof; Director confirmation remains required."})
+    _json_write(output.parent / "crop-diagnostics.json", {"version": "cinematic-crop-6c1", "segments": crop_diagnostics,
+                                                            "detector": "YuNet frequent sampling with cross-event target appearance matching",
+                                                            "trajectory_renderer": "ffmpeg dynamic crop window from smoothed normalized centres",
+                                                            "identity_note": "Every character-edit crop is tied to the Director-approved target reference; arbitrary face tracks are rejected."})
     # Render into a unique candidate and publish only after the complete
     # encode, caption pass and music fingerprint check succeed.  A repeat
     # render must never destroy the last successful result while it is being
@@ -2890,6 +3156,10 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
                            "-pix_fmt", "yuv420p", "-r", str(FPS), "-fps_mode", "cfr", "-t", f"{planned_duration:.3f}",
                            "-c:a", "copy", "-movflags", "+faststart", str(candidate)]
             _ffmpeg_cancel(caption_cmd, cancel=cancel)
+        caption_comparison = _compare_caption_frames(candidate, render_output if render_output != candidate else None,
+                                                      output.parent / "captions-timeline.json",
+                                                      str((plan.get("captions") or {}).get("position") or options.get("caption_position") or "bottom"))
+        _json_write(output.parent / "caption-pixel-comparison.json", caption_comparison)
         audio_stems = {"status": "NOT_APPLICABLE", "speech_component": None, "music_component": None}
         stem_errors = []
         if voice_component_label:
@@ -2909,9 +3179,37 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
             audio_stems["status"] = "MEASURED" if not stem_errors else "PARTIAL"
             if stem_errors:
                 audio_stems["errors"] = stem_errors
-        _json_write(output.parent / "audio-metrics.json", {"version": "cinematic-audio-6c", "stems": audio_stems,
-                                                            "final_mix": _audio_metrics(candidate),
+        retained_windows = (plan.get("retained_dialogue_timeline") or {}).get("windows") or []
+        speech_window_metrics = {"status": "NOT_APPLICABLE"}
+        music_window_metrics = {"status": "NOT_APPLICABLE"}
+        speech_stem = output.parent / "dialogue-component.wav"
+        music_stem = output.parent / "music-component.wav"
+        if speech_stem.is_file() and retained_windows:
+            speech_window_metrics = _audio_window_metrics(speech_stem, retained_windows)
+        if music_stem.is_file() and retained_windows:
+            music_window_metrics = _audio_window_metrics(music_stem, retained_windows)
+        balance = {"status": "NOT_APPLICABLE", "reason": "No confirmed background music was selected."}
+        if music_path and speech_window_metrics.get("status") == "MEASURED" and music_window_metrics.get("status") == "MEASURED":
+            speech_db = speech_window_metrics.get("speech_window_rms_dbfs")
+            music_db = music_window_metrics.get("speech_window_rms_dbfs")
+            if speech_db is not None and music_db is not None:
+                difference = round(float(speech_db) - float(music_db), 3)
+                balance = {"status": "MEASURED", "active_speech_minus_music_db": difference,
+                           "target_db": [12, 18], "within_default_target": 12.0 <= difference <= 18.0,
+                           "method": "decoded component WAV stems over canonical retained-dialogue windows"}
+        final_mix_metrics = _audio_metrics(candidate)
+        final_mix_metrics["true_peak"] = _true_peak_metrics(candidate)
+        _json_write(output.parent / "audio-metrics.json", {"version": "cinematic-audio-6c1", "stems": audio_stems,
+                                                            "final_mix": final_mix_metrics,
                                                             "final_mix_windows": _audio_window_metrics(candidate, (plan.get("retained_dialogue_timeline") or {}).get("windows") or []),
+                                                            "speech_component_windows": speech_window_metrics,
+                                                            "music_component_windows": music_window_metrics,
+                                                            "speech_music_balance": balance,
+                                                            "gain_settings": {"speech_volume_db": options.get("speech_volume_db", 0.0),
+                                                                              "music_volume_db": options.get("music_volume_db", -15.0),
+                                                                              "ducking": bool(options.get("audio_ducking")),
+                                                                              "attack_ms": options.get("ducking_attack_ms", 35),
+                                                                              "release_ms": options.get("ducking_release_ms", 450)},
                                                             "speech_priority": {"target_speech_lufs": "-16..-18 approximate",
                                                                                  "music_below_speech_db": [12, 18],
                                                                                  "attack_ms": options.get("ducking_attack_ms", 35),
@@ -3250,7 +3548,8 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
             shot_rows.append({"shot_id": str(shot_id), "start": shot.get("start"), "end": shot.get("end"),
                               "duration": shot.get("duration"), "face_detected": bool(shot.get("face_detected")),
                               "focus_mode": shot.get("focus_mode"), "visual_group_id": shot.get("visual_group_id"),
-                              "subject_detections": shot.get("subject_detections") or []})
+                              "subject_detections": shot.get("subject_detections") or [],
+                              "subject_track_ids": shot.get("subject_track_ids") or []})
         rows.append({"event_id": event["id"], "start": event["start"], "end": event["end"], "duration": event["duration"],
                      "shot_count": event["shot_count"], "dialogue": event.get("dialogue", ""),
                      "focus_mode": event.get("focus_mode"), "subject_track_count": event.get("subject_track_count", 0),
@@ -3363,8 +3662,13 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
         allowed_director_shots = {str(shot.get("shot_id")) for row in director_rows for shot in (row.get("shots") or [])}
         raw_approved_shots = (answer or {}).get("approved_shot_ids", []) if isinstance(answer, dict) else []
         approved_shots = [str(x) for x in raw_approved_shots if str(x) in allowed_director_shots]
-        identity_track_evidence = any(int(row.get("subject_track_count") or 0) > 0 or any(shot.get("subject_detections") for shot in (row.get("shots") or []))
-                                      for row in director_rows)
+        target_reference = cinematic_stage6c.build_target_subject_reference(
+            director_rows, approved_shots, (answer or {}).get("target_subject_id") if isinstance(answer, dict) else "",
+            (answer or {}).get("target_character") if isinstance(answer, dict) else "")
+        approved_rows = [shot for row in director_rows for shot in (row.get("shots") or [])
+                         if str(shot.get("shot_id")) in set(approved_shots)]
+        identity_track_evidence = bool(target_reference and approved_rows and
+                                       all(shot.get("subject_track_ids") or shot.get("subject_detections") for shot in approved_rows))
         result = {"status": "available", "model": director_used_model or discovery_used_model,
                   "discovery_model": discovery_used_model, "director_model": director_used_model or final_model,
                   "calls": len(attempts), "tokens": spent,
@@ -3378,9 +3682,10 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                   "candidate_event_ids": [x["id"] for x in candidates], "recommendations": (answer or {}).get("recommendations", []),
                   "structure": (answer or {}).get("structure", []), "scene_order": (answer or {}).get("scene_order", []),
                   "approved_shot_ids": approved_shots,
-                  "target_character_present": (answer or {}).get("target_character_present") is True,
-                  "target_subject_id": str((answer or {}).get("target_subject_id") or "")[:80],
-                  "identity_track_evidence": bool(identity_track_evidence),
+                   "target_character_present": (answer or {}).get("target_character_present") is True,
+                   "target_subject_id": str((answer or {}).get("target_subject_id") or "")[:80],
+                   "identity_track_evidence": bool(identity_track_evidence),
+                   "target_subject_reference": target_reference,
                   "target_character": str((answer or {}).get("target_character") or "")[:160],
                   "emotional_direction": str((answer or {}).get("emotional_direction") or "")[:240],
                   "opening_hook": str((answer or {}).get("opening_hook") or "")[:240],
@@ -3487,11 +3792,17 @@ def quality_gate(plan: dict, output: Path, captions_timeline: Path | None = None
     checks["crop_trajectory"] = crop_valid
     audio_metrics_path = output.parent / "audio-metrics.json" if output else None
     audio_metrics = _json_read(audio_metrics_path, {}) if audio_metrics_path else {}
-    checks["audio_component_diagnostics"] = isinstance(audio_metrics, dict) and audio_metrics.get("version") == "cinematic-audio-6c"
+    checks["audio_component_diagnostics"] = isinstance(audio_metrics, dict) and audio_metrics.get("version") in {"cinematic-audio-6c", "cinematic-audio-6c1"}
+    true_peak = ((audio_metrics.get("final_mix") or {}).get("true_peak") or {}) if isinstance(audio_metrics, dict) else {}
+    checks["true_peak_measured"] = true_peak.get("status") == "MEASURED"
+    balance = audio_metrics.get("speech_music_balance") if isinstance(audio_metrics, dict) else None
+    checks["speech_music_balance"] = (balance or {}).get("status") in {"MEASURED", "NOT_APPLICABLE"}
     caption_pixel_check = {"status": "NOT_APPLICABLE", "checked_frames": 0}
     if not captions_disabled:
         caption_pixel_check = _verify_caption_pixels(output, captions_timeline, str(caption_meta.get("position") or "bottom"))
     checks["caption_burned_pixels"] = caption_pixel_check.get("status") in {"PASS", "NOT_APPLICABLE"}
+    caption_comparison = _json_read(output.parent / "caption-pixel-comparison.json", {}) if output else {}
+    checks["caption_frame_comparison"] = captions_disabled or caption_comparison.get("status") == "PASS"
     try:
         media.run(["ffmpeg", "-v", "error", "-i", str(output), "-f", "null", "-"], timeout=180)
         checks["full_decode"] = True
@@ -3499,11 +3810,14 @@ def quality_gate(plan: dict, output: Path, captions_timeline: Path | None = None
         checks["full_decode"] = False
     diagnostics = plan.get("timeline_diagnostics") or {}
     artistic_diagnostics = {
-        "character_consistency": "MEASURED_WITH_AI_AND_TEMPORAL_TRACK" if plan.get("target_character_present") is True else "NOT_RUN",
+        "character_consistency": ("MEASURED_WITH_CROSS_EVENT_TARGET_REFERENCE" if plan.get("target_identity_status") == "confirmed"
+                                  else "MEASURED_WITH_AI_AND_TEMPORAL_TRACK" if plan.get("target_character_present") is True else "NOT_RUN"),
         "episode_diversity": {"status": "MEASURED", "selected_event_count": diagnostics.get("selected_event_count", 0)},
         "montage_pacing": {"status": "MEASURED", "selected_shot_count": diagnostics.get("selected_shot_count", 0)},
-        "subject_visibility": {"status": "MEASURED", "crop_modes": sorted({str(x.get("mode") or "") for x in (crop_rows or [])})},
-        "vertical_frame_utilization": "MEASURED_FROM_CROP_DIAGNOSTICS",
+        "subject_visibility": {"status": "MEASURED", "crop_modes": sorted({str(x.get("mode") or "") for x in (crop_rows or [])}),
+                               "target_time_coverage": round(sum(float(x.get("target_time_coverage") or 0) for x in (crop_rows or [])) /
+                                                              max(1, len(crop_rows or [])), 4)},
+        "vertical_frame_utilization": "MEASURED_FROM_FREQUENT_CROP_TRAJECTORY",
         "concept_coherence": "AI_REPORTED" if plan.get("semantic_concept") else "NOT_RUN",
         "acceptance": "NOT_RUN",
     }
@@ -3521,7 +3835,8 @@ def quality_gate(plan: dict, output: Path, captions_timeline: Path | None = None
             "caption_pixel_check": caption_pixel_check, "artistic_diagnostics": artistic_diagnostics,
             "errors": technical_errors,
             "artistic_acceptance": "NOT_RUN", "listening_acceptance": "NOT_RUN", "rights_acceptance": "SEPARATE_LICENSE_GATE",
-            "note": "Mechanical media and plan checks only; a contact sheet or decoded MP4 does not establish artistic, listening, owner or publication acceptance."}
+            "note": "Mechanical media and plan checks only; a contact sheet or decoded MP4 does not establish artistic, listening, owner or publication acceptance.",
+            "music_acceptance": "BLOCKED_NO_CONFIRMED_MUSIC" if not plan.get("track_id") else "LICENSE_AND_MIX_MEASURED_HUMAN_LISTENING_REQUIRED"}
 
 
 def _ensure_renderable_plan(plan: dict, source_duration: float, music_path: Path | None = None):

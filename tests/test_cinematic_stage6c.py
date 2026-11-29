@@ -77,6 +77,40 @@ frames = [{"time": 0.0, "detections": [{"x": .10, "y": .10, "w": .20, "h": .30, 
 tracks = c.assign_subject_tracks(frames)
 check("temporal tracking distinguishes a new subject", len(tracks) == 2 and tracks[0]["observation_count"] == 2)
 
+cross_event = [
+    {"id": "e1", "subject_tracks": [{"id": "subject-001", "observations": [
+        {"time": 0.1, "shot_id": "s1", "box": {"x": .1, "y": .1, "w": .2, "h": .3}, "confidence": .9, "appearance": [1, 0, 0]},
+    ]}]},
+    {"id": "e2", "subject_tracks": [{"id": "subject-003", "observations": [
+        {"time": 1.1, "shot_id": "s2", "box": {"x": .2, "y": .1, "w": .2, "h": .3}, "confidence": .88, "appearance": [.99, .01, 0]},
+    ]}]},
+    {"id": "e3", "subject_tracks": [{"id": "subject-004", "observations": [
+        {"time": 2.1, "shot_id": "s3", "box": {"x": .3, "y": .1, "w": .2, "h": .3}, "confidence": .87, "appearance": [0, 1, 0]},
+    ]}]},
+]
+reference = c.build_target_subject_reference(cross_event, ["s1", "s2", "s3"], "subject-001", "Guy")
+check("target reference requires cross-event appearance agreement", reference is not None and reference["event_count"] == 2 and
+      c.target_shot_evidence({"subject_track_ids": ["subject-001"], "subject_detections": [
+          {"track_id": "subject-001", "appearance": [.99, .01, 0], "x": .1, "y": .1, "w": .2, "h": .3}
+      ]}, "e1", reference)["status"] == "confirmed" and
+      c.target_shot_evidence({"subject_track_ids": ["subject-004"]}, "e3", reference)["status"] == "not_present")
+check("event-local track ID without visual evidence fails closed",
+      c.target_shot_evidence({"subject_track_ids": ["subject-001"]}, "e1", reference)["status"] == "not_present")
+matched, reason = c.match_reference_detections([{"x": .2, "y": .1, "w": .2, "h": .3, "confidence": .9,
+                                                  "appearance": [.99, .01, 0]},
+                                                 {"x": .7, "y": .1, "w": .2, "h": .3, "confidence": .9,
+                                                  "appearance": [0, 1, 0]}], reference)
+check("sampled detections fail closed to the named target", matched is not None and reason == "target reference matched")
+cue_reference = {"appearance": [1, 0], "description": "A man in a blue shirt", "color_cues": {"blue_fraction": .2}}
+cue_match, _ = c.match_reference_detections([{"appearance": [.99, .01], "color_cues": {"blue_fraction": .02}}], cue_reference)
+check("visual clothing cue rejects a similarly lit but incompatible face", cue_match is None)
+trajectory = c.smooth_subject_trajectory([
+    {"time": 0.0, "box": {"x": .1, "y": .2, "w": .2, "h": .3}, "confidence": .9},
+    {"time": .5, "box": {"x": .5, "y": .2, "w": .2, "h": .3}, "confidence": .9},
+])
+check("crop trajectory is smoothed and bounded", len(trajectory) == 2 and all("center_x" in x for x in trajectory) and
+      abs(trajectory[1]["center_x"] - trajectory[0]["center_x"]) <= .12 + 1e-6)
+
 if fails:
     raise SystemExit("\n".join(fails))
 print("ALL PASSED")

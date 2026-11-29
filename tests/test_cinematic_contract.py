@@ -29,6 +29,21 @@ class ContractTests(unittest.TestCase):
         self.assertLessEqual(abs(sum(p[0] for p in points)/len(points)-target_w/2), 2)
         self.assertLessEqual(abs(sum(p[1] for p in points)/len(points)-target_h/2), 2)
 
+    def test_crop_trajectory_is_dynamic(self):
+        graph = c.crop_filter_trajectory([
+            {"time": 10.0, "center_x": .25, "center_y": .5},
+            {"time": 11.0, "center_x": .75, "center_y": .5},
+        ], source_in=10.0, playback_speed=1.0, width=90, height=160)
+        self.assertIn("if(lt(t,1.000000)", graph)
+        self.assertIn("0.25000000", graph)
+        self.assertIn("0.75000000", graph)
+
+    def test_moving_crop_safety_is_per_frame(self):
+        points = [{"center_x": .3, "center_y": .5, "box": {"x": .24, "y": .2, "w": .12, "h": .3}},
+                  {"center_x": .7, "center_y": .5, "box": {"x": .64, "y": .2, "w": .12, "h": .3}}]
+        self.assertTrue(c.trajectory_crop_safe(points, 1920, 1080))
+        self.assertFalse(c.trajectory_crop_safe([{**points[0], "box": {"x": .0, "y": .2, "w": .5, "h": .3}}], 1920, 1080))
+
     def test_safe_crop_union(self):
         boxes = [{"x": x, "y": .25, "w": .08, "h": .16} for x in (.12, .17, .20)]
         center = c.safe_face_center(boxes, 1920, 1080)

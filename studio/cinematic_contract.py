@@ -84,6 +84,67 @@ def crop_filter(center_x, center_y, width=1080, height=1920):
             f":y='clip(in_h*{center_y:.8f}-out_h/2,0,in_h-out_h)'")
 
 
+def trajectory_crop_safe(points, source_width, source_height, output_width=1080, output_height=1920):
+    """Check each tracked box against its own moving crop window."""
+    rows = [point for point in (points or []) if isinstance(point, dict) and isinstance(point.get("box"), dict)]
+    if not rows or source_width <= 0 or source_height <= 0:
+        return False
+    aspect = output_width / output_height
+    visible_w = min(1.0, aspect * source_height / source_width)
+    visible_h = min(1.0, source_width / (aspect * source_height))
+    for point in rows:
+        box = point["box"]
+        try:
+            x, y, w, h = (float(box[key]) for key in ("x", "y", "w", "h"))
+            cx = float(point.get("center_x"))
+            cy = float(point.get("center_y"))
+        except (KeyError, TypeError, ValueError):
+            return False
+        if not all(math.isfinite(value) for value in (x, y, w, h, cx, cy)) or min(x, y, w, h) < 0:
+            return False
+        if x + w > 1.001 or y + h > 1.001:
+            return False
+        crop_cx = max(visible_w / 2, min(1.0 - visible_w / 2, cx))
+        crop_cy = max(visible_h / 2, min(1.0 - visible_h / 2, cy))
+        left, top = crop_cx - visible_w / 2, crop_cy - visible_h / 2
+        right, bottom = left + visible_w, top + visible_h
+        mx, my = max(0.012, w * 0.22), max(0.012, h * 0.28)
+        if x - mx < left - 1e-6 or y - my < top - 1e-6 or x + w + mx > right + 1e-6 or y + h + my > bottom + 1e-6:
+            return False
+    return True
+
+
+def crop_filter_trajectory(points, source_in=0.0, playback_speed=1.0, width=1080, height=1920):
+    """Create a bounded FFmpeg crop window that follows a smoothed trajectory.
+
+    ``points`` use source timestamps and normalized source coordinates.  The
+    video chain has already applied playback speed, so the expression maps
+    output time back to source time before interpolating between points.
+    """
+    rows = [point for point in (points or []) if isinstance(point, dict) and point.get("center_x") is not None]
+    rows.sort(key=lambda point: float(point.get("time") or 0))
+    if not rows:
+        return crop_filter(0.5, 0.5, width, height)
+    speed = max(0.01, float(playback_speed or 1.0))
+    source_origin = float(source_in or 0.0)
+    def expression(key):
+        value = max(0.0, min(1.0, float(rows[-1].get(key) or 0.5)))
+        expr = f"{value:.8f}"
+        for index in range(len(rows) - 2, -1, -1):
+            left, right = rows[index], rows[index + 1]
+            t0 = max(0.0, (float(left.get("time") or source_origin) - source_origin) / speed)
+            t1 = max(t0 + 0.001, (float(right.get("time") or source_origin) - source_origin) / speed)
+            v0 = max(0.0, min(1.0, float(left.get(key) or 0.5)))
+            v1 = max(0.0, min(1.0, float(right.get(key) or 0.5)))
+            lerp = f"({v0:.8f}+({v1:.8f}-{v0:.8f})*(t-{t0:.6f})/{t1-t0:.6f})"
+            expr = f"if(lt(t,{t1:.6f}),{lerp},{expr})"
+        first = max(0.0, min(1.0, float(rows[0].get(key) or 0.5)))
+        first_time = max(0.0, (float(rows[0].get("time") or source_origin) - source_origin) / speed)
+        return f"if(lt(t,{first_time:.6f}),{first:.8f},{expr})"
+    return (f"crop={width}:{height}:x='clip(in_w*{expression('center_x')}-out_w/2,0,in_w-out_w)'"
+            f":y='clip(in_h*{expression('center_y')}-out_h/2,0,in_h-out_h)'")
+
+
 # All branches entering concat/acrossfade use identical PCM geometry and a
 # sample-count clock. In particular, a 22050 Hz source and a 44100 Hz silent
 # segment must not keep incompatible timestamps through FFmpeg negotiation.

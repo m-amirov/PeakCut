@@ -1,0 +1,198 @@
+"""Stage 6D semantic units and dialogue-boundary regressions."""
+from __future__ import annotations
+
+import copy
+from pathlib import Path
+import unittest
+
+from studio import cinematic
+from studio import cinematic_stage6d as stage6d
+
+
+def _scenes():
+    return [
+        {"id": "s1", "start": 0.0, "end": 1.0, "duration": 1.0, "visual_group_id": "g1"},
+        {"id": "s2", "start": 1.0, "end": 2.0, "duration": 1.0, "visual_group_id": "g1"},
+        {"id": "s3", "start": 5.0, "end": 6.0, "duration": 1.0, "visual_group_id": "g2"},
+    ]
+
+
+def _events():
+    return [
+        {"id": "event-1", "start": 0.0, "end": 2.0, "duration": 2.0,
+         "shot_ids": ["s1", "s2"], "dialogue": "I can do this now.",
+         "dominant_visual_group": "g1", "face_shot_count": 2},
+        {"id": "event-2", "start": 5.0, "end": 6.0, "duration": 1.0,
+         "shot_ids": ["s3"], "dialogue": "Run.",
+         "dominant_visual_group": "g2", "face_shot_count": 1},
+    ]
+
+
+class Stage6DTests(unittest.TestCase):
+    def test_finished_dialogue_can_cross_sequential_shots(self):
+        words = [
+            {"w": "I", "s": 0.20, "e": 0.35},
+            {"w": "can", "s": 0.40, "e": 0.55},
+            {"w": "do", "s": 0.80, "e": 0.92},
+            {"w": "this", "s": 1.08, "e": 1.24},
+            {"w": "now.", "s": 1.30, "e": 1.60},
+        ]
+        units = stage6d.build_dialogue_units(words, _scenes())
+        self.assertEqual(len(units), 1)
+        self.assertTrue(units[0]["complete"])
+        self.assertEqual(units[0]["source_shot_ids"], ["s1", "s2"])
+        self.assertEqual(units[0]["text"], "I can do this now.")
+
+    def test_punctuation_without_a_real_pause_does_not_prove_a_boundary(self):
+        words = [
+            {"w": "Really.", "s": 0.10, "e": 0.25},
+            {"w": "Yes", "s": 0.27, "e": 0.40},
+            {"w": "now.", "s": 1.00, "e": 1.20},
+        ]
+        units = stage6d.build_dialogue_units(words, _scenes())
+        self.assertEqual(len(units), 2)
+        self.assertEqual(units[0]["text"], "Really. Yes")
+        self.assertFalse(units[0]["boundary_proof"] == "punctuation_only")
+
+    def test_unrelated_phrases_of_one_character_are_not_one_block(self):
+        words = [
+            {"w": "I", "s": 0.20, "e": 0.35}, {"w": "can", "s": 0.40, "e": 0.55},
+            {"w": "do", "s": 0.80, "e": 0.92}, {"w": "this", "s": 1.08, "e": 1.24},
+            {"w": "now.", "s": 1.30, "e": 1.60},
+            {"w": "Run.", "s": 5.10, "e": 5.40},
+        ]
+        blocks = stage6d.build_semantic_blocks(_events(), _scenes(), words)
+        self.assertEqual(len(blocks), 2)
+        self.assertNotEqual(blocks[0]["id"], blocks[1]["id"])
+        self.assertEqual(blocks[0]["dialogue_units"][0]["text"], "I can do this now.")
+        self.assertEqual(blocks[1]["dialogue_units"][0]["text"], "Run.")
+        self.assertFalse(blocks[0]["transition_to_next"]["reason"])
+
+    def test_director_sequence_preserves_non_chronological_order_and_requires_links(self):
+        blocks = stage6d.build_semantic_blocks(_events(), _scenes(), [])
+        notes = {
+            "semantic_status": "available",
+            "sequence": [
+                {"block_id": blocks[1]["id"], "reason": "Hook", "transition_reason": "Cut from command to setup."},
+                {"block_id": blocks[0]["id"], "reason": "Payoff", "transition_reason": "Return to the earlier setup."},
+            ],
+        }
+        sequence = stage6d.director_sequence(notes, blocks)
+        self.assertEqual(sequence["block_ids"], [blocks[1]["id"], blocks[0]["id"]])
+        self.assertEqual(sequence["transition_reasons"], ["Cut from command to setup.", "Return to the earlier setup."])
+        self.assertEqual(sequence["status"], "PASS")
+
+    def test_semantic_quality_rejects_missing_transition_justification(self):
+        blocks = stage6d.build_semantic_blocks(_events(), _scenes(), [])
+        plan = {
+            "semantic_blocks": blocks,
+            "director_sequence": {"block_ids": [blocks[0]["id"], blocks[1]["id"]],
+                                   "transition_reasons": [""]},
+            "segments": [
+                {"source_id": "s1", "event_id": "event-1", "semantic_block_id": blocks[0]["id"],
+                 "source_in": 0, "source_out": 1, "timeline_in": 0, "timeline_out": 1,
+                 "playback_speed": 1.0, "transition": {"duration": 0}},
+                {"source_id": "s3", "event_id": "event-2", "semantic_block_id": blocks[1]["id"],
+                 "source_in": 5, "source_out": 6, "timeline_in": 1, "timeline_out": 2,
+                 "playback_speed": 1.0, "transition": {"duration": 0}},
+            ],
+        }
+        report = stage6d.semantic_quality_report(plan)
+        self.assertFalse(report["checks"]["transition_reasoning"])
+        self.assertIn("transition_reasoning", report["errors"])
+
+    def test_quality_report_does_not_mutate_plan(self):
+        blocks = stage6d.build_semantic_blocks(_events(), _scenes(), [])
+        plan = {"semantic_blocks": blocks, "segments": [], "director_sequence": {"block_ids": []}}
+        before = copy.deepcopy(plan)
+        stage6d.semantic_quality_report(plan)
+        self.assertEqual(plan, before)
+
+    def test_quality_report_rejects_insufficient_block_capacity_for_utterance(self):
+        words = [
+            {"w": "I", "s": 0.20, "e": 0.35}, {"w": "can", "s": 0.40, "e": 0.55},
+            {"w": "do", "s": 0.80, "e": 0.92}, {"w": "this", "s": 1.08, "e": 1.24},
+            {"w": "now.", "s": 1.30, "e": 1.60},
+        ]
+        blocks = stage6d.build_semantic_blocks(_events(), _scenes(), words)
+        units = stage6d.build_dialogue_units(words, _scenes())
+        plan = {"semantic_blocks": blocks, "semantic_dialogue_units": units,
+                "director_sequence": {"block_ids": [blocks[0]["id"]], "transition_reasons": []},
+                "segments": [{"semantic_block_id": blocks[0]["id"], "source_in": 0.0, "source_out": 1.0}]}
+        report = stage6d.semantic_quality_report(plan)
+        self.assertFalse(report["checks"]["dialogue_boundary_integrity"])
+        self.assertIn("dialogue_boundary_integrity", report["errors"])
+
+    def test_music_accent_cannot_cut_a_required_cross_shot_utterance(self):
+        scenes = [{"id": f"s{index}", "start": (index - 1) * 3.0, "end": index * 3.0,
+                   "duration": 3.0, "excluded": False, "motion_intensity": 0.2,
+                   "sharpness": 0.5, "brightness": 0.5, "reframe_center_x": 0.5,
+                   "reframe_center_y": 0.5, "focus_mode": "saliency_or_center"}
+                  for index in range(1, 6)]
+        events = [{"id": f"event-{index}", "start": (index - 1) * 3.0, "end": index * 3.0,
+                   "duration": 3.0, "shot_ids": [f"s{index}"], "dialogue": "",
+                   "focus_mode": "saliency_or_center", "local_discovery_score": 0.5}
+                  for index in range(1, 6)]
+        events[0]["end"] = 6.0
+        events[0]["duration"] = 6.0
+        events[0]["shot_ids"] = ["s1", "s2"]
+        for index, event in enumerate(events[1:], 2):
+            start = float(index + 1) * 3.0
+            event["start"], event["end"], event["duration"] = start, start + 3.0, 3.0
+            event["shot_ids"] = [f"s{index + 1}"]
+        events = events[:4]
+        words = [{"w": "I", "s": 2.70, "e": 2.85}, {"w": "know", "s": 2.95, "e": 3.20},
+                 {"w": "now.", "s": 3.22, "e": 3.40}]
+        blocks = stage6d.build_semantic_blocks(events, scenes, words)
+        notes = {"status": "available", "semantic_blocks": blocks,
+                 "sequence": [{"block_id": block["id"], "reason": "source-backed", "transition_reason": "source-backed transition"}
+                              for block in blocks]}
+        options = cinematic.normalize_options({"duration": 15, "music_source": "original_audio",
+                                               "audio_mode": "original_audio", "edit_mode": "cinematic_story",
+                                               "caption_mode": "off", "beat_sync": True, "smooth_transitions": False})
+        plan = cinematic.make_plan(Path("semantic-fixture.mp4"), {"duration": 20.0}, scenes, options, None,
+                                   {"duration": 20.0, "strong_accents": [2.5]}, "test", [],
+                                   ai_notes=notes, events=events)
+        self.assertEqual(plan["segments"][0]["source_out"], 3.0)
+        self.assertTrue(any("dialogue-0001" in row.get("required_dialogue_unit_ids", [])
+                            for row in plan["segments"]))
+        self.assertFalse(stage6d.semantic_quality_report({**plan, "semantic_director_required": True})["errors"])
+
+    def test_visual_interlude_inside_speech_block_is_allowed_but_speech_overlap_is_not(self):
+        block = {
+            "dialogue_units": [{
+                "start": 2.0, "end": 3.0, "complete": False,
+                "source_interval": {"start": 2.0, "end": 3.0},
+                "source_shot_ids": ["speech"],
+            }]
+        }
+        self.assertFalse(cinematic._shot_overlaps_unproven_dialogue(
+            {"start": 0.0, "end": 1.0}, block))
+        self.assertTrue(cinematic._shot_overlaps_unproven_dialogue(
+            {"start": 2.5, "end": 3.5}, block))
+
+        complete = {
+            "dialogue_units": [{
+                "start": 2.0, "end": 4.0, "complete": True,
+                "source_interval": {"start": 2.0, "end": 4.0},
+                "source_shot_ids": ["speech-a", "speech-b"],
+            }]
+        }
+        self.assertFalse(cinematic._shot_overlaps_unproven_dialogue(
+            {"start": 0.0, "end": 1.0}, complete, {"speech-a"}))
+        self.assertTrue(cinematic._shot_overlaps_unproven_dialogue(
+            {"start": 2.0, "end": 2.8}, complete, {"speech-a"}))
+        self.assertFalse(cinematic._shot_overlaps_unproven_dialogue(
+            {"start": 2.0, "end": 2.8}, complete, {"speech-a", "speech-b"}))
+
+    def test_unproven_caption_phrase_produces_source_time_protection_interval(self):
+        plan = {"retained_dialogue_timeline": {"phrases": [{
+            "complete": False, "source_segments": ["s1"],
+            "words": [{"source_segment": "s1", "source_s": 10.2, "source_e": 10.8}],
+        }]}}
+        self.assertEqual(cinematic._incomplete_dialogue_speech_intervals(plan),
+                         {"s1": [{"start": 10.2, "end": 10.8}]})
+
+
+if __name__ == "__main__":
+    unittest.main()

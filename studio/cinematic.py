@@ -24,12 +24,12 @@ import numpy as np
 import soundfile as sf
 
 from . import config, ctx, media
-from . import cinematic_contract, cinematic_stage6c
+from . import cinematic_contract, cinematic_stage6c, cinematic_stage6d
 
 
 ANALYZER_VERSION = "cinematic-audio-1"
-PLANNER_VERSION = "cinematic-planner-5"
-SEMANTIC_VERSION = "cinematic-semantic-3"
+PLANNER_VERSION = "cinematic-planner-6d"
+SEMANTIC_VERSION = cinematic_stage6d.SEMANTIC_VERSION
 TIMELINE_VERSION = "cinematic-timeline-1"
 FPS = 30
 DURATION_TOLERANCE = 2 / FPS
@@ -63,6 +63,8 @@ DEFAULT_OPTIONS = {
     "audio_ducking": True,
     "target_platform": "local",
     "ai_scene_selector": False,
+    "semantic_director_v3": False,
+    "semantic_director_only": False,
     "edit_focus": "auto",
     "edit_focus_text": "",
     "ai_model": "google/gemini-2.5-flash-lite",
@@ -523,7 +525,8 @@ def normalize_options(options: dict | None) -> dict:
     except (TypeError, ValueError):
         raise ValueError("Music start offset is not valid.")
     for k in ("beat_sync", "dynamic_zoom", "color_grading", "smart_reframe", "smooth_transitions", "speed_ramp",
-              "keep_original_dialogue", "audio_ducking", "ai_scene_selector"):
+              "keep_original_dialogue", "audio_ducking", "ai_scene_selector", "semantic_director_v3",
+              "semantic_director_only"):
         out[k] = bool(out[k])
     out["edit_focus"] = str(out.get("edit_focus") or "auto").lower()
     if out["edit_focus"] not in EDIT_FOCUS:
@@ -1159,30 +1162,42 @@ def analyze_scenes(path: Path, output_dir: Path, cancel=None) -> list[dict]:
 
 
 def _read_existing_dialogue(job: dict) -> list[dict]:
-    """Use already persisted words/captions when present; never trigger ASR here."""
+    """Use persisted words and provenance-checked context ASR; never trigger ASR here."""
     root = Path(job.get("dir") or "")
+    rows_to_read = []
     for name in ("dialogue-search.json", "words.json", "transcript.json", "captions.json"):
         data = _json_read(root / name, None)
         rows = data.get("words") if isinstance(data, dict) else data
         if isinstance(data, dict) and not isinstance(rows, list):
             rows = data.get("segments")
-        if not isinstance(rows, list):
+        if isinstance(rows, list):
+            rows_to_read.extend(rows)
+    cache = _json_read(root / "caption-asr-cache.json", None)
+    if isinstance(cache, dict) and isinstance(cache.get("entries"), dict):
+        source_path = Path(str(job.get("source_path") or ""))
+        source_stat = source_path.stat() if source_path.is_file() else None
+        meta = cache.get("_meta") if isinstance(cache.get("_meta"), dict) else {}
+        provenance_ok = (source_stat is None or
+                         (int(meta.get("source_size") or -1) == int(source_stat.st_size) and
+                          int(meta.get("source_mtime_ns") or -1) == int(source_stat.st_mtime_ns)))
+        if provenance_ok:
+            for cached_rows in cache["entries"].values():
+                if isinstance(cached_rows, list):
+                    rows_to_read.extend(cached_rows)
+    dedup = {}
+    for row in rows_to_read:
+        if not isinstance(row, dict):
             continue
-        out = []
-        for row in rows:
-            if not isinstance(row, dict):
-                continue
-            try:
-                start = float(row.get("start", row.get("start_time", row.get("s"))))
-                end = float(row.get("end", row.get("end_time", row.get("e", start))))
-            except (TypeError, ValueError):
-                continue
-            text = str(row.get("text", row.get("word", row.get("content", row.get("w", "")))) or "").strip()
-            if text and end >= start:
-                out.append({"start": start, "end": end, "text": text, "w": text, "s": start, "e": end})
-        if out:
-            return out
-    return []
+        try:
+            start = float(row.get("start", row.get("start_time", row.get("s"))))
+            end = float(row.get("end", row.get("end_time", row.get("e", start))))
+        except (TypeError, ValueError):
+            continue
+        text = str(row.get("text", row.get("word", row.get("content", row.get("w", "")))) or "").strip()
+        if text and end >= start:
+            normalized = {"start": start, "end": end, "text": text, "w": text, "s": start, "e": end}
+            dedup[(text.lower(), round(start, 3), round(end, 3))] = normalized
+    return sorted(dedup.values(), key=lambda row: (row["s"], row["e"]))
 
 
 def _dialogue_between(words: list[dict], start: float, end: float) -> str:
@@ -1464,6 +1479,88 @@ def _validated_director_shot_ids(notes: dict | None, scenes: list[dict]) -> list
         if shot_id in known and shot_id not in out:
             out.append(shot_id)
     return out
+
+
+def _semantic_blocks(notes: dict | None, events: list[dict], scenes: list[dict], words: list[dict] | None = None) -> list[dict]:
+    """Return source-backed Stage 6D blocks, rebuilding only missing caches."""
+    cached = notes.get("semantic_blocks") if isinstance(notes, dict) else None
+    if isinstance(cached, list) and cached:
+        return [dict(block) for block in cached if isinstance(block, dict) and block.get("id")]
+    return cinematic_stage6d.build_semantic_blocks(events, scenes, words or [])
+
+
+def _director_block_sequence(notes: dict | None, blocks: list[dict]) -> dict:
+    if not isinstance(notes, dict):
+        return {"status": "NOT_AVAILABLE", "block_ids": [], "rows": [], "transition_reasons": [],
+                "errors": ["director_sequence_missing"]}
+    normalized = notes.get("director_sequence") if isinstance(notes.get("director_sequence"), dict) else None
+    if normalized and isinstance(normalized.get("rows"), list):
+        # Re-validate the stored Director result so local planning cannot
+        # silently replace a non-chronological order with source chronology.
+        sequence = cinematic_stage6d.director_sequence({"sequence": normalized.get("rows")}, blocks)
+    else:
+        sequence = cinematic_stage6d.director_sequence(notes, blocks)
+    if sequence.get("status") == "NOT_AVAILABLE" and notes.get("scene_order"):
+        by_event = {str(block.get("source_event_id")): block for block in blocks}
+        ids = [str(by_event[event_id]["id"]) for event_id in notes.get("scene_order") or [] if event_id in by_event]
+        if ids:
+            sequence = {"status": "FALLBACK_LOCAL", "block_ids": ids,
+                        "rows": [{"block_id": block_id, "reason": "legacy Director event order",
+                                  "transition_reason": "Source-backed legacy event order retained."}
+                                 for block_id in ids],
+                        "transition_reasons": ["Source-backed legacy event order retained."] * len(ids),
+                        "errors": ["director_sequence_legacy_fallback"]}
+    return sequence
+
+
+def _semantic_block_for_event(blocks: list[dict], event_id: str) -> dict:
+    return next((block for block in blocks if str(block.get("source_event_id")) == str(event_id)), {})
+
+
+def _semantic_units_for_shot(blocks: list[dict], shot_id: str) -> list[dict]:
+    units = []
+    for block in blocks or []:
+        for unit in block.get("dialogue_units") or []:
+            if str(shot_id) in {str(value) for value in (unit.get("source_shot_ids") or [])} and unit not in units:
+                units.append(unit)
+    return units
+
+
+def _shot_overlaps_unproven_dialogue(shot: dict, block: dict, accepted_ids: set[str] | None = None) -> bool:
+    """Return whether a source interval would expose unsafe speech.
+
+    A semantic block may contain both speech and a clean visual interlude. A
+    block-level rejection would throw away the latter and can make a valid
+    character edit artificially short. Speech-overlapping intervals remain
+    atomic: incomplete units are never admitted, and complete units are only
+    admitted when every source shot needed for the utterance is available.
+    """
+    shot_start = float(shot.get("start") or 0.0)
+    shot_end = float(shot.get("end") or shot_start)
+    if shot_end <= shot_start:
+        return False
+    accepted = {str(value) for value in (accepted_ids or set())}
+    for unit in block.get("dialogue_units") or []:
+        interval = unit.get("source_interval") or {}
+        unit_start = float(interval.get("start", unit.get("start", 0.0)) or 0.0)
+        unit_end = float(interval.get("end", unit.get("end", unit_start)) or unit_start)
+        if min(shot_end, unit_end) - max(shot_start, unit_start) <= 0.02:
+            continue
+        if not unit.get("complete"):
+            return True
+        source_ids = {str(value) for value in (unit.get("source_shot_ids") or [])}
+        if accepted and not source_ids.issubset(accepted):
+            return True
+    return False
+
+
+def _director_shot_key(row: dict, events: list[dict], blocks: list[dict], sequence: dict) -> tuple:
+    shot_id = str(row.get("id") or "")
+    event_id = str(row.get("_semantic_event_id") or "") or next(
+        (str(event.get("id")) for event in events if shot_id in {str(x) for x in (event.get("shot_ids") or [])}), "")
+    block_id = str(_semantic_block_for_event(blocks, event_id).get("id") or "")
+    rank = next((index for index, value in enumerate(sequence.get("block_ids") or []) if str(value) == block_id), 999999)
+    return rank, float(row.get("start") or 0)
 
 
 def _sections(values: np.ndarray, timestamps: np.ndarray, predicate) -> list[list[float]]:
@@ -1914,37 +2011,66 @@ def _related_event_expansion(events: list[dict], arc: list[dict]) -> list[dict]:
 
 def _select_paced_shots(events: list[dict], scenes: list[dict], arc: list[dict], notes: dict | None,
                         options: dict, duration: float) -> list[dict]:
-    """Select expressive approved shots, rather than rendering every detected shot."""
+    """Select expressive approved shots while keeping complete semantic units atomic."""
     by_id = {str(x.get("id")): x for x in scenes}
     recommendations = _validated_event_recommendations(notes, events)
     director_shot_ids = _validated_director_shot_ids(notes, scenes)
     global_shot_ids = {str(x) for x in ((notes or {}).get("global_candidate_shot_ids") or [])}
     character_pool_ids = set(director_shot_ids) | global_shot_ids if options.get("edit_mode") == "character_edit" else set(director_shot_ids)
+    blocks = _semantic_blocks(notes, events, scenes)
+    block_by_event = {str(block.get("source_event_id")): block for block in blocks}
+    block_by_id = {str(block.get("id")): block for block in blocks}
+    for event in events:
+        mapped = block_by_id.get(str(event.get("semantic_block_id") or ""))
+        if mapped:
+            block_by_event[str(event.get("id"))] = mapped
+    for block in blocks:
+        if len(block.get("source_event_ids") or []) > 1:
+            for event_id in block.get("source_event_ids") or []:
+                block_by_event[str(event_id)] = block
+    director_sequence = _director_block_sequence(notes, blocks)
+    director_event_rank = {str(block_by_event[block_id].get("source_event_id")): rank
+                           for rank, block_id in enumerate(director_sequence.get("block_ids") or [])
+                           if block_id in block_by_event}
     strict_vertical_ids = {str(x) for x in (options.get("_strict_vertical_candidate_ids") or [])}
     director_rank = {shot_id: rank for rank, shot_id in enumerate(director_shot_ids)}
     target_only = options.get("edit_mode") == "character_edit" and any(
         isinstance(scene, dict) and "target_subject_evidence" in scene for scene in scenes)
+    dialogue_confirmed_ids = {
+        str(scene.get("id")) for scene in scenes
+        if (scene.get("target_subject_evidence") or {}).get("status") == "confirmed"
+    }
     candidates = []
     seen = set()
     for event in arc:
+        event_block = block_by_event.get(str(event.get("id"))) or {}
         event_score = float(recommendations.get(str(event.get("id")), {}).get("score") or 0) / 100.0
         event_shots = []
         for shot_id in event.get("shot_ids") or []:
             shot = by_id.get(str(shot_id))
-            if not shot or shot.get("excluded") or float(shot.get("duration") or 0) < 0.65 or shot["id"] in seen:
+            if (not shot or shot.get("excluded") or
+                    str(shot.get("id")) in {str(x) for x in (options.get("_dialogue_boundary_excluded_shot_ids") or [])} or
+                    float(shot.get("duration") or 0) < 0.65 or shot["id"] in seen):
                 continue
             if strict_vertical_ids and str(shot.get("id")) not in strict_vertical_ids:
                 continue
             if target_only and (shot.get("target_subject_evidence") or {}).get("status") != "confirmed":
                 continue
+            if target_only and _shot_overlaps_unproven_dialogue(shot, event_block, dialogue_confirmed_ids):
+                continue
             score = _shot_expressiveness(shot, event, options, event_score)
             event_shots.append((score, shot))
             seen.add(shot["id"])
         if event_shots:
-            if character_pool_ids and not options.get("_allow_director_pool_expansion"):
+            if character_pool_ids and not options.get("_allow_director_pool_expansion") and not strict_vertical_ids:
                 approved = [item for item in event_shots if str(item[1].get("id")) in character_pool_ids]
-                if approved:
-                    event_shots = approved
+                block = block_by_event.get(str(event.get("id"))) or {}
+                required_ids = {str(value) for value in (block.get("required_dialogue_unit_ids") or [])}
+                continuation = [item for item in event_shots if required_ids.intersection(
+                    {str(unit.get("id")) for unit in _semantic_units_for_shot(blocks, str(item[1].get("id")))})]
+                if approved or continuation:
+                    event_shots = list(dict((str(item[1].get("id")), item)
+                                            for item in approved + continuation).values())
                 else:
                     event_shots = []
             if not event_shots:
@@ -1960,9 +2086,21 @@ def _select_paced_shots(events: list[dict], scenes: list[dict], arc: list[dict],
     profile = _pacing_profile(options)
     target_count = int(math.ceil(duration / float(profile["target"])))
     selected = []
+    selected_ids = set()
     # One anchor per event first keeps a story/character edit visually varied.
     for event, ranked in candidates:
-        selected.append((event, ranked[0][1]))
+        block = block_by_event.get(str(event.get("id"))) or {}
+        required_ids = {str(value) for value in (block.get("required_dialogue_unit_ids") or [])}
+        required_shots = [shot for _score, shot in ranked
+                          if required_ids.intersection({str(unit.get("id")) for unit in
+                                                        _semantic_units_for_shot(blocks, str(shot.get("id")))})]
+        for shot in required_shots:
+            if str(shot.get("id")) not in selected_ids:
+                selected.append((event, shot))
+                selected_ids.add(str(shot.get("id")))
+        if not required_shots and str(ranked[0][1].get("id")) not in selected_ids:
+            selected.append((event, ranked[0][1]))
+            selected_ids.add(str(ranked[0][1].get("id")))
     # Every mode may consume more approved expressive shots when the anchor
     # count cannot carry the requested duration.  Ranking stays local to the
     # selected event arc; no arbitrary neighbouring frames are injected.
@@ -1971,11 +2109,14 @@ def _select_paced_shots(events: list[dict], scenes: list[dict], arc: list[dict],
         chosen = [item[1] for item in selected]
         if len(selected) >= target_count and _selection_capacity(chosen, options) >= duration - 2 / 30:
             break
-        selected.append((event, shot))
-    if options.get("edit_mode") == "character_edit":
-        # A character edit may be non-contiguous, but the output remains easy
-        # to follow when the chosen source anchors are ordered chronologically.
-        selected.sort(key=lambda x: float(x[1].get("start") or 0))
+        if str(shot.get("id")) not in selected_ids:
+            selected.append((event, shot))
+            selected_ids.add(str(shot.get("id")))
+    if director_event_rank:
+        # Stage 6D Director order is an editorial decision.  Chronological
+        # source sorting is only a fallback when no semantic sequence exists.
+        selected.sort(key=lambda x: (director_event_rank.get(str(x[0].get("id")), 999999),
+                                     float(x[1].get("start") or 0)))
     else:
         selected.sort(key=lambda x: float(x[1].get("start") or 0))
     return [shot for _event, shot in selected]
@@ -1988,9 +2129,20 @@ def _select_event_arc(events: list[dict], notes: dict | None, duration: float, o
     recommendations = _validated_event_recommendations(notes, events)
     director_event_order = [str(x) for x in ((notes or {}).get("scene_order") or []) if str(x) in {str(e.get("id")) for e in events}]
     event_order_rank = {event_id: rank for rank, event_id in enumerate(director_event_order)}
+    blocks = _semantic_blocks(notes, events, [], [])
+    semantic_sequence = _director_block_sequence(notes, blocks)
+    semantic_event_order = {}
+    for rank, block_id in enumerate(semantic_sequence.get("block_ids") or []):
+        block = next((row for row in blocks if str(row.get("id")) == str(block_id)), None)
+        for event_id in (block or {}).get("source_event_ids") or [(block or {}).get("source_event_id")]:
+            if event_id:
+                semantic_event_order[str(event_id)] = rank
     mode = str(options.get("edit_mode") or "cinematic_story")
     if mode == "character_edit":
-        target_events = max(3, min(10, int(math.ceil(duration / 4.0))))
+        max_target_events = 48 if options.get("_allow_local_semantic_capacity_extension") else 10
+        target_events = max(3, min(max_target_events, int(math.ceil(duration / 4.0))))
+        if options.get("_allow_local_semantic_capacity_extension") and semantic_event_order:
+            target_events = min(max_target_events, max(target_events, len(semantic_event_order)))
         target_evidence_exists = any("target_subject_shot_count" in event for event in events)
         relevant_events = [event for event in events if (
             float(event.get("target_subject_shot_count") or 0) > 0 if target_evidence_exists else
@@ -2000,6 +2152,7 @@ def _select_event_arc(events: list[dict], notes: dict | None, duration: float, o
             director_event_ids.update(str(x.get("event_id") or x.get("source_id") or "")
                                       for x in (notes.get("recommendations") or []) if isinstance(x, dict))
             director_event_ids.update(str(x) for x in (notes.get("global_candidate_event_ids") or []))
+            director_event_ids.update(str(x) for x in semantic_event_order)
             director_event_ids.discard("")
             if director_event_ids:
                 relevant_events = [event for event in relevant_events if str(event.get("id")) in director_event_ids]
@@ -2015,7 +2168,13 @@ def _select_event_arc(events: list[dict], notes: dict | None, duration: float, o
             for dialogue_event in dialogue_events:
                 if dialogue_event not in event_pool:
                     event_pool.append(dialogue_event)
-        if global_event_ids and event_pool:
+        if semantic_event_order:
+            ranked = [event for event in event_pool if str(event.get("id")) in semantic_event_order]
+            ranked.sort(key=lambda event: (semantic_event_order[str(event.get("id"))],
+                                           float(event.get("start") or 0)))
+            if not options.get("semantic_director_v3"):
+                ranked.extend(event for event in event_pool if event not in ranked)
+        elif global_event_ids and event_pool:
             # Global retrieval is a material search, not a replay of the old
             # four-event Director order.  Pick strong target-supported events
             # from separated source bands first, then fill by evidence.  This
@@ -2053,7 +2212,8 @@ def _select_event_arc(events: list[dict], notes: dict | None, duration: float, o
                     -float(event.get("target_subject_shot_count") or 0),
                     -float(event.get("duration") or 0),
                     float(event.get("start") or 0)))
-                if dialogue_events and not any(event.get("dialogue") for event in ranked[:target_events]):
+            if dialogue_events and not any(event.get("dialogue") for event in ranked[:target_events]) and not (
+                    semantic_event_order and options.get("semantic_director_v3")):
                     dialogue_event = dialogue_events[0]
                     ranked = [event for event in ranked if event is not dialogue_event]
                     ranked.insert(min(target_events - 1, len(ranked)), dialogue_event)
@@ -2078,7 +2238,7 @@ def _select_event_arc(events: list[dict], notes: dict | None, duration: float, o
                                    (not target_evidence_exists or
                                     float(event.get("target_subject_shot_count") or 0) > 0 or
                                     str(event.get("id")) in global_event_ids)]
-            if dialogue_candidates:
+            if dialogue_candidates and not (semantic_event_order and options.get("semantic_director_v3")):
                 dialogue_event = max(dialogue_candidates, key=lambda event: (
                     float(event.get("target_subject_complete_dialogue_seconds") or 0),
                     float(event.get("target_subject_complete_dialogue_shot_count") or 0),
@@ -2095,7 +2255,10 @@ def _select_event_arc(events: list[dict], notes: dict | None, duration: float, o
                         chosen[-1] = dialogue_event
                     else:
                         chosen.append(dialogue_event)
-        chosen = sorted(chosen, key=lambda event: float(event.get("start") or 0))
+        if semantic_event_order:
+            chosen = sorted(chosen, key=lambda event: semantic_event_order.get(str(event.get("id")), 999999))
+        else:
+            chosen = sorted(chosen, key=lambda event: float(event.get("start") or 0))
         concept = str((notes or {}).get("concept") or "Character Edit: visually related anchors across the source")[:300]
         return chosen, concept, "ai_character" if recommendations else "local_character"
     if recommendations:
@@ -2150,7 +2313,9 @@ def _select_event_arc(events: list[dict], notes: dict | None, duration: float, o
 
 def _strict_vertical_preflight(source: Path, source_info: dict, scenes: list[dict], events: list[dict],
                                current_shots: list[dict], notes: dict | None, target_reference: dict,
-                               cancel=None) -> tuple[list[dict], dict]:
+                               cancel=None, cached_vertical: dict | None = None,
+                               boundary_excluded_shot_ids: list[str] | None = None,
+                               boundary_speech_intervals: dict | None = None) -> tuple[list[dict], dict]:
     """Reject unsafe Character Edit shots before timeline construction.
 
     The reserve is limited to Director/global-index candidates with confirmed
@@ -2159,11 +2324,38 @@ def _strict_vertical_preflight(source: Path, source_info: dict, scenes: list[dic
     """
     approved_ids = set(_validated_director_shot_ids(notes, scenes))
     approved_ids.update(str(x) for x in ((notes or {}).get("global_candidate_shot_ids") or []))
+    semantic_blocks = _semantic_blocks(notes, events, scenes)
+    semantic_sequence = _director_block_sequence(notes, semantic_blocks)
+    if semantic_sequence.get("status") == "PASS" and semantic_blocks:
+        allowed_block_ids = {str(value) for value in semantic_sequence.get("block_ids") or []}
+        allowed_event_ids = {str(event_id) for block in semantic_blocks if str(block.get("id")) in allowed_block_ids
+                             for event_id in (block.get("source_event_ids") or [block.get("source_event_id")])}
+        allowed_shot_ids = {str(shot_id) for event in events if str(event.get("id")) in allowed_event_ids
+                            for shot_id in (event.get("shot_ids") or [])}
+        approved_ids.intersection_update(allowed_shot_ids)
     by_id = {str(row.get("id")): row for row in scenes}
+    cached_segments = {}
+    cached_accepted_ids = set()
+    cached_candidate_ids = set()
+    boundary_excluded = {str(value) for value in (boundary_excluded_shot_ids or [])}
+    if (isinstance(cached_vertical, dict) and cached_vertical.get("source_reference_verified") and
+            cached_vertical.get("technical_status", "PASS") == "PASS"):
+        cached_accepted_ids = {str(value) for value in (cached_vertical.get("accepted_shot_ids") or [])}
+        cached_candidate_ids = {str(value) for value in (cached_vertical.get("candidate_shot_ids") or [])}
+        for segment in cached_vertical.get("segments") or []:
+            if not isinstance(segment, dict) or not segment.get("source_id"):
+                continue
+            cached_segments[str(segment["source_id"])] = segment
     ordered_ids = []
     for row in current_shots:
         shot_id = str(row.get("id"))
         if shot_id not in ordered_ids:
+            ordered_ids.append(shot_id)
+    # A verified Stage 6C.5 plan is an immutable technical reserve for the
+    # same source.  Keep those exact approved intervals eligible even when a
+    # later semantic Director pool narrows the current candidate set.
+    for shot_id in cached_segments.keys() | cached_accepted_ids | cached_candidate_ids:
+        if shot_id in by_id and shot_id not in ordered_ids:
             ordered_ids.append(shot_id)
     reserve = [row for row in scenes if str(row.get("id")) in approved_ids and not row.get("excluded")
                and float(row.get("duration") or 0) >= 0.65
@@ -2183,6 +2375,15 @@ def _strict_vertical_preflight(source: Path, source_info: dict, scenes: list[dic
         shot = by_id.get(shot_id)
         if not shot:
             continue
+        cached_segment = cached_segments.get(shot_id)
+        if ((cached_segment or shot_id in cached_accepted_ids) and shot_id not in boundary_excluded and not shot.get("excluded") and
+                float(shot.get("duration") or 0) >= 0.65 and
+                (not cached_segment or
+                 (float(cached_segment.get("source_in") or 0) >= float(shot.get("start") or 0) - 0.15 and
+                  float(cached_segment.get("source_out") or 0) <= float(shot.get("end") or 0) + 0.15 and
+                  float(cached_segment.get("source_out") or 0) > float(cached_segment.get("source_in") or 0)))):
+            accepted.append(shot)
+            continue
         segment = {"source_in": float(shot.get("start") or 0),
                    "source_out": float(shot.get("end") or 0)}
         try:
@@ -2194,6 +2395,9 @@ def _strict_vertical_preflight(source: Path, source_info: dict, scenes: list[dic
         except Exception as exc:  # noqa: BLE001
             center, reason, trajectory, details = None, str(exc)[:180], [], {}
             safe = False
+        if shot_id in boundary_excluded:
+            safe = False
+            reason = "dialogue boundary excluded; checking only safe sub-intervals"
         record = {"source_id": shot_id, "event_id": shot.get("event_id"),
                   "status": "accepted" if safe else "rejected", "reason": reason,
                   "coverage": details.get("coverage", 0.0),
@@ -2203,13 +2407,71 @@ def _strict_vertical_preflight(source: Path, source_info: dict, scenes: list[dic
             accepted.append(shot)
         else:
             rejected.append(record)
+            # A full scene can fail trajectory containment while a shorter
+            # source interval inside the same approved event is safe. For a
+            # dialogue-boundary rejection, only gaps outside the unproven
+            # speech interval are eligible; never hide a bad cut by retaining
+            # the whole source shot.
+            if not details.get("source_letterbox_detected") and float(shot.get("duration") or 0) >= 1.5:
+                event_id = str(shot.get("event_id") or next(
+                    (event.get("id") for event in events if shot_id in {str(x) for x in (event.get("shot_ids") or [])}), ""))
+                shot_start = float(shot.get("start") or 0)
+                shot_end = float(shot.get("end") or shot_start)
+                candidate_ranges = []
+                if shot_id in boundary_excluded:
+                    protected = sorted((float(row.get("start")), float(row.get("end")))
+                                       for row in (boundary_speech_intervals or {}).get(shot_id, [])
+                                       if float(row.get("end") or 0) > float(row.get("start") or 0))
+                    cursor = shot_start
+                    for speech_start, speech_end in protected:
+                        # The gap is already after/before a word-timed speech
+                        # interval. Do not spend a fixed extra margin here:
+                        # the resulting visual-only interval is independently
+                        # crop-proven and must still meet the 0.65 s minimum.
+                        gap_end = min(shot_end, speech_start)
+                        if gap_end - cursor >= 0.65:
+                            candidate_ranges.append((cursor, gap_end))
+                        cursor = max(cursor, speech_end)
+                    if shot_end - cursor >= 0.65:
+                        candidate_ranges.append((cursor, shot_end))
+                else:
+                    sub_length = min(1.0, float(shot.get("duration") or 0))
+                    cursor = shot_start
+                    while cursor + 0.65 <= shot_end + 0.001 and len(candidate_ranges) < 8:
+                        sub_end = min(shot_end, cursor + sub_length)
+                        if sub_end - cursor >= 0.65:
+                            candidate_ranges.append((cursor, sub_end))
+                        cursor += max(0.7, sub_length - 0.15)
+                sub_count = 0
+                for cursor, sub_end in candidate_ranges:
+                    sub_segment = {"source_in": cursor, "source_out": sub_end}
+                    try:
+                        sub_center, sub_reason, sub_trajectory, sub_details = _sample_segment_crop(
+                            source, sub_segment, source_info, cancel=cancel, target_reference=target_reference,
+                            require_target=True)
+                        sub_safe = bool(sub_center is not None and sub_trajectory and
+                                        not sub_details.get("source_letterbox_detected"))
+                    except Exception:  # noqa: BLE001
+                        sub_center, sub_reason, sub_trajectory, sub_details, sub_safe = None, "sub-interval crop failed", [], {}, False
+                    if sub_safe:
+                        clone = dict(shot)
+                        clone["id"] = f"{shot_id}::sub-{cursor:.3f}-{sub_end:.3f}"
+                        clone["start"], clone["end"] = round(cursor, 3), round(sub_end, 3)
+                        clone["duration"] = round(sub_end - cursor, 3)
+                        clone["_semantic_event_id"] = event_id
+                        clone["reframe_center_x"], clone["reframe_center_y"] = sub_center
+                        clone["strict_vertical_subsegment"] = True
+                        accepted.append(clone)
+                        sub_count += 1
         if len(accepted) >= max(len(current_shots), 1) + 10:
             break
     report = {"version": "cinematic-strict-vertical-preflight-1",
               "candidate_count": len(ordered_ids), "accepted_count": len(accepted),
               "rejected_count": len(rejected), "accepted_shot_ids": [str(x.get("id")) for x in accepted],
               "rejected": rejected,
-              "method": "pre-render YuNet target trajectory, safe 9:16 crop containment and source-bar rejection"}
+              "reused_cached_shot_ids": [shot_id for shot_id in ordered_ids if (shot_id in cached_segments or shot_id in cached_accepted_ids) and
+                                         any(str(row.get("id")) == shot_id for row in accepted)],
+              "method": "pre-render YuNet target trajectory, safe 9:16 crop containment and source-bar rejection; verified Stage 6C.5 crop evidence reused for immutable source intervals"}
     return accepted, report
 
 
@@ -2224,6 +2486,17 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
         )
     duration = requested_duration
     target_character = str(options.get("target_character") or options.get("edit_focus_text") or "").strip()
+    semantic_blocks = _semantic_blocks(semantic_notes, events, scenes)
+    director_sequence = _director_block_sequence(semantic_notes, semantic_blocks)
+    block_by_event = {str(block.get("source_event_id")): block for block in semantic_blocks}
+    for block in semantic_blocks:
+        if len(block.get("source_event_ids") or []) > 1:
+            for event_id in block.get("source_event_ids") or []:
+                block_by_event[str(event_id)] = block
+    for event in events:
+        block = block_by_event.get(str(event.get("id")))
+        if block:
+            event["semantic_block_id"] = block.get("id")
     approved_director_shots = _validated_director_shot_ids(semantic_notes, scenes)
     target_reference = (semantic_notes or {}).get("target_subject_reference") if isinstance(semantic_notes, dict) else None
     if not isinstance(target_reference, dict):
@@ -2244,6 +2517,21 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
                     confirmed += 1
             event["target_subject_shot_count"] = confirmed
             target_confirmed_shots += confirmed
+    cached_vertical = options.get("_cached_strict_vertical_plan")
+    if isinstance(cached_vertical, dict) and cached_vertical.get("source_reference_verified"):
+        # Reuse exact source intervals already accepted by Stage 6C.5 only for
+        # the same immutable source. This is provenance reuse, not a new
+        # identity decision or a crop fallback.
+        cached_ids = {str(segment.get("source_id")) for segment in cached_vertical.get("segments") or []
+                      if segment.get("source_id")}
+        for scene in scenes:
+            if str(scene.get("id")) in cached_ids:
+                current = scene.get("target_subject_evidence") or {}
+                if current.get("status") != "confirmed":
+                    scene["target_subject_evidence"] = {
+                        "status": "confirmed", "reason": "Reused exact Stage 6C.5 source-backed vertical/identity evidence",
+                        "source": "stage6c5-quality-gate", "prior_source_id": str(scene.get("id"))}
+        target_confirmed_shots = max(target_confirmed_shots, len(cached_ids))
     target_identity_available = bool(isinstance(target_reference, dict) and target_confirmed_shots >= 3)
     strict_character_request = options.get("edit_mode") == "character_edit" and (
         options.get("ai_scene_selector") or (isinstance(semantic_notes, dict) and
@@ -2257,6 +2545,36 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
             "Every selected shot needs a cross-event visual reference and a concrete temporal subject track; generic face detections are not accepted."
         )
     arc, concept, semantic_status = _select_event_arc(events, semantic_notes, duration, options)
+    # Promote every source event touched by a required utterance into the
+    # owning Director block. Event grouping may split one sentence between
+    # adjacent events; the continuation must follow its owner, not become an
+    # unrelated chronological filler scene.
+    event_by_id = {str(event.get("id")): event for event in events}
+    shot_event_ids = {str(shot_id): str(event.get("id")) for event in events
+                      for shot_id in (event.get("shot_ids") or [])}
+    arc_ids = {str(event.get("id")) for event in arc}
+    for event in list(arc):
+        block = block_by_event.get(str(event.get("id")))
+        if not block:
+            continue
+        for unit in block.get("dialogue_units") or []:
+            if not unit.get("complete"):
+                continue
+            for shot_id in unit.get("source_shot_ids") or []:
+                continuation_id = shot_event_ids.get(str(shot_id))
+                continuation = event_by_id.get(continuation_id)
+                if continuation and continuation_id not in arc_ids:
+                    arc.append(continuation)
+                    arc_ids.add(continuation_id)
+    if director_sequence.get("block_ids"):
+        rank_by_event = {}
+        for rank, block_id in enumerate(director_sequence.get("block_ids") or []):
+            block = next((row for row in semantic_blocks if str(row.get("id")) == str(block_id)), None)
+            for event_id in (block or {}).get("source_event_ids") or [(block or {}).get("source_event_id")]:
+                if event_id:
+                    rank_by_event[str(event_id)] = rank
+        arc.sort(key=lambda event: (rank_by_event.get(str(event.get("id")), 999999),
+                                    float(event.get("start") or 0)))
     shots = _select_paced_shots(events, scenes, arc, semantic_notes, options, duration)
     director_pool_expanded = False
     if (_selection_capacity(shots, options) < duration - 2 / 30 and
@@ -2304,28 +2622,39 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
             shots.append(shot)
             if _selection_capacity(shots, options) >= duration - 2 / 30:
                 break
-        shots.sort(key=lambda row: float(row.get("start") or 0))
+        if director_sequence.get("block_ids"):
+            shots.sort(key=lambda row: _director_shot_key(row, events, semantic_blocks, director_sequence))
+        else:
+            shots.sort(key=lambda row: float(row.get("start") or 0))
     strict_vertical_preflight = None
     if options.get("edit_mode") == "character_edit" and target_identity_available and isinstance(target_reference, dict):
         accepted, strict_vertical_preflight = _strict_vertical_preflight(
-            source, source_info, scenes, events, shots, semantic_notes, target_reference)
+            source, source_info, scenes, events, shots, semantic_notes, target_reference,
+            cached_vertical=options.get("_cached_strict_vertical_plan"),
+            boundary_excluded_shot_ids=options.get("_dialogue_boundary_excluded_shot_ids"),
+            boundary_speech_intervals=options.get("_dialogue_boundary_speech_intervals"))
         accepted_ids = {str(row.get("id")) for row in accepted}
         if not accepted_ids:
             raise InsufficientSuitableFootage(
                 "Strict vertical composition is unavailable: no Director/global-index target shot has a safe full-frame 9:16 crop.")
         options = {**options, "_strict_vertical_candidate_ids": sorted(accepted_ids)}
-        accepted_event_ids = {str(row.get("event_id")) for row in accepted if row.get("event_id")}
-        for event in events:
-            if str(event.get("id")) in accepted_event_ids and event not in arc:
-                arc.append(event)
         shots = _select_paced_shots(events, scenes, arc, semantic_notes, options, duration)
         selected_ids = {str(row.get("id")) for row in shots}
         for row in accepted:
-            if str(row.get("id")) not in selected_ids:
+            if (str(row.get("id")) not in selected_ids and
+                    str(row.get("id")) not in {str(x) for x in (options.get("_dialogue_boundary_excluded_shot_ids") or [])}):
+                row_event_id = str(row.get("_semantic_event_id") or row.get("event_id") or
+                                   shot_event_ids.get(str(row.get("id"))) or "")
+                row_block = block_by_event.get(row_event_id) or {}
+                if _shot_overlaps_unproven_dialogue(row, row_block, accepted_ids):
+                    continue
                 shots.append(row)
                 if _selection_capacity(shots, options) >= duration - 2 / 30:
                     break
-        shots.sort(key=lambda row: float(row.get("start") or 0))
+        if director_sequence.get("block_ids"):
+            shots.sort(key=lambda row: _director_shot_key(row, events, semantic_blocks, director_sequence))
+        else:
+            shots.sort(key=lambda row: float(row.get("start") or 0))
         if strict_vertical_preflight.get("rejected_count"):
             warnings.append("Unsafe letterbox/adaptive candidates were rejected during strict vertical preflight; only safe target crops remain eligible.")
     if _selection_capacity(shots, options) < duration - 2 / 30:
@@ -2367,6 +2696,17 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
             target_pace = max(profile["min"], target_pace * 0.72)
         max_visible_end = rendered + source_length / speed
         target_end = min(duration, rendered + target_pace, max_visible_end)
+        shot_units = [unit for block in semantic_blocks for unit in (block.get("dialogue_units") or [])
+                      if unit.get("complete") and str(shot.get("id")) in {str(x) for x in (unit.get("source_shot_ids") or [])}]
+        if shot_units:
+            semantic_end = target_end
+            for unit in shot_units:
+                source_shots = [str(x) for x in (unit.get("source_shot_ids") or [])]
+                required_source_end = (float(shot.get("end") or 0)
+                                       if source_shots and str(shot.get("id")) != source_shots[-1]
+                                       else float(unit.get("end") or shot.get("end") or 0))
+                semantic_end = max(semantic_end, rendered + max(0.0, required_source_end - float(shot.get("start") or 0)) / speed)
+            target_end = min(duration, semantic_end, max_visible_end)
         marker = None
         if options["beat_sync"] and markers:
             candidates = [x for x in markers if float(x["timeline"]) > rendered + 0.65 and
@@ -2376,6 +2716,15 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
                 nearest = min(candidates, key=lambda x: abs(float(x["timeline"]) - target_end))
                 if abs(float(nearest["timeline"]) - target_end) <= max(1.35, float(phase["pace"]) * 2.0):
                     target_end, marker = float(nearest["timeline"]), nearest
+        if shot_units:
+            semantic_end = target_end
+            for unit in shot_units:
+                source_shots = [str(x) for x in (unit.get("source_shot_ids") or [])]
+                required_source_end = (float(shot.get("end") or 0)
+                                       if source_shots and str(shot.get("id")) != source_shots[-1]
+                                       else float(unit.get("end") or shot.get("end") or 0))
+                semantic_end = max(semantic_end, rendered + max(0.0, required_source_end - float(shot.get("start") or 0)) / speed)
+            target_end = semantic_end
         target_end = min(duration, target_end, max_visible_end)
         has_later_usable_shot = any(float(next_shot.get("duration") or 0) >= 0.65 for next_shot in shots[shot_index + 1:])
         minimum_segment = max(0.5, profile["min"] * 0.45)
@@ -2396,6 +2745,8 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
         transition = (_transition_duration(options, _phase_at(phases, min(duration, target_end))["name"],
                                            len(selected_shots) + 1, source_length)
                       if has_later_usable_shot else 0.0)
+        if shot_units:
+            transition = 0.0
         target_end = min(duration, target_end, max_visible_end - transition)
         if target_end - rendered < max(0.5, profile["min"] * 0.45):
             transition = 0.0
@@ -2439,8 +2790,16 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
         if actual < 0.5:
             continue
         marker = boundary_refs[index]
-        event_id = next((event["id"] for event in arc if shot["id"] in (event.get("shot_ids") or [])), "")
+        event_id = str(shot.get("_semantic_event_id") or next(
+            (event["id"] for event in arc if shot["id"] in (event.get("shot_ids") or [])), ""))
         event = next((event for event in arc if event["id"] == event_id), {})
+        semantic_block = block_by_event.get(str(event_id)) or {}
+        semantic_unit_ids = [str(unit.get("id")) for unit in semantic_block.get("dialogue_units") or []
+                             if unit.get("complete") and str(shot.get("id")) in {str(x) for x in (unit.get("source_shot_ids") or [])}]
+        sequence_rank = next((rank for rank, block_id in enumerate(director_sequence.get("block_ids") or [])
+                              if str(block_id) == str(semantic_block.get("id"))), None)
+        transition_reason = next((row.get("transition_reason") for row in director_sequence.get("rows") or []
+                                  if str(row.get("block_id")) == str(semantic_block.get("id"))), "")
         # Never inherit the face position of a different shot in the event.
         focus_x = float(shot["reframe_center_x"]) if shot.get("reframe_center_x") is not None else 0.5
         focus_y = float(shot["reframe_center_y"]) if shot.get("reframe_center_y") is not None else 0.5
@@ -2448,7 +2807,9 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
         crop_mode = "face_or_person" if options["smart_reframe"] and (shot.get("face_detected") or face_box) else "letterbox_safe"
         ai_rec = recommendations.get(event_id, {}) if semantic_status in {"ai_semantic", "ai_character"} else {}
         target_evidence = shot.get("target_subject_evidence") or {}
-        segments.append({"source_id": shot["id"], "event_id": event_id, "source_in": round(source_in, 3), "source_out": round(source_out, 3),
+        segments.append({"source_id": shot["id"], "event_id": event_id, "semantic_block_id": semantic_block.get("id", ""),
+                         "director_sequence_rank": sequence_rank, "required_dialogue_unit_ids": semantic_unit_ids,
+                         "source_in": round(source_in, 3), "source_out": round(source_out, 3),
                          "approved_source_start": round(float(shot["start"]), 3), "approved_source_end": round(float(shot["end"]), 3),
                          "timeline_in": round(timeline_in, 3), "timeline_out": round(timeline_out, 3), "playback_speed": speed,
                          "crop": {"mode": crop_mode, "smart_reframe": options["smart_reframe"],
@@ -2465,6 +2826,7 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
                          "sync_point_type": "crossfade_start" if marker and transition_in else "hard_cut" if marker else "natural",
                          "sync_error_frames": round((timeline_in - float(marker["timeline"])) * 30, 3) if marker else None,
                          "caption_window": {"start": round(timeline_in + transition_in, 3), "end": round(min(visible_end, timeline_in + actual), 3)},
+                         "transition_reason": transition_reason,
                          "selection_reason": f"{semantic_status}; mode={options.get('edit_mode')}; concept={concept}; event={event_id}; phase={phase['name']}; "
                                              f"ai={ai_rec.get('score')}; dialogue={bool(event.get('dialogue'))}; visual_group={shot.get('visual_group_id')}"})
         rendered += actual - transition_in
@@ -2538,6 +2900,10 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
             "target_character_present": (semantic_notes or {}).get("target_character_present") if isinstance(semantic_notes, dict) else None,
             "target_subject_id": (semantic_notes or {}).get("target_subject_id", "") if isinstance(semantic_notes, dict) else "",
             "target_subject_reference": target_reference,
+            "semantic_blocks": semantic_blocks,
+            "semantic_dialogue_units": [dict(unit) for block in semantic_blocks for unit in (block.get("dialogue_units") or [])],
+            "director_sequence": director_sequence,
+            "semantic_director_required": bool(options.get("ai_scene_selector") and options.get("edit_mode") == "character_edit"),
             "target_identity_status": "confirmed" if target_identity_available else "not_available",
             "approved_director_shot_ids": approved_director_shots,
             "director_scene_order": [str(x) for x in ((semantic_notes or {}).get("scene_order") or [])] if isinstance(semantic_notes, dict) else [],
@@ -2726,6 +3092,9 @@ def validate_plan(plan: dict, source_duration: float) -> list[str]:
             previous_out = to
         if abs(float(plan.get("total_duration") or 0) - _timeline_duration(segments)) > DURATION_TOLERANCE:
             errors.append("Plan duration does not match its rendered timeline after transition overlap.")
+        if plan.get("semantic_director_required"):
+            semantic_report = cinematic_stage6d.semantic_quality_report(plan)
+            errors.extend(f"semantic_{error}" for error in semantic_report.get("errors") or [])
         return errors
     errors, last_out = [], 0.0
     segments = plan.get("segments") if isinstance(plan, dict) else None
@@ -2998,11 +3367,11 @@ def _dialogue_timeline(words: list[dict], plan: dict, options: dict) -> dict:
             source_gap = float(word.get("source_s") or 0) - float(previous.get("source_e") or 0)
             source_changed = str(word.get("source_segment")) != str(previous.get("source_segment"))
             if source_changed and (source_gap < -0.05 or source_gap > 1.05):
-                phrase_groups.extend(cinematic_stage6c.merge_dialogue_phrases(current_group))
+                phrase_groups.extend(cinematic_stage6d.build_dialogue_units(current_group, [], gap=0.55))
                 current_group = []
         current_group.append(word)
     if current_group:
-        phrase_groups.extend(cinematic_stage6c.merge_dialogue_phrases(current_group))
+        phrase_groups.extend(cinematic_stage6d.build_dialogue_units(current_group, [], gap=0.55))
     accepted_word_keys = set()
     dropped_incomplete = 0
     for phrase in phrase_groups:
@@ -3205,6 +3574,104 @@ def prepare_captions(job: dict, source: Path, plan: dict, options: dict, existin
             "word_count": len(remapped), "retained_dialogue_words": len(dialogue["words"]), "warnings": warnings,
             "timeline_file": "captions-timeline.json", "ass_file": "captions.ass",
             "srt_file": "captions.srt"}
+
+
+def _incomplete_dialogue_shot_ids(plan: dict) -> list[str]:
+    """Return selected source shots whose retained ASR lacks boundary proof."""
+    timeline = plan.get("retained_dialogue_timeline") or {}
+    bad = set()
+    for phrase in timeline.get("phrases") or []:
+        if phrase.get("complete") is not False:
+            continue
+        source_ids = phrase.get("source_segments") or []
+        if not source_ids and phrase.get("source_segment"):
+            source_ids = [phrase.get("source_segment")]
+        bad.update(str(value) for value in source_ids if value)
+    selected_ids = {str(row.get("source_id")) for row in plan.get("segments") or []}
+    return sorted(bad & selected_ids)
+
+
+def _incomplete_dialogue_speech_intervals(plan: dict) -> dict[str, list[dict]]:
+    """Map unproven phrases to source-time intervals that must not be cut."""
+    timeline = plan.get("retained_dialogue_timeline") or {}
+    intervals: dict[str, list[dict]] = {}
+    for phrase in timeline.get("phrases") or []:
+        if phrase.get("complete") is not False:
+            continue
+        source_ids = phrase.get("source_segments") or []
+        if not source_ids and phrase.get("source_segment"):
+            source_ids = [phrase.get("source_segment")]
+        words = phrase.get("words") or phrase.get("source_words") or []
+        for source_id in source_ids:
+            local_words = [word for word in words if str(word.get("source_segment") or "") == str(source_id)]
+            source_start = [float(word.get("source_s")) for word in local_words if word.get("source_s") is not None]
+            source_end = [float(word.get("source_e")) for word in local_words if word.get("source_e") is not None]
+            start = min(source_start) if source_start else phrase.get("source_start")
+            end = max(source_end) if source_end else phrase.get("source_end")
+            if start is None or end is None or float(end) <= float(start):
+                continue
+            intervals.setdefault(str(source_id), []).append({"start": round(float(start), 3),
+                                                              "end": round(float(end), 3)})
+    return intervals
+
+
+def _make_plan_with_dialogue_boundaries(source: Path, source_info: dict, scenes: list[dict], options: dict,
+                                        music: dict | None, music_analysis: dict | None, reason: str,
+                                        warnings: list[str], ai_notes: dict | None, events: list[dict],
+                                        job: dict, existing_words: list[dict], cancel=None) -> tuple[dict, dict]:
+    """Build a plan, then reject and rebuild shots with unproven speech ends."""
+    attempts = 1 if not options.get("semantic_director_v3") else 4
+    last_bad = []
+    for attempt in range(attempts):
+        plan = make_plan(source, source_info, scenes, options, music, music_analysis, reason, warnings,
+                         ai_notes=ai_notes, events=events)
+        caption_result = prepare_captions(job, source, plan, options, existing_words=existing_words, cancel=cancel)
+        plan["captions"] = caption_result
+        last_bad = _incomplete_dialogue_shot_ids(plan)
+        if not last_bad:
+            if attempt:
+                job["dialogue_boundary_rebuilds"] = attempt
+            return plan, caption_result
+        excluded = set(str(value) for value in (options.get("_dialogue_boundary_excluded_shot_ids") or []))
+        excluded.update(last_bad)
+        options["_dialogue_boundary_excluded_shot_ids"] = sorted(excluded)
+        speech_intervals = dict(options.get("_dialogue_boundary_speech_intervals") or {})
+        for source_id, rows in _incomplete_dialogue_speech_intervals(plan).items():
+            speech_intervals.setdefault(source_id, []).extend(rows)
+        options["_dialogue_boundary_speech_intervals"] = speech_intervals
+        warnings.append("Dialogue boundary proof rejected source shots " + ", ".join(last_bad) +
+                        "; the semantic plan was rebuilt without those incomplete utterance boundaries.")
+    raise InsufficientSuitableFootage(
+        "Dialogue boundary integrity could not be proven for the remaining approved character material: " +
+        ", ".join(last_bad) + ". Choose another focus or provide more source material."
+    )
+
+
+def _preplan_dialogue_context(source: Path, scenes: list[dict], options: dict, job: dict,
+                              existing_words: list[dict], cancel=None) -> list[dict]:
+    """Refresh bounded ASR context for the already-approved candidate reserve."""
+    if not (options.get("semantic_director_v3") and options.get("edit_mode") == "character_edit"):
+        return existing_words
+    notes = job.get("cached_director_notes") if isinstance(job.get("cached_director_notes"), dict) else {}
+    ids = set(str(value) for value in (notes.get("approved_shot_ids") or []))
+    ids.update(str(value) for value in (notes.get("global_candidate_shot_ids") or []))
+    ids.update(str(value) for value in (options.get("target_reference_shot_ids") or []))
+    cached_vertical = options.get("_cached_strict_vertical_plan")
+    if isinstance(cached_vertical, dict):
+        ids.update(str(value) for value in (cached_vertical.get("accepted_shot_ids") or []))
+        ids.update(str(row.get("source_id")) for row in cached_vertical.get("segments") or [] if row.get("source_id"))
+    by_id = {str(row.get("id")): row for row in scenes}
+    candidates = [by_id[shot_id] for shot_id in sorted(ids) if shot_id in by_id and not by_id[shot_id].get("excluded")]
+    if not candidates:
+        return existing_words
+    # The cap is deliberately bounded: this is local ASR/VAD preparation for
+    # the approved reserve, never a full-film transcription request.
+    candidates = candidates[:48]
+    fake_plan = {"segments": [{"source_id": row["id"], "source_in": row["start"], "source_out": row["end"],
+                                "timeline_in": 0.0, "timeline_out": row["duration"]}
+                               for row in candidates]}
+    _extract_selected_words(source, fake_plan, options, job, existing_words, cancel=cancel)
+    return _read_existing_dialogue(job)
 
 
 def _ffmpeg_cancel(cmd: list[str], cancel=None):
@@ -5015,23 +5482,30 @@ def _update(job: dict, **values):
 
 
 def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis: dict | None = None,
-                    music: dict | None = None, cancel=None) -> dict:
+                    music: dict | None = None, dialogue: list[dict] | None = None, cancel=None) -> dict:
     primary_model = options.get("discovery_model") or options.get("ai_model") or "google/gemini-2.5-flash-lite"
     director_model = options.get("director_model") or os.getenv("PEAKCUT_CINEMATIC_FINAL_MODEL") or "google/gemini-2.5-flash"
     job_dir = Path(job["dir"]).resolve()
     scene_data = _json_read(job_dir / "scene-analysis.json", {})
     scenes = scene_data.get("scenes") if isinstance(scene_data, dict) else []
     scenes = scenes if isinstance(scenes, list) else []
+    semantic_blocks = cinematic_stage6d.build_semantic_blocks(events, scenes, dialogue or [])
     target_character = str(options.get("target_character") or options.get("edit_focus_text") or "target character")[:160]
     reference_shot_ids = options.get("_resolved_target_reference_shot_ids") or _resolve_target_reference_shot_ids(scenes, options)
-    user_reference = cinematic_stage6c.build_target_subject_reference(
-        events, reference_shot_ids, "", target_character, confirmed_by="user", allow_global=True) if reference_shot_ids else None
+    cached_reference = options.get("_cached_target_subject_reference")
+    user_reference = cached_reference if isinstance(cached_reference, dict) else (
+        cinematic_stage6c.build_target_subject_reference(
+            events, reference_shot_ids, "", target_character, confirmed_by="user", allow_global=True) if reference_shot_ids else None)
     global_report = None
     if user_reference:
-        _update(job, stage="Global Character Discovery: indexing the full timeline", progress=0.37)
-        global_report = global_character_discovery(events, scenes, user_reference,
-                                                   float(job.get("source", {}).get("duration") or 0),
-                                                   output_dir=job_dir, cancel=cancel)
+        cached_global = options.get("_cached_global_discovery")
+        if isinstance(cached_global, dict) and cached_global.get("status") in {"ready", "available"}:
+            global_report = dict(cached_global)
+        else:
+            _update(job, stage="Global Character Discovery: indexing the full timeline", progress=0.37)
+            global_report = global_character_discovery(events, scenes, user_reference,
+                                                       float(job.get("source", {}).get("duration") or 0),
+                                                       output_dir=job_dir, cancel=cancel)
     if not options.get("ai_scene_selector"):
         if options.get("edit_mode") == "character_edit" and user_reference:
             return {"status": "available" if global_report.get("status") == "ready" else "fallback_local",
@@ -5042,6 +5516,7 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                     "director_candidate_event_ids": global_report.get("candidate_event_ids", [])[:12],
                     "candidate_event_ids": [str(x.get("id")) for x in events], "recommendations": [], "structure": [],
                     "scene_order": global_report.get("candidate_event_ids", [])[:12],
+                    "semantic_blocks": semantic_blocks,
                     "approved_shot_ids": list(user_reference.get("source_shot_ids") or []),
                     "global_candidate_shot_ids": global_report.get("candidate_shot_ids", []),
                     "global_candidate_event_ids": global_report.get("confirmed_event_ids", []),
@@ -5090,10 +5565,12 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                               "focus_mode": shot.get("focus_mode"), "visual_group_id": shot.get("visual_group_id"),
                               "subject_detections": detection_summary,
                               "subject_track_ids": shot.get("subject_track_ids") or []})
+        semantic_block = next((block for block in semantic_blocks if str(block.get("source_event_id")) == str(event.get("id"))), {})
         rows.append({"event_id": event["id"], "start": event["start"], "end": event["end"], "duration": event["duration"],
                      "shot_count": event["shot_count"], "dialogue": event.get("dialogue", ""),
                      "focus_mode": event.get("focus_mode"), "subject_track_count": event.get("subject_track_count", 0),
-                     "subject_tracks": event.get("subject_tracks") or [], "shots": shot_rows, "frame_labels": frame_labels})
+                     "subject_tracks": event.get("subject_tracks") or [], "shots": shot_rows, "frame_labels": frame_labels,
+                     "semantic_block": semantic_block})
     if any(not row["frame_labels"] for row in rows):
         return {"status": "fallback_local", "model": primary_model, "calls": 0,
                 "estimated_cost_usd": None, "semantic": False, "error": "Grouped-event frames were not available for the bounded AI request."}
@@ -5109,10 +5586,13 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                      "high_energy_sections": (music_analysis or {}).get("high_energy_sections", [])[:12],
                      "music_start_offset": options.get("music_start_offset", 0),
                      "target_duration": options.get("duration", 30)}
-    prompt_base = ("Create a bounded cinematic edit director plan from the event batches below. Music was selected and analyzed before this request. Do not invent content, "
-              "do not use local paths, and do not select an event unless its attached frames support the decision. "
-              "Return an object with concept, target_character (only a neutral visual description unless the frames/dialogue prove a name), target_character_present (boolean), target_subject_id (subject-XXX only when temporal observations support it), "
-              "emotional_direction, opening_hook, build_up, climax, resolution, "
+    prompt_base = ("Create a bounded Semantic Director V3 plan from the source-backed semantic blocks below. Music was selected and analyzed before this request. Do not invent events, dialogue, characters, or traits. "
+              "Use only block_id/event_id values supplied in the candidate rows and treat their full_original_dialogue as immutable source text. "
+              "Return one central theme, concept, emotional_direction, hook, build_up, climax, outro/resolution, and a sequence of semantic blocks. "
+              "Each sequence item must contain block_id, phase, reason, transition_reason, required_dialogue_unit_ids, and allowed_visual_interludes. "
+              "A transition_reason is mandatory for every adjacent pair. Do not join unrelated phrases from different source conversations merely because the same character speaks. "
+              "Keep a complete utterance atomic; it may span several sequential source shots. Music accents may guide cuts only at allowed boundaries and may not cut a required utterance. "
+              "Also return target_character (only a neutral visual description unless the frames/dialogue prove a name), target_character_present (boolean), target_subject_id (subject-XXX only when temporal observations support it), "
               "recommendations (event_id, score 0-100, phase hook/build_up/climax/resolution, reason), scene_order, approved_shot_ids, structure and caption_intent. "
               "Prefer character/event continuity over motion or sharpness. Character Edit may select related events across the whole source, not only one event arc. "
               "The attached images are in the frame_labels order in each row. Atmosphere=" + options["atmosphere"] + "; Edit Mode=" + options.get("edit_mode", "cinematic_story") +
@@ -5127,13 +5607,19 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
         discovery_rows.append({**row, "frame_labels": row["frame_labels"][:1]})
         discovery_images.extend(local[:1])
     prompt = prompt_base + "Discovery event batches:\n" + json.dumps(discovery_rows, ensure_ascii=False)
-    schema = {"type": "object", "properties": {"concept": {"type": "string"}, "target_character": {"type": "string"},
+    schema = {"type": "object", "properties": {"theme": {"type": "string"}, "concept": {"type": "string"}, "target_character": {"type": "string"},
                                                    "target_character_present": {"type": "boolean"}, "target_subject_id": {"type": "string"},
                                                    "emotional_direction": {"type": "string"}, "opening_hook": {"type": "string"},
-                                                   "build_up": {"type": "string"}, "climax": {"type": "string"}, "resolution": {"type": "string"},
+                                                   "hook": {"type": "string"}, "build_up": {"type": "string"}, "climax": {"type": "string"},
+                                                   "outro": {"type": "string"}, "resolution": {"type": "string"},
                                                    "recommendations": {"type": "array", "items": {"type": "object", "properties": {
                                                        "event_id": {"type": "string"}, "score": {"type": "number"},
                                                        "phase": {"type": "string"}, "reason": {"type": "string"}}}},
+                                                   "sequence": {"type": "array", "items": {"type": "object", "properties": {
+                                                       "block_id": {"type": "string"}, "phase": {"type": "string"},
+                                                       "reason": {"type": "string"}, "transition_reason": {"type": "string"},
+                                                       "required_dialogue_unit_ids": {"type": "array", "items": {"type": "string"}},
+                                                       "allowed_visual_interludes": {"type": "array", "items": {"type": "string"}}}}},
                                                    "scene_order": {"type": "array"}, "approved_shot_ids": {"type": "array", "items": {"type": "string"}},
                                                    "structure": {"type": "array"}, "caption_intent": {"type": "string"}}}
     try:
@@ -5141,21 +5627,39 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
         audit = {}
         attempts = [{"stage": "discovery", "requested_model": primary_model, "input_event_ids": [x["event_id"] for x in discovery_rows],
                      "image_count": len(discovery_images), "status": "started"}]
-        try:
-            answer, model, spent = brain.ask_ai(prompt, schema, purpose="Cinematic semantic montage", timeout=45, cheap=True,
-                                                images=discovery_images, audit=audit, model_override=primary_model)
-            attempts[-1].update(status="success", used_model=model, input_tokens=audit.get("input_tokens", 0),
-                                output_tokens=audit.get("output_tokens", 0))
-        except Exception as exc:
-            attempts[-1].update(status="failed", error=str(exc)[:240])
-            raise
+        if options.get("semantic_director_only"):
+            # Reuse the existing Discovery/index result; this run may spend
+            # its bounded AI allowance only on the new semantic Director.
+            cached_notes = options.get("_cached_discovery_notes")
+            answer = dict(cached_notes) if isinstance(cached_notes, dict) else {}
+            answer.setdefault("recommendations", [])
+            model, spent = "reused-global-discovery", 0
+            attempts[-1].update(status="reused", used_model=model, input_tokens=0, output_tokens=0)
+        else:
+            try:
+                answer, model, spent = brain.ask_ai(prompt, schema, purpose="Cinematic semantic montage", timeout=45, cheap=True,
+                                                    images=discovery_images, audit=audit, model_override=primary_model)
+                attempts[-1].update(status="success", used_model=model, input_tokens=audit.get("input_tokens", 0),
+                                    output_tokens=audit.get("output_tokens", 0))
+            except Exception as exc:
+                attempts[-1].update(status="failed", error=str(exc)[:240])
+                raise
         if isinstance(answer, list):
             answer = {"concept": "", "recommendations": answer, "structure": []}
         recs = _validated_event_recommendations({"status": "available", "recommendations": (answer or {}).get("recommendations") if isinstance(answer, dict) else []}, events)
         if not recs:
-            return {"status": "fallback_local", "model": model, "calls": len(attempts), "tokens": spent,
-                    "attempts": attempts, "discovery_candidate_event_ids": [x["event_id"] for x in discovery_rows],
-                    "estimated_cost_usd": None, "semantic": False, "error": "The AI response did not contain valid event IDs and scores."}
+            if options.get("semantic_director_only"):
+                # Cached candidate IDs bound the Director input; they do not
+                # become an editorial decision until the new Director orders
+                # them and supplies transition reasoning.
+                answer["recommendations"] = [{"event_id": row["event_id"], "score": 50,
+                                               "phase": "build_up", "reason": "Source-backed cached Discovery candidate."}
+                                              for row in discovery_rows]
+                recs = _validated_event_recommendations({"status": "available", "recommendations": answer["recommendations"]}, events)
+            if not recs:
+                return {"status": "fallback_local", "model": model, "calls": len(attempts), "tokens": spent,
+                        "attempts": attempts, "discovery_candidate_event_ids": [x["event_id"] for x in discovery_rows],
+                        "estimated_cost_usd": None, "semantic": False, "error": "The AI response did not contain valid event IDs and scores."}
         prices = getattr(brain, "VIEWER_TOKEN_PRICES", {})
         discovery_used_model = model
         def cost(audit_data, model_name):
@@ -5173,11 +5677,14 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                 events, reference_shot_ids, (answer or {}).get("target_subject_id", "") if isinstance(answer, dict) else "",
                 (answer or {}).get("target_character", target_character) if isinstance(answer, dict) else target_character,
                 confirmed_by="user+director" if user_reference else "director", allow_global=True)
-        if target_reference:
+        if target_reference and not (options.get("semantic_director_only") and isinstance(options.get("_cached_global_discovery"), dict)
+                                     and options.get("_cached_global_discovery", {}).get("status") in {"ready", "available"}):
             _update(job, stage="Global Character Discovery: matching all indexed events", progress=0.41)
             global_report = global_character_discovery(events, scenes, target_reference,
                                                        float(job.get("source", {}).get("duration") or 0),
                                                        output_dir=job_dir, cancel=cancel)
+        elif options.get("semantic_director_only") and isinstance(options.get("_cached_global_discovery"), dict):
+            global_report = dict(options["_cached_global_discovery"])
         final_model = str(director_model or "").strip()
         director_used_model = ""
         final_error = ""
@@ -5186,8 +5693,11 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
         # a false billing claim. A user can opt out by using one model.
         ranked_recommendations = [event_id for event_id, _ in sorted(recs.items(), key=lambda item: (-float(item[1].get("score") or 0), item[1].get("rank", 0)))]
         retrieved_events = list((global_report or {}).get("confirmed_event_ids") or [])
-        director_limit = 12 if options.get("edit_mode") == "character_edit" else 4
-        director_ids = list(dict.fromkeys(ranked_recommendations + retrieved_events + [str(x["event_id"]) for x in discovery_rows]))[:director_limit]
+        director_limit = 8 if options.get("edit_mode") == "character_edit" else 4
+        candidate_priority = (retrieved_events + ranked_recommendations
+                              if options.get("edit_mode") == "character_edit" and retrieved_events
+                              else ranked_recommendations + retrieved_events)
+        director_ids = list(dict.fromkeys(candidate_priority + [str(x["event_id"]) for x in discovery_rows]))[:director_limit]
         if not director_ids:
             director_ids = [str(x["event_id"]) for x in discovery_rows[:4]]
         rows_by_id = {str(row["event_id"]): row for row in rows}
@@ -5221,8 +5731,37 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                                                        "duration": shot.get("duration"), "face_detected": bool(shot.get("face_detected")),
                                                        "focus_mode": shot.get("focus_mode"), "visual_group_id": shot.get("visual_group_id"),
                                                        "subject_detections": [], "subject_track_ids": shot.get("subject_track_ids") or []})
-        director_rows = [rows_by_id[event_id] for event_id in director_ids if event_id in rows_by_id]
-        director_images = [image for row in director_rows for image in event_images.get(str(row["event_id"]), [])]
+        director_rows = []
+        director_images = []
+        for event_id in director_ids:
+            if event_id not in rows_by_id:
+                continue
+            # Keep candidate breadth (up to 12 events) while bounding the
+            # multimodal payload to one source-backed frame per event. The
+            # textual rows still carry the full source-backed scene context.
+            row = dict(rows_by_id[event_id])
+            local_images = (event_images.get(str(event_id), []) or [])[:1]
+            row["frame_labels"] = (row.get("frame_labels") or [])[:len(local_images)]
+            block = row.get("semantic_block") if isinstance(row.get("semantic_block"), dict) else {}
+            row["semantic_block"] = {key: block.get(key) for key in (
+                "id", "source_event_id", "source_intervals", "source_start", "source_end", "duration", "block_type",
+                "content", "characters", "character_role", "full_original_dialogue", "dialogue_context",
+                "action_or_emotion", "theme_tags", "allowed_edit_boundaries", "vertical_crop_suitability")
+                if key in block}
+            row["shots"] = [{key: shot.get(key) for key in (
+                "shot_id", "start", "end", "duration", "face_detected", "focus_mode", "visual_group_id",
+                "subject_track_ids") if key in shot} for shot in (row.get("shots") or [])]
+            director_rows.append(row)
+            director_images.extend(local_images)
+        if options.get("semantic_director_only"):
+            # Global Discovery already supplied visual identity evidence. Keep
+            # two visual anchors for the new Director while keeping this
+            # bounded paid call well below the Stage 6D allowance; all other
+            # candidates remain fully represented by text/source intervals.
+            director_images = director_images[:2]
+            for index, row in enumerate(director_rows):
+                if index >= 2:
+                    row["frame_labels"] = []
         budget_guard = {"budget_usd": 0.50, "estimated_before_director_usd": round(estimated, 8),
                         "director_call_allowed": bool(final_model and final_model != model and estimated <= 0.25 and len(director_images) <= 36),
                         "image_billing_available": False}
@@ -5236,14 +5775,15 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                 final_prompt = prompt_base + "Director candidate batches (selected from discovery; re-check only these attached frames):\n" + json.dumps(director_rows, ensure_ascii=False) + \
                                "\nDiscovery review (use only as a hint):\n" + json.dumps(answer, ensure_ascii=False)
                 final_answer, final_used, final_spent = brain.ask_ai(final_prompt, schema, purpose="Cinematic final semantic plan",
-                                                                     timeout=45, cheap=False, images=director_images, audit=final_audit,
+                                                                     timeout=120, cheap=False, images=director_images, audit=final_audit,
                                                                      model_override=final_model)
                 attempts[-1].update(status="success", used_model=final_used, input_tokens=final_audit.get("input_tokens", 0),
                                     output_tokens=final_audit.get("output_tokens", 0))
                 director_used_model = final_used
                 final_answer = final_answer if isinstance(final_answer, dict) else {"recommendations": final_answer}
                 final_recs = _validated_event_recommendations({"status": "available", "recommendations": final_answer.get("recommendations")}, events)
-                if final_recs:
+                final_sequence = cinematic_stage6d.director_sequence(final_answer, semantic_blocks)
+                if final_recs or final_sequence.get("status") == "PASS":
                     answer, recs, model, spent, concept = final_answer, final_recs, final_used, spent + final_spent, str(final_answer.get("concept") or concept)[:300]
                     estimated += cost(final_audit, final_used)
                 else:
@@ -5256,7 +5796,8 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
         raw_approved_shots = (answer or {}).get("approved_shot_ids", []) if isinstance(answer, dict) else []
         approved_shots = [str(x) for x in raw_approved_shots if str(x) in allowed_director_shots]
         all_reference_shots = list(dict.fromkeys(reference_shot_ids + approved_shots))
-        if all_reference_shots:
+        if all_reference_shots and not (options.get("semantic_director_only") and isinstance(options.get("_cached_global_discovery"), dict)
+                                       and options.get("_cached_global_discovery", {}).get("status") in {"ready", "available"}):
             target_reference = cinematic_stage6c.build_target_subject_reference(
                 events, all_reference_shots, (answer or {}).get("target_subject_id") if isinstance(answer, dict) else "",
                 (answer or {}).get("target_character", target_character) if isinstance(answer, dict) else target_character,
@@ -5269,6 +5810,7 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                          if str(shot.get("shot_id")) in set(approved_shots)]
         identity_track_evidence = bool(target_reference and approved_rows and
                                        all(shot.get("subject_track_ids") or shot.get("subject_detections") for shot in approved_rows))
+        sequence = cinematic_stage6d.director_sequence(answer if isinstance(answer, dict) else {}, semantic_blocks)
         result = {"status": "available", "model": director_used_model or discovery_used_model,
                   "discovery_model": discovery_used_model, "director_model": director_used_model or final_model,
                   "calls": len(attempts), "tokens": spent,
@@ -5282,6 +5824,7 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                   "director_candidate_event_ids": director_ids,
                   "candidate_event_ids": [x["id"] for x in candidates], "recommendations": (answer or {}).get("recommendations", []),
                   "structure": (answer or {}).get("structure", []), "scene_order": (answer or {}).get("scene_order", []),
+                  "semantic_blocks": semantic_blocks, "director_sequence": sequence,
                   "approved_shot_ids": approved_shots,
                   "global_candidate_shot_ids": (global_report or {}).get("candidate_shot_ids", []),
                   "global_candidate_event_ids": (global_report or {}).get("confirmed_event_ids", []),
@@ -5289,13 +5832,14 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                    "target_character_present": (answer or {}).get("target_character_present") is True,
                    "target_subject_id": str((answer or {}).get("target_subject_id") or "")[:80],
                    "identity_track_evidence": bool(identity_track_evidence),
-                   "target_subject_reference": target_reference,
+                  "target_subject_reference": target_reference,
                   "target_character": str((answer or {}).get("target_character") or "")[:160],
+                  "theme": str((answer or {}).get("theme") or "")[:240],
                   "emotional_direction": str((answer or {}).get("emotional_direction") or "")[:240],
-                  "opening_hook": str((answer or {}).get("opening_hook") or "")[:240],
+                  "opening_hook": str((answer or {}).get("hook") or (answer or {}).get("opening_hook") or "")[:240],
                   "build_up": str((answer or {}).get("build_up") or "")[:240],
                   "climax": str((answer or {}).get("climax") or "")[:240],
-                  "resolution": str((answer or {}).get("resolution") or "")[:240],
+                  "resolution": str((answer or {}).get("outro") or (answer or {}).get("resolution") or "")[:240],
                   "caption_intent": str((answer or {}).get("caption_intent") or "")[:240],
                   "music_context": music_context, "concept": concept, "semantic": True}
         if final_error:
@@ -5420,6 +5964,9 @@ def quality_gate(plan: dict, output: Path, captions_timeline: Path | None = None
     checks["source_boundaries"] = not validate_plan(plan, float(plan.get("source_duration") or 0))
     checks["transition_overlap"] = all(float((x.get("transition") or {}).get("duration") or 0) <= 0.3 for x in segments)
     checks["beat_alignment"] = all(x.get("sync_error_frames") is None or abs(float(x["sync_error_frames"])) <= 1.5 for x in segments)
+    semantic_report = cinematic_stage6d.semantic_quality_report(plan) if plan.get("semantic_director_required") else {"status": "NOT_APPLICABLE", "checks": {}, "errors": []}
+    for name, value in (semantic_report.get("checks") or {}).items():
+        checks[f"semantic_{name}"] = bool(value)
     music_segment = plan.get("music_segment") or {}
     music_duration = float(plan.get("music_duration") or 0)
     checks["music_duration"] = not music_segment or not music_duration or float(music_segment.get("end") or 0) <= music_duration + DURATION_TOLERANCE
@@ -5543,6 +6090,7 @@ def quality_gate(plan: dict, output: Path, captions_timeline: Path | None = None
             "actual_duration": actual_duration, "character_coverage": coverage if character_edit else None,
             "technical_errors": technical_errors, "artistic_warnings": artistic_warnings,
             "caption_pixel_check": caption_pixel_check, "artistic_diagnostics": artistic_diagnostics,
+            "semantic_review": semantic_report,
             "errors": technical_errors,
             "artistic_acceptance": "NOT_RUN", "listening_acceptance": "NOT_RUN", "rights_acceptance": "SEPARATE_LICENSE_GATE",
             "note": "Mechanical media and plan checks only; a contact sheet or decoded MP4 does not establish artistic, listening, owner or publication acceptance.",
@@ -5571,6 +6119,17 @@ def _run_job(job: dict):
     uid = job["user"]
     source = Path(job["source_path"])
     options = normalize_options(job.get("effective_options") or job.get("options"))
+    # Internal Stage 6D replay controls are supplied by the bounded production
+    # runner, never by the public options form.  They allow an existing
+    # source-backed Discovery/index to be reused without weakening normal
+    # option validation.
+    for key in ("_cached_target_subject_reference", "_cached_global_discovery", "_cached_discovery_notes",
+                "_allow_local_semantic_capacity_extension", "_cached_strict_vertical_plan",
+                "_dialogue_boundary_excluded_shot_ids", "_dialogue_boundary_speech_intervals"):
+        if isinstance(job.get(key), dict):
+            options[key] = job[key]
+        elif job.get(key) is True:
+            options[key] = True
     render_candidate = None
     def cancelled():
         return bool(job.get("cancel_requested"))
@@ -5624,6 +6183,7 @@ def _run_job(job: dict):
                 ai_notes = {"status": "not_requested"}
             if options.get("edit_mode") == "character_edit":
                 dialogue = _read_existing_dialogue(job)
+                dialogue = _preplan_dialogue_context(source, scenes, options, job, dialogue, cancel=cancelled)
                 events = analyze_events(scenes, Path(job["dir"]), dialogue=dialogue, cancel=cancelled)
                 options["_resolved_target_reference_shot_ids"] = _resolve_target_reference_shot_ids(scenes, options)
                 saved_reference = ai_notes.get("target_subject_reference") if isinstance(ai_notes.get("target_subject_reference"), dict) else None
@@ -5635,20 +6195,25 @@ def _run_job(job: dict):
                     ai_notes["global_discovery"] = rebuilt_discovery
                     ai_notes["global_candidate_shot_ids"] = rebuilt_discovery.get("candidate_shot_ids", [])
                     ai_notes["global_candidate_event_ids"] = rebuilt_discovery.get("confirmed_event_ids", [])
-            _json_write(_job_file(job, "director-report.json"), {"version": "cinematic-director-6c", **ai_notes})
+            dialogue = _read_existing_dialogue(job) if options.get("edit_mode") == "character_edit" else []
+            semantic_blocks = cinematic_stage6d.build_semantic_blocks(events, scenes, dialogue)
+            ai_notes.setdefault("semantic_blocks", semantic_blocks)
+            _json_write(_job_file(job, "semantic-blocks.json"), {"version": cinematic_stage6d.SEMANTIC_VERSION,
+                                                                  "blocks": ai_notes.get("semantic_blocks") or semantic_blocks,
+                                                                  "dialogue_units": [unit for block in (ai_notes.get("semantic_blocks") or semantic_blocks)
+                                                                                     for unit in (block.get("dialogue_units") or [])]})
+            _json_write(_job_file(job, "director-report.json"), {"version": "cinematic-director-6d", **ai_notes})
             reason = job.get("selection_reason") or "Saved local music and scene analysis reused."
             warnings = [x for x in (job.get("warnings") or [])
                         if "selected event sequence ended" not in str(x).lower()]
-            plan = make_plan(source, source_info, scenes, options, music, music_analysis, reason, warnings,
-                             ai_notes=ai_notes, events=events)
+            plan, caption_result = _make_plan_with_dialogue_boundaries(
+                source, source_info, scenes, options, music, music_analysis, reason, warnings,
+                ai_notes, events, job, dialogue, cancel=cancelled)
             if music:
                 selected_with_segment = dict(music)
                 selected_with_segment["segment"] = plan.get("music_segment")
                 _update(job, selected_music={k: v for k, v in selected_with_segment.items() if k != "analysis"})
             _ensure_renderable_plan(plan, source_info["duration"], music_path)
-            dialogue = _read_existing_dialogue(job)
-            caption_result = prepare_captions(job, source, plan, options, existing_words=dialogue, cancel=cancelled)
-            plan["captions"] = caption_result
             _json_write(_job_file(job, "edit-plan.json"), plan)
             license_meta = (music or {}).get("license") if music else {"status": "not_applicable", "reason": "Original Audio"}
             _json_write(_job_file(job, "license.json"), {"track_id": (music or {}).get("track_id", ""), "license": license_meta,
@@ -5716,7 +6281,14 @@ def _run_job(job: dict):
             else:
                 scenes = analyze_scenes(source, Path(job["dir"]), cancel=cancelled)
             dialogue = _read_existing_dialogue(job)
-            events = analyze_events(scenes, Path(job["dir"]), dialogue=dialogue, cancel=cancelled)
+            dialogue = _preplan_dialogue_context(source, scenes, options, job, dialogue, cancel=cancelled)
+            cached_events_data = _json_read(_job_file(job, "event-analysis.json"), {})
+            cached_events = cached_events_data.get("events") if isinstance(cached_events_data, dict) else None
+            if job.get("reuse_cached_event_analysis") and isinstance(cached_events, list) and cached_events_data.get("version") == "cinematic-semantic-4":
+                events = cached_events
+                _update(job, stage="Reusing cached YuNet/event analysis", progress=0.34)
+            else:
+                events = analyze_events(scenes, Path(job["dir"]), dialogue=dialogue, cancel=cancelled)
             if not dialogue and options.get("audio_mode") != "music_only" and source_info.get("has_audio"):
                 _update(job, stage="Finding complete dialogue", progress=0.34)
                 dialogue = _discover_dialogue(source, Path(job["dir"]), source_info, events, options, cancel=cancelled)
@@ -5724,19 +6296,33 @@ def _run_job(job: dict):
             options["_resolved_target_reference_shot_ids"] = _resolve_target_reference_shot_ids(scenes, options)
             if options.get("edit_mode") == "character_edit" and options.get("_resolved_target_reference_shot_ids"):
                 _update(job, stage="Global Character Discovery: preparing reference frames", progress=0.36)
+            semantic_blocks = cinematic_stage6d.build_semantic_blocks(events, scenes, dialogue)
+            _json_write(_job_file(job, "semantic-blocks.json"), {"version": cinematic_stage6d.SEMANTIC_VERSION,
+                                                                  "blocks": semantic_blocks,
+                                                                  "dialogue_units": [unit for block in semantic_blocks
+                                                                                     for unit in (block.get("dialogue_units") or [])]})
             _json_write(_job_file(job, "scene-analysis.json"), {"version": "cinematic-scenes-6c", "source": source.name, "scenes": scenes})
-            ai_notes = _ai_scene_notes(job, events, options, music_analysis=music_analysis, music=music, cancel=cancelled)
+            if job.get("reuse_cached_director_notes") and isinstance(job.get("cached_director_notes"), dict):
+                ai_notes = dict(job["cached_director_notes"])
+                # Rebind the cached Director order to the current source-backed
+                # blocks after any event/ASR cache refresh; no new paid call is
+                # made during a deterministic rerender.
+                ai_notes["semantic_blocks"] = semantic_blocks
+                ai_notes["director_sequence"] = _director_block_sequence(ai_notes, semantic_blocks)
+            else:
+                ai_notes = _ai_scene_notes(job, events, options, music_analysis=music_analysis, music=music,
+                                           dialogue=dialogue, cancel=cancelled)
             _json_write(_job_file(job, "ai-scene-selection.json"), ai_notes)
-            _json_write(_job_file(job, "director-report.json"), {"version": "cinematic-director-6c", **ai_notes})
+            _json_write(_job_file(job, "director-report.json"), {"version": "cinematic-director-6d", **ai_notes})
             _update(job, stage="Building music-aligned edit plan", progress=0.48)
-            plan = make_plan(source, source_info, scenes, options, music, music_analysis, reason, warnings, ai_notes=ai_notes, events=events)
+            plan, caption_result = _make_plan_with_dialogue_boundaries(
+                source, source_info, scenes, options, music, music_analysis, reason, warnings,
+                ai_notes, events, job, dialogue, cancel=cancelled)
             if music:
                 selected_with_segment = dict(music)
                 selected_with_segment["segment"] = plan.get("music_segment")
                 _update(job, selected_music={k: v for k, v in selected_with_segment.items() if k != "analysis"})
             _ensure_renderable_plan(plan, source_info["duration"], Path(music["path"]) if music else None)
-            caption_result = prepare_captions(job, source, plan, options, existing_words=dialogue, cancel=cancelled)
-            plan["captions"] = caption_result
             _json_write(_job_file(job, "edit-plan.json"), plan)
             license_meta = (music or {}).get("license") if music else {"status": "not_applicable", "reason": "Original Audio"}
             _json_write(_job_file(job, "license.json"), {"track_id": (music or {}).get("track_id", ""), "license": license_meta,

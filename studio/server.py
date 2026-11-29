@@ -1493,7 +1493,7 @@ def music_media(tid: str):
 
 @app.get("/media/cinematic/{jid}/{name}")
 def cinematic_media(jid: str, name: str):
-    if not re.fullmatch(r"(?:result\.mp4|edit-plan\.json|music-analysis\.json|scene-analysis\.json|event-analysis\.json|ai-scene-selection\.json|license\.json|metrics\.json|captions-timeline\.json|captions\.ass|captions\.srt|quality-gate\.json|render-contract\.json|director-report\.json|crop-diagnostics\.json|audio-metrics\.json|contact-sheet\.jpg|dialogue-component\.wav|music-component\.wav)", name):
+    if not re.fullmatch(r"(?:result\.mp4|edit-plan\.json|music-analysis\.json|scene-analysis\.json|event-analysis\.json|ai-scene-selection\.json|license\.json|metrics\.json|render-metrics\.json|captions-timeline\.json|captions-timeline-report\.json|captions\.ass|captions\.srt|quality-gate\.json|render-contract\.json|director-report\.json|director-shot-report\.json|selection-audit\.json|target-material-blocker\.json|crop-diagnostics\.json|crop-trajectory\.json|character-coverage\.json|audio-metrics\.json|speech-music-balance\.json|contact-sheet\.jpg|global-discovery\.json|dialogue-component\.wav|music-component\.wav|artifact-hash\.json|final-decode\.json|stage6c-comparison\.json)", name):
         raise HTTPException(404)
     job = _cinematic_or_404(jid)
     path = Path(job["dir"]) / name

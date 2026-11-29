@@ -2394,6 +2394,7 @@ const RU = {
   "status.insufficient": "Недостаточно подходящего материала", "status.quality_gate": "Проверка качества не пройдена",
   "errors.insufficient": "Недостаточно подходящего материала для выбранной длительности. Выберите более короткий монтаж или измените тему монтажа.",
   "cinematic.source": "Исходное видео", "cinematic.confirmed_local": "только подтверждённая локальная библиотека",
+  "cinematic.reference_frames": "Референсные кадры персонажа", "cinematic.reference_note": "Выберите 2–12 кадров прямо из исходного видео; одежда и цвет не являются доказательством личности.",
   "cinematic.no_music": "без музыки", "cinematic.music_track": "Музыкальный трек", "cinematic.library_empty": "Библиотека пуста",
   "cinematic.music_file": "Музыкальный файл", "cinematic.upload_note": "Файл используется только для этого эдита, если не сохранить его ниже.",
   "cinematic.save_upload": "Также сохранить этот файл в музыкальной библиотеке", "cinematic.intensity": "Интенсивность эффектов",
@@ -3816,6 +3817,7 @@ function drawCinematic() {
         <label>${tr("cinematic.intensity", "Effects intensity")}<select id="ce_intensity"><option value="light">${tr("cinematic.light", "Light")}</option><option value="medium" selected>${tr("cinematic.medium", "Medium")}</option><option value="strong">${tr("cinematic.strong", "Strong")}</option></select></label>
         <label>${tr("cinematic.edit_focus", "Edit Focus")}<select id="ce_focus"><option value="auto">${tr("cinematic.auto", "Auto")}</option><option value="character">${tr("cinematic.character_description", "Character name or description")}</option><option value="event">${tr("cinematic.specific_event", "Specific event")}</option><option value="emotional">${tr("cinematic.emotional_moment", "Emotional moment")}</option><option value="action">${tr("cinematic.action_sequence", "Action sequence")}</option></select></label>
         <label id="ce_focus_text_wrap" hidden>${tr("cinematic.focus_description", "Focus description")}<input id="ce_focus_text" type="text" maxlength="240" placeholder="e.g. Guy chooses to become a hero"></label>
+        <div id="ce_reference_wrap" class="wide" hidden><div>${tr("cinematic.reference_frames", "Character reference frames")}</div><p class="cin-note">${tr("cinematic.reference_note", "Choose 2–12 frames directly from the source video; clothing and colour are not identity proof.")}</p><div id="ce_reference_picker" class="cin-note"></div></div>
         <label>${tr("cinematic.audio_language", "Audio language")}<select id="ce_audio_language"><option value="">${tr("cinematic.auto", "Auto")}</option><option value="ru">Русский</option><option value="en">English</option></select></label>
         <label>${tr("cinematic.audio_track", "Audio track")}<select id="ce_audio_track"><option value="-1">${tr("cinematic.auto_track", "Auto by language")}</option><option value="0">${tr("cinematic.russian_track", "Track 0 · Russian / DUB")}</option><option value="1">${tr("cinematic.english_track", "Track 1 · English / Original")}</option></select></label>
         <label>${tr("cinematic.music_offset", "Music start offset")}<input id="ce_offset" type="number" min="0" step="0.1" value="0"> ${tr("common.seconds", "seconds")}</label>
@@ -3916,7 +3918,7 @@ function ceJobHtml(j) {
     : j.status === "cancelled" ? tr("cinematic.cancelled", "Cancelled") : j.status === "done" ? tr("cinematic.ready", "Ready") : ceStageLabel(j.stage || j.status);
   const musicLine = j.status === "music_required" ? `<p class="bad">${stage}</p>` : selected.title ? `<p class="cin-note">${tr("cinematic.music", "Music")}: <b>${esc(selected.title)}</b>${segment.start !== undefined ? ` · ${tr("cinematic.used", "used")} ${fmt(segment.start)}–${fmt(segment.end)} ${tr("common.seconds", "s")}` : ""}</p>` : "";
   const concept = j.edit_concept || j.target_character || j.edit_mode ? `<p class="cin-note"><b>${esc(ceEditModeLabel(j.edit_mode))}</b>${j.target_character ? ` · ${tr("cinematic.focus_short", "focus")}: ${esc(j.target_character)}` : ""}${j.edit_concept ? `<br>${esc(ceMessage(j.edit_concept))}` : ""}</p>` : "";
-  const diagnosticLinks = files.plan ? `<a class="btn sm" href="${esc(files.plan)}" target="_blank" rel="noopener">${tr("cinematic.open_plan", "Open plan")}</a>${files.director_report ? `<a class="btn sm" href="${esc(files.director_report)}" target="_blank" rel="noopener">${tr("cinematic.director_report", "Director report")}</a>` : ""}${files.quality_gate ? `<a class="btn sm" href="${esc(files.quality_gate)}" target="_blank" rel="noopener">${tr("cinematic.quality_gate", "Quality gate")}</a>` : ""}${files.metrics ? `<a class="btn sm" href="${esc(files.metrics)}" target="_blank" rel="noopener">${tr("cinematic.metrics", "Metrics")}</a>` : ""}${files.crop_diagnostics ? `<a class="btn sm" href="${esc(files.crop_diagnostics)}" target="_blank" rel="noopener">${tr("cinematic.crop_diagnostics", "Crop diagnostics")}</a>` : ""}${files.contact_sheet ? `<a class="btn sm" href="${esc(files.contact_sheet)}" target="_blank" rel="noopener">${tr("cinematic.contact_sheet", "Contact sheet")}</a>` : ""}${files.error ? `<a class="btn sm" href="${esc(files.error)}" target="_blank" rel="noopener">${tr("cinematic.diagnostics", "Diagnostics")}</a>` : ""}` : "";
+  const diagnosticLinks = files.plan ? `<a class="btn sm" href="${esc(files.plan)}" target="_blank" rel="noopener">${tr("cinematic.open_plan", "Open plan")}</a>${files.director_report ? `<a class="btn sm" href="${esc(files.director_report)}" target="_blank" rel="noopener">${tr("cinematic.director_report", "Director report")}</a>` : ""}${files.global_discovery ? `<a class="btn sm" href="${esc(files.global_discovery)}" target="_blank" rel="noopener">Global discovery</a>` : ""}${files.quality_gate ? `<a class="btn sm" href="${esc(files.quality_gate)}" target="_blank" rel="noopener">${tr("cinematic.quality_gate", "Quality gate")}</a>` : ""}${files.metrics ? `<a class="btn sm" href="${esc(files.metrics)}" target="_blank" rel="noopener">${tr("cinematic.metrics", "Metrics")}</a>` : ""}${files.crop_diagnostics ? `<a class="btn sm" href="${esc(files.crop_diagnostics)}" target="_blank" rel="noopener">${tr("cinematic.crop_diagnostics", "Crop diagnostics")}</a>` : ""}${files.contact_sheet ? `<a class="btn sm" href="${esc(files.contact_sheet)}" target="_blank" rel="noopener">${tr("cinematic.contact_sheet", "Contact sheet")}</a>` : ""}${files.error ? `<a class="btn sm" href="${esc(files.error)}" target="_blank" rel="noopener">${tr("cinematic.diagnostics", "Diagnostics")}</a>` : ""}` : "";
   const audioPreview = files.dialogue_component || files.music_component ? `<div class="cin-note">${tr("cinematic.audio_preview", "Audio diagnostics")}${files.dialogue_component ? `<br><audio controls preload="none" src="${esc(files.dialogue_component)}"></audio>` : ""}${files.music_component ? `<br><audio controls preload="none" src="${esc(files.music_component)}"></audio>` : ""}</div>` : "";
   const rebuild = j.status === "error" && files.plan ? `<button type="button" class="btn sm primary" data-ce="rebuild" data-id="${esc(j.id)}">${tr("cinematic.rebuild", "Rebuild edit")}</button>` : "";
   const renderAgain = done && files.video ? `<button type="button" class="btn sm" data-ce="rerender" data-id="${esc(j.id)}">${tr("cinematic.render_again", "Render again")}</button>` : "";
@@ -3931,6 +3933,7 @@ async function loadCinematic() {
 }
 function ceFormOptions() {
   const val = id => $(id)?.value;
+  const target_reference_times = [...document.querySelectorAll("#ce_reference_picker input[data-ref-time]:checked")].map(x => Number(x.dataset.refTime)).filter(Number.isFinite).slice(0, 12);
   return {music_source: val("#ce_music_source"), music_track_id: val("#ce_track"), music_upload_id: S.ce.musicUpload?.id || "", music_genre: val("#ce_genre"), atmosphere: val("#ce_atmosphere"),
     duration: Number(val("#ce_duration")), effects_intensity: val("#ce_intensity"), music_start_offset: Number(val("#ce_offset") || 0),
     beat_sync: $("#ce_beat")?.checked, dynamic_zoom: $("#ce_zoom")?.checked, color_grading: $("#ce_grade")?.checked,
@@ -3940,7 +3943,7 @@ function ceFormOptions() {
     discovery_model: val("#ce_discovery_model"), director_model: val("#ce_director_model"), ai_model: val("#ce_discovery_model"),
     audio_mode: val("#ce_audio_mode"), audio_language: val("#ce_audio_language"), audio_track_index: Number(val("#ce_audio_track") || -1),
     speech_volume_db: Number(val("#ce_voice_volume") || 0), music_volume_db: Number(val("#ce_music_volume") || -15), ducking_depth_db: Number(val("#ce_ducking_depth") || 15),
-    target_character: val("#ce_focus") === "character" ? val("#ce_focus_text") : "",
+    target_character: val("#ce_focus") === "character" ? val("#ce_focus_text") : "", target_reference_times,
     caption_mode: val("#ce_caption_mode"), caption_style: val("#ce_caption_style"), caption_language: val("#ce_caption_language"),
     caption_size: Number(val("#ce_caption_size") || 96), caption_position: val("#ce_caption_position"),
     caption_color: (val("#ce_caption_color") || "FFF8EE").replace(/^#/, ""), caption_highlight_color: (val("#ce_caption_highlight") || "FFD27A").replace(/^#/, "")};
@@ -3954,11 +3957,35 @@ function cePreviewCaption() {
   p.style.borderColor = `#${($("#ce_caption_highlight")?.value || "FFD27A").replace(/^#/, "")}`;
   p.style.fontSize = `${Math.max(14, Math.min(28, Number($("#ce_caption_size")?.value || 96) / 5))}px`;
 }
+async function ceBuildReferencePicker(video) {
+  const wrap = $("#ce_reference_wrap"), picker = $("#ce_reference_picker");
+  if (!wrap || !picker || !video?.duration || !Number.isFinite(video.duration)) return;
+  const count = Math.min(12, Math.max(6, Math.ceil(video.duration / 180)));
+  const times = Array.from({length: count}, (_, i) => count === 1 ? 0 : (video.duration - 0.1) * i / (count - 1));
+  const canvas = document.createElement("canvas"); canvas.width = 240; canvas.height = 135;
+  const seek = at => new Promise(resolve => {
+    let finished = false;
+    const done = () => { if (finished) return; finished = true; video.removeEventListener("seeked", done); resolve(); };
+    video.addEventListener("seeked", done, {once:true}); video.currentTime = Math.max(0, Math.min(video.duration - 0.05, at));
+    setTimeout(done, 700);
+  });
+  picker.innerHTML = "";
+  for (const at of times) {
+    await seek(at);
+    const ctx = canvas.getContext("2d"); ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+    const label = document.createElement("label"); label.style.cssText = "display:inline-flex;flex-direction:column;gap:4px;width:31%;margin:4px;vertical-align:top;color:var(--text);font-size:12px";
+    label.innerHTML = `<img alt="Reference at ${at.toFixed(1)} seconds" src="${canvas.toDataURL("image/jpeg", .72)}" style="width:100%;aspect-ratio:16/9;object-fit:cover;border:1px solid var(--line)"><span><input type="checkbox" data-ref-time="${at.toFixed(3)}"> ${at.toFixed(1)} s</span>`;
+    picker.appendChild(label);
+  }
+  wrap.hidden = false;
+}
 function cePreviewVideo(file) {
   const video = $("#ce_caption_preview_video"); if (!video) return;
   const previous = video.dataset.objectUrl; if (previous) URL.revokeObjectURL(previous);
-  if (!file) { video.hidden = true; video.removeAttribute("src"); delete video.dataset.objectUrl; return; }
+  const wrap = $("#ce_reference_wrap"), picker = $("#ce_reference_picker");
+  if (!file) { video.hidden = true; video.removeAttribute("src"); delete video.dataset.objectUrl; if (wrap) wrap.hidden = true; if (picker) picker.innerHTML = ""; return; }
   const objectUrl = URL.createObjectURL(file); video.dataset.objectUrl = objectUrl; video.src = objectUrl; video.hidden = false;
+  video.onloadedmetadata = () => ceBuildReferencePicker(video);
 }
 async function cePreviewMusic() {
   const note = $("#ce_music_status"); if (!note) return;
@@ -6769,8 +6796,9 @@ document.addEventListener("change", e => {
     $("#ce_focus_text_wrap").hidden = e.target.value === "auto";
     return;
   }
-  if (e.target.id === "ce_edit_mode" && ["character_edit", "action_edit", "phonk_aura"].includes(e.target.value)) {
-    $("#ce_hard_cut").checked = true;
+  if (e.target.id === "ce_edit_mode") {
+    if (["character_edit", "action_edit", "phonk_aura"].includes(e.target.value)) $("#ce_hard_cut").checked = true;
+    const wrap = $("#ce_reference_wrap"); if (wrap) wrap.hidden = e.target.value !== "character_edit";
   }
   if (["ce_caption_mode", "ce_caption_style", "ce_caption_language", "ce_caption_size", "ce_caption_position", "ce_caption_color", "ce_caption_highlight"].includes(e.target.id)) return cePreviewCaption();
   if (["ce_track", "ce_atmosphere", "ce_genre", "ce_duration", "ce_offset"].includes(e.target.id)) return cePreviewMusic();

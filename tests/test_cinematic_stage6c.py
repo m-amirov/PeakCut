@@ -111,6 +111,34 @@ trajectory = c.smooth_subject_trajectory([
 check("crop trajectory is smoothed and bounded", len(trajectory) == 2 and all("center_x" in x for x in trajectory) and
       abs(trajectory[1]["center_x"] - trajectory[0]["center_x"]) <= .12 + 1e-6)
 
+multi_view = lambda value: {"x": .2, "y": .1, "w": .2, "h": .3, "confidence": .92,
+                             "appearance": [1, 0, 0], "identity_descriptor": value,
+                             "descriptor_version": "gray-gradient-1"}
+global_events = [
+    {"id": "e1", "start": 0, "end": 2, "shot_ids": ["g1"], "subject_tracks": [{"id": "subject-001", "observations": [
+        {"time": 1, "shot_id": "g1", "box": multi_view([1, 0, 0, 0]), "confidence": .92,
+         "appearance": [1, 0, 0], "identity_descriptor": [1, 0, 0, 0]}]}]},
+    {"id": "e2", "start": 10, "end": 12, "shot_ids": ["g2"], "subject_tracks": [{"id": "subject-002", "observations": [
+        {"time": 11, "shot_id": "g2", "box": multi_view([.98, .02, 0, 0]), "confidence": .91,
+         "appearance": [1, 0, 0], "identity_descriptor": [.98, .02, 0, 0]}]}]},
+    {"id": "e3", "start": 20, "end": 22, "shot_ids": ["g3"], "subject_tracks": []},
+    {"id": "e4", "start": 30, "end": 32, "shot_ids": ["g4"], "subject_tracks": []},
+]
+global_scenes = [
+    {"id": "g1", "start": 0, "end": 2, "duration": 2, "subject_track_ids": ["subject-001"], "subject_detections": [multi_view([1, 0, 0, 0])]},
+    {"id": "g2", "start": 10, "end": 12, "duration": 2, "subject_track_ids": ["subject-002"], "subject_detections": [multi_view([.98, .02, 0, 0])]},
+    {"id": "g3", "start": 20, "end": 22, "duration": 2, "subject_track_ids": [], "subject_detections": [multi_view([.97, .03, 0, 0])]},
+    {"id": "g4", "start": 30, "end": 32, "duration": 2, "subject_track_ids": [], "subject_detections": [multi_view([0, 1, 0, 0])]},
+]
+global_reference = c.build_target_subject_reference(global_events[:2], ["g1", "g2"], "", "target", confirmed_by="user", allow_global=True)
+global_report = c.discover_global_candidates(global_events, global_scenes, global_reference, source_duration=32)
+check("global discovery promotes a new event only after multi-view identity agreement",
+      global_reference["identity_scope"] == "global_multi_view" and "e3" in global_report["confirmed_event_ids"] and
+      "g3" in global_report["candidate_shot_ids"] and global_report["rejection_reasons"].get("target reference not detected") == 1)
+check("global discovery keeps an auditable full-index rejection row",
+      global_report["searched_candidate_count"] == 4 and any(row["shot_id"] == "g4" and row["status"] != "confirmed"
+                                                              for row in global_report["candidate_reasons"]))
+
 if fails:
     raise SystemExit("\n".join(fails))
 print("ALL PASSED")

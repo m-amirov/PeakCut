@@ -40,7 +40,7 @@ with ctx.as_user("u_local"):
     check("unsupported locale values are rejected", invalid_rejected)
 
 required_controls = [
-    "ce_edit_mode", "ce_focus", "ce_discovery_model", "ce_director_model", "ce_audio_mode",
+    "ce_edit_mode", "ce_planning_mode", "ce_focus", "ce_discovery_model", "ce_director_model", "ce_audio_mode",
     "ce_caption_mode", "ce_caption_style", "ce_caption_language", "ce_caption_preview", "ce_hard_cut",
 ]
 for control in required_controls:

@@ -63,6 +63,7 @@ DEFAULT_OPTIONS = {
     "audio_ducking": True,
     "target_platform": "local",
     "ai_scene_selector": False,
+    "planning_mode": "stage6c5",
     "semantic_director_v3": False,
     "semantic_director_only": False,
     "edit_focus": "auto",
@@ -530,6 +531,17 @@ def normalize_options(options: dict | None) -> dict:
               "keep_original_dialogue", "audio_ducking", "ai_scene_selector", "semantic_director_v3",
               "semantic_director_only"):
         out[k] = bool(out[k])
+    requested_semantic_mode = bool(raw.get("semantic_director_v3") or raw.get("semantic_director_only"))
+    out["planning_mode"] = str(raw.get("planning_mode") or
+                                ("semantic_director" if requested_semantic_mode else "stage6c5")).lower()
+    if out["planning_mode"] not in {"stage6c5", "semantic_director"}:
+        raise ValueError("Choose a supported cinematic planning mode.")
+    if out["planning_mode"] == "semantic_director":
+        out["semantic_director_v3"] = True
+        out["semantic_director_only"] = bool(raw.get("semantic_director_only", True))
+    else:
+        out["semantic_director_v3"] = False
+        out["semantic_director_only"] = False
     out["edit_focus"] = str(out.get("edit_focus") or "auto").lower()
     if out["edit_focus"] not in EDIT_FOCUS:
         raise ValueError("Choose a supported Edit Focus.")
@@ -3730,6 +3742,68 @@ def _dialogue_timeline(words: list[dict], plan: dict, options: dict) -> dict:
                             "source_segment": source_segment,
                             "source_s": round(min(float(word["source_s"]) for word in segment_words), 3),
                             "source_e": round(max(float(word["source_e"]) for word in segment_words), 3)})
+    # The selected semantic variant already carries source-backed completion
+    # proof.  Caption ASR is intentionally limited to selected intervals, so
+    # rebuilding phrases from that bounded word list can make a complete unit
+    # look unfinished merely because its following context was not selected.
+    # Restore completion only when every source word is present and the
+    # selected source intervals cover the complete semantic unit atomically.
+    semantic_units = {str(unit.get("id")): unit for unit in plan.get("semantic_dialogue_units") or []
+                      if unit.get("complete")}
+    selected_unit_ids = {str(value) for segment in plan.get("segments") or []
+                         for value in (segment.get("required_dialogue_unit_ids") or [])}
+    selected_ranges = []
+    for segment in plan.get("segments") or []:
+        try:
+            left, right = float(segment["source_in"]), float(segment["source_out"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if right > left:
+            selected_ranges.append((left, right))
+    selected_ranges.sort()
+
+    def source_word_key(word):
+        try:
+            start = float(word.get("source_s", word.get("s")))
+            end = float(word.get("source_e", word.get("e")))
+        except (AttributeError, TypeError, ValueError):
+            return None
+        return (str(word.get("w") or "").strip().lower(), round(start, 3), round(end, 3))
+
+    available_word_keys = {key for key in (source_word_key(word) for word in valid) if key}
+
+    def selected_covers(start, end):
+        cursor = float(start)
+        for left, right in selected_ranges:
+            if right <= cursor + 0.001:
+                continue
+            if left > cursor + 0.05:
+                break
+            cursor = max(cursor, right)
+            if cursor >= float(end) - 0.05:
+                return True
+        return cursor >= float(end) - 0.05
+
+    for unit_id, unit in semantic_units.items():
+        if selected_unit_ids and unit_id not in selected_unit_ids:
+            continue
+        unit_words = [word for word in unit.get("words") or [] if source_word_key(word)]
+        if not unit_words or any(source_word_key(word) not in available_word_keys for word in unit_words):
+            continue
+        try:
+            unit_start, unit_end = float(unit["start"]), float(unit["end"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not selected_covers(unit_start, unit_end):
+            continue
+        candidates = [phrase for phrase in phrases
+                      if min(float(phrase.get("source_e") or 0), unit_end) -
+                      max(float(phrase.get("source_s") or 0), unit_start) > 0.05]
+        if len(candidates) != 1:
+            continue
+        candidate = candidates[0]
+        candidate["complete"] = True
+        candidate["boundary_proof"] = "semantic_complete_source_interval"
     retained = [word for word in retained
                 if (str(word.get("source_segment") or ""), round(float(word.get("s") or 0), 3),
                     round(float(word.get("e") or 0), 3), str(word.get("w") or "")) in accepted_word_keys]
@@ -3891,18 +3965,72 @@ def prepare_captions(job: dict, source: Path, plan: dict, options: dict, existin
 
 
 def _incomplete_dialogue_shot_ids(plan: dict) -> list[str]:
-    """Return selected source shots whose retained ASR lacks boundary proof."""
+    """Return selected intervals that actually contain an unproven utterance.
+
+    A source shot can contain more than one editorial interval.  Matching only
+    the source-id used to make the whole shot look unsafe, even when the
+    semantic variant selected a later silent or completed-utterance interval
+    from that shot.  Boundary rejection therefore has to use the persisted
+    source timestamps as well as the parent-shot identity.
+    """
     timeline = plan.get("retained_dialogue_timeline") or {}
+    phrases = [phrase for phrase in timeline.get("phrases") or []
+               if phrase.get("complete") is False]
+    selected = list(plan.get("segments") or [])
+
+    def parent_id(value) -> str:
+        return str(value or "").split("::sub-", 1)[0]
+
+    def phrase_bounds(phrase):
+        starts, ends = [], []
+        for key in ("source_s", "source_start"):
+            if phrase.get(key) is not None:
+                try:
+                    starts.append(float(phrase[key]))
+                except (TypeError, ValueError):
+                    pass
+        for key in ("source_e", "source_end"):
+            if phrase.get(key) is not None:
+                try:
+                    ends.append(float(phrase[key]))
+                except (TypeError, ValueError):
+                    pass
+        if starts and ends and max(ends) > min(starts):
+            return min(starts), max(ends)
+        words = phrase.get("words") or phrase.get("source_words") or []
+        for word in words:
+            try:
+                starts.append(float(word.get("source_s")))
+                ends.append(float(word.get("source_e")))
+            except (AttributeError, TypeError, ValueError):
+                continue
+        if starts and ends and max(ends) > min(starts):
+            return min(starts), max(ends)
+        return None
+
     bad = set()
-    for phrase in timeline.get("phrases") or []:
-        if phrase.get("complete") is not False:
+    for segment in selected:
+        source_id = str(segment.get("source_id") or "")
+        if not source_id:
             continue
-        source_ids = phrase.get("source_segments") or []
-        if not source_ids and phrase.get("source_segment"):
-            source_ids = [phrase.get("source_segment")]
-        bad.update(str(value) for value in source_ids if value)
-    selected_ids = {str(row.get("source_id")) for row in plan.get("segments") or []}
-    return sorted(bad & selected_ids)
+        try:
+            segment_start = float(segment["source_in"])
+            segment_end = float(segment["source_out"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        for phrase in phrases:
+            source_ids = phrase.get("source_segments") or []
+            if not source_ids and phrase.get("source_segment"):
+                source_ids = [phrase.get("source_segment")]
+            if not any(parent_id(source_id) == parent_id(value) for value in source_ids if value):
+                continue
+            bounds = phrase_bounds(phrase)
+            # Missing source timestamps are unsafe: retain the fail-closed
+            # behaviour when the persisted ASR evidence cannot locate a phrase.
+            if bounds is None or min(segment_end, bounds[1]) - max(segment_start, bounds[0]) > 0.05:
+                bad.add(source_id)
+                break
+    return sorted(bad)
 
 
 def _incomplete_dialogue_speech_intervals(plan: dict) -> dict[str, list[dict]]:

@@ -2363,7 +2363,7 @@ const RU = {
   "shell.settings_short": "Ключ ИИ и подключённые приложения",
   "updates.updated": "PeakCut обновлён до последней версии", "common.got_it": "Понятно", "common.later": "Позже",
   "cinematic.title": "Кинематографический монтаж", "cinematic.note": "Загрузите MP4, MKV или MOV. PeakCut сохранит исходник, локально найдёт сцены и создаст воспроизводимый план монтажа.",
-  "cinematic.music_source": "Источник музыки", "cinematic.edit_mode": "Режим монтажа", "cinematic.atmosphere": "Атмосфера",
+  "cinematic.music_source": "Источник музыки", "cinematic.edit_mode": "Режим монтажа", "cinematic.planning_mode": "Режим планирования", "cinematic.stage6c5_stable": "Стабильный Stage 6C.5", "cinematic.semantic_director_experimental": "Экспериментальный Semantic Director (включается явно)", "cinematic.atmosphere": "Атмосфера",
   "cinematic.music_genre": "Жанр музыки", "cinematic.duration": "Длительность", "cinematic.edit_focus": "Тема монтажа",
   "cinematic.discovery_model": "Модель поиска сцен", "cinematic.director_model": "Модель режиссуры", "cinematic.audio_mode": "Аудиорежим", "cinematic.audio_language": "Язык аудиодорожки", "cinematic.audio_track": "Аудиодорожка", "cinematic.auto_track": "Авто по языку", "cinematic.russian_track": "Дорожка 0 · Russian / DUB", "cinematic.english_track": "Дорожка 1 · English / Original", "cinematic.voice_volume": "Громкость оригинального звука, dB", "cinematic.music_volume": "Громкость фоновой музыки, dB", "cinematic.ducking_depth": "Степень приглушения музыки", "cinematic.ducking_light": "Лёгкое приглушение · 3 dB", "cinematic.ducking_balanced": "Сбалансированное · 6 dB", "cinematic.ducking_voice": "Приоритет голоса · 10 dB",
   "cinematic.caption_mode": "Режим субтитров", "cinematic.caption_style": "Стиль субтитров", "cinematic.caption_language": "Язык субтитров",
@@ -3808,6 +3808,7 @@ function drawCinematic() {
       <div class="fields">
         <label class="wide">${tr("cinematic.source", "Source video")}<input id="ce_video" type="file" accept="video/mp4,video/quicktime,video/x-matroska,.mp4,.mov,.mkv"></label>
         <label>${tr("cinematic.music_source", "Music source")}<select id="ce_music_source"><option value="auto">${tr("cinematic.auto", "Auto")} — ${tr("cinematic.confirmed_local", "confirmed local library only")}</option><option value="library">${tr("cinematic.library_choose", "Library — choose a track")}</option><option value="upload">${tr("cinematic.upload_music", "Upload — use this file for this edit")}</option><option value="original_audio">${tr("cinematic.original_audio", "Original Audio")} — ${tr("cinematic.no_music", "no music")}</option></select></label>
+        <label>${tr("cinematic.planning_mode", "Planning mode")}<select id="ce_planning_mode"><option value="stage6c5">${tr("cinematic.stage6c5_stable", "Stable Stage 6C.5")}</option><option value="semantic_director">${tr("cinematic.semantic_director_experimental", "Experimental Semantic Director (explicit opt-in)")}</option></select></label>
         <label>${tr("cinematic.edit_mode", "Edit mode")}<select id="ce_edit_mode"><option value="cinematic_story">${tr("cinematic.story", "Cinematic Story")}</option><option value="character_edit">${tr("cinematic.character", "Character Edit")}</option><option value="action_edit">${tr("cinematic.action", "Action Edit")}</option><option value="emotional_edit">${tr("cinematic.emotional", "Emotional Edit")}</option><option value="phonk_aura">${tr("cinematic.phonk", "Phonk / Aura Edit")}</option></select></label>
         <label>${tr("cinematic.atmosphere", "Atmosphere")}<select id="ce_atmosphere"><option value="dramatic">${tr("cinematic.atmosphere_values", "Dramatic")}</option><option value="dark_cinematic">${tr("cinematic.dark_cinematic", "Dark Cinematic")}</option><option value="emotional">${tr("cinematic.emotional_value", "Emotional")}</option><option value="epic">${tr("cinematic.epic", "Epic")}</option><option value="natural_film">${tr("cinematic.natural_film", "Natural Film")}</option><option value="phonk">${tr("cinematic.phonk_value", "Phonk")}</option></select></label>
         <label>${tr("cinematic.music_genre", "Music genre")}<select id="ce_genre"><option value="">${tr("cinematic.auto_atmosphere", "Auto by atmosphere")}</option><option>cinematic</option><option>epic</option><option>dramatic</option><option>dark</option><option>emotional</option><option>ambient</option><option>action</option><option>phonk</option></select></label>
@@ -3934,12 +3935,14 @@ async function loadCinematic() {
 }
 function ceFormOptions() {
   const val = id => $(id)?.value;
+  const planning_mode = val("#ce_planning_mode") || "stage6c5";
   const target_reference_times = [...document.querySelectorAll("#ce_reference_picker input[data-ref-time]:checked")].map(x => Number(x.dataset.refTime)).filter(Number.isFinite).slice(0, 12);
   return {music_source: val("#ce_music_source"), music_track_id: val("#ce_track"), music_upload_id: S.ce.musicUpload?.id || "", music_genre: val("#ce_genre"), atmosphere: val("#ce_atmosphere"),
     duration: Number(val("#ce_duration")), effects_intensity: val("#ce_intensity"), music_start_offset: Number(val("#ce_offset") || 0),
     beat_sync: $("#ce_beat")?.checked, dynamic_zoom: $("#ce_zoom")?.checked, color_grading: $("#ce_grade")?.checked,
     smart_reframe: $("#ce_reframe")?.checked, smooth_transitions: $("#ce_trans")?.checked, transition_style: $("#ce_hard_cut")?.checked ? "hard_cut" : "auto", speed_ramp: $("#ce_speed")?.checked,
-    keep_original_dialogue: $("#ce_dialogue")?.checked, audio_ducking: $("#ce_duck")?.checked, ai_scene_selector: $("#ce_ai")?.checked,
+    keep_original_dialogue: $("#ce_dialogue")?.checked, audio_ducking: $("#ce_duck")?.checked, ai_scene_selector: $("#ce_ai")?.checked || planning_mode === "semantic_director",
+    planning_mode, semantic_director_v3: planning_mode === "semantic_director", semantic_director_only: planning_mode === "semantic_director",
     edit_focus: val("#ce_focus"), edit_focus_text: val("#ce_focus_text"), edit_mode: val("#ce_edit_mode"),
     discovery_model: val("#ce_discovery_model"), director_model: val("#ce_director_model"), ai_model: val("#ce_discovery_model"),
     audio_mode: val("#ce_audio_mode"), audio_language: val("#ce_audio_language"), audio_track_index: Number(val("#ce_audio_track") || -1),

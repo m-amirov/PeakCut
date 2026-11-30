@@ -107,7 +107,122 @@ class Stage6DTests(unittest.TestCase):
                 {"id": "s1::sub-1.0-3.0", "start": 1, "end": 3,
                  "target_subject_evidence": {"status": "confirmed"}},
             ])
-        self.assertEqual(variants[0]["capacity_seconds"], 3.0)
+        self.assertEqual(variants[0]["capacity_seconds"], 2.0)
+
+    def test_variant_pruning_preserves_the_longest_reachable_duration(self):
+        scenes = [{"id": f"s{index}", "start": float(index), "end": float(index + 1), "duration": 1.0}
+                  for index in range(100)]
+        block = {"id": "block-long", "source_event_id": "event-long",
+                 "source_intervals": [{"source_id": row["id"], "start": row["start"], "end": row["end"]}
+                                       for row in scenes], "dialogue_units": [],
+                 "required_dialogue_unit_ids": [], "allowed_edit_boundaries": [0, 100]}
+        approved = [{"id": row["id"], "start": row["start"], "end": row["end"],
+                     "identity_evidence": {"status": "confirmed"}, "crop_evidence": {"status": "confirmed"},
+                     "dialogue_boundary_evidence": {"status": "PASS", "active_intervals": []}}
+                    for row in scenes]
+        result = stage6d.block_capacity_variants([block], scenes, approved)[0]
+        self.assertEqual(result["capacity_seconds"], 100.0)
+        self.assertEqual(result["variants_before_pruning"], result["variants_after_pruning"])
+
+    def test_dialogue_block_can_select_one_complete_utterance(self):
+        block = {"id": "block-dialogue", "source_event_id": "event-dialogue",
+                 "source_intervals": [{"source_id": "s1", "start": 0, "end": 2}],
+                 "dialogue_units": [{"id": "u1", "start": 0.2, "end": 0.8, "complete": True, "text": "First."},
+                                     {"id": "u2", "start": 1.2, "end": 1.8, "complete": True, "text": "Second."}],
+                 "required_dialogue_unit_ids": ["u1", "u2"], "allowed_edit_boundaries": [0, 2]}
+        approved = [{"id": "s1", "start": 0, "end": 1,
+                     "identity_evidence": {"status": "confirmed"}, "crop_evidence": {"status": "confirmed"},
+                     "dialogue_boundary_evidence": {"status": "PASS"}}]
+        result = stage6d.block_capacity_variants([block], [{"id": "s1", "start": 0, "end": 2}], approved)[0]
+        selected = [row for row in result["variants"] if row["eligible"] and row["required_dialogue_unit_ids"]]
+        self.assertTrue(selected)
+        self.assertEqual(selected[0]["required_dialogue_unit_ids"], ["u1"])
+        self.assertNotIn("u2", selected[0]["required_dialogue_unit_ids"])
+
+    def test_solver_keeps_same_duration_states_with_different_source_footprints(self):
+        first = self._variant("block-a", "a-first", 0, 1)
+        second = self._variant("block-a", "a-second", 10, 11)
+        only_followup = self._variant("block-b", "b-followup", 0.5, 1.5)
+        solved = stage6d.solve_semantic_timeline(
+            [first, second, only_followup], {"block_ids": ["block-a", "block-b"]}, target_frames=60)
+        self.assertEqual(solved["status"], "PASS")
+        self.assertEqual(solved["reachability_status"], "FEASIBLE")
+        self.assertEqual(solved["total_frames"], 60)
+        self.assertEqual([row["source_id"] for row in solved["source_intervals"]], ["a-second", "b-followup"])
+
+    def test_solver_exact_duration_dp_keeps_reachable_target_with_many_trim_variants(self):
+        grouped = []
+        block_ids = []
+        for block_index in range(10):
+            block_id = f"trim-{block_index}"
+            block_ids.append(block_id)
+            variants = []
+            for frames in range(1, 101):
+                start = block_index * 10.0
+                end = start + frames / 30.0
+                variant = self._variant(block_id, f"source-{block_index}-{frames}", start, end)
+                variant["variant_id"] = f"{block_id}:variant-{frames:03d}"
+                variant["variant_kind"] = "visual_interlude"
+                variants.append(variant)
+            grouped.append({"block_id": block_id, "variants": variants,
+                            "variants_before_pruning": len(variants),
+                            "variants_after_pruning": len(variants)})
+        solved = stage6d.solve_semantic_timeline(grouped, {"block_ids": block_ids}, target_frames=900)
+        self.assertEqual(solved["status"], "PASS")
+        self.assertEqual(solved["reachability_status"], "FEASIBLE")
+        self.assertEqual(solved["total_frames"], 900)
+
+    def test_solver_rejects_actual_overlap_between_trim_variants(self):
+        full = self._variant("block-visual", "visual", 0, 2)
+        full["variant_kind"] = "visual_interlude"
+        trimmed = self._variant("block-visual", "visual-trim", 0, 1.9)
+        trimmed["variant_kind"] = "visual_interlude"
+        solved = stage6d.solve_semantic_timeline(
+            [full, trimmed], {"block_ids": ["block-visual"]}, target_frames=117)
+        self.assertEqual(solved["status"], "BLOCKED")
+        self.assertEqual(solved["reachability_status"], "INSUFFICIENT_VERIFIED_MATERIAL")
+        self.assertEqual(solved["total_frames"], 60)
+
+    def test_planning_mode_keeps_stage6c5_stable_and_semantic_explicit(self):
+        stable = cinematic.normalize_options({})
+        self.assertEqual(stable["planning_mode"], "stage6c5")
+        self.assertFalse(stable["semantic_director_v3"])
+        self.assertFalse(stable["semantic_director_only"])
+        semantic = cinematic.normalize_options({"planning_mode": "semantic_director"})
+        self.assertEqual(semantic["planning_mode"], "semantic_director")
+        self.assertTrue(semantic["semantic_director_v3"])
+        self.assertTrue(semantic["semantic_director_only"])
+        legacy = cinematic.normalize_options({"semantic_director_v3": True})
+        self.assertEqual(legacy["planning_mode"], "semantic_director")
+        with self.assertRaises(ValueError):
+            cinematic.normalize_options({"planning_mode": "hidden_downgrade"})
+
+    def test_incomplete_dialogue_rejects_only_actual_selected_interval_overlap(self):
+        incomplete = {"complete": False, "source_segments": ["scene-1"],
+                      "source_s": 10.0, "source_e": 11.0, "words": []}
+        outside = {"segments": [{"source_id": "scene-1::sub-1.0-2.0", "source_in": 1.0,
+                                  "source_out": 2.0}],
+                   "retained_dialogue_timeline": {"phrases": [incomplete]}}
+        self.assertEqual(cinematic._incomplete_dialogue_shot_ids(outside), [])
+        overlapping = copy.deepcopy(outside)
+        overlapping["segments"][0] = {"source_id": "scene-1::sub-10.2-11.8", "source_in": 10.2,
+                                       "source_out": 11.8}
+        self.assertEqual(cinematic._incomplete_dialogue_shot_ids(overlapping),
+                         ["scene-1::sub-10.2-11.8"])
+
+    def test_caption_timeline_restores_selected_semantic_completion_proof(self):
+        plan = {
+            "segments": [{"source_id": "scene-1", "source_in": 10.0, "source_out": 10.4,
+                          "required_dialogue_unit_ids": ["u1"]}],
+            "semantic_dialogue_units": [{"id": "u1", "start": 10.0, "end": 10.4, "complete": True,
+                                         "words": [{"w": "Done.", "s": 10.0, "e": 10.4}]}],
+        }
+        words = [{"w": "Done.", "s": 10.0, "e": 10.4, "source_segment": "scene-1",
+                  "source_s": 10.0, "source_e": 10.4}]
+        timeline = cinematic._dialogue_timeline(words, plan, {"audio_mode": "dialogue_music"})
+        self.assertEqual(len(timeline["phrases"]), 1)
+        self.assertTrue(timeline["phrases"][0]["complete"])
+        self.assertEqual(timeline["phrases"][0]["boundary_proof"], "semantic_complete_source_interval")
 
     def test_visual_vad_silent_interval_has_bounded_frame_trim_variants(self):
         block = {"id": "block-visual", "source_event_id": "event-visual", "source_intervals": [
@@ -122,9 +237,28 @@ class Stage6DTests(unittest.TestCase):
             }])
         rows = variants[0]["variants"]
         self.assertTrue(any(row["duration_frames"] == 90 for row in rows))
+        self.assertTrue(any(row["duration_frames"] == 60 for row in rows))
         trimmed = next(row for row in rows if row["duration_frames"] == 85)
         self.assertEqual(trimmed["duration_variation"]["type"], "visual_vad_silent_frame_trim")
         self.assertEqual(trimmed["source_intervals"][0]["source_out"], 2.833)
+
+    def test_visual_capacity_uses_vad_safe_subinterval_inside_speech_shot(self):
+        block = {"id": "block-visual", "source_event_id": "event-visual", "source_intervals": [
+            {"source_id": "s1", "start": 0, "end": 3}], "dialogue_units": [],
+            "required_dialogue_unit_ids": [], "allowed_edit_boundaries": [0, 3]}
+        approved = [{"id": "s1", "start": 0, "end": 3,
+                     "identity_evidence": {"status": "confirmed"},
+                     "crop_evidence": {"status": "confirmed"},
+                     "dialogue_boundary_evidence": {"status": "PASS",
+                                                     "active_intervals": [{"start": 0, "end": 1}],
+                                                     "safe_intervals": [{"start": 1, "end": 3}]}}]
+        result = stage6d.block_capacity_variants([block], [{"id": "s1", "start": 0, "end": 3}], approved)[0]
+        self.assertTrue(any(row["source_intervals"][0]["source_in"] == 1.0 and
+                            row["source_intervals"][0]["source_out"] == 3.0
+                            for row in result["variants"]))
+        self.assertFalse(any(row["source_intervals"][0]["source_in"] == 0.0 and
+                             row["source_intervals"][0]["source_out"] == 3.0
+                             for row in result["variants"]))
 
     def test_vad_uses_selected_audio_track(self):
         source_info = {"audio_streams": [

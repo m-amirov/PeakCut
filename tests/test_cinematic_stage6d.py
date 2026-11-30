@@ -35,9 +35,9 @@ class Stage6DTests(unittest.TestCase):
             {"w": "can", "s": 0.40, "e": 0.55},
             {"w": "do", "s": 0.80, "e": 0.92},
             {"w": "this", "s": 1.08, "e": 1.24},
-            {"w": "now.", "s": 1.30, "e": 1.60},
+            {"w": "now.", "s": 1.30, "e": 1.60, "context_end_proven": True},
         ]
-        units = stage6d.build_dialogue_units(words, _scenes())
+        units = stage6d.build_dialogue_units(words, _scenes(), context_complete=True)
         self.assertEqual(len(units), 1)
         self.assertTrue(units[0]["complete"])
         self.assertEqual(units[0]["source_shot_ids"], ["s1", "s2"])
@@ -53,6 +53,31 @@ class Stage6DTests(unittest.TestCase):
         self.assertEqual(len(units), 2)
         self.assertEqual(units[0]["text"], "Really. Yes")
         self.assertFalse(units[0]["boundary_proof"] == "punctuation_only")
+
+    def test_forced_max_split_is_not_a_finished_utterance(self):
+        words = [
+            {"w": "I", "s": 0.10, "e": 0.20},
+            {"w": "need", "s": 0.24, "e": 0.36},
+            {"w": "to", "s": 0.40, "e": 0.48},
+            {"w": "leave", "s": 0.52, "e": 0.70},
+        ]
+        units = stage6d.build_dialogue_units(words, _scenes(), max_words=2, context_complete=True)
+        self.assertEqual([unit["text"] for unit in units], ["I need to leave"])
+        self.assertFalse(units[0]["complete"])
+        self.assertEqual(units[0]["boundary_proof"], "unproven_context_boundary")
+
+    def test_terminal_punctuation_without_context_or_vad_is_unproven(self):
+        words = [{"w": "Finished.", "s": 0.10, "e": 0.35}]
+        units = stage6d.build_dialogue_units(words, _scenes())
+        self.assertFalse(units[0]["complete"])
+        self.assertEqual(units[0]["boundary_proof"], "unproven_context_boundary")
+
+    def test_vad_silence_after_last_word_can_prove_boundary(self):
+        words = [{"w": "Finished.", "s": 0.10, "e": 0.35, "context_end": 1.0}]
+        units = stage6d.build_dialogue_units(
+            words, _scenes(), vad_windows=[{"start": 0.0, "end": 0.35}], context_complete=True)
+        self.assertTrue(units[0]["complete"])
+        self.assertEqual(units[0]["boundary_proof"], "vad_pause_after")
 
     def test_unrelated_phrases_of_one_character_are_not_one_block(self):
         words = [
@@ -108,6 +133,46 @@ class Stage6DTests(unittest.TestCase):
         stage6d.semantic_quality_report(plan)
         self.assertEqual(plan, before)
 
+    def test_source_connected_is_not_constant_true(self):
+        events = [{"id": "event-x", "start": 0.0, "end": 2.0, "shot_ids": ["missing"], "dialogue": ""}]
+        blocks = stage6d.build_semantic_blocks(events, _scenes(), [])
+        self.assertFalse(blocks[0]["source_connected"])
+
+    def test_quality_report_rejects_missing_and_repeated_director_blocks(self):
+        blocks = stage6d.build_semantic_blocks(_events(), _scenes(), [])
+        plan = {
+            "semantic_blocks": blocks,
+            "director_sequence": {"block_ids": [blocks[0]["id"], blocks[1]["id"]],
+                                   "transition_reasons": ["to second", "back again"]},
+            "segments": [
+                {"source_id": "s1", "semantic_block_id": blocks[0]["id"], "source_in": 0, "source_out": 1},
+                {"source_id": "s3", "semantic_block_id": blocks[1]["id"], "source_in": 5, "source_out": 6},
+                {"source_id": "s2", "semantic_block_id": blocks[0]["id"], "source_in": 1, "source_out": 2},
+            ],
+        }
+        report = stage6d.semantic_quality_report(plan)
+        self.assertFalse(report["checks"]["director_order_applied"])
+        self.assertIn("director_order_applied", report["errors"])
+
+    def test_quality_report_uses_caption_word_ids_not_substrings(self):
+        words = [{"w": "hello", "s": 0.1, "e": 0.3, "word_id": "w1", "context_end_proven": True}]
+        blocks = stage6d.build_semantic_blocks(_events(), _scenes(), words)
+        plan = {"semantic_blocks": blocks, "semantic_dialogue_units": blocks[0]["dialogue_units"],
+                "director_sequence": {"block_ids": [blocks[0]["id"]], "transition_reasons": []},
+                "segments": [{"source_id": "s1", "semantic_block_id": blocks[0]["id"],
+                              "source_in": 0, "source_out": 1}],
+                "retained_dialogue_timeline": {"words": [{"w": "shelloworld", "word_id": "other", "s": 0.1, "e": 0.3}]}}
+        report = stage6d.semantic_quality_report(plan)
+        self.assertFalse(report["checks"]["caption_coverage"])
+
+    def test_block_capacity_variant_keeps_complete_dialogue_atomic(self):
+        blocks = stage6d.build_semantic_blocks(_events(), _scenes(), [])
+        variants = stage6d.block_capacity_variants(
+            blocks, _scenes(), [{"id": "s1", "start": 0.0, "end": 1.0}])
+        first = next(row for row in variants if row["block_id"] == blocks[0]["id"])
+        self.assertEqual(first["capacity_seconds"], 1.0)
+        self.assertTrue(first["variants"][0]["complete_dialogue_atomic"])
+
     def test_quality_report_rejects_insufficient_block_capacity_for_utterance(self):
         words = [
             {"w": "I", "s": 0.20, "e": 0.35}, {"w": "can", "s": 0.40, "e": 0.55},
@@ -142,7 +207,7 @@ class Stage6DTests(unittest.TestCase):
             event["shot_ids"] = [f"s{index + 1}"]
         events = events[:4]
         words = [{"w": "I", "s": 2.70, "e": 2.85}, {"w": "know", "s": 2.95, "e": 3.20},
-                 {"w": "now.", "s": 3.22, "e": 3.40}]
+                 {"w": "now.", "s": 3.22, "e": 3.40, "context_end_proven": True}]
         blocks = stage6d.build_semantic_blocks(events, scenes, words)
         notes = {"status": "available", "semantic_blocks": blocks,
                  "sequence": [{"block_id": block["id"], "reason": "source-backed", "transition_reason": "source-backed transition"}
@@ -185,6 +250,15 @@ class Stage6DTests(unittest.TestCase):
         self.assertFalse(cinematic._shot_overlaps_unproven_dialogue(
             {"start": 2.0, "end": 2.8}, complete, {"speech-a", "speech-b"}))
 
+    def test_complete_utterance_contained_in_selected_interval_survives_noisy_source_ids(self):
+        complete = {"dialogue_units": [{
+            "start": 2.0, "end": 2.8, "complete": True,
+            "source_interval": {"start": 2.0, "end": 2.8},
+            "source_shot_ids": ["speech-a", "adjacent-noise"],
+        }]}
+        self.assertFalse(cinematic._shot_overlaps_unproven_dialogue(
+            {"start": 1.5, "end": 3.0}, complete, {"speech-a"}))
+
     def test_unproven_caption_phrase_produces_source_time_protection_interval(self):
         plan = {"retained_dialogue_timeline": {"phrases": [{
             "complete": False, "source_segments": ["s1"],
@@ -192,6 +266,12 @@ class Stage6DTests(unittest.TestCase):
         }]}}
         self.assertEqual(cinematic._incomplete_dialogue_speech_intervals(plan),
                          {"s1": [{"start": 10.2, "end": 10.8}]})
+
+    def test_insufficient_footage_summary_preserves_measured_capacity(self):
+        summary = cinematic._duration_summary(
+            {"error": "Insufficient suitable footage: approved shots provide about 18.0 seconds."},
+            {}, {})
+        self.assertEqual(summary["available"], 18.0)
 
 
 if __name__ == "__main__":

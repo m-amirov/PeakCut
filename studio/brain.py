@@ -341,7 +341,7 @@ def retry_wait(e, attempt, timeout=None):
 
 
 def ask_ai(prompt, schema=None, purpose="AI call", timeout=None, audio=None, temperature=0.4, cheap=False, images=None, audit=None,
-           model_override=None):
+           model_override=None, max_output_tokens=None):
     """Try each model in order, with retries for rate limits and overloads (see retry_wait).
     Returns (the answer, the model that gave it, tokens used) and notes the tokens in the usage record.
 
@@ -359,10 +359,16 @@ def ask_ai(prompt, schema=None, purpose="AI call", timeout=None, audio=None, tem
         for attempt in range(TRIES):
             try:
                 if audio:
-                    out, sent, wrote = ai.hear(model, prompt, audio, schema or SCHEMA, timeout, temperature)
+                    hear_options = {}
+                    if max_output_tokens is not None:
+                        hear_options["max_output_tokens"] = max_output_tokens
+                    out, sent, wrote = ai.hear(model, prompt, audio, schema or SCHEMA, timeout, temperature,
+                                               **hear_options)
                 else:
-                    out, sent, wrote = ai.call(model, prompt, schema or SCHEMA, timeout, temperature, images=images,
-                                               thinking=thinking)
+                    call_options = {"images": images, "thinking": thinking}
+                    if max_output_tokens is not None:
+                        call_options["max_output_tokens"] = max_output_tokens
+                    out, sent, wrote = ai.call(model, prompt, schema or SCHEMA, timeout, temperature, **call_options)
             except ai.Unreadable as e:       # it answered (and the tokens count), but the answer can't be used
                 usage.record(e.sent, e.wrote, purpose)
                 last = e

@@ -455,7 +455,7 @@ def _parse(text):
 
 # ---------------------------------------------------------------- one call
 def call(model: str, prompt: str, schema: dict, timeout: float | None = None, temperature: float = 0.4,
-         images=None, thinking: str = ""):
+         images=None, thinking: str = "", max_output_tokens: int | None = None):
     """Ask one model. Returns (the parsed JSON answer, tokens sent, tokens written back).
 
     `timeout` is how long one answer may take. A live stream passes a short one, because a slow
@@ -464,8 +464,10 @@ def call(model: str, prompt: str, schema: dict, timeout: float | None = None, te
     budget, a word a thinking level) and is left out for every other service."""
     how = PROVIDERS[provider()][2]
     if how == "gemini":
-        return _gemini(model, prompt, schema, timeout, temperature, images=images, thinking=thinking)
-    return {"openai": _openai, "anthropic": _anthropic}[how](model, prompt, schema, timeout, temperature, images=images)
+        return _gemini(model, prompt, schema, timeout, temperature, images=images, thinking=thinking,
+                       max_output_tokens=max_output_tokens)
+    return {"openai": _openai, "anthropic": _anthropic}[how](model, prompt, schema, timeout, temperature,
+                                                               images=images, max_output_tokens=max_output_tokens)
 
 
 # ---------------------------------------------------------------- Gemini only: hearing sound
@@ -510,12 +512,14 @@ def timing_model() -> str:
     return os.environ.get("PEAKCUT_AI_TIMING_MODEL", "").strip() if can_hear() and _env_is_current() else ""
 
 
-def hear(model: str, prompt: str, audio: tuple, schema: dict, timeout: float | None = None, temperature: float = 0.4):
+def hear(model: str, prompt: str, audio: tuple, schema: dict, timeout: float | None = None,
+         temperature: float = 0.4, max_output_tokens: int | None = None):
     """Ask a Gemini model about a stretch of sound (bytes, type): (answer, tokens sent, tokens written), or None
     when the service in use can't listen."""
     if not can_hear() or not audio:
         return None
-    return _gemini(model, prompt, schema, timeout, temperature, audio=audio)
+    return _gemini(model, prompt, schema, timeout, temperature, audio=audio,
+                   max_output_tokens=max_output_tokens)
 
 
 def word_times(audio: tuple, lang: str = "", timeout: float = 180):
@@ -607,11 +611,14 @@ def _media_parts(images=None, audio=None) -> list:
     return parts
 
 
-def _gemini(model, prompt, schema, timeout=None, temperature=0.4, images=None, audio=None, thinking=""):
+def _gemini(model, prompt, schema, timeout=None, temperature=0.4, images=None, audio=None, thinking="",
+            max_output_tokens=None):
     url = f"{base_url()}/{_gem(model)}:generateContent"
     headers = {"x-goog-api-key": key()}
     media = _media_parts(images, audio)
     gen = {"temperature": temperature, "responseMimeType": "application/json", "responseSchema": schema}
+    if max_output_tokens:
+        gen["maxOutputTokens"] = int(max_output_tokens)
     if thinking:                   # a number is a thinking budget (older models), a word a thinking level (newer ones)
         gen["thinkingConfig"] = {"thinkingBudget": int(thinking)} if str(thinking).isdigit() else {"thinkingLevel": str(thinking)}
     body = {"contents": [{"role": "user", "parts": media + [{"text": prompt}]}], "generationConfig": gen}
@@ -687,13 +694,15 @@ def _from_events(text: str) -> dict:
     return {"choices": [{"message": message}], "usage": usage}
 
 
-def _openai(model, prompt, schema, timeout=None, temperature=0.4, images=None):
+def _openai(model, prompt, schema, timeout=None, temperature=0.4, images=None, max_output_tokens=None):
     headers = {"Authorization": f"Bearer {key()}"} if key() else {}
     content = _wrapped(prompt, schema)
     if images:
         content = [{"type": "text", "text": content}] + [
             {"type": "image_url", "image_url": {"url": f"data:{typ};base64," + base64.b64encode(raw).decode()}} for raw, typ in images]
     body = {"model": model, "messages": [{"role": "user", "content": content}], "stream": False}
+    if max_output_tokens:
+        body["max_tokens"] = int(max_output_tokens)
     # Most services accept these two extras; a few models refuse one of them, so they are dropped on a refusal.
     extras = [{"temperature": temperature, "response_format": {"type": "json_object"}}, {"response_format": {"type": "json_object"}}, {}]
     r = None
@@ -708,10 +717,11 @@ def _openai(model, prompt, schema, timeout=None, temperature=0.4, images=None):
     return _parse(data["choices"][0]["message"].get("content")), int(u.get("prompt_tokens") or 0), int(u.get("completion_tokens") or 0)
 
 
-def _anthropic(model, prompt, schema, timeout=None, temperature=0.4, images=None):
+def _anthropic(model, prompt, schema, timeout=None, temperature=0.4, images=None, max_output_tokens=None):
     content = [{"type": "image", "source": {"type": "base64", "media_type": typ, "data": base64.b64encode(raw).decode()}}
                for raw, typ in (images or [])] + [{"type": "text", "text": _wrapped(prompt, schema)}]
-    body = {"model": model, "max_tokens": 8192, "temperature": temperature, "messages": [{"role": "user", "content": content}]}
+    body = {"model": model, "max_tokens": int(max_output_tokens or 8192), "temperature": temperature,
+            "messages": [{"role": "user", "content": content}]}
     r = httpx.post(f"{base_url()}/messages", json=body, timeout=timeout or 180,
                    headers={"x-api-key": key(), "anthropic-version": "2023-06-01"})
     if r.status_code != 200:

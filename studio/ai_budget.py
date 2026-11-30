@@ -1,0 +1,136 @@
+"""Persistent, fail-closed accounting for bounded AI work.
+
+The ledger is deliberately independent of a single acceptance runner.  A new
+job may reuse cached answers, but it cannot erase attempts, reservations or
+successful answers that were later rejected by a quality gate.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import threading
+import uuid
+from pathlib import Path
+
+
+_LEDGER_LOCK = threading.RLock()
+
+
+class BudgetBlocked(RuntimeError):
+    """Raised before a provider request when its maximum cost is not bounded."""
+
+
+class BudgetLedger:
+    VERSION = "peakcut-ai-budget-ledger-1"
+
+    def __init__(self, path: Path, budget_usd: float, output_token_limit: int = 2048):
+        self.path = Path(path)
+        self.budget_usd = max(0.0, float(budget_usd))
+        self.output_token_limit = max(1, int(output_token_limit))
+        # Jobs can create separate BudgetLedger instances for the same user
+        # ledger. A process-wide lock keeps reservations cumulative across
+        # those instances instead of allowing a read-modify-write race.
+        self._lock = _LEDGER_LOCK
+
+    def _read(self) -> dict:
+        try:
+            value = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            value = {}
+        if not isinstance(value, dict):
+            value = {}
+        value.setdefault("version", self.VERSION)
+        value.setdefault("budget_usd", self.budget_usd)
+        value.setdefault("attempts", [])
+        value.setdefault("cache", {})
+        value.setdefault("spent_usd", 0.0)
+        value.setdefault("reserved_usd", 0.0)
+        return value
+
+    def _write(self, value: dict):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = self.path.with_name(self.path.name + ".tmp")
+        temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        try:
+            os.replace(temporary, self.path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+    @staticmethod
+    def request_key(prompt: str, model: str, purpose: str, multimodal: bool = False) -> str:
+        raw = json.dumps({"prompt": str(prompt), "model": str(model), "purpose": str(purpose),
+                          "multimodal": bool(multimodal)}, ensure_ascii=False, sort_keys=True)
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+    def reserve(self, *, request_key: str, purpose: str, model: str,
+                estimated_cost_usd: float | None, input_tokens: int | None = None,
+                output_tokens: int | None = None, multimodal: bool = False,
+                image_billing_available: bool = False) -> dict:
+        with self._lock:
+            ledger = self._read()
+            existing = (ledger.get("cache") or {}).get(request_key)
+            if existing and existing.get("status") in {"success", "rejected", "failed"}:
+                return {"status": "cached", "reservation_id": existing.get("reservation_id"),
+                        "request_key": request_key, "estimated_cost_usd": existing.get("estimated_cost_usd", 0.0)}
+            reason = ""
+            if estimated_cost_usd is None:
+                reason = "cost_estimate_unavailable"
+            elif multimodal and not image_billing_available:
+                reason = "multimodal_input_cost_unbounded"
+            else:
+                estimate = max(0.0, float(estimated_cost_usd))
+                available = self.budget_usd - float(ledger.get("spent_usd") or 0) - float(ledger.get("reserved_usd") or 0)
+                if estimate > available + 1e-9:
+                    reason = "insufficient_remaining_budget"
+            if reason:
+                ledger["attempts"].append({"reservation_id": str(uuid.uuid4()), "request_key": request_key,
+                                           "purpose": purpose, "model": model, "status": "blocked",
+                                           "reason": reason, "estimated_cost_usd": estimated_cost_usd,
+                                           "input_tokens": input_tokens, "output_tokens": output_tokens,
+                                           "multimodal": bool(multimodal)})
+                self._write(ledger)
+                raise BudgetBlocked(f"AI request blocked by budget ledger: {reason}")
+            reservation_id = str(uuid.uuid4())
+            estimate = max(0.0, float(estimated_cost_usd or 0.0))
+            ledger["reserved_usd"] = round(float(ledger.get("reserved_usd") or 0) + estimate, 8)
+            ledger["attempts"].append({"reservation_id": reservation_id, "request_key": request_key,
+                                       "purpose": purpose, "model": model, "status": "reserved",
+                                       "estimated_cost_usd": estimate, "input_tokens": input_tokens,
+                                       "output_tokens": output_tokens, "multimodal": bool(multimodal)})
+            self._write(ledger)
+            return {"status": "reserved", "reservation_id": reservation_id, "request_key": request_key,
+                    "estimated_cost_usd": estimate}
+
+    def settle(self, reservation_id: str, *, status: str, actual_cost_usd: float | None = None,
+               response_hash: str = "", error: str = "") -> dict:
+        with self._lock:
+            ledger = self._read()
+            row = next((item for item in ledger["attempts"] if item.get("reservation_id") == reservation_id), None)
+            if not row:
+                return ledger
+            if row.get("status") != "reserved":
+                return ledger
+            estimate = float(row.get("estimated_cost_usd") or 0.0)
+            actual = estimate if actual_cost_usd is None else max(0.0, float(actual_cost_usd))
+            ledger["reserved_usd"] = round(max(0.0, float(ledger.get("reserved_usd") or 0) - estimate), 8)
+            ledger["spent_usd"] = round(float(ledger.get("spent_usd") or 0) + actual, 8)
+            row.update({"status": str(status), "actual_cost_usd": actual,
+                        "response_hash": response_hash, "error": str(error)[:240]})
+            ledger.setdefault("cache", {})[str(row.get("request_key"))] = dict(row)
+            self._write(ledger)
+            return ledger
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            return self._read()
+
+    def ensure(self) -> dict:
+        with self._lock:
+            value = self._read()
+            self._write(value)
+            return value
+
+
+def response_hash(value) -> str:
+    return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")).hexdigest()

@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import sys
@@ -24,10 +25,11 @@ from studio import cinematic_stage6d  # noqa: E402
 
 BASE = ROOT / "data/users/u_local/cinematic/cin-stage6c5-balanced-dialogue-r4"
 SOURCE_JOB = ROOT / "data/users/u_local/cinematic/cin-eb7789638f9243"
-OUTPUT = Path(os.getenv("PEAKCUT_STAGE6D_OUTPUT", str(ROOT / "data/users/u_local/cinematic/cin-stage6d-semantic-guy-r1"))).resolve()
-CACHE_JOB = ROOT / "data/users/u_local/cinematic/cin-stage6d-semantic-guy-r1"
-DIRECTOR_CACHE = Path(os.getenv("PEAKCUT_STAGE6D_DIRECTOR_CACHE", "")).resolve() if os.getenv("PEAKCUT_STAGE6D_DIRECTOR_CACHE") else None
-ASR_CACHE = Path(os.getenv("PEAKCUT_STAGE6D_ASR_CACHE", str(BASE / "caption-asr-cache.json"))).resolve()
+OUTPUT = Path(os.getenv("PEAKCUT_STAGE6D_OUTPUT", str(ROOT / "data/users/u_local/cinematic/cin-stage6d-semantic-guy-r26"))).resolve()
+CACHE_JOB = Path(os.getenv("PEAKCUT_STAGE6D_CACHE_JOB", str(ROOT / "data/users/u_local/cinematic/cin-stage6d-semantic-guy-r25"))).resolve()
+DIRECTOR_CACHE = Path(os.getenv("PEAKCUT_STAGE6D_DIRECTOR_CACHE", str(CACHE_JOB / "ai-scene-selection.json"))).resolve()
+ASR_CACHE = Path(os.getenv("PEAKCUT_STAGE6D_ASR_CACHE", str(CACHE_JOB / "caption-asr-cache.json"))).resolve()
+STRICT_CACHE_JOB = ROOT / "data/users/u_local/cinematic/cin-stage6d-semantic-guy-r15"
 TRACK_ID = "trk-dc74e59b09b64b"
 
 
@@ -223,11 +225,51 @@ def write_final_reports(job: dict):
     plan = read_json(OUTPUT / "edit-plan.json", {})
     gate = read_json(OUTPUT / "quality-gate.json", {})
     ai = read_json(OUTPUT / "ai-scene-selection.json", {})
-    blocks = read_json(OUTPUT / "semantic-blocks.json", {})
+    block_artifact = read_json(OUTPUT / "semantic-blocks.json", {})
     semantic = gate.get("semantic_review") or cinematic_stage6d.semantic_quality_report(plan)
+    scenes = read_json(OUTPUT / "scene-analysis.json", {}).get("scenes") or []
+    events = read_json(OUTPUT / "event-analysis.json", {}).get("events") or []
+    block_rows = plan.get("semantic_blocks") or block_artifact.get("blocks") or []
+    preflight = read_json(OUTPUT / "capacity-audit-preflight.json", {})
+    if not plan and isinstance(preflight, dict) and preflight.get("stages"):
+        # When the planner fails closed before persisting edit-plan.json, keep
+        # the measured preflight ladder instead of manufacturing a zero-capacity
+        # report from the absence of a plan.
+        strict_source_plan = read_json(STRICT_CACHE_JOB / "edit-plan.json", {})
+        strict_source_preflight = (strict_source_plan.get("timeline_diagnostics") or {}).get("strict_vertical_preflight") or {}
+        capacity = cinematic_stage6d.capacity_audit(
+            scenes=scenes, blocks=block_rows, notes=ai, plan=None,
+            strict_vertical=strict_source_preflight,
+            requested_duration=30.0,
+            references=list(preflight.get("references") or []))
+        error_text = str((read_json(OUTPUT / "error.json", {}) or {}).get("error") or job.get("error") or "")
+        match = re.search(r"about\s+([0-9]+(?:\.[0-9]+)?)\s+seconds", error_text, re.IGNORECASE)
+        if match:
+            available = float(match.group(1))
+            capacity["stages"] = [dict(row) for row in capacity.get("stages") or []]
+            for row in capacity["stages"]:
+                if row.get("name") == "real_montage_capacity":
+                    row["seconds"] = round(available, 3)
+                    row["reason"] = "planner error reported the measured post-constraint capacity before timeline persistence"
+            capacity["available_seconds_from_planner_error"] = round(available, 3)
+            capacity["status"] = "BLOCKED"
+            capacity["losses"] = []
+            for previous_row, current_row in zip(capacity["stages"], capacity["stages"][1:]):
+                loss = max(0.0, float(previous_row.get("seconds") or 0) - float(current_row.get("seconds") or 0))
+                capacity["losses"].append({"from": previous_row.get("name"), "to": current_row.get("name"),
+                                           "lost_seconds": round(loss, 3),
+                                           "reason": current_row.get("reason") if loss > 0 else "no measured loss at this boundary"})
+        capacity["references"] = list(dict.fromkeys(list(capacity.get("references") or []) + [str(OUTPUT / "error.json")]))
+    else:
+        capacity = cinematic_stage6d.capacity_audit(
+            scenes=scenes, blocks=block_rows, notes=ai, plan=plan,
+            requested_duration=float(plan.get("requested_duration") or 30),
+            references=[str(BASE / "edit-plan.json"), str(STRICT_CACHE_JOB / "edit-plan.json"),
+                        str(CACHE_JOB / "error.json")])
+    write_json(OUTPUT / "capacity-audit.json", capacity)
     write_json(OUTPUT / "semantic-blocks-report.json", {
-        "version": "stage6d-semantic-blocks-report-1", "blocks": blocks.get("blocks") or plan.get("semantic_blocks") or [],
-        "dialogue_units": blocks.get("dialogue_units") or plan.get("semantic_dialogue_units") or [],
+        "version": "stage6d-semantic-blocks-report-1", "blocks": block_artifact.get("blocks") or plan.get("semantic_blocks") or [],
+        "dialogue_units": block_artifact.get("dialogue_units") or plan.get("semantic_dialogue_units") or [],
         "source": str(SOURCE_JOB / "event-analysis.json"), "review_status": semantic.get("status"),
     })
     write_json(OUTPUT / "director-sequence-report.json", {
@@ -272,11 +314,14 @@ def write_final_reports(job: dict):
         if cached.get("estimated_cost_usd") is not None:
             prior_estimates.append({"artifact": str(path), "estimated_cost_usd": cached.get("estimated_cost_usd"),
                                     "status": cached.get("status"), "director_calls": cached.get("calls")})
+    ledger_path = Path(str(job.get("ai_budget_ledger_path") or (OUTPUT / "ai-budget-ledger.json")))
+    ledger = read_json(ledger_path, {})
     write_json(OUTPUT / "stage6d-ai-budget.json", {
-        "budget_usd": 0.50, "successful_attempt_estimates": prior_estimates,
-        "cumulative_estimate_usd": round(sum(float(row["estimated_cost_usd"] or 0) for row in prior_estimates), 8),
-        "status": "BLOCKED_OVER_LIMIT" if sum(float(row["estimated_cost_usd"] or 0) for row in prior_estimates) > 0.50 else "WITHIN_LIMIT",
-        "note": "Provider image billing is unavailable; these are the configured token-cost estimates and are not invoices."
+        "budget_usd": 0.0, "additional_paid_calls": 0,
+        "historical_cached_attempt_estimates": prior_estimates,
+        "ledger_path": str(ledger_path), "ledger": ledger,
+        "status": "PASS_ZERO_CALLS" if not any(row.get("status") == "success" for row in ledger.get("attempts", []) if row.get("purpose", "").startswith("Cinematic")) else "FAIL",
+        "note": "Stage 6D.1 permits no new paid AI calls. Cached answers remain provenance, not new spend."
     })
     artifacts = {}
     for path in sorted(OUTPUT.iterdir()):
@@ -306,9 +351,10 @@ def main() -> int:
         cached_events = read_json(CACHE_JOB / "event-analysis.json", {}).get("events") or []
         dialogue = cinematic._read_existing_dialogue({"dir": str(CACHE_JOB)})
         old_plan = read_json(BASE / "edit-plan.json", {})
-        old_preflight = (old_plan.get("timeline_diagnostics") or {}).get("strict_vertical_preflight") or {}
+        strict_plan = read_json(STRICT_CACHE_JOB / "edit-plan.json", {})
+        old_preflight = (strict_plan.get("timeline_diagnostics") or {}).get("strict_vertical_preflight") or {}
         vertical_reserve_ids = list(dict.fromkeys(
-            (old_preflight.get("accepted_shot_ids") or []) + (old_plan.get("approved_director_shot_ids") or [])))
+            (old_preflight.get("accepted_shot_ids") or []) + (strict_plan.get("approved_director_shot_ids") or [])))
         old_ai = extend_director_for_capacity(
             old_ai, cached_events, cached_scenes, 30.0, preserved_plan=old_plan,
             preserved_vertical_ids=vertical_reserve_ids)
@@ -339,6 +385,8 @@ def main() -> int:
         "semantic_director_only": True, "edit_focus": "character", "edit_focus_text": "Гай (Guy), главный герой",
         "target_character": "Гай (Guy), главный герой", "ai_model": "google/gemini-2.5-flash-lite",
         "discovery_model": "google/gemini-2.5-flash-lite", "director_model": "google/gemini-2.5-flash",
+        "ai_budget_usd": 0.0, "ai_output_token_limit": 2048,
+        "ai_request_estimated_cost_usd": None, "ai_image_billing_available": False,
         "edit_mode": "character_edit", "caption_mode": "all_dialogue", "caption_style": "movie_original",
         "caption_language": "ru", "caption_size": 96, "caption_position": "bottom", "caption_color": "FFF8EE",
         "caption_highlight_color": "FFD27A", "audio_mode": "dialogue_music", "audio_language": "ru",
@@ -352,19 +400,30 @@ def main() -> int:
            "source": source_info, "options": normalized, "effective_options": normalized, "selected_music": music,
            "status": "queued", "stage": "Queued", "progress": 0.0, "repeat": False, "selection_reason": reason,
            "warnings": warnings, "_cached_target_subject_reference": old_reference or {},
+           "ai_budget_ledger_path": str(ROOT / "data/users/u_local/cinematic/ai-budget-ledger.json"),
            "_cached_global_discovery": cached_global or {}, "_cached_discovery_notes": old_ai,
            "reuse_cached_event_analysis": (CACHE_JOB / "event-analysis.json").is_file(),
            "reuse_cached_director_notes": bool(DIRECTOR_CACHE and DIRECTOR_CACHE.is_file()),
            "cached_director_notes": old_ai if DIRECTOR_CACHE and DIRECTOR_CACHE.is_file() else {},
            "_allow_local_semantic_capacity_extension": bool(DIRECTOR_CACHE and DIRECTOR_CACHE.is_file()),
-           "_cached_strict_vertical_plan": {"segments": old_plan.get("segments") or [],
-                                             "accepted_shot_ids": ((old_plan.get("timeline_diagnostics") or {}).get("strict_vertical_preflight") or {}).get("accepted_shot_ids") or [],
-                                             "candidate_shot_ids": old_plan.get("approved_director_shot_ids") or [],
+           "_cached_strict_vertical_plan": {"segments": strict_plan.get("segments") or [],
+                                             "accepted_shot_ids": old_preflight.get("accepted_shot_ids") or [],
+                                             "candidate_shot_ids": strict_plan.get("approved_director_shot_ids") or [],
+                                             "rejected": old_preflight.get("rejected") or [],
                                              "source_reference_verified": source_reference_verified,
                                              "source_reference": str(BASE / "source-reference.json"),
                                              "technical_status": read_json(BASE / "quality-gate.json", {}).get("technical_status")}
            if DIRECTOR_CACHE and DIRECTOR_CACHE.is_file() else {}}
     write_json(OUTPUT / "job.json", {key: value for key, value in job.items() if key != "user"})
+    cinematic.ai_budget.BudgetLedger(Path(job["ai_budget_ledger_path"]), 0.0, 2048).ensure()
+    cached_scenes = read_json(CACHE_JOB / "scene-analysis.json", {}).get("scenes") or []
+    cached_events = read_json(CACHE_JOB / "event-analysis.json", {}).get("events") or []
+    cached_dialogue = cinematic._read_existing_dialogue({"dir": str(CACHE_JOB)})
+    preflight_blocks = cinematic_stage6d.build_semantic_blocks(cached_events, cached_scenes, cached_dialogue)
+    write_json(OUTPUT / "capacity-audit-preflight.json", cinematic_stage6d.capacity_audit(
+        scenes=cached_scenes, blocks=preflight_blocks, notes=old_ai,
+        strict_vertical=job.get("_cached_strict_vertical_plan") or {}, requested_duration=30.0,
+        references=[str(BASE), str(STRICT_CACHE_JOB), str(CACHE_JOB)]))
     cinematic._run_job(job)
     write_final_reports(job)
     print(json.dumps({"output": str(OUTPUT), "status": job.get("status"), "stage": job.get("stage"),

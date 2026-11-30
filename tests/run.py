@@ -23,6 +23,7 @@ def main() -> int:
     no_proxy = ",".join(x for x in (os.environ.get("NO_PROXY", ""), "127.0.0.1", "localhost") if x)
     env = {**os.environ, "NO_PROXY": no_proxy, "PEAKCUT_DATA": str(data), "PEAKCUT_PORT": str(PORT), "PEAKCUT_PUBLIC_URL": BASE,
            "PEAKCUT_HOST": "127.0.0.1", "PEAKCUT_AUTO_RELOAD": "0", "DATABASE_URL": "",
+           "PYTHONPATH": os.pathsep.join(x for x in (str(ROOT), os.environ.get("PYTHONPATH", "")) if x),
            "PEAKCUT_ACCOUNTS": "1", "PEAKCUT_FETCH_MODEL": "0", "PEAKCUT_UPDATE_CHECK": "0",                   # these tests are about people signing in; tests/test_local.py covers the default
            # nothing outside this machine is contacted: no AI, no email, no Google sign-in
            "PEAKCUT_SMTP_HOST": "", "PEAKCUT_VERIFY_EMAIL": "1",   # the tests cover the confirm-your-email rule
@@ -58,6 +59,8 @@ def main() -> int:
                 ("cinematic Stage 6C: retained audio and artifact integration", ["tests/test_cinematic_stage6c_integration.py"]),
                 ("cinematic Stage 6C.4: strict vertical and final audio gates", ["tests/test_cinematic_stage6c4.py"]),
                 ("cinematic Stage 6C.5: dialogue preservation and balanced ducking", ["tests/test_cinematic_stage6c5.py"]),
+                ("cinematic Stage 6D: semantic blocks, solver and plan-only gate", ["tests/test_cinematic_stage6d.py"]),
+                ("cinematic Stage 6D: zero-budget AI ledger", ["tests/test_ai_budget.py"]),
                 ("cinematic source storage: dry-run, hard links and deletion", ["tests/test_storage_dedup.py"]),
                 ("cinematic Stage 6B.2: Russian locale and runtime UI provenance", ["tests/test_ui_i18n.py"]),
                 ("abuse and limits", ["tests/test_abuse.py", BASE, str(ROOT)]),

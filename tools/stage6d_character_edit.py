@@ -9,7 +9,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import re
 from pathlib import Path
 import shutil
 import sys
@@ -231,7 +230,12 @@ def write_final_reports(job: dict):
     events = read_json(OUTPUT / "event-analysis.json", {}).get("events") or []
     block_rows = plan.get("semantic_blocks") or block_artifact.get("blocks") or []
     preflight = read_json(OUTPUT / "capacity-audit-preflight.json", {})
-    if not plan and isinstance(preflight, dict) and preflight.get("stages"):
+    current_capacity = read_json(OUTPUT / "capacity-audit.json", {})
+    current_capacity_is_failed_run = (not plan and isinstance(current_capacity, dict) and
+                                      (current_capacity.get("provenance") or {}).get("scope") == "current_failed_planner_run")
+    if current_capacity_is_failed_run:
+        capacity = current_capacity
+    elif not plan and isinstance(preflight, dict) and preflight.get("stages"):
         # When the planner fails closed before persisting edit-plan.json, keep
         # the measured preflight ladder instead of manufacturing a zero-capacity
         # report from the absence of a plan.
@@ -242,30 +246,17 @@ def write_final_reports(job: dict):
             strict_vertical=strict_source_preflight,
             requested_duration=30.0,
             references=list(preflight.get("references") or []))
-        error_text = str((read_json(OUTPUT / "error.json", {}) or {}).get("error") or job.get("error") or "")
-        match = re.search(r"about\s+([0-9]+(?:\.[0-9]+)?)\s+seconds", error_text, re.IGNORECASE)
-        if match:
-            available = float(match.group(1))
-            capacity["stages"] = [dict(row) for row in capacity.get("stages") or []]
-            for row in capacity["stages"]:
-                if row.get("name") == "real_montage_capacity":
-                    row["seconds"] = round(available, 3)
-                    row["reason"] = "planner error reported the measured post-constraint capacity before timeline persistence"
-            capacity["available_seconds_from_planner_error"] = round(available, 3)
-            capacity["status"] = "BLOCKED"
-            capacity["losses"] = []
-            for previous_row, current_row in zip(capacity["stages"], capacity["stages"][1:]):
-                loss = max(0.0, float(previous_row.get("seconds") or 0) - float(current_row.get("seconds") or 0))
-                capacity["losses"].append({"from": previous_row.get("name"), "to": current_row.get("name"),
-                                           "lost_seconds": round(loss, 3),
-                                           "reason": current_row.get("reason") if loss > 0 else "no measured loss at this boundary"})
+        capacity["status"] = "BLOCKED"
+        capacity["provenance"] = {"scope": "current_run_preflight_only",
+                                   "final_montage_capacity": "NOT_MEASURED",
+                                   "error_file_is_context_only": True}
         capacity["references"] = list(dict.fromkeys(list(capacity.get("references") or []) + [str(OUTPUT / "error.json")]))
     else:
-        capacity = cinematic_stage6d.capacity_audit(
+        capacity = plan.get("capacity_audit") if isinstance(plan.get("capacity_audit"), dict) else cinematic_stage6d.capacity_audit(
             scenes=scenes, blocks=block_rows, notes=ai, plan=plan,
             requested_duration=float(plan.get("requested_duration") or 30),
-            references=[str(BASE / "edit-plan.json"), str(STRICT_CACHE_JOB / "edit-plan.json"),
-                        str(CACHE_JOB / "error.json")])
+            references=[str(OUTPUT / "edit-plan.json"), str(BASE / "edit-plan.json"),
+                        str(STRICT_CACHE_JOB / "edit-plan.json"), str(CACHE_JOB / "error.json")])
     write_json(OUTPUT / "capacity-audit.json", capacity)
     write_json(OUTPUT / "semantic-blocks-report.json", {
         "version": "stage6d-semantic-blocks-report-1", "blocks": block_artifact.get("blocks") or plan.get("semantic_blocks") or [],
@@ -353,6 +344,9 @@ def main() -> int:
         old_plan = read_json(BASE / "edit-plan.json", {})
         strict_plan = read_json(STRICT_CACHE_JOB / "edit-plan.json", {})
         old_preflight = (strict_plan.get("timeline_diagnostics") or {}).get("strict_vertical_preflight") or {}
+        cached_run_preflight = read_json(CACHE_JOB / "strict-vertical-preflight.json", {})
+        if cached_run_preflight.get("accepted_shot_ids"):
+            old_preflight = cached_run_preflight
         vertical_reserve_ids = list(dict.fromkeys(
             (old_preflight.get("accepted_shot_ids") or []) + (strict_plan.get("approved_director_shot_ids") or [])))
         old_ai = extend_director_for_capacity(
@@ -374,6 +368,33 @@ def main() -> int:
         int(source_reference.get("source_size") or -1) == int(source_stat.st_size) and
         int(source_reference.get("source_mtime_ns") or -1) == int(source_mtime_ns)
     )
+    cached_scene_by_id = {str(row.get("id")): row for row in cached_scenes if isinstance(row, dict)}
+    cached_segments = []
+    seen_cached_segments = set()
+    for segment in list(strict_plan.get("segments") or []) + list(old_preflight.get("interval_audit") or []):
+        if not isinstance(segment, dict) or segment.get("status") not in {"checked_accepted", "reused_cached"}:
+            continue
+        source_id = str(segment.get("source_id") or segment.get("id") or "")
+        if not source_id or source_id in seen_cached_segments:
+            continue
+        parent_id = str(segment.get("parent_shot_id") or source_id).split("::sub-", 1)[0]
+        source_in = segment.get("source_in")
+        source_out = segment.get("source_out")
+        if source_in is None or source_out is None:
+            suffix = source_id.split("::sub-", 1)[1] if "::sub-" in source_id else ""
+            if suffix and "-" in suffix:
+                left, right = suffix.split("-", 1)
+                try:
+                    source_in, source_out = float(left), float(right)
+                except ValueError:
+                    source_in = source_out = None
+            if source_in is None or source_out is None:
+                parent = cached_scene_by_id.get(parent_id) or {}
+                source_in = parent.get("start", 0.0)
+                source_out = parent.get("end", source_in)
+        cached_segments.append({"source_id": source_id, "parent_shot_id": parent_id,
+                                "source_in": float(source_in or 0), "source_out": float(source_out or 0)})
+        seen_cached_segments.add(source_id)
     old_reference = old_ai.get("target_subject_reference") if isinstance(old_ai.get("target_subject_reference"), dict) else None
     cached_global = old_ai.get("global_discovery") if isinstance(old_ai.get("global_discovery"), dict) else None
     options = {
@@ -404,11 +425,14 @@ def main() -> int:
            "_cached_global_discovery": cached_global or {}, "_cached_discovery_notes": old_ai,
            "reuse_cached_event_analysis": (CACHE_JOB / "event-analysis.json").is_file(),
            "reuse_cached_director_notes": bool(DIRECTOR_CACHE and DIRECTOR_CACHE.is_file()),
+           "_dialogue_context_seconds": 8.0,
            "cached_director_notes": old_ai if DIRECTOR_CACHE and DIRECTOR_CACHE.is_file() else {},
            "_allow_local_semantic_capacity_extension": bool(DIRECTOR_CACHE and DIRECTOR_CACHE.is_file()),
-           "_cached_strict_vertical_plan": {"segments": strict_plan.get("segments") or [],
+           "_cached_strict_vertical_plan": {"segments": cached_segments,
                                              "accepted_shot_ids": old_preflight.get("accepted_shot_ids") or [],
-                                             "candidate_shot_ids": strict_plan.get("approved_director_shot_ids") or [],
+                                             "candidate_shot_ids": list(dict.fromkeys(
+                                                 (strict_plan.get("approved_director_shot_ids") or []) +
+                                                 (old_ai.get("global_candidate_shot_ids") or []))),
                                              "rejected": old_preflight.get("rejected") or [],
                                              "source_reference_verified": source_reference_verified,
                                              "source_reference": str(BASE / "source-reference.json"),

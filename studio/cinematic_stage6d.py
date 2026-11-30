@@ -218,37 +218,292 @@ def build_semantic_blocks(events, scenes, words=None):
     return blocks
 
 
-def block_capacity_variants(blocks, scenes, approved_intervals=None):
-    """Return auditable duration variants before timeline/pacing selection.
+def _interval_seconds(row):
+    return max(0.0, float(row.get("source_out", row.get("end", 0)) or 0) -
+               float(row.get("source_in", row.get("start", 0)) or 0))
 
-    A variant is never made by truncating a complete dialogue unit.  Approved
-    source intervals may be shot rows or strict sub-intervals, and consecutive
-    rows remain grouped under their semantic block.
-    """
-    approved = list(approved_intervals or [])
+
+def _interval_evidence_status(row, key):
+    evidence = row.get(key) or {}
+    if not isinstance(evidence, dict):
+        return "not_checked"
+    status = str(evidence.get("status") or "").lower()
+    if status in {"confirmed", "pass", "accepted", "checked_accepted"}:
+        return "confirmed"
+    if status in {"rejected", "fail", "blocked"}:
+        return "rejected"
+    return "not_checked"
+
+
+def block_capacity_variants(blocks, scenes, approved_intervals=None, fps=30):
+    """Build whole, source-backed semantic variants for the timeline solver."""
+    approved = [row for row in (approved_intervals or []) if isinstance(row, dict)]
     by_source = {str(row.get("id")): row for row in scenes or [] if isinstance(row, dict)}
     out = []
     for block in blocks or []:
         block_id = str(block.get("id") or "")
+        source_ids = {str(row.get("source_id")) for row in block.get("source_intervals") or []}
         rows = []
         for item in approved:
             source_id = _base_source_id(item.get("id") or item.get("source_id"))
-            if source_id not in {str(row.get("source_id")) for row in block.get("source_intervals") or []}:
+            item_block_id = str(item.get("semantic_block_id") or item.get("_semantic_block_id") or "")
+            if source_id not in source_ids and item_block_id != block_id:
                 continue
             source_row = by_source.get(source_id, {})
-            left = float(item.get("start", item.get("source_in", source_row.get("start", 0))) or 0)
-            right = float(item.get("end", item.get("source_out", source_row.get("end", left))) or left)
-            if right > left:
-                rows.append({"source_id": str(item.get("id") or item.get("source_id")),
-                             "source_in": round(left, 3), "source_out": round(right, 3)})
-        rows.sort(key=lambda row: (row["source_in"], row["source_out"]))
+            left = float(item.get("source_in", item.get("start", source_row.get("start", 0))) or 0)
+            right = float(item.get("source_out", item.get("end", source_row.get("end", left))) or left)
+            left = max(left, float(source_row.get("start", left) or left))
+            right = min(right, float(source_row.get("end", right) or right))
+            if right <= left:
+                continue
+            rows.append({"source_id": str(item.get("id") or item.get("source_id")),
+                         "parent_shot_id": source_id, "source_in": round(left, 3), "source_out": round(right, 3),
+                         "identity_evidence": item.get("identity_evidence") or item.get("target_subject_evidence") or {},
+                         "crop_evidence": item.get("crop_evidence") or {"status": "not_checked"},
+                         "dialogue_boundary_evidence": item.get("dialogue_boundary_evidence") or {"status": "not_checked"},
+                         "cache_status": item.get("cache_status") or "fresh_checked",
+                         "reframe_center_x": item.get("reframe_center_x"),
+                         "reframe_center_y": item.get("reframe_center_y"), "face_box": item.get("face_box"),
+                         "target_subject_evidence": item.get("target_subject_evidence") or {}})
+        rows.sort(key=lambda row: (row["source_in"], row["source_out"], row["source_id"]))
+        merged = []
+        for row in rows:
+            if merged and row["parent_shot_id"] == merged[-1]["parent_shot_id"] and row["source_in"] <= merged[-1]["source_out"] + 0.001:
+                merged[-1]["source_out"] = round(max(merged[-1]["source_out"], row["source_out"]), 3)
+                for key in ("identity_evidence", "crop_evidence", "dialogue_boundary_evidence"):
+                    if _interval_evidence_status(row, key) == "confirmed":
+                        merged[-1][key] = row.get(key) or merged[-1].get(key) or {}
+            else:
+                merged.append(dict(row))
+        rows = merged
+        units = {str(unit.get("id")): unit for unit in block.get("dialogue_units") or []}
         required = [str(unit.get("id")) for unit in block.get("dialogue_units") or [] if unit.get("complete")]
+        variants = []
+        for left in range(len(rows)):
+            for right in range(left + 1, len(rows) + 1):
+                group = rows[left:right]
+                if right - left > 1 and any(group[index]["source_in"] > group[index - 1]["source_out"] + 0.08
+                                           for index in range(1, len(group))):
+                    break
+                overlaps_dialogue = any(
+                    row["source_out"] > float(unit.get("start") or 0) and
+                    row["source_in"] < float(unit.get("end") or 0)
+                    for row in group for unit in (block.get("dialogue_units") or []))
+                vad_active = []
+                for row in group:
+                    evidence = row.get("dialogue_boundary_evidence") or {}
+                    vad_active.extend(evidence.get("active_intervals") or [] if isinstance(evidence, dict) else [])
+                overlaps_vad_activity = any(
+                    row["source_out"] > float(active.get("start") or 0) and
+                    row["source_in"] < float(active.get("end") or 0)
+                    for row in group for active in vad_active)
+                overlaps_dialogue = overlaps_dialogue or overlaps_vad_activity
+                overlaps_unproven_dialogue = any(
+                    not unit.get("complete") and
+                    row["source_out"] > float(unit.get("start") or 0) and
+                    row["source_in"] < float(unit.get("end") or 0)
+                    for row in group for unit in (block.get("dialogue_units") or []))
+                coverage = []
+                for unit_id in required:
+                    unit = units.get(unit_id) or {}
+                    ranges = [(row["source_in"], row["source_out"]) for row in group
+                              if row["source_out"] > float(unit.get("start") or 0) and
+                              row["source_in"] < float(unit.get("end") or 0)]
+                    coverage.append(_union_covers(ranges, float(unit.get("start") or 0), float(unit.get("end") or 0)))
+                complete_coverage = all(coverage)
+                visual_only = bool(not overlaps_dialogue and (not required or not complete_coverage))
+                if overlaps_unproven_dialogue or (overlaps_vad_activity and not complete_coverage) or (not complete_coverage and not visual_only):
+                    continue
+                variant_required = required if complete_coverage else []
+                duration = round(sum(_interval_seconds(row) for row in group), 3)
+                identity_ok = all(_interval_evidence_status(row, "identity_evidence") == "confirmed" for row in group)
+                crop_ok = all(_interval_evidence_status(row, "crop_evidence") == "confirmed" for row in group)
+                boundary_ok = all(_interval_evidence_status(row, "dialogue_boundary_evidence") != "rejected" for row in group)
+                variant = {
+                    "variant_id": f"{block_id}:variant-{len(variants) + 1:03d}", "block_id": block_id,
+                    "source_intervals": [dict(row) for row in group], "duration": duration,
+                    "duration_frames": int(round(duration * float(fps))), "required_dialogue_unit_ids": variant_required,
+                    "variant_kind": ("visual_interlude" if visual_only or not (block.get("dialogue_units") or [])
+                                     else "dialogue_block"),
+                    "complete_dialogue_atomic": bool(complete_coverage),
+                    "dialogue_continuity": {"status": "PASS" if complete_coverage else "NOT_APPLICABLE",
+                                            "unit_ids": variant_required,
+                                            "reason": "source interval is outside every dialogue unit" if visual_only else "complete source-backed utterance coverage"},
+                    "dialogue_exclusion_evidence": {"status": "PASS" if not overlaps_dialogue else "NOT_APPLICABLE",
+                                                     "reason": "no dialogue unit overlaps this visual interlude" if visual_only else "dialogue block retains its complete unit"},
+                    "crop_evidence": {"status": "PASS" if crop_ok else "NOT_CHECKED"},
+                    "identity_evidence": {"status": "PASS" if identity_ok else "NOT_CHECKED"},
+                    "dialogue_boundary_evidence": {"status": "PASS" if boundary_ok else "BLOCKED"},
+                    "allowed_edit_boundaries": sorted(set(
+                        [float(value) for value in (block.get("allowed_edit_boundaries") or [])] +
+                        [row["source_in"] for row in group] + [row["source_out"] for row in group])),
+                    "allowed_transitions": ["hard_cut", "natural_pause"],
+                    "semantic_relevance": str(block.get("action_or_emotion") or block.get("block_type") or "source-backed semantic block"),
+                    "dramaturgical_function": ("source-backed visual interlude outside dialogue" if visual_only else
+                                                str(block.get("dramaturgical_function") or "source-backed semantic block")),
+                    "full_dialogue_text": [str(unit.get("text") or "") for unit in (block.get("dialogue_units") or []) if str(unit.get("id")) in variant_required],
+                    "eligible": bool(identity_ok and crop_ok and boundary_ok and (complete_coverage or visual_only)),
+                }
+                variants.append(variant)
+                if visual_only and variant["eligible"] and variant["duration_frames"] > 1:
+                    # A silent visual interval may end on any frame inside its
+                    # independently VAD-verified source range.  This is a
+                    # bounded duration alternative, never a speech trim or a
+                    # frozen-frame filler.
+                    max_trim = min(12, variant["duration_frames"] - 1)
+                    for trim_frames in range(1, max_trim + 1):
+                        trimmed = dict(variant)
+                        trimmed["variant_id"] = f"{block_id}:variant-{len(variants) + 1:03d}"
+                        trimmed_intervals = [dict(item) for item in variant["source_intervals"]]
+                        final_interval = trimmed_intervals[-1]
+                        final_interval["source_out"] = round(
+                            float(final_interval["source_out"]) - trim_frames / float(fps), 3)
+                        if final_interval["source_out"] <= float(final_interval["source_in"]):
+                            continue
+                        trimmed["source_intervals"] = trimmed_intervals
+                        trimmed["duration_frames"] = variant["duration_frames"] - trim_frames
+                        trimmed["duration"] = round(trimmed["duration_frames"] / float(fps), 3)
+                        trimmed["allowed_edit_boundaries"] = sorted(set(
+                            list(variant["allowed_edit_boundaries"]) + [final_interval["source_out"]]))
+                        trimmed["duration_variation"] = {
+                            "status": "PASS", "type": "visual_vad_silent_frame_trim",
+                            "trim_frames": trim_frames, "source_vad_proof": "dialogue_exclusion_evidence",
+                        }
+                        variants.append(trimmed)
+        variants.sort(key=lambda row: (row["duration_frames"], row["variant_id"]))
+        variants = variants[:96]
         out.append({"block_id": block_id, "block_type": block.get("block_type"),
-                    "required_dialogue_unit_ids": required, "variants": [{
-                        "source_intervals": rows, "duration": round(sum(row["source_out"] - row["source_in"] for row in rows), 3),
-                        "complete_dialogue_atomic": True,
-                    }] if rows else [], "capacity_seconds": round(sum(row["source_out"] - row["source_in"] for row in rows), 3)})
+                    "required_dialogue_unit_ids": required, "variants": variants,
+                    "capacity_seconds": round(max((float(row.get("duration") or 0) for row in variants), default=0.0), 3),
+                    "checked_interval_count": len(rows),
+                    "unverified_interval_count": sum(1 for row in rows if _interval_evidence_status(row, "crop_evidence") != "confirmed")})
     return out
+
+
+def solve_semantic_timeline(block_variants, director_sequence, target_frames, fps=30, beam_width=256):
+    """Choose whole verified block variants with deterministic frame DP."""
+    target_frames = max(1, int(target_frames))
+    rows_by_block = {}
+    for row in block_variants or []:
+        if not isinstance(row, dict) or not row.get("block_id"):
+            continue
+        block_id = str(row.get("block_id"))
+        if "variants" in row:
+            rows_by_block[block_id] = dict(row)
+        elif row.get("variant_id"):
+            grouped = rows_by_block.setdefault(block_id, {"block_id": block_id, "variants": [],
+                                                          "required_dialogue_unit_ids": []})
+            grouped["variants"].append(dict(row))
+            grouped["required_dialogue_unit_ids"] = list(dict.fromkeys(
+                grouped["required_dialogue_unit_ids"] + [str(value) for value in row.get("required_dialogue_unit_ids") or []]))
+    sequence_ids = [str(value) for value in (director_sequence or {}).get("block_ids") or []]
+    if not sequence_ids:
+        sequence_ids = [str(row.get("block_id")) for row in block_variants or [] if row.get("block_id")]
+    sequence_ids = list(dict.fromkeys(sequence_ids))
+    reasons = {str(row.get("block_id")): str(row.get("transition_reason") or "")
+               for row in (director_sequence or {}).get("rows") or [] if isinstance(row, dict)}
+    states = {0: {"frames": 0, "variants": [], "used": set(), "score": 0.0}}
+    missing_required = []
+    for block_id in sequence_ids:
+        row = rows_by_block.get(block_id) or {}
+        sequence_row = next((item for item in (director_sequence or {}).get("rows") or []
+                             if isinstance(item, dict) and str(item.get("block_id")) == block_id), {})
+        required = [str(value) for value in sequence_row.get("required_dialogue_unit_ids") or []]
+        mandatory_block = bool(required or sequence_row.get("required"))
+        variants = [variant for variant in row.get("variants") or []
+                    if isinstance(variant, dict) and variant.get("eligible", True) and
+                    (not mandatory_block or set(required).issubset(
+                        {str(value) for value in variant.get("required_dialogue_unit_ids") or []}))]
+        candidates = []
+        for variant in sorted(variants, key=lambda item: str(item.get("variant_id") or "")):
+            duration = int(variant.get("duration_frames") or round(float(variant.get("duration") or 0) * float(fps)))
+            keys = {(str(interval.get("parent_shot_id") or _base_source_id(interval.get("source_id"))),
+                     round(float(interval.get("source_in") or 0), 3), round(float(interval.get("source_out") or 0), 3))
+                    for interval in variant.get("source_intervals") or []}
+            if duration > 0:
+                candidates.append((duration, keys, variant))
+        repeatable_visuals = bool(candidates) and all(
+            str(variant.get("variant_kind") or "") in {"visual_interlude", "visual_block"} and
+            not variant.get("required_dialogue_unit_ids") for _duration, _keys, variant in candidates)
+        block_options = [{"frames": 0, "variants": [], "used": set(), "score": 0.0}]
+        if repeatable_visuals:
+            for duration, keys, variant in candidates:
+                for option in list(block_options):
+                    if keys & option["used"]:
+                        continue
+                    block_options.append({"frames": option["frames"] + duration,
+                                          "variants": option["variants"] + [variant],
+                                          "used": option["used"] | keys,
+                                          "score": option["score"] + float(variant.get("semantic_score") or 0.0) + duration / target_frames})
+            by_frames = {}
+            for option in block_options:
+                if option["frames"] > target_frames:
+                    continue
+                previous = by_frames.get(option["frames"])
+                if previous is None or option["score"] > previous["score"]:
+                    by_frames[option["frames"]] = option
+            block_options = sorted(by_frames.values(), key=lambda item: (-item["score"], item["frames"],
+                                                                           [str(x.get("variant_id")) for x in item["variants"]]))[:256]
+        else:
+            block_options = [{"frames": duration, "variants": [variant], "used": keys,
+                              "score": float(variant.get("semantic_score") or 0.0) + duration / target_frames}
+                             for duration, keys, variant in candidates]
+            if not mandatory_block:
+                block_options.insert(0, {"frames": 0, "variants": [], "used": set(), "score": 0.0})
+        if mandatory_block and not block_options:
+            missing_required.append(block_id)
+        next_states = {}
+        for state in states.values():
+            for option in block_options:
+                new_frames = state["frames"] + option["frames"]
+                if new_frames > target_frames or option["used"] & state["used"]:
+                    continue
+                candidate = {"frames": new_frames, "variants": state["variants"] + option["variants"],
+                             "used": state["used"] | option["used"],
+                             "score": state["score"] + option["score"]}
+                previous = next_states.get(new_frames)
+                if previous is None or candidate["score"] > previous["score"]:
+                    next_states[new_frames] = candidate
+        ordered = sorted(next_states.values(), key=lambda item: (-item["score"], item["frames"],
+                                                                  [str(x.get("variant_id")) for x in item["variants"]]))
+        states = {state["frames"]: state for state in ordered[:max(1, int(beam_width))]}
+    best = states.get(target_frames) or (max(states.values(), key=lambda item: (item["frames"], item["score"])) if states else None)
+    if best is None:
+        return {"version": "stage6d-semantic-timeline-1", "status": "BLOCKED", "target_frames": target_frames,
+                "total_frames": 0, "errors": ["no_verified_block_variant"], "selected_block_ids": [],
+                "source_intervals": [], "full_dialogue_text": [], "required_dialogue_unit_ids": []}
+    selected_variants = best["variants"]
+    intervals, seen = [], set()
+    selected_blocks, dialogue_text, required_units, transition_reasons = [], [], [], []
+    for variant in selected_variants:
+        block_id = str(variant.get("block_id") or "")
+        selected_blocks.append(block_id)
+        required_units.extend(str(value) for value in variant.get("required_dialogue_unit_ids") or [])
+        dialogue_text.extend(str(value) for value in variant.get("full_dialogue_text") or [] if str(value).strip())
+        transition_reasons.append(reasons.get(block_id, ""))
+        for interval in variant.get("source_intervals") or []:
+            key = (str(interval.get("parent_shot_id") or _base_source_id(interval.get("source_id"))),
+                   round(float(interval.get("source_in") or 0), 3), round(float(interval.get("source_out") or 0), 3))
+            if key in seen:
+                continue
+            seen.add(key)
+            item = dict(interval)
+            item.update({"semantic_block_id": block_id, "variant_id": variant.get("variant_id"),
+                         "transition_reason": transition_reasons[-1],
+                         "required_dialogue_unit_ids": [str(value) for value in variant.get("required_dialogue_unit_ids") or []]})
+            intervals.append(item)
+    errors = ["missing_required_block_variant:" + block_id for block_id in missing_required]
+    if best["frames"] != target_frames:
+        errors.append("target_frame_count_unreachable")
+    if ((director_sequence or {}).get("rows") or (director_sequence or {}).get("transition_reasons")) and any(not value for value in transition_reasons[1:]):
+        errors.append("transition_reasoning_missing")
+    return {"version": "stage6d-semantic-timeline-1", "status": "PASS" if not errors else "BLOCKED",
+            "target_frames": target_frames, "fps": fps, "total_frames": int(best["frames"]),
+            "total_seconds": round(best["frames"] / float(fps), 3), "selected_block_ids": selected_blocks,
+            "selected_variant_ids": [str(row.get("variant_id")) for row in selected_variants],
+            "source_intervals": intervals, "required_dialogue_unit_ids": list(dict.fromkeys(required_units)),
+            "full_dialogue_text": dialogue_text, "transition_reasons": transition_reasons,
+            "errors": errors, "method": "bounded deterministic semantic block DP; frame-discretized whole variants only"}
 
 
 def director_sequence(notes, blocks):
@@ -432,7 +687,7 @@ def semantic_quality_report(plan):
 
 
 def capacity_audit(*, scenes, blocks, notes=None, strict_vertical=None, plan=None,
-                   requested_duration=0.0, references=None):
+                   semantic_timeline=None, requested_duration=0.0, references=None):
     """Produce a mechanical capacity ladder with explicit losses.
 
     Every stage is a set of source-backed intervals.  The report intentionally
@@ -492,6 +747,13 @@ def capacity_audit(*, scenes, blocks, notes=None, strict_vertical=None, plan=Non
         group["seconds"] += max(0.0, float(source.get("end") or 0) - float(source.get("start") or 0))
         if source_id and source_id not in group["source_ids"]:
             group["source_ids"].append(source_id)
+    interval_audit = [row for row in strict_vertical.get("interval_audit") or [] if isinstance(row, dict)]
+    interval_status_counts = {"checked_accepted": 0, "reused_cached": 0, "rejected": 0, "not_checked": 0}
+    for row in interval_audit:
+        status = str(row.get("status") or "not_checked")
+        if status not in interval_status_counts:
+            status = "not_checked"
+        interval_status_counts[status] += 1
     incomplete_details = [{"id": str(unit.get("id")), "text": unit.get("text"),
                            "start": unit.get("start"), "end": unit.get("end"),
                            "boundary_proof": unit.get("boundary_proof"),
@@ -501,10 +763,22 @@ def capacity_audit(*, scenes, blocks, notes=None, strict_vertical=None, plan=Non
     sequence_ids = [str(value) for value in sequence.get("block_ids") or []]
     thematic_blocks = [block for block in blocks if str(block.get("id")) in set(sequence_ids)]
     plan_capacity = None
+    plan_capacity_source = "not_measured"
     if isinstance(plan, dict):
         plan_capacity = (plan.get("timeline_diagnostics") or {}).get("estimated_selection_capacity")
         if plan_capacity is None:
             plan_capacity = plan.get("total_duration")
+        if plan_capacity is not None:
+            plan_capacity_source = "persisted_plan"
+    if plan_capacity is None and isinstance(semantic_timeline, dict):
+        total_frames = semantic_timeline.get("total_frames")
+        solver_fps = float(semantic_timeline.get("fps") or 30.0)
+        if total_frames is not None:
+            plan_capacity = round(float(total_frames) / solver_fps, 3)
+            plan_capacity_source = "current_semantic_solver_run"
+    measured_segments = ((plan or {}).get("segments") if isinstance(plan, dict) else None)
+    if measured_segments is None and isinstance(semantic_timeline, dict):
+        measured_segments = semantic_timeline.get("source_intervals") or []
     stages = [
         {"name": "global_confirmed_source_shots", "count": len(global_rows), "seconds": seconds(global_rows),
          "reason": "YuNet/SFace or reused source-backed target evidence plus Global Discovery IDs"},
@@ -517,7 +791,7 @@ def capacity_audit(*, scenes, blocks, notes=None, strict_vertical=None, plan=Non
         {"name": "thematic_semantic_blocks", "count": len(thematic_blocks),
          "seconds": round(sum(float(block.get("duration") or 0) for block in thematic_blocks), 3),
          "reason": "Director-ordered source-backed blocks"},
-        {"name": "real_montage_capacity", "count": len((plan or {}).get("segments") or []) if isinstance(plan, dict) else 0,
+        {"name": "real_montage_capacity", "count": len(measured_segments or []),
          "seconds": round(float(plan_capacity), 3) if plan_capacity is not None else 0.0,
          "reason": "final planner capacity after identity, crop, speech and block constraints"},
     ]
@@ -540,5 +814,11 @@ def capacity_audit(*, scenes, blocks, notes=None, strict_vertical=None, plan=Non
                 "safe_visual_interval_count": len(visual_rows),
                 "safe_visual_interval_seconds": seconds(visual_rows),
             },
+            "interval_audit": interval_audit,
+            "interval_status_counts": interval_status_counts,
+            "final_montage_capacity": {"seconds": round(float(plan_capacity), 3) if plan_capacity is not None else None,
+                                        "frames": int((semantic_timeline or {}).get("total_frames") or 0)
+                                        if isinstance(semantic_timeline, dict) else None,
+                                        "provenance": plan_capacity_source},
             "status": "PASS" if plan_capacity is not None and float(plan_capacity) >= float(requested_duration or 0) - 0.067 else "BLOCKED",
             "method": "source-backed interval ladder; diagnostic only until independent visual/listening/user review"}

@@ -1,0 +1,109 @@
+"""Stage 6E.1 canonical source-time speech-index regressions."""
+from __future__ import annotations
+
+import copy
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from studio import cinematic, cinematic_stage6d, speech_index
+
+
+def _word(text, start, end, **extra):
+    return {"w": text, "s": start, "e": end, **extra}
+
+
+def _hypothesis(window_id, start, end, words, **extra):
+    result = {"window_id": window_id, "source_start": start, "source_end": end,
+              "words": words, "status": "speech_detected"}
+    result.update(extra)
+    return result
+
+
+class SpeechIndexTests(unittest.TestCase):
+    def test_shifted_duplicate_word_is_one_canonical_word(self):
+        result = speech_index.reconcile_intervals([
+            _hypothesis("a", 0, 3, [_word("hello", 1.00, 1.30)]),
+            _hypothesis("b", 0.4, 3.4, [_word("hello", 1.05, 1.35)]),
+        ])
+        self.assertEqual([row["w"] for row in result["words"]], ["hello"])
+        self.assertEqual(result["intervals"][0]["word_count"], 1)
+
+    def test_conflicting_variant_is_selected_not_concatenated(self):
+        result = speech_index.reconcile_intervals([
+            _hypothesis("a", 0, 3, [_word("colour", 1.00, 1.30)]),
+            _hypothesis("b", 0.4, 3.4, [_word("caller", 1.04, 1.34)]),
+        ])
+        self.assertEqual(len(result["words"]), 1)
+        self.assertEqual(result["conflict_count"], 1)
+        self.assertEqual(result["intervals"][0]["status"], "conflicting_asr_hypotheses")
+
+    def test_real_sequential_repetition_is_preserved(self):
+        result = speech_index.reconcile_intervals([
+            _hypothesis("a", 0, 3, [_word("yes", 1.00, 1.20), _word("yes", 1.32, 1.54)]),
+            _hypothesis("b", 0.4, 3.4, [_word("yes", 1.04, 1.24), _word("yes", 1.36, 1.58)]),
+        ])
+        self.assertEqual([row["w"] for row in result["words"]], ["yes", "yes"])
+
+    def test_context_expansion_replaces_old_sequence(self):
+        result = speech_index.reconcile_intervals([
+            _hypothesis("short", 1, 3, [_word("we", 1.10, 1.25), _word("go", 1.30, 1.50)]),
+            _hypothesis("long", 0, 4, [_word("we", 1.05, 1.25), _word("go", 1.30, 1.50),
+                                       _word("home", 1.55, 1.85)]),
+        ])
+        self.assertEqual([row["w"] for row in result["words"]], ["we", "go", "home"])
+
+    def test_utterance_can_cross_source_window_boundary(self):
+        result = speech_index.reconcile_intervals([
+            _hypothesis("left", 0, 1.6, [_word("cross", 1.20, 1.45)]),
+            _hypothesis("right", 1.0, 2.6, [_word("line.", 1.46, 1.70)]),
+        ])
+        self.assertEqual([row["w"] for row in result["words"]], ["cross", "line."])
+
+    def test_same_index_is_deterministic_and_source_only(self):
+        hypotheses = [_hypothesis("a", 0, 2, [_word("one", 0.2, 0.4)]),
+                      _hypothesis("b", 0.3, 2.3, [_word("one", 0.22, 0.42)])]
+        first = speech_index.build_index({"cache_key": "k"}, "film.mkv", 10, hypotheses)
+        second = speech_index.build_index({"cache_key": "k"}, "film.mkv", 10, copy.deepcopy(hypotheses))
+        self.assertEqual(first, second)
+        self.assertEqual(first["timestamp_space"], "source")
+        self.assertEqual(first["timeline_mapping"], "not_present")
+        self.assertNotIn("timeline_s", first["words"][0])
+
+    def test_track_language_and_model_change_cache_key(self):
+        base = speech_index.cache_metadata("a" * 64, {"audio_ordinal": 0, "index": 1, "language": "rus"}, "ru",
+                                           {"id": "parakeet-v3"})
+        other_track = speech_index.cache_metadata("a" * 64, {"audio_ordinal": 1, "index": 2, "language": "eng"}, "ru",
+                                                  {"id": "parakeet-v3"})
+        other_language = speech_index.cache_metadata("a" * 64, {"audio_ordinal": 0, "index": 1, "language": "rus"}, "en",
+                                                     {"id": "parakeet-v2"})
+        self.assertNotEqual(base["cache_key"], other_track["cache_key"])
+        self.assertNotEqual(base["cache_key"], other_language["cache_key"])
+        self.assertIn("source_sha256", base)
+        self.assertIn("audio_track_id", base)
+        self.assertIn("algorithm_version", base)
+
+    def test_stale_legacy_cache_is_not_read(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "source.mkv"
+            source.write_bytes(b"new source")
+            (root / "caption-asr-cache.json").write_text(json.dumps({
+                "_meta": {"source_size": 1, "source_mtime_ns": 1},
+                "entries": {"ru:0:1.000:2.000": [_word("stale", 1.1, 1.3)]},
+            }), encoding="utf-8")
+            words = cinematic._read_existing_dialogue({"dir": str(root), "source_path": str(source)})
+            self.assertEqual(words, [])
+
+    def test_no_asr_words_remain_unverified_and_no_boundary_is_invented(self):
+        index = speech_index.build_index({"cache_key": "k"}, "film.mkv", 5,
+                                         [_hypothesis("silent", 0, 5, [], status="unverified")])
+        self.assertEqual(index["intervals"][0]["status"], "unverified")
+        units = cinematic_stage6d.build_dialogue_units([_word("Finished.", 1, 1.3)], [])
+        self.assertFalse(units[0]["complete"])
+        self.assertEqual(units[0]["boundary_proof"], "unproven_context_boundary")
+
+
+if __name__ == "__main__":
+    unittest.main()

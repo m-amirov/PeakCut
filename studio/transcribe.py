@@ -82,6 +82,16 @@ def model_ready(lang: str = fetch_model.DEFAULT) -> bool:
     return fetch_model.ready(lang)
 
 
+def model_provenance(lang: str = fetch_model.DEFAULT) -> dict:
+    """Describe the local recognizer without loading or downloading a model."""
+    lang = lang if fetch_model.known(lang) else fetch_model.DEFAULT
+    row = fetch_model.MODELS[lang]
+    return {"recognizer": "sherpa-onnx-offline-transducer", "model_id": row[1],
+            "model_archive_sha256": row[5], "provider": PROVIDER,
+            "decoding": "greedy_search", "sample_rate": 16000,
+            "model_type": "nemo_transducer"}
+
+
 def _model_files(d) -> dict:
     """The model's three parts. A graphics card wants the full-precision files; processors the compact ones."""
     kinds = ("fp16", "", "int8") if PROVIDER != "cpu" else ("int8", "", "fp16")

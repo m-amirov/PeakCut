@@ -24,7 +24,7 @@ import numpy as np
 import soundfile as sf
 
 from . import ai_budget, config, ctx, media
-from . import cinematic_contract, cinematic_stage6c, cinematic_stage6d, cinematic_stage6e, speech_activity
+from . import cinematic_contract, cinematic_stage6c, cinematic_stage6d, cinematic_stage6e, speech_activity, speech_index
 
 
 ANALYZER_VERSION = "cinematic-audio-1"
@@ -1179,18 +1179,107 @@ def analyze_scenes(path: Path, output_dir: Path, cancel=None) -> list[dict]:
     return scenes
 
 
-def _read_existing_dialogue(job: dict) -> list[dict]:
-    """Use persisted words and provenance-checked context ASR; never trigger ASR here."""
+def _speech_job_context(job: dict, source: Path | None = None, options: dict | None = None,
+                        need_hash: bool = False) -> tuple[dict, dict, str, dict] | None:
+    """Resolve source, selected track, language and canonical ASR provenance."""
     root = Path(job.get("dir") or "")
-    rows_to_read = []
+    saved = _json_read(root / "job.json", {})
+    saved = saved if isinstance(saved, dict) else {}
+    effective = options if isinstance(options, dict) else (job.get("effective_options") or job.get("options") or
+                                                            saved.get("effective_options") or saved.get("options") or {})
+    source = source or Path(str(job.get("source_path") or saved.get("source_path") or ""))
+    if not source.is_file():
+        return None
+    try:
+        source_info = _probe(source)
+    except Exception:
+        return None
+    track = job.get("audio_track") or saved.get("audio_track") or _selected_audio_stream(source_info, effective)
+    language = str(effective.get("audio_language") or effective.get("caption_language") or
+                   job.get("audio_language") or saved.get("options", {}).get("audio_language") or "en").lower()
+    from . import transcribe
+    source_sha = str(job.get("_speech_index_sha256") or job.get("source_sha256") or saved.get("source_sha256") or "")
+    if not source_sha and need_hash:
+        source_sha = speech_index.source_sha256(source)
+        job["_speech_index_sha256"] = source_sha
+    metadata = speech_index.cache_metadata(source_sha, track, language, transcribe.model_provenance(language)) if source_sha else {}
+    return source_info, track or {}, language, metadata
+
+
+def _canonical_words(rows: list[dict] | None) -> list[dict]:
+    out = []
+    for row in speech_index.normalise_words(rows):
+        out.append({"start": row["s"], "end": row["e"], "text": row["w"], "w": row["w"],
+                    "s": row["s"], "e": row["e"], "word_id": str(row.get("word_id") or ""),
+                    "context_end_proven": bool(row.get("context_end_proven")),
+                    "context_end": row.get("context_end"),
+                    **({"hypothesis_ids": row["hypothesis_ids"]} if row.get("hypothesis_ids") else {}),
+                    **({"conflicting_alternatives": row["conflicting_alternatives"]}
+                       if row.get("conflicting_alternatives") else {})})
+    return out
+
+
+def _legacy_hypotheses(rows: list[dict], prefix: str) -> list[dict]:
+    words = speech_index.normalise_words(rows)
+    if not words:
+        return []
+    groups, current = [], []
+    for word in words:
+        if current and float(word["s"]) - float(current[-1]["e"]) > 1.0:
+            groups.append(current)
+            current = []
+        current.append(word)
+    if current:
+        groups.append(current)
+    return [{"window_id": f"{prefix}:{index:04d}", "source_start": group[0]["s"],
+             "source_end": group[-1]["e"], "words": group, "status": "speech_detected"}
+            for index, group in enumerate(groups, 1)]
+
+
+def _cache_hypotheses(entries: dict) -> list[dict]:
+    hypotheses = []
+    for key, rows in (entries or {}).items():
+        if not isinstance(rows, list):
+            continue
+        parts = str(key).split(":")
+        try:
+            start, end = float(parts[-2]), float(parts[-1])
+        except (TypeError, ValueError):
+            normalized = speech_index.normalise_words(rows)
+            if not normalized:
+                continue
+            start, end = normalized[0]["s"], normalized[-1]["e"]
+        hypotheses.append({"window_id": f"legacy-cache:{key}", "source_start": round(start, 3),
+                           "source_end": round(end, 3), "words": speech_index.normalise_words(rows),
+                           "status": "speech_detected" if rows else "unverified"})
+    return hypotheses
+
+
+def _read_existing_dialogue(job: dict) -> list[dict]:
+    """Read one canonical source-time index, migrating old windows in memory only."""
+    root = Path(job.get("dir") or "")
+    context = _speech_job_context(job, need_hash=False)
+    if context is not None and list(root.glob(f"{speech_index.INDEX_FILE_PREFIX}*.json")):
+        # A cache file is trusted only after its full source/track/language/model
+        # key matches.  Computing the source digest is intentionally lazy.
+        source_info, track, language, _ = context
+        context = _speech_job_context(job, source=Path(str(job.get("source_path") or "")), need_hash=True)
+        if context is not None:
+            _source_info, track, language, metadata = context
+            found = speech_index.load_matching_index(root, metadata)
+            if found:
+                return _canonical_words(found[1].get("words"))
+
+    named_hypotheses = []
     for name in ("dialogue-search.json", "words.json", "transcript.json", "captions.json"):
         data = _json_read(root / name, None)
         rows = data.get("words") if isinstance(data, dict) else data
         if isinstance(data, dict) and not isinstance(rows, list):
             rows = data.get("segments")
         if isinstance(rows, list):
-            rows_to_read.extend(rows)
+            named_hypotheses.extend(_legacy_hypotheses(rows, f"legacy:{name}"))
     cache = _json_read(root / "caption-asr-cache.json", None)
+    cache_hypotheses = []
     if isinstance(cache, dict) and isinstance(cache.get("entries"), dict):
         source_path = Path(str(job.get("source_path") or ""))
         source_stat = source_path.stat() if source_path.is_file() else None
@@ -1199,26 +1288,9 @@ def _read_existing_dialogue(job: dict) -> list[dict]:
                          (int(meta.get("source_size") or -1) == int(source_stat.st_size) and
                           int(meta.get("source_mtime_ns") or -1) == int(source_stat.st_mtime_ns)))
         if provenance_ok:
-            for cached_rows in cache["entries"].values():
-                if isinstance(cached_rows, list):
-                    rows_to_read.extend(cached_rows)
-    dedup = {}
-    for row in rows_to_read:
-        if not isinstance(row, dict):
-            continue
-        try:
-            start = float(row.get("start", row.get("start_time", row.get("s"))))
-            end = float(row.get("end", row.get("end_time", row.get("e", start))))
-        except (TypeError, ValueError):
-            continue
-        text = str(row.get("text", row.get("word", row.get("content", row.get("w", "")))) or "").strip()
-        if text and end >= start:
-            normalized = {"start": start, "end": end, "text": text, "w": text, "s": start, "e": end,
-                          "word_id": str(row.get("word_id") or row.get("id") or ""),
-                          "context_end_proven": bool(row.get("context_end_proven")),
-                          "context_end": row.get("context_end")}
-            dedup[(text.lower(), round(start, 3), round(end, 3))] = normalized
-    return sorted(dedup.values(), key=lambda row: (row["s"], row["e"]))
+            cache_hypotheses = _cache_hypotheses(cache["entries"])
+    reconciled = speech_index.reconcile_intervals(named_hypotheses + cache_hypotheses)
+    return _canonical_words(reconciled.get("words"))
 
 
 def _dialogue_between(words: list[dict], start: float, end: float) -> str:
@@ -3503,10 +3575,14 @@ def _normalise_words(rows: list[dict] | None) -> list[dict]:
             continue
         text = str(row.get("w", row.get("text", row.get("word", row.get("content", "")))) or "").strip()
         if text and end > start:
-            out.append({"w": text, "s": round(start, 3), "e": round(end, 3),
-                        "word_id": str(row.get("word_id") or row.get("id") or ""),
-                        "context_end_proven": bool(row.get("context_end_proven")),
-                        "context_end": row.get("context_end")})
+            item = {"w": text, "s": round(start, 3), "e": round(end, 3),
+                    "word_id": str(row.get("word_id") or row.get("id") or ""),
+                    "context_end_proven": bool(row.get("context_end_proven")),
+                    "context_end": row.get("context_end")}
+            for key in ("hypothesis_ids", "conflicting_alternatives"):
+                if row.get(key):
+                    item[key] = row[key]
+            out.append(item)
     return sorted(out, key=lambda x: (x["s"], x["e"]))
 
 
@@ -3532,8 +3608,6 @@ def _extract_selected_words(source: Path, plan: dict, options: dict, job: dict, 
         return [], "disabled_for_music_only", warnings
     if options.get("caption_mode") == "off" and options.get("audio_mode") == "original_audio":
         return [], "disabled", warnings
-    words = _normalise_words(existing_words)
-    source_kind = "persisted_words_refreshed_with_context_asr" if words else "local_asr_selected_context_intervals"
     source_info = _probe(source)
     audio_track = _selected_audio_stream(source_info, options)
     cache_path = _job_file(job, "caption-asr-cache.json")
@@ -3551,6 +3625,7 @@ def _extract_selected_words(source: Path, plan: dict, options: dict, job: dict, 
     if not cache_valid:
         cache_entries = {}
         warnings.append("The persisted ASR cache lacked matching source/track/language/context provenance; selected intervals were refreshed.")
+    new_hypotheses = []
     try:
         from . import transcribe
         for index, segment in enumerate(plan.get("segments") or []):
@@ -3562,7 +3637,6 @@ def _extract_selected_words(source: Path, plan: dict, options: dict, job: dict, 
             key = f"{expected_meta['language']}:{expected_meta['audio_ordinal']}:{a:.3f}:{b:.3f}"
             cached = _normalise_words(cache_entries.get(key)) if cache_valid else []
             if cached:
-                words.extend(cached)
                 continue
             wav = config.TMP_DIR / f"cinematic-caption-{uuid.uuid4().hex}.wav"
             try:
@@ -3593,22 +3667,51 @@ def _extract_selected_words(source: Path, plan: dict, options: dict, job: dict, 
                         except Exception:
                             pass
                 cache_entries[key] = shifted
-                words.extend(shifted)
+                new_hypotheses.append({"window_id": f"caption:{key}", "source_start": round(a, 3),
+                                       "source_end": round(b, 3), "words": shifted,
+                                       "status": "speech_detected" if shifted else "unverified"})
             except Exception as e:  # noqa: BLE001 - the evidence records an unavailable ASR refresh
                 warnings.append(f"ASR was unavailable for selected context {index + 1}: {str(e)[:160]}")
             finally:
                 wav.unlink(missing_ok=True)
-        dedup = {}
-        for row in words:
-            dedup[(str(row.get("w") or "").lower(), round(float(row.get("s") or 0), 3),
-                   round(float(row.get("e") or 0), 3))] = row
-        words = sorted(dedup.values(), key=lambda row: (row["s"], row["e"]))
-        _json_write(cache_path, {"_meta": expected_meta, "entries": cache_entries})
+        # Do not replace the legacy cache when context_seconds changes.  The
+        # versioned canonical index below is the new resumable store; the old
+        # caption-asr-cache.json remains immutable evidence for migration.
     except Cancelled:
         raise
     except Exception as e:  # noqa: BLE001
         warnings.append(f"Local ASR could not start: {str(e)[:160]}")
-    return _normalise_words(words), source_kind, warnings
+    # The legacy window cache remains untouched.  A new versioned index is
+    # rebuilt from all provenance-valid windows, so a context expansion
+    # replaces the canonical sequence through alignment instead of appending
+    # another copy of the old words.
+    if not cache_entries and not new_hypotheses:
+        return _normalise_words(existing_words), "persisted_words_without_canonical_refresh", warnings
+    context = _speech_job_context(job, source=source, options=options, need_hash=True)
+    if context is not None:
+        source_info, audio_track, language, metadata = context
+        hypotheses = _cache_hypotheses(cache_entries)
+        has_new_words = any(hypothesis.get("words") for hypothesis in new_hypotheses)
+        if not hypotheses and existing_words and not has_new_words:
+            existing = _normalise_words(existing_words)
+            if existing:
+                hypotheses = [{"window_id": "persisted-canonical", "source_start": existing[0]["s"],
+                               "source_end": existing[-1]["e"], "words": existing,
+                               "status": "speech_detected"}]
+        index_data = speech_index.build_index(metadata, source.name, source_info.get("duration", 0), hypotheses)
+        path = speech_index.index_path(Path(job["dir"]), metadata["cache_key"])
+        speech_index.atomic_write(path, index_data)
+        canonical = _canonical_words(index_data.get("words"))
+        persisted = _normalise_words(existing_words)
+        if persisted and not any(float(new_word["e"]) > float(old_word["s"])
+                                 and float(old_word["e"]) > float(new_word["s"])
+                                 for new_word in canonical for old_word in persisted):
+            # A local refresh that produced no words in the requested source
+            # span must not erase already supplied speech evidence.  Missing
+            # ASR output is not proof of silence.
+            return persisted, "persisted_words_preserved_after_unverified_refresh", warnings
+        return canonical, "canonical_source_speech_index", warnings
+    return _normalise_words(existing_words), "persisted_words_without_canonical_provenance", warnings
 
 
 def remap_caption_words(words: list[dict], plan: dict) -> list[dict]:

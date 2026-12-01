@@ -61,6 +61,7 @@ def main() -> int:
                 ("cinematic Stage 6C.5: dialogue preservation and balanced ducking", ["tests/test_cinematic_stage6c5.py"]),
                 ("cinematic Stage 6D: semantic blocks, solver and plan-only gate", ["tests/test_cinematic_stage6d.py"]),
                 ("cinematic Stage 6E.0: speech states and narrative-first candidates", ["tests/test_cinematic_stage6e.py"]),
+                ("cinematic Stage 6E.1: canonical source speech index", ["tests/test_speech_index.py"]),
                 ("cinematic Stage 6D: zero-budget AI ledger", ["tests/test_ai_budget.py"]),
                 ("cinematic source storage: dry-run, hard links and deletion", ["tests/test_storage_dedup.py"]),
                 ("cinematic Stage 6B.2: Russian locale and runtime UI provenance", ["tests/test_ui_i18n.py"]),

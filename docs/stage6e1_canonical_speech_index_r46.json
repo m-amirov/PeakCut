@@ -1,0 +1,2541 @@
+{
+ "version": "stage6e1-canonical-speech-index-r46-1",
+ "status": "complete",
+ "paid_ai_calls": 0,
+ "human_transcription_verification": "NOT_RUN",
+ "source": {
+  "path": "data/users/u_local/cinematic/cin-eb7789638f9243/source.mkv",
+  "sha256": "5dea0802699c25765d84b7825e1b8193ae7819da7ad61bfa7b428b727ee6d49c",
+  "duration_seconds": 6898.624
+ },
+ "audio_track": {
+  "audio_ordinal": 0,
+  "index": 1,
+  "language": "rus",
+  "title": "DUB (Line)",
+  "channels": 2,
+  "codec": "ac3",
+  "duration": null
+ },
+ "language": "ru",
+ "model": {
+  "recognizer": "sherpa-onnx-offline-transducer",
+  "model_id": "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8",
+  "model_archive_sha256": "1495e91b59d7fc53ddca91f3431758ec99f8fa253fdb0e1e851be0f72b14b0f9",
+  "provider": "cpu",
+  "decoding": "greedy_search",
+  "sample_rate": 16000,
+  "model_type": "nemo_transducer"
+ },
+ "metadata": {
+  "source_sha256": "5dea0802699c25765d84b7825e1b8193ae7819da7ad61bfa7b428b727ee6d49c",
+  "audio_track_id": "ordinal=0|stream=1|language=rus|title=DUB (Line)|codec=ac3|channels=2",
+  "language": "ru",
+  "model": {
+   "recognizer": "sherpa-onnx-offline-transducer",
+   "model_id": "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8",
+   "model_archive_sha256": "1495e91b59d7fc53ddca91f3431758ec99f8fa253fdb0e1e851be0f72b14b0f9",
+   "provider": "cpu",
+   "decoding": "greedy_search",
+   "sample_rate": 16000,
+   "model_type": "nemo_transducer"
+  },
+  "algorithm_version": "stage6e1-overlap-align-v2",
+  "word_normalisation_version": "unicode-casefold-edge-punctuation-v1",
+  "cache_key": "1f8283041be226e5a0ca9321537faeb147d2ffc6fb0d08b486f2e74d4912574e"
+ },
+ "index_path": "data/users/u_local/cinematic/cin-stage6d-semantic-guy-r46-audit/speech-index-stage6e1-1f8283041be226e5a0ca9321.json",
+ "build": {
+  "status": "complete",
+  "completed_windows": 431,
+  "total_windows": 431,
+  "failures": []
+ },
+ "stats": {
+  "hypothesis_count": 431,
+  "interval_count": 1,
+  "word_count": 8856,
+  "conflict_count": 297,
+  "speech_interval_count": 1,
+  "verified_no_speech_interval_count": 0,
+  "unverified_interval_count": 0,
+  "speech_hypothesis_count": 348,
+  "verified_no_speech_hypothesis_count": 0,
+  "unverified_hypothesis_count": 83
+ },
+ "previous_complete_utterance_candidates": 136,
+ "canonical_complete_utterance_candidates": 786,
+ "canonical_incomplete_utterance_candidates": 1,
+ "selected_problem_intervals": [
+  {
+   "id": "dialogue-0028",
+   "source_start": 1916.66,
+   "source_end": 1923.12,
+   "audio_fragment": {
+    "path": "data/users/u_local/cinematic/cin-stage6d-semantic-guy-r46-audit/stage6e1-evidence/interval-01-1916.660-1923.120.wav",
+    "sha256": "c9549cf3529a55e6e83d574d373736172ad0d20e8cbb605b04a95164369b07e8",
+    "duration_seconds": 8.46
+   },
+   "previous_text": "Так, Так, Так, так, так, так. так. Надо Надо Надо же, же, же, кто кто кто внезапно внезапно внезапно решил решил решил на на на работу работу работу ивиться. и Ирица. явиться. риться. Ты Ты Ты где где где пропадал? пропадал? пропадал? пропадал? Я Я Я Я Я чуть чуть чуть чуть чуть с с с с ума ума ума не не не сошел сошел сошел сош<unk>л из-за из-за из-за за тебя! тебя! тебя. тебя! тебя.",
+   "previous_preview": "Так, Так, Так, так, так, так. так. Надо Надо Надо же, же, же, кто кто кто внезапно внезапно внезапно решил решил решил на на на работу работу работу …",
+   "canonical_text": "Так, так, так. Надо же, кто внезапно решил на работу и виться. Ты где пропадал? Я чуть с ума не сошел из-за тебя!",
+   "canonical_words": [
+    {
+     "w": "Так,",
+     "s": 1916.64,
+     "e": 1917.12,
+     "word_id": "asr:1904.000:1928.000:0001"
+    },
+    {
+     "w": "так,",
+     "s": 1917.12,
+     "e": 1917.52,
+     "word_id": "asr:1904.000:1928.000:0002"
+    },
+    {
+     "w": "так.",
+     "s": 1917.52,
+     "e": 1917.84,
+     "word_id": "asr:1904.000:1928.000:0003"
+    },
+    {
+     "w": "Надо",
+     "s": 1917.84,
+     "e": 1918.16,
+     "word_id": "asr:1904.000:1928.000:0004"
+    },
+    {
+     "w": "же,",
+     "s": 1918.16,
+     "e": 1918.32,
+     "word_id": "asr:1904.000:1928.000:0005"
+    },
+    {
+     "w": "кто",
+     "s": 1918.32,
+     "e": 1918.48,
+     "word_id": "asr:1904.000:1928.000:0006"
+    },
+    {
+     "w": "внезапно",
+     "s": 1918.48,
+     "e": 1919.04,
+     "word_id": "asr:1904.000:1928.000:0007"
+    },
+    {
+     "w": "решил",
+     "s": 1919.04,
+     "e": 1919.36,
+     "word_id": "asr:1904.000:1928.000:0008"
+    },
+    {
+     "w": "на",
+     "s": 1919.36,
+     "e": 1919.44,
+     "word_id": "asr:1904.000:1928.000:0009"
+    },
+    {
+     "w": "работу",
+     "s": 1919.44,
+     "e": 1919.68,
+     "word_id": "asr:1904.000:1928.000:0010"
+    },
+    {
+     "w": "и",
+     "s": 1919.68,
+     "e": 1919.84,
+     "word_id": "asr:1904.000:1928.000:0011"
+    },
+    {
+     "w": "виться.",
+     "s": 1919.84,
+     "e": 1920.24,
+     "word_id": "asr:1904.000:1928.000:0012"
+    },
+    {
+     "w": "Ты",
+     "s": 1920.24,
+     "e": 1920.4,
+     "word_id": "asr:1920.000:1944.000:0001",
+     "hypothesis_ids": [
+      "asr:1904.000:1928.000",
+      "asr:1920.000:1944.000"
+     ],
+     "hypothesis_count": 2
+    },
+    {
+     "w": "где",
+     "s": 1920.4,
+     "e": 1920.64,
+     "word_id": "asr:1920.000:1944.000:0002",
+     "hypothesis_ids": [
+      "asr:1904.000:1928.000",
+      "asr:1920.000:1944.000"
+     ],
+     "hypothesis_count": 2
+    },
+    {
+     "w": "пропадал?",
+     "s": 1920.64,
+     "e": 1921.12,
+     "word_id": "asr:1920.000:1944.000:0003",
+     "hypothesis_ids": [
+      "asr:1904.000:1928.000",
+      "asr:1920.000:1944.000"
+     ],
+     "hypothesis_count": 2
+    },
+    {
+     "w": "Я",
+     "s": 1921.12,
+     "e": 1921.28,
+     "word_id": "asr:1920.000:1944.000:0004",
+     "hypothesis_ids": [
+      "asr:1904.000:1928.000",
+      "asr:1920.000:1944.000"
+     ],
+     "hypothesis_count": 2
+    },
+    {
+     "w": "чуть",
+     "s": 1921.28,
+     "e": 1921.52,
+     "word_id": "asr:1920.000:1944.000:0005",
+     "hypothesis_ids": [
+      "asr:1904.000:1928.000",
+      "asr:1920.000:1944.000"
+     ],
+     "hypothesis_count": 2
+    },
+    {
+     "w": "с",
+     "s": 1921.52,
+     "e": 1921.6,
+     "word_id": "asr:1920.000:1944.000:0006",
+     "hypothesis_ids": [
+      "asr:1904.000:1928.000",
+      "asr:1920.000:1944.000"
+     ],
+     "hypothesis_count": 2
+    },
+    {
+     "w": "ума",
+     "s": 1921.6,
+     "e": 1921.76,
+     "word_id": "asr:1920.000:1944.000:0007",
+     "hypothesis_ids": [
+      "asr:1904.000:1928.000",
+      "asr:1920.000:1944.000"
+     ],
+     "hypothesis_count": 2
+    },
+    {
+     "w": "не",
+     "s": 1921.76,
+     "e": 1921.92,
+     "word_id": "asr:1920.000:1944.000:0008",
+     "hypothesis_ids": [
+      "asr:1904.000:1928.000",
+      "asr:1920.000:1944.000"
+     ],
+     "hypothesis_count": 2
+    },
+    {
+     "w": "сошел",
+     "s": 1921.92,
+     "e": 1922.24,
+     "word_id": "asr:1920.000:1944.000:0009",
+     "hypothesis_ids": [
+      "asr:1904.000:1928.000",
+      "asr:1920.000:1944.000"
+     ],
+     "hypothesis_count": 2
+    },
+    {
+     "w": "из-за",
+     "s": 1922.24,
+     "e": 1922.48,
+     "word_id": "asr:1920.000:1944.000:0010",
+     "hypothesis_ids": [
+      "asr:1904.000:1928.000",
+      "asr:1920.000:1944.000"
+     ],
+     "hypothesis_count": 2
+    },
+    {
+     "w": "тебя!",
+     "s": 1922.48,
+     "e": 1923.08,
+     "word_id": "asr:1920.000:1944.000:0011",
+     "hypothesis_ids": [
+      "asr:1904.000:1928.000",
+      "asr:1920.000:1944.000"
+     ],
+     "hypothesis_count": 2
+    }
+   ],
+   "conflicting_hypothesis_count": 0,
+   "hypothesis_count": 2,
+   "boundary_check": [
+    {
+     "complete": true,
+     "boundary_proof": "punctuation_plus_pause",
+     "text": "Так, так, так. Надо же, кто внезапно решил на работу и виться. Ты где пропадал? Я чуть с ума не сошел из-за тебя!"
+    }
+   ],
+   "human_transcription_verification": "NOT_RUN"
+  },
+  {
+   "id": "dialogue-0030",
+   "source_start": 1960.38,
+   "source_end": 1971.28,
+   "audio_fragment": {
+    "path": "data/users/u_local/cinematic/cin-stage6d-semantic-guy-r46-audit/stage6e1-evidence/interval-02-1960.380-1971.280.wav",
+    "sha256": "91b3f3327d6e7c8cf6fe8f6bb31cee5b08c5ccee9a351d54c3542b100802316a",
+    "duration_seconds": 12.9
+   },
+   "previous_text": "Это просто бог. А А А А А А что, что что что что, что если если если если если ты ты ты ты ты узнаешь, узнаешь, узнаешь, узнаешь, узнаешь узнаешь, Знаешь, что что что что что что ты ты ты ты ты ты Ты способен способен способен способен способен способен способен на на на на на на на на большее большее большее. большее большее? большее большее. большее? большее большее большее. твоя твоя Твоя твоя твоя Твоя Твоя Твоя жизнь жизнь жизнь жизнь жизнь жизнь жизнь жизнь может может может может может может может быть быть быть быть быть интересна. быть интереснее, интереснее, интереснее, интереснее, интереснее, интереснее интереснее. ты ты ты ты Ты ты можешь можешь можешь можешь можешь можешь можешь сам сам сам сам сам сам сам принимать. принимать принимать принимать принимать принимать принимать решение решение решение решение решение решение выделять выделять. в выделять выделять в в идеале. идеале. игра. идеале. сам. сам. Ты Что что Что? Что что, Что? Что? не Не Не Не не видишь видишь видишь видишь, видишь видишь, видишь мы мы мы мы мы заняты? заняты заняты. заняты? заняты? заняты заняты? заняты. заняты?",
+   "previous_preview": "Это просто бог. А А А А А А что, что что что что, что если если если если если ты ты ты ты ты узнаешь, узнаешь, узнаешь, узнаешь, узнаешь узнаешь, Зн…",
+   "canonical_text": "А что если ты узнаешь, что ты способен на большее твоя жизнь может быть интереснее, ты можешь сам принимать решение в игра. Ты что, Не видишь мы заняты?",
+   "canonical_words": [
+    {
+     "w": "А",
+     "s": 1961.6,
+     "e": 1961.84,
+     "word_id": "asr:1952.000:1976.000:0015",
+     "hypothesis_ids": [
+      "asr:1952.000:1976.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "что",
+     "s": 1961.84,
+     "e": 1962.08,
+     "word_id": "asr:1952.000:1976.000:0016",
+     "hypothesis_ids": [
+      "asr:1952.000:1976.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "если",
+     "s": 1962.08,
+     "e": 1962.32,
+     "word_id": "asr:1952.000:1976.000:0017",
+     "hypothesis_ids": [
+      "asr:1952.000:1976.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "ты",
+     "s": 1962.32,
+     "e": 1962.48,
+     "word_id": "asr:1952.000:1976.000:0018",
+     "hypothesis_ids": [
+      "asr:1952.000:1976.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "узнаешь,",
+     "s": 1962.48,
+     "e": 1963.08,
+     "word_id": "asr:1952.000:1976.000:0019",
+     "hypothesis_ids": [
+      "asr:1952.000:1976.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "что",
+     "s": 1963.12,
+     "e": 1963.36,
+     "word_id": "asr:1952.000:1976.000:0020",
+     "hypothesis_ids": [
+      "asr:1952.000:1976.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "ты",
+     "s": 1963.36,
+     "e": 1963.92,
+     "word_id": "asr:1952.000:1976.000:0021",
+     "hypothesis_ids": [
+      "asr:1952.000:1976.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "способен",
+     "s": 1963.92,
+     "e": 1964.52,
+     "word_id": "asr:1952.000:1976.000:0022",
+     "hypothesis_ids": [
+      "asr:1952.000:1976.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "на",
+     "s": 1964.56,
+     "e": 1964.72,
+     "word_id": "asr:1952.000:1976.000:0023",
+     "hypothesis_ids": [
+      "asr:1952.000:1976.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "большее",
+     "s": 1964.72,
+     "e": 1965.28,
+     "word_id": "asr:1952.000:1976.000:0024",
+     "hypothesis_ids": [
+      "asr:1952.000:1976.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "твоя",
+     "s": 1965.28,
+     "e": 1965.6,
+     "word_id": "asr:1952.000:1976.000:0025",
+     "hypothesis_ids": [
+      "asr:1952.000:1976.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "жизнь",
+     "s": 1965.6,
+     "e": 1965.92,
+     "word_id": "asr:1952.000:1976.000:0026",
+     "hypothesis_ids": [
+      "asr:1952.000:1976.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "может",
+     "s": 1965.92,
+     "e": 1966.16,
+     "word_id": "asr:1952.000:1976.000:0027",
+     "hypothesis_ids": [
+      "asr:1952.000:1976.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "быть",
+     "s": 1966.16,
+     "e": 1966.24,
+     "word_id": "asr:1952.000:1976.000:0028",
+     "hypothesis_ids": [
+      "asr:1952.000:1976.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "интереснее,",
+     "s": 1966.24,
+     "e": 1966.8,
+     "word_id": "asr:1952.000:1976.000:0029",
+     "hypothesis_ids": [
+      "asr:1952.000:1976.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "ты",
+     "s": 1966.8,
+     "e": 1966.96,
+     "word_id": "asr:1952.000:1976.000:0030",
+     "hypothesis_ids": [
+      "asr:1952.000:1976.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "можешь",
+     "s": 1966.96,
+     "e": 1967.36,
+     "word_id": "asr:1952.000:1976.000:0031",
+     "hypothesis_ids": [
+      "asr:1952.000:1976.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "сам",
+     "s": 1967.36,
+     "e": 1967.68,
+     "word_id": "asr:1952.000:1976.000:0032",
+     "hypothesis_ids": [
+      "asr:1952.000:1976.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "принимать",
+     "s": 1967.68,
+     "e": 1968.24,
+     "word_id": "asr:1952.000:1976.000:0033",
+     "hypothesis_ids": [
+      "asr:1952.000:1976.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "решение",
+     "s": 1968.24,
+     "e": 1968.8,
+     "word_id": "asr:1952.000:1976.000:0034",
+     "hypothesis_ids": [
+      "asr:1952.000:1976.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "в",
+     "s": 1968.8,
+     "e": 1968.88,
+     "word_id": "asr:1952.000:1976.000:0035",
+     "hypothesis_ids": [
+      "asr:1952.000:1976.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "игра.",
+     "s": 1968.88,
+     "e": 1969.56,
+     "word_id": "asr:1952.000:1976.000:0036",
+     "hypothesis_ids": [
+      "asr:1952.000:1976.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "Ты",
+     "s": 1969.6,
+     "e": 1969.76,
+     "word_id": "asr:1952.000:1976.000:0037",
+     "hypothesis_ids": [
+      "asr:1952.000:1976.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "что,",
+     "s": 1969.76,
+     "e": 1970.0,
+     "word_id": "asr:1952.000:1976.000:0038",
+     "hypothesis_ids": [
+      "asr:1952.000:1976.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "Не",
+     "s": 1970.0,
+     "e": 1970.08,
+     "word_id": "asr:1968.000:1992.000:0001",
+     "hypothesis_ids": [
+      "asr:1952.000:1976.000",
+      "asr:1968.000:1992.000"
+     ],
+     "hypothesis_count": 2
+    },
+    {
+     "w": "видишь",
+     "s": 1970.08,
+     "e": 1970.48,
+     "word_id": "asr:1968.000:1992.000:0002",
+     "hypothesis_ids": [
+      "asr:1952.000:1976.000",
+      "asr:1968.000:1992.000"
+     ],
+     "hypothesis_count": 2
+    },
+    {
+     "w": "мы",
+     "s": 1970.48,
+     "e": 1970.64,
+     "word_id": "asr:1968.000:1992.000:0003",
+     "hypothesis_ids": [
+      "asr:1952.000:1976.000",
+      "asr:1968.000:1992.000"
+     ],
+     "hypothesis_count": 2
+    },
+    {
+     "w": "заняты?",
+     "s": 1970.64,
+     "e": 1971.4,
+     "word_id": "asr:1968.000:1992.000:0004",
+     "hypothesis_ids": [
+      "asr:1952.000:1976.000",
+      "asr:1968.000:1992.000"
+     ],
+     "hypothesis_count": 2
+    }
+   ],
+   "conflicting_hypothesis_count": 0,
+   "hypothesis_count": 2,
+   "boundary_check": [
+    {
+     "complete": true,
+     "boundary_proof": "pause_after",
+     "text": "А что если ты узнаешь, что ты способен на большее твоя жизнь может быть интереснее, ты можешь сам принимать решение в игра. Ты что, Не видишь мы заняты?"
+    }
+   ],
+   "human_transcription_verification": "NOT_RUN"
+  },
+  {
+   "id": "dialogue-0034",
+   "source_start": 1990.88,
+   "source_end": 1997.48,
+   "audio_fragment": {
+    "path": "data/users/u_local/cinematic/cin-stage6d-semantic-guy-r46-audit/stage6e1-evidence/interval-03-1990.880-1997.480.wav",
+    "sha256": "92bf4d2b4f835c6716cd37a740579e54ff34086fa0433b3b9b8b9ab6ae7ce412",
+    "duration_seconds": 8.6
+   },
+   "previous_text": "Надевай. Надевай. Надевай. надевай Надевай. Надевай. надевай Нет. Нет. Нет. нет Нет. Нет. нет В В В В этой этой этой этой жизни жизни жизни жизни не не обидеться. не не обязательно обязательно обязательно плыть плыть плыть по по по течению течению, течению течению на на на на день день день день очки очки, очки, очки очки, и без и и и ты ты ты сам сам сам вс<unk> все вс<unk> все вс<unk> увидишь увидишь. увидишь. увидишь. увидишь.",
+   "previous_preview": "Надевай. Надевай. Надевай. надевай Надевай. Надевай. надевай Нет. Нет. Нет. нет Нет. Нет. нет В В В В этой этой этой этой жизни жизни жизни жизни не …",
+   "canonical_text": "Надевай. Нет. В этой жизни не обязательно плыть по течению, на день очки, и ты сам вс<unk> увидишь.",
+   "canonical_words": [
+    {
+     "w": "Надевай.",
+     "s": 1990.96,
+     "e": 1991.88,
+     "word_id": "asr:1984.000:2008.000:0007",
+     "hypothesis_ids": [
+      "asr:1968.000:1992.000",
+      "asr:1984.000:2008.000"
+     ],
+     "hypothesis_count": 2
+    },
+    {
+     "w": "Нет.",
+     "s": 1992.0,
+     "e": 1992.68,
+     "word_id": "asr:1984.000:2008.000:0008",
+     "hypothesis_ids": [
+      "asr:1984.000:2008.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "В",
+     "s": 1992.8,
+     "e": 1993.04,
+     "word_id": "asr:1984.000:2008.000:0009",
+     "hypothesis_ids": [
+      "asr:1984.000:2008.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "этой",
+     "s": 1993.04,
+     "e": 1993.28,
+     "word_id": "asr:1984.000:2008.000:0010",
+     "hypothesis_ids": [
+      "asr:1984.000:2008.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "жизни",
+     "s": 1993.28,
+     "e": 1993.6,
+     "word_id": "asr:1984.000:2008.000:0011",
+     "hypothesis_ids": [
+      "asr:1984.000:2008.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "не",
+     "s": 1993.6,
+     "e": 1993.76,
+     "word_id": "asr:1984.000:2008.000:0012",
+     "hypothesis_ids": [
+      "asr:1984.000:2008.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "обязательно",
+     "s": 1993.76,
+     "e": 1994.24,
+     "word_id": "asr:1984.000:2008.000:0013",
+     "hypothesis_ids": [
+      "asr:1984.000:2008.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "плыть",
+     "s": 1994.24,
+     "e": 1994.48,
+     "word_id": "asr:1984.000:2008.000:0014",
+     "hypothesis_ids": [
+      "asr:1984.000:2008.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "по",
+     "s": 1994.48,
+     "e": 1994.64,
+     "word_id": "asr:1984.000:2008.000:0015",
+     "hypothesis_ids": [
+      "asr:1984.000:2008.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "течению,",
+     "s": 1994.64,
+     "e": 1995.04,
+     "word_id": "asr:1984.000:2008.000:0016",
+     "hypothesis_ids": [
+      "asr:1984.000:2008.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "на",
+     "s": 1995.04,
+     "e": 1995.2,
+     "word_id": "asr:1984.000:2008.000:0017",
+     "hypothesis_ids": [
+      "asr:1984.000:2008.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "день",
+     "s": 1995.2,
+     "e": 1995.44,
+     "word_id": "asr:1984.000:2008.000:0018",
+     "hypothesis_ids": [
+      "asr:1984.000:2008.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "очки,",
+     "s": 1995.44,
+     "e": 1995.76,
+     "word_id": "asr:1984.000:2008.000:0019",
+     "hypothesis_ids": [
+      "asr:1984.000:2008.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "и",
+     "s": 1995.76,
+     "e": 1995.84,
+     "word_id": "asr:1984.000:2008.000:0020",
+     "hypothesis_ids": [
+      "asr:1984.000:2008.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "ты",
+     "s": 1995.84,
+     "e": 1996.0,
+     "word_id": "asr:1984.000:2008.000:0021",
+     "hypothesis_ids": [
+      "asr:1984.000:2008.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "сам",
+     "s": 1996.0,
+     "e": 1996.24,
+     "word_id": "asr:1984.000:2008.000:0022",
+     "hypothesis_ids": [
+      "asr:1984.000:2008.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "вс<unk>",
+     "s": 1996.24,
+     "e": 1996.48,
+     "word_id": "asr:1984.000:2008.000:0023",
+     "hypothesis_ids": [
+      "asr:1984.000:2008.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "увидишь.",
+     "s": 1996.48,
+     "e": 1997.48,
+     "word_id": "asr:1984.000:2008.000:0024",
+     "hypothesis_ids": [
+      "asr:1984.000:2008.000"
+     ],
+     "hypothesis_count": 1
+    }
+   ],
+   "conflicting_hypothesis_count": 0,
+   "hypothesis_count": 2,
+   "boundary_check": [
+    {
+     "complete": true,
+     "boundary_proof": "punctuation_plus_pause",
+     "text": "Надевай. Нет. В этой жизни не обязательно плыть по течению, на день очки, и ты сам вс<unk> увидишь."
+    }
+   ],
+   "human_transcription_verification": "NOT_RUN"
+  },
+  {
+   "id": "dialogue-0052",
+   "source_start": 3341.76,
+   "source_end": 3345.18,
+   "audio_fragment": {
+    "path": "data/users/u_local/cinematic/cin-stage6d-semantic-guy-r46-audit/stage6e1-evidence/interval-04-3341.760-3345.180.wav",
+    "sha256": "38b270526f4dda2aaca614ac05acdedeb6d0ca5b7873bbe234df1a81c5a1b72e",
+    "duration_seconds": 5.42
+   },
+   "previous_text": "Я Я Я Я Я узнал, узнал, узнал, узнал, что что что что я я я я прав. прав. прав. Я Я Я был был был был был прав. прав. прав. прав. прав.",
+   "previous_preview": "Я Я Я Я Я узнал, узнал, узнал, узнал, что что что что я я я я прав. прав. прав. Я Я Я был был был был был прав. прав. прав. прав. прав.",
+   "canonical_text": "Я узнал, что я прав. Я был прав.",
+   "canonical_words": [
+    {
+     "w": "Я",
+     "s": 3341.84,
+     "e": 3342.0,
+     "word_id": "asr:3328.000:3352.000:0029",
+     "hypothesis_ids": [
+      "asr:3328.000:3352.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "узнал,",
+     "s": 3342.0,
+     "e": 3342.4,
+     "word_id": "asr:3328.000:3352.000:0030",
+     "hypothesis_ids": [
+      "asr:3328.000:3352.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "что",
+     "s": 3342.4,
+     "e": 3342.56,
+     "word_id": "asr:3328.000:3352.000:0031",
+     "hypothesis_ids": [
+      "asr:3328.000:3352.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "я",
+     "s": 3342.56,
+     "e": 3342.8,
+     "word_id": "asr:3328.000:3352.000:0032",
+     "hypothesis_ids": [
+      "asr:3328.000:3352.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "прав.",
+     "s": 3342.8,
+     "e": 3343.2,
+     "word_id": "asr:3328.000:3352.000:0033",
+     "hypothesis_ids": [
+      "asr:3328.000:3352.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "Я",
+     "s": 3343.2,
+     "e": 3343.44,
+     "word_id": "asr:3328.000:3352.000:0034",
+     "hypothesis_ids": [
+      "asr:3328.000:3352.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "был",
+     "s": 3343.44,
+     "e": 3343.76,
+     "word_id": "asr:3328.000:3352.000:0035",
+     "hypothesis_ids": [
+      "asr:3328.000:3352.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "прав.",
+     "s": 3343.76,
+     "e": 3345.0,
+     "word_id": "asr:3328.000:3352.000:0036",
+     "hypothesis_ids": [
+      "asr:3328.000:3352.000"
+     ],
+     "hypothesis_count": 1
+    }
+   ],
+   "conflicting_hypothesis_count": 0,
+   "hypothesis_count": 2,
+   "boundary_check": [
+    {
+     "complete": true,
+     "boundary_proof": "pause_after",
+     "text": "Я узнал, что я прав. Я был прав."
+    }
+   ],
+   "human_transcription_verification": "NOT_RUN"
+  },
+  {
+   "id": "dialogue-0054",
+   "source_start": 3353.16,
+   "source_end": 3358.32,
+   "audio_fragment": {
+    "path": "data/users/u_local/cinematic/cin-stage6d-semantic-guy-r46-audit/stage6e1-evidence/interval-05-3353.160-3358.320.wav",
+    "sha256": "ce05022d5a4625fdac31b5b87e3987a7ad0ae16920e84d3f8f7f32015c547b8d",
+    "duration_seconds": 7.16
+   },
+   "previous_text": "Ты Ты Ты Ты Ты же же же же так так так так сказала! сказала. сказала, сказала, сказала? Ты ты Ты Ты так так так так сказала, сказала, сказала, сказала, мы мы мы не не не одно одно одно и и и то то то то же. же. же. же. Ты Ты Ты настоящее. настоящее. настоящее.",
+   "previous_preview": "Ты Ты Ты Ты Ты же же же же так так так так сказала! сказала. сказала, сказала, сказала? Ты ты Ты Ты так так так так сказала, сказала, сказала, сказал…",
+   "canonical_text": "Ты же так сказала, ты так сказала, мы не одно и то же. Ты настоящее.",
+   "canonical_words": [
+    {
+     "w": "Ты",
+     "s": 3353.2,
+     "e": 3353.6,
+     "word_id": "asr:3344.000:3368.000:0020",
+     "hypothesis_ids": [
+      "asr:3344.000:3368.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "же",
+     "s": 3353.6,
+     "e": 3353.76,
+     "word_id": "asr:3344.000:3368.000:0021",
+     "hypothesis_ids": [
+      "asr:3344.000:3368.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "так",
+     "s": 3353.76,
+     "e": 3354.0,
+     "word_id": "asr:3344.000:3368.000:0022",
+     "hypothesis_ids": [
+      "asr:3344.000:3368.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "сказала,",
+     "s": 3354.0,
+     "e": 3354.4,
+     "word_id": "asr:3344.000:3368.000:0023",
+     "hypothesis_ids": [
+      "asr:3344.000:3368.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "ты",
+     "s": 3354.4,
+     "e": 3354.64,
+     "word_id": "asr:3344.000:3368.000:0024",
+     "hypothesis_ids": [
+      "asr:3344.000:3368.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "так",
+     "s": 3354.64,
+     "e": 3354.8,
+     "word_id": "asr:3344.000:3368.000:0025",
+     "hypothesis_ids": [
+      "asr:3344.000:3368.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "сказала,",
+     "s": 3354.8,
+     "e": 3355.2,
+     "word_id": "asr:3344.000:3368.000:0026",
+     "hypothesis_ids": [
+      "asr:3344.000:3368.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "мы",
+     "s": 3355.2,
+     "e": 3355.36,
+     "word_id": "asr:3344.000:3368.000:0027",
+     "hypothesis_ids": [
+      "asr:3344.000:3368.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "не",
+     "s": 3355.36,
+     "e": 3355.52,
+     "word_id": "asr:3344.000:3368.000:0028",
+     "hypothesis_ids": [
+      "asr:3344.000:3368.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "одно",
+     "s": 3355.52,
+     "e": 3355.76,
+     "word_id": "asr:3344.000:3368.000:0029",
+     "hypothesis_ids": [
+      "asr:3344.000:3368.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "и",
+     "s": 3355.76,
+     "e": 3355.92,
+     "word_id": "asr:3344.000:3368.000:0030",
+     "hypothesis_ids": [
+      "asr:3344.000:3368.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "то",
+     "s": 3355.92,
+     "e": 3356.08,
+     "word_id": "asr:3344.000:3368.000:0031",
+     "hypothesis_ids": [
+      "asr:3344.000:3368.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "же.",
+     "s": 3356.08,
+     "e": 3356.68,
+     "word_id": "asr:3344.000:3368.000:0032",
+     "hypothesis_ids": [
+      "asr:3344.000:3368.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "Ты",
+     "s": 3356.8,
+     "e": 3357.2,
+     "word_id": "asr:3344.000:3368.000:0033",
+     "hypothesis_ids": [
+      "asr:3344.000:3368.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "настоящее.",
+     "s": 3357.2,
+     "e": 3358.44,
+     "word_id": "asr:3344.000:3368.000:0034",
+     "hypothesis_ids": [
+      "asr:3344.000:3368.000"
+     ],
+     "hypothesis_count": 1
+    }
+   ],
+   "conflicting_hypothesis_count": 0,
+   "hypothesis_count": 1,
+   "boundary_check": [
+    {
+     "complete": true,
+     "boundary_proof": "pause_after",
+     "text": "Ты же так сказала, ты так сказала, мы не одно и то же. Ты настоящее."
+    }
+   ],
+   "human_transcription_verification": "NOT_RUN"
+  },
+  {
+   "id": "dialogue-0063",
+   "source_start": 3568.94,
+   "source_end": 3573.8,
+   "audio_fragment": {
+    "path": "data/users/u_local/cinematic/cin-stage6d-semantic-guy-r46-audit/stage6e1-evidence/interval-06-3568.940-3573.800.wav",
+    "sha256": "bf7fa16e20ff9f376d10e60b1243eb68901bd4937316185507a9e9bcb5135a24",
+    "duration_seconds": 6.86
+   },
+   "previous_text": "Ну Ну Ну и и и что? что? что? Да? Да, Да, Да, ну ну ну и и и что? что? что? Если Если Если тебя тебя тебя нет, нет, нет, это это это же. же. же. Это Это Это же. же. же.",
+   "previous_preview": "Ну Ну Ну и и и что? что? что? Да? Да, Да, Да, ну ну ну и и и что? что? что? Если Если Если тебя тебя тебя нет, нет, нет, это это это же. же. же. Это …",
+   "canonical_text": "Ну и что? Да, ну и что? Если тебя нет, это же. Это же.",
+   "canonical_words": [
+    {
+     "w": "Ну",
+     "s": 3568.96,
+     "e": 3569.28,
+     "word_id": "asr:3568.000:3592.000:0001",
+     "hypothesis_ids": [
+      "asr:3552.000:3576.000",
+      "asr:3568.000:3592.000"
+     ],
+     "hypothesis_count": 2
+    },
+    {
+     "w": "и",
+     "s": 3569.28,
+     "e": 3569.52,
+     "word_id": "asr:3568.000:3592.000:0002",
+     "hypothesis_ids": [
+      "asr:3552.000:3576.000",
+      "asr:3568.000:3592.000"
+     ],
+     "hypothesis_count": 2
+    },
+    {
+     "w": "что?",
+     "s": 3569.52,
+     "e": 3570.0,
+     "word_id": "asr:3568.000:3592.000:0003",
+     "hypothesis_ids": [
+      "asr:3552.000:3576.000",
+      "asr:3568.000:3592.000"
+     ],
+     "hypothesis_count": 2
+    },
+    {
+     "w": "Да,",
+     "s": 3570.0,
+     "e": 3570.24,
+     "word_id": "asr:3568.000:3592.000:0004",
+     "hypothesis_ids": [
+      "asr:3552.000:3576.000",
+      "asr:3568.000:3592.000"
+     ],
+     "hypothesis_count": 2
+    },
+    {
+     "w": "ну",
+     "s": 3570.24,
+     "e": 3570.4,
+     "word_id": "asr:3568.000:3592.000:0005",
+     "hypothesis_ids": [
+      "asr:3552.000:3576.000",
+      "asr:3568.000:3592.000"
+     ],
+     "hypothesis_count": 2
+    },
+    {
+     "w": "и",
+     "s": 3570.4,
+     "e": 3570.56,
+     "word_id": "asr:3568.000:3592.000:0006",
+     "hypothesis_ids": [
+      "asr:3552.000:3576.000",
+      "asr:3568.000:3592.000"
+     ],
+     "hypothesis_count": 2
+    },
+    {
+     "w": "что?",
+     "s": 3570.56,
+     "e": 3570.96,
+     "word_id": "asr:3568.000:3592.000:0007",
+     "hypothesis_ids": [
+      "asr:3552.000:3576.000",
+      "asr:3568.000:3592.000"
+     ],
+     "hypothesis_count": 2
+    },
+    {
+     "w": "Если",
+     "s": 3570.96,
+     "e": 3571.2,
+     "word_id": "asr:3568.000:3592.000:0008",
+     "hypothesis_ids": [
+      "asr:3552.000:3576.000",
+      "asr:3568.000:3592.000"
+     ],
+     "hypothesis_count": 2
+    },
+    {
+     "w": "тебя",
+     "s": 3571.2,
+     "e": 3571.44,
+     "word_id": "asr:3568.000:3592.000:0009",
+     "hypothesis_ids": [
+      "asr:3552.000:3576.000",
+      "asr:3568.000:3592.000"
+     ],
+     "hypothesis_count": 2
+    },
+    {
+     "w": "нет,",
+     "s": 3571.44,
+     "e": 3571.84,
+     "word_id": "asr:3568.000:3592.000:0010",
+     "hypothesis_ids": [
+      "asr:3552.000:3576.000",
+      "asr:3568.000:3592.000"
+     ],
+     "hypothesis_count": 2
+    },
+    {
+     "w": "это",
+     "s": 3571.84,
+     "e": 3572.08,
+     "word_id": "asr:3568.000:3592.000:0011",
+     "hypothesis_ids": [
+      "asr:3552.000:3576.000",
+      "asr:3568.000:3592.000"
+     ],
+     "hypothesis_count": 2
+    },
+    {
+     "w": "же.",
+     "s": 3572.08,
+     "e": 3572.68,
+     "word_id": "asr:3568.000:3592.000:0012",
+     "hypothesis_ids": [
+      "asr:3552.000:3576.000",
+      "asr:3568.000:3592.000"
+     ],
+     "hypothesis_count": 2
+    },
+    {
+     "w": "Это",
+     "s": 3572.88,
+     "e": 3573.2,
+     "word_id": "asr:3568.000:3592.000:0013",
+     "hypothesis_ids": [
+      "asr:3552.000:3576.000",
+      "asr:3568.000:3592.000"
+     ],
+     "hypothesis_count": 2
+    },
+    {
+     "w": "же.",
+     "s": 3573.2,
+     "e": 3573.96,
+     "word_id": "asr:3568.000:3592.000:0014",
+     "hypothesis_ids": [
+      "asr:3552.000:3576.000",
+      "asr:3568.000:3592.000"
+     ],
+     "hypothesis_count": 2
+    }
+   ],
+   "conflicting_hypothesis_count": 0,
+   "hypothesis_count": 2,
+   "boundary_check": [
+    {
+     "complete": true,
+     "boundary_proof": "punctuation_plus_pause",
+     "text": "Ну и что? Да, ну и что? Если тебя нет, это же."
+    },
+    {
+     "complete": true,
+     "boundary_proof": "pause_after",
+     "text": "Это же. Значит, все на свете не важно. Что ты, вообще, так брат? Я сижу здесь, напротив, мой лучший друг, и я пытаюсь его поддержать. Да? И может меня и нет но чувства-то есть"
+    }
+   ],
+   "human_transcription_verification": "NOT_RUN"
+  },
+  {
+   "id": "dialogue-0075",
+   "source_start": 3697.46,
+   "source_end": 3703.1,
+   "audio_fragment": {
+    "path": "data/users/u_local/cinematic/cin-stage6d-semantic-guy-r46-audit/stage6e1-evidence/interval-07-3697.460-3703.100.wav",
+    "sha256": "7889b6eeeb2d2609da14307acf9a7024bf184e28394aa8c3047064106e07415e",
+    "duration_seconds": 7.64
+   },
+   "previous_text": "О, О, короче короче, короче, и и и вы вы вы хотите хотите хотите его его его у у у у меня меня меня меня украсть украсть украсть с с с этой этой этой молотов молотов молотов гер Герл. Гер. Герма. А, ее зовут зовут милли Мили.",
+   "previous_preview": "О, О, короче короче, короче, и и и вы вы вы хотите хотите хотите его его его у у у у меня меня меня меня украсть украсть украсть с с с этой этой этой…",
+   "canonical_text": "О, короче, и вы хотите его у меня украсть с этой молотов Герл. А, ее зовут Мили.",
+   "canonical_words": [
+    {
+     "w": "О,",
+     "s": 3697.44,
+     "e": 3698.0,
+     "word_id": "asr:3696.000:3720.000:0003",
+     "hypothesis_ids": [
+      "asr:3680.000:3704.000",
+      "asr:3696.000:3720.000"
+     ],
+     "hypothesis_count": 2
+    },
+    {
+     "w": "короче,",
+     "s": 3698.0,
+     "e": 3698.6,
+     "word_id": "asr:3696.000:3720.000:0004",
+     "hypothesis_ids": [
+      "asr:3680.000:3704.000",
+      "asr:3696.000:3720.000"
+     ],
+     "hypothesis_count": 2
+    },
+    {
+     "w": "и",
+     "s": 3698.64,
+     "e": 3698.8,
+     "word_id": "asr:3696.000:3720.000:0005",
+     "hypothesis_ids": [
+      "asr:3680.000:3704.000",
+      "asr:3696.000:3720.000"
+     ],
+     "hypothesis_count": 2
+    },
+    {
+     "w": "вы",
+     "s": 3698.8,
+     "e": 3699.2,
+     "word_id": "asr:3696.000:3720.000:0006",
+     "hypothesis_ids": [
+      "asr:3680.000:3704.000",
+      "asr:3696.000:3720.000"
+     ],
+     "hypothesis_count": 2
+    },
+    {
+     "w": "хотите",
+     "s": 3699.2,
+     "e": 3699.68,
+     "word_id": "asr:3696.000:3720.000:0007",
+     "hypothesis_ids": [
+      "asr:3680.000:3704.000",
+      "asr:3696.000:3720.000"
+     ],
+     "hypothesis_count": 2
+    },
+    {
+     "w": "его",
+     "s": 3699.68,
+     "e": 3699.92,
+     "word_id": "asr:3696.000:3720.000:0008",
+     "hypothesis_ids": [
+      "asr:3680.000:3704.000",
+      "asr:3696.000:3720.000"
+     ],
+     "hypothesis_count": 2
+    },
+    {
+     "w": "у",
+     "s": 3699.92,
+     "e": 3700.08,
+     "word_id": "asr:3696.000:3720.000:0009",
+     "hypothesis_ids": [
+      "asr:3680.000:3704.000",
+      "asr:3696.000:3720.000"
+     ],
+     "hypothesis_count": 2
+    },
+    {
+     "w": "меня",
+     "s": 3700.08,
+     "e": 3700.24,
+     "word_id": "asr:3696.000:3720.000:0010",
+     "hypothesis_ids": [
+      "asr:3680.000:3704.000",
+      "asr:3696.000:3720.000"
+     ],
+     "hypothesis_count": 2
+    },
+    {
+     "w": "украсть",
+     "s": 3700.24,
+     "e": 3700.64,
+     "word_id": "asr:3696.000:3720.000:0011",
+     "hypothesis_ids": [
+      "asr:3680.000:3704.000",
+      "asr:3696.000:3720.000"
+     ],
+     "hypothesis_count": 2
+    },
+    {
+     "w": "с",
+     "s": 3700.64,
+     "e": 3700.8,
+     "word_id": "asr:3696.000:3720.000:0012",
+     "hypothesis_ids": [
+      "asr:3680.000:3704.000",
+      "asr:3696.000:3720.000"
+     ],
+     "hypothesis_count": 2
+    },
+    {
+     "w": "этой",
+     "s": 3700.8,
+     "e": 3701.04,
+     "word_id": "asr:3696.000:3720.000:0013",
+     "hypothesis_ids": [
+      "asr:3680.000:3704.000",
+      "asr:3696.000:3720.000"
+     ],
+     "hypothesis_count": 2
+    },
+    {
+     "w": "молотов",
+     "s": 3701.04,
+     "e": 3701.52,
+     "word_id": "asr:3696.000:3720.000:0014",
+     "hypothesis_ids": [
+      "asr:3680.000:3704.000",
+      "asr:3696.000:3720.000"
+     ],
+     "hypothesis_count": 2
+    },
+    {
+     "w": "Герл.",
+     "s": 3701.52,
+     "e": 3701.92,
+     "word_id": "asr:3696.000:3720.000:0015",
+     "hypothesis_ids": [
+      "asr:3680.000:3704.000",
+      "asr:3696.000:3720.000"
+     ],
+     "hypothesis_count": 2
+    },
+    {
+     "w": "А,",
+     "s": 3701.92,
+     "e": 3702.08,
+     "word_id": "asr:3696.000:3720.000:0016",
+     "hypothesis_ids": [
+      "asr:3680.000:3704.000",
+      "asr:3696.000:3720.000"
+     ],
+     "hypothesis_count": 2
+    },
+    {
+     "w": "ее",
+     "s": 3702.08,
+     "e": 3702.24,
+     "word_id": "asr:3696.000:3720.000:0017",
+     "hypothesis_ids": [
+      "asr:3680.000:3704.000",
+      "asr:3696.000:3720.000"
+     ],
+     "hypothesis_count": 2,
+     "conflicting_alternatives": [
+      "я"
+     ]
+    },
+    {
+     "w": "зовут",
+     "s": 3702.24,
+     "e": 3702.48,
+     "word_id": "asr:3696.000:3720.000:0018",
+     "hypothesis_ids": [
+      "asr:3680.000:3704.000",
+      "asr:3696.000:3720.000"
+     ],
+     "hypothesis_count": 2
+    },
+    {
+     "w": "Мили.",
+     "s": 3702.48,
+     "e": 3703.08,
+     "word_id": "asr:3696.000:3720.000:0019",
+     "hypothesis_ids": [
+      "asr:3680.000:3704.000",
+      "asr:3696.000:3720.000"
+     ],
+     "hypothesis_count": 2,
+     "conflicting_alternatives": [
+      "Милли."
+     ]
+    }
+   ],
+   "conflicting_hypothesis_count": 2,
+   "hypothesis_count": 2,
+   "boundary_check": [
+    {
+     "complete": true,
+     "boundary_proof": "pause_after",
+     "text": "О, короче, и вы хотите его у меня украсть с этой молотов Герл. А, ее зовут Мили. А. Что как? Мили. Кажется, все иде отлично. Не говори, как он, а я впервые вынул пистолет из капулька, вообще, скажи."
+    }
+   ],
+   "human_transcription_verification": "NOT_RUN"
+  },
+  {
+   "id": "dialogue-0093",
+   "source_start": 4602.22,
+   "source_end": 4625.98,
+   "audio_fragment": {
+    "path": "data/users/u_local/cinematic/cin-stage6d-semantic-guy-r46-audit/stage6e1-evidence/interval-08-4602.220-4625.980.wav",
+    "sha256": "f3290234d3f1a5792d38863e8b3a176bc0428299dc94c5d1c0c00d4b4d2ecda2",
+    "duration_seconds": 25.76
+   },
+   "previous_text": "а А А вам вам вам А вам не не не не надоело надоело надоело Быть быть быть быть всего всего всего всего всего Всего лишь лишь лишь лишь лишь фоном фоном? фоном! фоном? фоном. фоном! Вам Вам Вам Вам Вам надоело, надоело надоело, надоело, надоело, Надоело, что что что что что что у в в у у у вас вас вас вас стреляют стреляют. стреляют! стреляют. стреляют. стреляют! стреляют. Надоело, Надоело? Надоело? Надоело? Надоело? надоело Берут Берут Берут берут заложники. заложники! заложники, заложники. заложники заложники. заложники! заложники. Довольны, довольны Довольны, Довольны, Довольно Довольны Довольно довольны, дарят дарят. дарят. дарят! дарят. давят! дарят. дарят. дарят! Хватит хватит Хватит Хватит Хватит Хватит нас. нас? нас, с нас. с за. нас. нас? нас. Грабят, грабят Грабят. Рабят. Грабят. Рабят, Режут, Режут, режут режут, режут, режут, Ржут, режут, делают делают делают делают делают делают делают живым живым живым живым живым живым щитом! щитом. щитом! щитом. щитом. щитом! Хватит Хватит Хватит Хватит Хватит нас нас нас нас нас нас резать! резать! резать! резать! резать! резать! Приятель, Приятель, Приятель! Приятель! Приятель! Приятель, Приятель! Извините. Извини, Извини. Извини, извини. извини. извини, К к к К К чему чему чему чему чему ты... ты ты ты ты клонишь, клонишь, клонишь, клонишь, парень? парень? парень? парень? парень? парень? Я Я Я Я Я Я хочу хочу хочу хочу хочу хочу сказать, сказать, сказать, сказать, сказать, сказать, что что что что что так. так так так так жить жить жить жить вовсе вовсе вовсе вовсе не не не обязательно. не обязательно. обязательно. обязательно. Можно Можно жить. Можно Можно жить жить жить по-другому. по-другому. по-другому. А А А когда... как как по-другому? по-другому? Во-первых, Во-первых...",
+   "previous_preview": "а А А вам вам вам А вам не не не не надоело надоело надоело Быть быть быть быть всего всего всего всего всего Всего лишь лишь лишь лишь лишь фоном фо…",
+   "canonical_text": "А вам не надоело быть всего лишь фоном? Вам надоело, что в вас стреляют. Надоело, берут заложники, довольны, дарят, хватит нас, режут, делают живым щитом. Хватит нас резать! Приятель, извини. К чему ты клонишь, парень? Я хочу сказать, что так жить вовсе не обязательно. Можно жить по-другому. А как по-другому? Во-первых,",
+   "canonical_words": [
+    {
+     "w": "А",
+     "s": 4602.24,
+     "e": 4602.48,
+     "word_id": "asr:4592.000:4616.000:0014",
+     "hypothesis_ids": [
+      "asr:4592.000:4616.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "вам",
+     "s": 4602.48,
+     "e": 4602.72,
+     "word_id": "asr:4592.000:4616.000:0015",
+     "hypothesis_ids": [
+      "asr:4592.000:4616.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "не",
+     "s": 4602.72,
+     "e": 4602.88,
+     "word_id": "asr:4592.000:4616.000:0016",
+     "hypothesis_ids": [
+      "asr:4592.000:4616.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "надоело",
+     "s": 4602.88,
+     "e": 4603.48,
+     "word_id": "asr:4592.000:4616.000:0017",
+     "hypothesis_ids": [
+      "asr:4592.000:4616.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "быть",
+     "s": 4603.92,
+     "e": 4604.32,
+     "word_id": "asr:4592.000:4616.000:0018",
+     "hypothesis_ids": [
+      "asr:4592.000:4616.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "всего",
+     "s": 4604.32,
+     "e": 4604.64,
+     "word_id": "asr:4592.000:4616.000:0019",
+     "hypothesis_ids": [
+      "asr:4592.000:4616.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "лишь",
+     "s": 4604.64,
+     "e": 4604.96,
+     "word_id": "asr:4592.000:4616.000:0020",
+     "hypothesis_ids": [
+      "asr:4592.000:4616.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "фоном?",
+     "s": 4604.96,
+     "e": 4606.36,
+     "word_id": "asr:4592.000:4616.000:0021",
+     "hypothesis_ids": [
+      "asr:4592.000:4616.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "Вам",
+     "s": 4606.56,
+     "e": 4606.88,
+     "word_id": "asr:4592.000:4616.000:0022",
+     "hypothesis_ids": [
+      "asr:4592.000:4616.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "надоело,",
+     "s": 4606.88,
+     "e": 4607.44,
+     "word_id": "asr:4592.000:4616.000:0023",
+     "hypothesis_ids": [
+      "asr:4592.000:4616.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "что",
+     "s": 4607.44,
+     "e": 4607.6,
+     "word_id": "asr:4592.000:4616.000:0024",
+     "hypothesis_ids": [
+      "asr:4592.000:4616.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "в",
+     "s": 4607.6,
+     "e": 4607.76,
+     "word_id": "asr:4592.000:4616.000:0025",
+     "hypothesis_ids": [
+      "asr:4592.000:4616.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "вас",
+     "s": 4607.76,
+     "e": 4607.92,
+     "word_id": "asr:4592.000:4616.000:0026",
+     "hypothesis_ids": [
+      "asr:4592.000:4616.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "стреляют.",
+     "s": 4607.92,
+     "e": 4608.6,
+     "word_id": "asr:4592.000:4616.000:0027",
+     "hypothesis_ids": [
+      "asr:4592.000:4616.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "Надоело,",
+     "s": 4608.64,
+     "e": 4609.4,
+     "word_id": "asr:4608.000:4632.000:0001",
+     "hypothesis_ids": [
+      "asr:4592.000:4616.000",
+      "asr:4608.000:4632.000"
+     ],
+     "hypothesis_count": 2
+    },
+    {
+     "w": "берут",
+     "s": 4609.44,
+     "e": 4609.92,
+     "word_id": "asr:4608.000:4632.000:0002",
+     "hypothesis_ids": [
+      "asr:4592.000:4616.000",
+      "asr:4608.000:4632.000"
+     ],
+     "hypothesis_count": 2
+    },
+    {
+     "w": "заложники,",
+     "s": 4609.92,
+     "e": 4610.68,
+     "word_id": "asr:4608.000:4632.000:0003",
+     "hypothesis_ids": [
+      "asr:4592.000:4616.000",
+      "asr:4608.000:4632.000"
+     ],
+     "hypothesis_count": 2
+    },
+    {
+     "w": "довольны,",
+     "s": 4610.72,
+     "e": 4611.28,
+     "word_id": "asr:4608.000:4632.000:0004",
+     "hypothesis_ids": [
+      "asr:4592.000:4616.000",
+      "asr:4608.000:4632.000"
+     ],
+     "hypothesis_count": 2
+    },
+    {
+     "w": "дарят,",
+     "s": 4611.28,
+     "e": 4611.88,
+     "word_id": "asr:4608.000:4632.000:0005",
+     "hypothesis_ids": [
+      "asr:4592.000:4616.000",
+      "asr:4608.000:4632.000"
+     ],
+     "hypothesis_count": 2
+    },
+    {
+     "w": "хватит",
+     "s": 4611.92,
+     "e": 4612.32,
+     "word_id": "asr:4608.000:4632.000:0006",
+     "hypothesis_ids": [
+      "asr:4592.000:4616.000",
+      "asr:4608.000:4632.000"
+     ],
+     "hypothesis_count": 2
+    },
+    {
+     "w": "нас,",
+     "s": 4612.32,
+     "e": 4613.24,
+     "word_id": "asr:4608.000:4632.000:0007",
+     "hypothesis_ids": [
+      "asr:4592.000:4616.000",
+      "asr:4608.000:4632.000"
+     ],
+     "hypothesis_count": 2
+    },
+    {
+     "w": "режут,",
+     "s": 4613.28,
+     "e": 4613.76,
+     "word_id": "asr:4608.000:4632.000:0008",
+     "hypothesis_ids": [
+      "asr:4592.000:4616.000",
+      "asr:4608.000:4632.000"
+     ],
+     "hypothesis_count": 2
+    },
+    {
+     "w": "делают",
+     "s": 4613.76,
+     "e": 4614.16,
+     "word_id": "asr:4608.000:4632.000:0009",
+     "hypothesis_ids": [
+      "asr:4592.000:4616.000",
+      "asr:4608.000:4632.000"
+     ],
+     "hypothesis_count": 2
+    },
+    {
+     "w": "живым",
+     "s": 4614.16,
+     "e": 4614.64,
+     "word_id": "asr:4608.000:4632.000:0010",
+     "hypothesis_ids": [
+      "asr:4592.000:4616.000",
+      "asr:4608.000:4632.000"
+     ],
+     "hypothesis_count": 2
+    },
+    {
+     "w": "щитом.",
+     "s": 4614.64,
+     "e": 4615.12,
+     "word_id": "asr:4608.000:4632.000:0011",
+     "hypothesis_ids": [
+      "asr:4592.000:4616.000",
+      "asr:4608.000:4632.000"
+     ],
+     "hypothesis_count": 2
+    },
+    {
+     "w": "Хватит",
+     "s": 4615.12,
+     "e": 4615.68,
+     "word_id": "asr:4608.000:4632.000:0012",
+     "hypothesis_ids": [
+      "asr:4592.000:4616.000",
+      "asr:4608.000:4632.000"
+     ],
+     "hypothesis_count": 2
+    },
+    {
+     "w": "нас",
+     "s": 4615.68,
+     "e": 4615.92,
+     "word_id": "asr:4608.000:4632.000:0013",
+     "hypothesis_ids": [
+      "asr:4592.000:4616.000",
+      "asr:4608.000:4632.000"
+     ],
+     "hypothesis_count": 2
+    },
+    {
+     "w": "резать!",
+     "s": 4615.92,
+     "e": 4616.52,
+     "word_id": "asr:4608.000:4632.000:0014",
+     "hypothesis_ids": [
+      "asr:4608.000:4632.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "Приятель,",
+     "s": 4616.56,
+     "e": 4617.12,
+     "word_id": "asr:4608.000:4632.000:0015",
+     "hypothesis_ids": [
+      "asr:4608.000:4632.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "извини.",
+     "s": 4617.12,
+     "e": 4617.72,
+     "word_id": "asr:4608.000:4632.000:0016",
+     "hypothesis_ids": [
+      "asr:4608.000:4632.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "К",
+     "s": 4617.84,
+     "e": 4618.0,
+     "word_id": "asr:4608.000:4632.000:0017",
+     "hypothesis_ids": [
+      "asr:4608.000:4632.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "чему",
+     "s": 4618.0,
+     "e": 4618.32,
+     "word_id": "asr:4608.000:4632.000:0018",
+     "hypothesis_ids": [
+      "asr:4608.000:4632.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "ты",
+     "s": 4618.32,
+     "e": 4618.48,
+     "word_id": "asr:4608.000:4632.000:0019",
+     "hypothesis_ids": [
+      "asr:4608.000:4632.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "клонишь,",
+     "s": 4618.48,
+     "e": 4619.04,
+     "word_id": "asr:4608.000:4632.000:0020",
+     "hypothesis_ids": [
+      "asr:4608.000:4632.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "парень?",
+     "s": 4619.04,
+     "e": 4619.72,
+     "word_id": "asr:4608.000:4632.000:0021",
+     "hypothesis_ids": [
+      "asr:4608.000:4632.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "Я",
+     "s": 4619.84,
+     "e": 4620.08,
+     "word_id": "asr:4608.000:4632.000:0022",
+     "hypothesis_ids": [
+      "asr:4608.000:4632.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "хочу",
+     "s": 4620.08,
+     "e": 4620.4,
+     "word_id": "asr:4608.000:4632.000:0023",
+     "hypothesis_ids": [
+      "asr:4608.000:4632.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "сказать,",
+     "s": 4620.4,
+     "e": 4620.8,
+     "word_id": "asr:4608.000:4632.000:0024",
+     "hypothesis_ids": [
+      "asr:4608.000:4632.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "что",
+     "s": 4620.8,
+     "e": 4621.12,
+     "word_id": "asr:4608.000:4632.000:0025",
+     "hypothesis_ids": [
+      "asr:4608.000:4632.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "так",
+     "s": 4621.12,
+     "e": 4621.36,
+     "word_id": "asr:4608.000:4632.000:0026",
+     "hypothesis_ids": [
+      "asr:4608.000:4632.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "жить",
+     "s": 4621.36,
+     "e": 4621.6,
+     "word_id": "asr:4608.000:4632.000:0027",
+     "hypothesis_ids": [
+      "asr:4608.000:4632.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "вовсе",
+     "s": 4621.6,
+     "e": 4622.08,
+     "word_id": "asr:4608.000:4632.000:0028",
+     "hypothesis_ids": [
+      "asr:4608.000:4632.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "не",
+     "s": 4622.08,
+     "e": 4622.16,
+     "word_id": "asr:4608.000:4632.000:0029",
+     "hypothesis_ids": [
+      "asr:4608.000:4632.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "обязательно.",
+     "s": 4622.16,
+     "e": 4622.72,
+     "word_id": "asr:4608.000:4632.000:0030",
+     "hypothesis_ids": [
+      "asr:4608.000:4632.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "Можно",
+     "s": 4622.72,
+     "e": 4622.96,
+     "word_id": "asr:4608.000:4632.000:0031",
+     "hypothesis_ids": [
+      "asr:4608.000:4632.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "жить",
+     "s": 4622.96,
+     "e": 4623.2,
+     "word_id": "asr:4608.000:4632.000:0032",
+     "hypothesis_ids": [
+      "asr:4608.000:4632.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "по-другому.",
+     "s": 4623.2,
+     "e": 4623.96,
+     "word_id": "asr:4608.000:4632.000:0033",
+     "hypothesis_ids": [
+      "asr:4608.000:4632.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "А",
+     "s": 4624.0,
+     "e": 4624.16,
+     "word_id": "asr:4624.000:4648.000:0001",
+     "hypothesis_ids": [
+      "asr:4608.000:4632.000",
+      "asr:4624.000:4648.000"
+     ],
+     "hypothesis_count": 2
+    },
+    {
+     "w": "как",
+     "s": 4624.16,
+     "e": 4624.4,
+     "word_id": "asr:4624.000:4648.000:0002",
+     "hypothesis_ids": [
+      "asr:4608.000:4632.000",
+      "asr:4624.000:4648.000"
+     ],
+     "hypothesis_count": 2
+    },
+    {
+     "w": "по-другому?",
+     "s": 4624.4,
+     "e": 4625.16,
+     "word_id": "asr:4624.000:4648.000:0003",
+     "hypothesis_ids": [
+      "asr:4608.000:4632.000",
+      "asr:4624.000:4648.000"
+     ],
+     "hypothesis_count": 2
+    },
+    {
+     "w": "Во-первых,",
+     "s": 4625.2,
+     "e": 4626.28,
+     "word_id": "asr:4624.000:4648.000:0004",
+     "hypothesis_ids": [
+      "asr:4608.000:4632.000",
+      "asr:4624.000:4648.000"
+     ],
+     "hypothesis_count": 2
+    }
+   ],
+   "conflicting_hypothesis_count": 0,
+   "hypothesis_count": 3,
+   "boundary_check": [
+    {
+     "complete": true,
+     "boundary_proof": "punctuation_plus_pause",
+     "text": "А вам не надоело быть всего лишь фоном?"
+    },
+    {
+     "complete": true,
+     "boundary_proof": "pause_after",
+     "text": "Вам надоело, что в вас стреляют. Надоело, берут заложники, довольны, дарят, хватит нас, режут, делают живым щитом. Хватит нас резать! Приятель, извини. К чему ты клонишь, парень? Я хочу сказать, что так жить вовсе не обязательно. Можно жить по-другому. А как по-другому? Во-первых, можно опустить руки. Да."
+    }
+   ],
+   "human_transcription_verification": "NOT_RUN"
+  },
+  {
+   "id": "dialogue-0096",
+   "source_start": 4717.82,
+   "source_end": 4729.14,
+   "audio_fragment": {
+    "path": "data/users/u_local/cinematic/cin-stage6d-semantic-guy-r46-audit/stage6e1-evidence/interval-09-4717.820-4729.140.wav",
+    "sha256": "f0d9cfd7eb215f88b455dd254227d2d4b32fb124eb6d3dbf029346b6e15e361f",
+    "duration_seconds": 13.32
+   },
+   "previous_text": "Если Если Если Если Если если Если я я я я я я смогу смогу смогу смогу смогу преодолеть преодолеть преодолеть преодолеть эту эту эту эту воду, воду, воду воду, воду, с с с с с другой другой другой другой другой стороны. стороны стороны стороны стороны Страны нас нас нас нас нас ждет ждет ждет ждет ждет ждет свобода! свобода! свобода! свобода свобода. свобода! свобода. свобода! Мир, Мир, мир Мир, Мир, Мир, где где где где где мы мы мы мы мы сами сами сами сами сами решаем. решаем, решаем, решаем, решаем решаем, кем кем кем кем кем быть... быть, быть быть, быть, быть где где где где мы мы мы мы важны важны. важны. важны. важны. важны Но Но но Но Но за Но за за за за это за это это это это надо... это надо надо надо надо надо бороться бороться бороться! бороться! бороться! надо Надо Надо Надо бороться бороться бороться бороться Рот совсем всем всем всем всем вместе вместе вместе! вместе! вместе! вместе!",
+   "previous_preview": "Если Если Если Если Если если Если я я я я я я смогу смогу смогу смогу смогу преодолеть преодолеть преодолеть преодолеть эту эту эту эту воду, воду, …",
+   "canonical_text": "Если я смогу преодолеть эту воду, С другой стороны нас ждет свобода. Мир, где мы сами решаем, кем быть, где мы важны. Но за это надо бороться! Надо бороться всем вместе!",
+   "canonical_words": [
+    {
+     "w": "Если",
+     "s": 4717.92,
+     "e": 4718.24,
+     "word_id": "asr:4704.000:4728.000:0036",
+     "hypothesis_ids": [
+      "asr:4704.000:4728.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "я",
+     "s": 4718.24,
+     "e": 4718.4,
+     "word_id": "asr:4704.000:4728.000:0037",
+     "hypothesis_ids": [
+      "asr:4704.000:4728.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "смогу",
+     "s": 4718.4,
+     "e": 4718.72,
+     "word_id": "asr:4704.000:4728.000:0038",
+     "hypothesis_ids": [
+      "asr:4704.000:4728.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "преодолеть",
+     "s": 4718.72,
+     "e": 4719.36,
+     "word_id": "asr:4704.000:4728.000:0039",
+     "hypothesis_ids": [
+      "asr:4704.000:4728.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "эту",
+     "s": 4719.36,
+     "e": 4719.6,
+     "word_id": "asr:4704.000:4728.000:0040",
+     "hypothesis_ids": [
+      "asr:4704.000:4728.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "воду,",
+     "s": 4719.6,
+     "e": 4720.2,
+     "word_id": "asr:4704.000:4728.000:0041",
+     "hypothesis_ids": [
+      "asr:4704.000:4728.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "С",
+     "s": 4720.24,
+     "e": 4720.48,
+     "word_id": "asr:4720.000:4744.000:0001",
+     "hypothesis_ids": [
+      "asr:4704.000:4728.000",
+      "asr:4720.000:4744.000"
+     ],
+     "hypothesis_count": 2
+    },
+    {
+     "w": "другой",
+     "s": 4720.48,
+     "e": 4720.88,
+     "word_id": "asr:4720.000:4744.000:0002",
+     "hypothesis_ids": [
+      "asr:4704.000:4728.000",
+      "asr:4720.000:4744.000"
+     ],
+     "hypothesis_count": 2
+    },
+    {
+     "w": "стороны",
+     "s": 4720.88,
+     "e": 4721.36,
+     "word_id": "asr:4720.000:4744.000:0003",
+     "hypothesis_ids": [
+      "asr:4704.000:4728.000",
+      "asr:4720.000:4744.000"
+     ],
+     "hypothesis_count": 2
+    },
+    {
+     "w": "нас",
+     "s": 4721.36,
+     "e": 4721.52,
+     "word_id": "asr:4720.000:4744.000:0004",
+     "hypothesis_ids": [
+      "asr:4704.000:4728.000",
+      "asr:4720.000:4744.000"
+     ],
+     "hypothesis_count": 2
+    },
+    {
+     "w": "ждет",
+     "s": 4721.52,
+     "e": 4721.92,
+     "word_id": "asr:4720.000:4744.000:0005",
+     "hypothesis_ids": [
+      "asr:4704.000:4728.000",
+      "asr:4720.000:4744.000"
+     ],
+     "hypothesis_count": 2
+    },
+    {
+     "w": "свобода.",
+     "s": 4721.92,
+     "e": 4722.6,
+     "word_id": "asr:4720.000:4744.000:0006",
+     "hypothesis_ids": [
+      "asr:4704.000:4728.000",
+      "asr:4720.000:4744.000"
+     ],
+     "hypothesis_count": 2
+    },
+    {
+     "w": "Мир,",
+     "s": 4722.64,
+     "e": 4722.96,
+     "word_id": "asr:4720.000:4744.000:0007",
+     "hypothesis_ids": [
+      "asr:4704.000:4728.000",
+      "asr:4720.000:4744.000"
+     ],
+     "hypothesis_count": 2
+    },
+    {
+     "w": "где",
+     "s": 4722.96,
+     "e": 4723.2,
+     "word_id": "asr:4720.000:4744.000:0008",
+     "hypothesis_ids": [
+      "asr:4704.000:4728.000",
+      "asr:4720.000:4744.000"
+     ],
+     "hypothesis_count": 2
+    },
+    {
+     "w": "мы",
+     "s": 4723.2,
+     "e": 4723.36,
+     "word_id": "asr:4720.000:4744.000:0009",
+     "hypothesis_ids": [
+      "asr:4704.000:4728.000",
+      "asr:4720.000:4744.000"
+     ],
+     "hypothesis_count": 2
+    },
+    {
+     "w": "сами",
+     "s": 4723.36,
+     "e": 4723.6,
+     "word_id": "asr:4720.000:4744.000:0010",
+     "hypothesis_ids": [
+      "asr:4704.000:4728.000",
+      "asr:4720.000:4744.000"
+     ],
+     "hypothesis_count": 2
+    },
+    {
+     "w": "решаем,",
+     "s": 4723.6,
+     "e": 4724.0,
+     "word_id": "asr:4720.000:4744.000:0011",
+     "hypothesis_ids": [
+      "asr:4704.000:4728.000",
+      "asr:4720.000:4744.000"
+     ],
+     "hypothesis_count": 2
+    },
+    {
+     "w": "кем",
+     "s": 4724.0,
+     "e": 4724.32,
+     "word_id": "asr:4720.000:4744.000:0012",
+     "hypothesis_ids": [
+      "asr:4704.000:4728.000",
+      "asr:4720.000:4744.000"
+     ],
+     "hypothesis_count": 2
+    },
+    {
+     "w": "быть,",
+     "s": 4724.32,
+     "e": 4724.72,
+     "word_id": "asr:4720.000:4744.000:0013",
+     "hypothesis_ids": [
+      "asr:4704.000:4728.000",
+      "asr:4720.000:4744.000"
+     ],
+     "hypothesis_count": 2
+    },
+    {
+     "w": "где",
+     "s": 4724.72,
+     "e": 4724.96,
+     "word_id": "asr:4720.000:4744.000:0014",
+     "hypothesis_ids": [
+      "asr:4704.000:4728.000",
+      "asr:4720.000:4744.000"
+     ],
+     "hypothesis_count": 2
+    },
+    {
+     "w": "мы",
+     "s": 4724.96,
+     "e": 4725.2,
+     "word_id": "asr:4720.000:4744.000:0015",
+     "hypothesis_ids": [
+      "asr:4704.000:4728.000",
+      "asr:4720.000:4744.000"
+     ],
+     "hypothesis_count": 2
+    },
+    {
+     "w": "важны.",
+     "s": 4725.2,
+     "e": 4725.76,
+     "word_id": "asr:4720.000:4744.000:0016",
+     "hypothesis_ids": [
+      "asr:4704.000:4728.000",
+      "asr:4720.000:4744.000"
+     ],
+     "hypothesis_count": 2
+    },
+    {
+     "w": "Но",
+     "s": 4725.76,
+     "e": 4725.92,
+     "word_id": "asr:4720.000:4744.000:0017",
+     "hypothesis_ids": [
+      "asr:4704.000:4728.000",
+      "asr:4720.000:4744.000"
+     ],
+     "hypothesis_count": 2
+    },
+    {
+     "w": "за",
+     "s": 4725.92,
+     "e": 4726.08,
+     "word_id": "asr:4720.000:4744.000:0018",
+     "hypothesis_ids": [
+      "asr:4704.000:4728.000",
+      "asr:4720.000:4744.000"
+     ],
+     "hypothesis_count": 2
+    },
+    {
+     "w": "это",
+     "s": 4726.08,
+     "e": 4726.32,
+     "word_id": "asr:4720.000:4744.000:0019",
+     "hypothesis_ids": [
+      "asr:4704.000:4728.000",
+      "asr:4720.000:4744.000"
+     ],
+     "hypothesis_count": 2
+    },
+    {
+     "w": "надо",
+     "s": 4726.32,
+     "e": 4726.56,
+     "word_id": "asr:4720.000:4744.000:0020",
+     "hypothesis_ids": [
+      "asr:4704.000:4728.000",
+      "asr:4720.000:4744.000"
+     ],
+     "hypothesis_count": 2
+    },
+    {
+     "w": "бороться!",
+     "s": 4726.56,
+     "e": 4727.12,
+     "word_id": "asr:4720.000:4744.000:0021",
+     "hypothesis_ids": [
+      "asr:4704.000:4728.000",
+      "asr:4720.000:4744.000"
+     ],
+     "hypothesis_count": 2
+    },
+    {
+     "w": "Надо",
+     "s": 4727.12,
+     "e": 4727.44,
+     "word_id": "asr:4720.000:4744.000:0022",
+     "hypothesis_ids": [
+      "asr:4704.000:4728.000",
+      "asr:4720.000:4744.000"
+     ],
+     "hypothesis_count": 2
+    },
+    {
+     "w": "бороться",
+     "s": 4727.44,
+     "e": 4728.0,
+     "word_id": "asr:4720.000:4744.000:0023",
+     "hypothesis_ids": [
+      "asr:4704.000:4728.000",
+      "asr:4720.000:4744.000"
+     ],
+     "hypothesis_count": 2
+    },
+    {
+     "w": "всем",
+     "s": 4728.0,
+     "e": 4728.32,
+     "word_id": "asr:4720.000:4744.000:0024",
+     "hypothesis_ids": [
+      "asr:4720.000:4744.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "вместе!",
+     "s": 4728.32,
+     "e": 4729.16,
+     "word_id": "asr:4720.000:4744.000:0025",
+     "hypothesis_ids": [
+      "asr:4720.000:4744.000"
+     ],
+     "hypothesis_count": 1
+    }
+   ],
+   "conflicting_hypothesis_count": 0,
+   "hypothesis_count": 2,
+   "boundary_check": [
+    {
+     "complete": true,
+     "boundary_proof": "pause_after",
+     "text": "Если я смогу преодолеть эту воду, С другой стороны нас ждет свобода. Мир, где мы сами решаем, кем быть, где мы важны. Но за это надо бороться! Надо бороться всем вместе!"
+    }
+   ],
+   "human_transcription_verification": "NOT_RUN"
+  },
+  {
+   "id": "dialogue-0097",
+   "source_start": 4731.38,
+   "source_end": 4735.7,
+   "audio_fragment": {
+    "path": "data/users/u_local/cinematic/cin-stage6d-semantic-guy-r46-audit/stage6e1-evidence/interval-10-4731.380-4735.700.wav",
+    "sha256": "5bcd1663d568557e75d9904e18746e42ab17f349a74b071d108c5b88cee3a550",
+    "duration_seconds": 6.32
+   },
+   "previous_text": "Мы Мы мы Мы Мы Мы всегда всегда всегда всегда всегда всегда делали. делали, делали делали, делали, делали, что что что что от от от от вас вас вас вас требуется. требуется требуется. требуется. Сегодня Сегодня сегодня Сегодня этот этот этот этот бред. бред бред бред закончится закончится. закончится.",
+   "previous_preview": "Мы Мы мы Мы Мы Мы всегда всегда всегда всегда всегда всегда делали. делали, делали делали, делали, делали, что что что что от от от от вас вас вас ва…",
+   "canonical_text": "Мы всегда делали, что от вас требуется. Сегодня этот бред закончится.",
+   "canonical_words": [
+    {
+     "w": "Мы",
+     "s": 4731.44,
+     "e": 4731.76,
+     "word_id": "asr:4720.000:4744.000:0026",
+     "hypothesis_ids": [
+      "asr:4720.000:4744.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "всегда",
+     "s": 4731.76,
+     "e": 4732.08,
+     "word_id": "asr:4720.000:4744.000:0027",
+     "hypothesis_ids": [
+      "asr:4720.000:4744.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "делали,",
+     "s": 4732.08,
+     "e": 4732.56,
+     "word_id": "asr:4720.000:4744.000:0028",
+     "hypothesis_ids": [
+      "asr:4720.000:4744.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "что",
+     "s": 4732.56,
+     "e": 4732.72,
+     "word_id": "asr:4720.000:4744.000:0029",
+     "hypothesis_ids": [
+      "asr:4720.000:4744.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "от",
+     "s": 4732.72,
+     "e": 4732.88,
+     "word_id": "asr:4720.000:4744.000:0030",
+     "hypothesis_ids": [
+      "asr:4720.000:4744.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "вас",
+     "s": 4732.88,
+     "e": 4733.12,
+     "word_id": "asr:4720.000:4744.000:0031",
+     "hypothesis_ids": [
+      "asr:4720.000:4744.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "требуется.",
+     "s": 4733.12,
+     "e": 4733.8,
+     "word_id": "asr:4720.000:4744.000:0032",
+     "hypothesis_ids": [
+      "asr:4720.000:4744.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "Сегодня",
+     "s": 4733.84,
+     "e": 4734.24,
+     "word_id": "asr:4720.000:4744.000:0033",
+     "hypothesis_ids": [
+      "asr:4720.000:4744.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "этот",
+     "s": 4734.24,
+     "e": 4734.56,
+     "word_id": "asr:4720.000:4744.000:0034",
+     "hypothesis_ids": [
+      "asr:4720.000:4744.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "бред",
+     "s": 4734.56,
+     "e": 4735.04,
+     "word_id": "asr:4720.000:4744.000:0035",
+     "hypothesis_ids": [
+      "asr:4720.000:4744.000"
+     ],
+     "hypothesis_count": 1
+    },
+    {
+     "w": "закончится.",
+     "s": 4735.04,
+     "e": 4735.72,
+     "word_id": "asr:4720.000:4744.000:0036",
+     "hypothesis_ids": [
+      "asr:4720.000:4744.000"
+     ],
+     "hypothesis_count": 1
+    }
+   ],
+   "conflicting_hypothesis_count": 0,
+   "hypothesis_count": 1,
+   "boundary_check": [
+    {
+     "complete": true,
+     "boundary_proof": "pause_after",
+     "text": "Мы всегда делали, что от вас требуется. Сегодня этот бред закончится."
+    }
+   ],
+   "human_transcription_verification": "NOT_RUN"
+  }
+ ],
+ "limitations": [
+  "Human listening/transcription verification was not run.",
+  "ASR word-count reduction is not an accuracy proof.",
+  "The canonical index contains source timestamps only; no timeline timestamps are stored."
+ ]
+}

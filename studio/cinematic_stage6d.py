@@ -288,6 +288,28 @@ def _interval_evidence_status(row, key):
     return "not_checked"
 
 
+def _speech_active_evidence(evidence):
+    """Use speech-specific states when an opt-in Stage 6E audit provides them.
+
+    Legacy evidence contains only energy ``active_intervals`` and deliberately
+    keeps its existing behavior.  Stage 6E adds ``activity_states`` so music,
+    noise and effects do not become speech merely because their RMS is high.
+    """
+    if not isinstance(evidence, dict):
+        return []
+    states = evidence.get("activity_states")
+    if isinstance(states, list):
+        return [row for row in states if isinstance(row, dict) and row.get("state") == "speech_active"]
+    return list(evidence.get("active_intervals") or [])
+
+
+def _uncertain_speech_evidence(evidence):
+    if not isinstance(evidence, dict) or not isinstance(evidence.get("activity_states"), list):
+        return []
+    return [row for row in evidence["activity_states"]
+            if isinstance(row, dict) and row.get("state") == "uncertain"]
+
+
 def block_capacity_variants(blocks, scenes, approved_intervals=None, fps=30):
     """Build whole, source-backed semantic variants for the timeline solver."""
     approved = [row for row in (approved_intervals or []) if isinstance(row, dict)]
@@ -375,13 +397,19 @@ def block_capacity_variants(blocks, scenes, approved_intervals=None, fps=30):
                     row["source_in"] < float(unit.get("end") or 0)
                     for row in group for unit in (block.get("dialogue_units") or []))
                 vad_active = []
+                uncertain_active = []
                 for row in group:
                     evidence = row.get("dialogue_boundary_evidence") or {}
-                    vad_active.extend(evidence.get("active_intervals") or [] if isinstance(evidence, dict) else [])
+                    vad_active.extend(_speech_active_evidence(evidence))
+                    uncertain_active.extend(_uncertain_speech_evidence(evidence))
                 overlaps_vad_activity = any(
                     row["source_out"] > float(active.get("start") or 0) and
                     row["source_in"] < float(active.get("end") or 0)
                     for row in group for active in vad_active)
+                overlaps_uncertain_activity = any(
+                    row["source_out"] > float(active.get("start") or 0) and
+                    row["source_in"] < float(active.get("end") or 0)
+                    for row in group for active in uncertain_active)
                 overlaps_dialogue = overlaps_dialogue or overlaps_vad_activity
                 overlaps_unproven_dialogue = any(
                     not unit.get("complete") and
@@ -401,8 +429,8 @@ def block_capacity_variants(blocks, scenes, approved_intervals=None, fps=30):
                         covered_dialogue_ids.append(unit_id)
                     elif unit_overlaps:
                         partial_complete_dialogue = True
-                visual_only = bool(not overlaps_dialogue and not overlaps_vad_activity)
-                if overlaps_unproven_dialogue or partial_complete_dialogue or (overlaps_vad_activity and not covered_dialogue_ids) or (
+                visual_only = bool(not overlaps_dialogue and not overlaps_vad_activity and not overlaps_uncertain_activity)
+                if overlaps_unproven_dialogue or partial_complete_dialogue or overlaps_uncertain_activity or (overlaps_vad_activity and not covered_dialogue_ids) or (
                         not visual_only and not covered_dialogue_ids):
                     continue
                 variant_required = covered_dialogue_ids

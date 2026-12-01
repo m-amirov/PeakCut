@@ -24,7 +24,7 @@ import numpy as np
 import soundfile as sf
 
 from . import ai_budget, config, ctx, media
-from . import cinematic_contract, cinematic_stage6c, cinematic_stage6d
+from . import cinematic_contract, cinematic_stage6c, cinematic_stage6d, cinematic_stage6e, speech_activity
 
 
 ANALYZER_VERSION = "cinematic-audio-1"
@@ -82,6 +82,7 @@ DEFAULT_OPTIONS = {
     "audio_mode": "music_only",
     "audio_language": "",
     "audio_track_index": -1,
+    "speech_activity_mode": "legacy_energy",
     "speech_volume_db": 0.0,
     "music_volume_db": -6.0,
     "ducking_depth_db": 6.0,
@@ -596,6 +597,9 @@ def normalize_options(options: dict | None) -> dict:
         out["music_source"] = "original_audio"
         out["keep_original_dialogue"] = True
     out["audio_language"] = str(out.get("audio_language") or "").strip().lower()[:12]
+    out["speech_activity_mode"] = str(out.get("speech_activity_mode") or "legacy_energy").lower()
+    if out["speech_activity_mode"] not in {"legacy_energy", "speech_specific"}:
+        raise ValueError("Choose a supported speech activity mode.")
     try:
         out["audio_track_index"] = int(out.get("audio_track_index", -1))
     except (TypeError, ValueError):
@@ -2044,7 +2048,12 @@ def _related_event_expansion(events: list[dict], arc: list[dict]) -> list[dict]:
 
 def _safe_visual_intervals_from_vad(source: Path, source_info: dict, start: float, end: float,
                                     options: dict | None = None) -> tuple[list[tuple[float, float]], dict]:
-    """Return only source gaps with independent energy-VAD silence evidence."""
+    """Return source gaps with explicit speech/non-speech evidence.
+
+    ``legacy_energy`` remains the default for Stage 6C.5 compatibility.  The
+    experimental ``speech_specific`` path never calls an RMS-active interval
+    speech by itself: missing ASR or VAD evidence is recorded as uncertain.
+    """
     if end <= start or not (source_info.get("audio_streams") or []):
         return [], {"status": "NOT_AVAILABLE", "reason": "selected source audio is missing"}
     try:
@@ -2054,6 +2063,25 @@ def _safe_visual_intervals_from_vad(source: Path, source_info: dict, start: floa
             return [], {"status": "NOT_AVAILABLE", "reason": "selected source audio is missing"}
         samples = _audio_samples(source, start, end - start, audio_ordinal=int(track.get("audio_ordinal") or 0))
         active = _energy_vad_windows(samples, origin=start)
+        if selected_options.get("speech_activity_mode") == "speech_specific":
+            states = speech_activity.classify_interval_states(
+                start, end, energy_windows=active,
+                speech_windows=selected_options.get("_speech_vad_windows") or [],
+                non_speech_windows=selected_options.get("_non_speech_audio_windows") or [],
+                asr_words=selected_options.get("_speech_activity_words") or [],)
+            safe = speech_activity.safe_visual_intervals(states)
+            uncertain_seconds = sum(float(row["end"]) - float(row["start"]) for row in states
+                                    if row.get("state") == speech_activity.UNCERTAIN)
+            return safe, {
+                "status": "MEASURED",
+                "method": "speech_specific_activity_states",
+                "audio_policy": "preserve_original",
+                "speech_specific_vad": "MEASURED" if selected_options.get("_speech_vad_windows") else "NOT_AVAILABLE",
+                "active_intervals": active,
+                "activity_states": states,
+                "safe_intervals": [{"start": round(a, 3), "end": round(b, 3)} for a, b in safe],
+                "uncertain_seconds": round(uncertain_seconds, 3),
+            }
         cursor = start
         safe = []
         for row in active:
@@ -2390,6 +2418,12 @@ def _strict_vertical_preflight(source: Path, source_info: dict, scenes: list[dic
     semantic_blocks = _semantic_blocks(notes, events, scenes)
     semantic_completion_ids = {str(value) for value in (options or {}).get("_semantic_completion_source_ids", []) if value}
     approved_ids.update(semantic_completion_ids)
+    # Stage 6E's experimental narrative-first pass starts from complete local
+    # utterances and widens the visual pool only after source-backed retrieval.
+    # Identity and crop are still checked by this preflight; these IDs are not
+    # an approval or a bypass of the strict vertical gate.
+    narrative_ids = {str(value) for value in (options or {}).get("_stage6e_narrative_candidate_ids", []) if value}
+    approved_ids.update(narrative_ids)
     block_by_event = {}
     for block in semantic_blocks:
         for event_id in block.get("source_event_ids") or [block.get("source_event_id")]:
@@ -4130,6 +4164,28 @@ def _preplan_dialogue_context(source: Path, scenes: list[dict], options: dict, j
         if not unresolved or context_seconds >= 8.0:
             break
     return refreshed
+
+
+def _prepare_stage6e_narrative_candidates(words: list[dict], scenes: list[dict], events: list[dict],
+                                          options: dict, output_dir: Path) -> dict:
+    """Persist opt-in narrative-first candidates and widen only the checked pool."""
+    if not (options.get("semantic_director_v3") and options.get("edit_mode") == "character_edit"):
+        return {"status": "NOT_APPLICABLE", "method": "narrative_first_local_asr_saved_index"}
+    cached_vertical = options.get("_cached_strict_vertical_plan")
+    approved = cached_vertical.get("segments") if isinstance(cached_vertical, dict) else []
+    report = cinematic_stage6e.narrative_first_candidates(
+        words, scenes, events, approved_intervals=approved, context_seconds=8.0)
+    _json_write(output_dir / "stage6e-narrative-candidates.json", report)
+    candidate_ids = sorted({str(row.get("source_id") or "")
+                            for candidate in report.get("candidates") or []
+                            for row in candidate.get("visual_candidates") or []
+                            if row.get("source_id")})
+    options["_stage6e_narrative_candidate_ids"] = candidate_ids
+    if options.get("speech_activity_mode") == "speech_specific":
+        # ASR is positive evidence only.  Missing words stay uncertain inside
+        # _safe_visual_intervals_from_vad and cannot become silent capacity.
+        options["_speech_activity_words"] = list(words or [])
+    return report
 
 
 def _ffmpeg_cancel(cmd: list[str], cancel=None):
@@ -6679,9 +6735,12 @@ def _run_job(job: dict):
     for key in ("_cached_target_subject_reference", "_cached_global_discovery", "_cached_discovery_notes",
                 "_allow_local_semantic_capacity_extension", "_cached_strict_vertical_plan",
                 "_dialogue_boundary_excluded_shot_ids", "_dialogue_boundary_speech_intervals",
-                "_dialogue_context_seconds"):
+                "_dialogue_context_seconds", "_speech_activity_words", "_speech_vad_windows",
+                "_non_speech_audio_windows", "_stage6e_narrative_candidate_ids"):
         if isinstance(job.get(key), dict):
             options[key] = job[key]
+        elif isinstance(job.get(key), list):
+            options[key] = list(job[key])
         elif key == "_dialogue_context_seconds" and job.get(key) is not None:
             options[key] = job[key]
         elif job.get(key) is True:
@@ -6741,6 +6800,7 @@ def _run_job(job: dict):
                 dialogue = _read_existing_dialogue(job)
                 dialogue = _preplan_dialogue_context(source, scenes, options, job, dialogue, cancel=cancelled)
                 events = analyze_events(scenes, Path(job["dir"]), dialogue=dialogue, cancel=cancelled)
+                _prepare_stage6e_narrative_candidates(dialogue, scenes, events, options, Path(job["dir"]))
                 options["_resolved_target_reference_shot_ids"] = _resolve_target_reference_shot_ids(scenes, options)
                 saved_reference = ai_notes.get("target_subject_reference") if isinstance(ai_notes.get("target_subject_reference"), dict) else None
                 if saved_reference:
@@ -6851,6 +6911,7 @@ def _run_job(job: dict):
                 _update(job, stage="Finding complete dialogue", progress=0.34)
                 dialogue = _discover_dialogue(source, Path(job["dir"]), source_info, events, options, cancel=cancelled)
                 events = analyze_events(scenes, Path(job["dir"]), dialogue=dialogue, cancel=cancelled)
+            _prepare_stage6e_narrative_candidates(dialogue, scenes, events, options, Path(job["dir"]))
             options["_resolved_target_reference_shot_ids"] = _resolve_target_reference_shot_ids(scenes, options)
             if options.get("edit_mode") == "character_edit" and options.get("_resolved_target_reference_shot_ids"):
                 _update(job, stage="Global Character Discovery: preparing reference frames", progress=0.36)

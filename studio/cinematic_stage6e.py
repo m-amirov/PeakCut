@@ -158,3 +158,82 @@ def narrative_first_candidates(words: list[dict], scenes: list[dict], events: li
             for sequence in sequences if sequence
         ],
     }
+
+
+def speech_activity_candidate_pool(words: list[dict], scenes: list[dict], events: list[dict],
+                                   activity_map: dict, *, approved_intervals: list[dict] | None = None,
+                                   context_seconds: float = 8.0) -> dict:
+    """Classify the narrative pool after an independent source VAD pass.
+
+    This is an audit/reporting layer only. It does not choose a Director
+    sequence and it does not change the Stage 6D semantic solver contract.
+    """
+    base = narrative_first_candidates(words, scenes, events,
+                                      approved_intervals=approved_intervals,
+                                      context_seconds=context_seconds)
+    rows = [row for row in (activity_map or {}).get("intervals") or [] if isinstance(row, dict)]
+
+    def overlaps(row, left, right):
+        return _overlap(float(row.get("start") or 0), float(row.get("end") or 0), left, right)
+
+    completed, conflicting, unconfirmed = [], [], []
+    for candidate in base.get("candidates") or []:
+        left = float((candidate.get("source_timestamps") or {}).get("start") or 0)
+        right = float((candidate.get("source_timestamps") or {}).get("end") or left)
+        evidence = [row for row in rows if overlaps(row, left, right)]
+        conflicts_here = [row for row in evidence if row.get("conflicts")]
+        unresolved = [row for row in evidence if row.get("state") in {"uncertain", "not_checked"}]
+        item = {**candidate, "speech_activity": {
+            "states": sorted({str(row.get("state")) for row in evidence}),
+            "conflict_count": sum(len(row.get("conflicts") or []) for row in evidence),
+            "interval_count": len(evidence),
+            "audio_policy": "preserve_original",
+        }}
+        if conflicts_here:
+            conflicting.append(item)
+        elif unresolved or not evidence:
+            unconfirmed.append(item)
+        elif any(row.get("state") == "speech_active" for row in evidence):
+            completed.append(item)
+        else:
+            unconfirmed.append(item)
+
+    visual = []
+    scene_rows = [row for row in scenes or [] if isinstance(row, dict)]
+    approved = approved_intervals or []
+    for row in rows:
+        if row.get("state") not in {"non_speech_audio", "silence"}:
+            continue
+        left, right = float(row.get("start") or 0), float(row.get("end") or 0)
+        if right <= left:
+            continue
+        matching = [scene for scene in scene_rows if overlaps(scene, left, right)]
+        visual_candidates = []
+        for scene in matching:
+            identity, crop = _interval_status(scene, approved)
+            visual_candidates.append({"source_id": str(scene.get("id") or ""),
+                                      "identity_status": identity, "vertical_crop_status": crop})
+        visual.append({
+            "source_start": round(left, 3), "source_end": round(right, 3),
+            "state": row.get("state"), "reason": row.get("reason"),
+            "visual_candidates": visual_candidates,
+            "boundary_confidence": row.get("boundary_confidence") or {},
+            "original_audio_policy": "preserve_original",
+        })
+
+    return {
+        **base,
+        "method": "narrative_first_local_asr_plus_silero_vad_activity_map",
+        "candidate_pool": {
+            "completed_speech_candidates": completed,
+            "visual_intervals_without_detected_speech": visual,
+            "conflicting_intervals": [row for row in rows if row.get("conflicts")],
+            "unconfirmed_intervals": [row for row in rows if row.get("state") in {"uncertain", "not_checked"}],
+            "counts": {
+                "completed_speech_candidates": len(completed),
+                "visual_intervals_without_detected_speech": len(visual),
+                "conflicting_intervals": sum(1 for row in rows if row.get("conflicts")),
+                "unconfirmed_intervals": sum(1 for row in rows if row.get("state") in {"uncertain", "not_checked"}),
+            },
+        },
+    }

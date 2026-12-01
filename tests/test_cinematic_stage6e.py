@@ -123,6 +123,28 @@ class NarrativeFirstTests(unittest.TestCase):
         self.assertEqual(len(report["possible_sequences"]), 2)
         self.assertTrue(all(row["theme_fit_status"] == "not_confirmed" for row in report["candidates"]))
 
+    def test_neural_activity_pool_separates_speech_visual_conflict_and_unconfirmed(self):
+        scenes = [{"id": "s1", "start": 0, "end": 2, "visual_group_id": "g1"},
+                  {"id": "s2", "start": 3, "end": 4, "visual_group_id": "g2"}]
+        events = [{"id": "e1", "start": 0, "end": 2, "shot_ids": ["s1"], "dominant_visual_group": "g1"},
+                  {"id": "e2", "start": 3, "end": 4, "shot_ids": ["s2"], "dominant_visual_group": "g2"}]
+        words = [{"w": "Done.", "s": 0.2, "e": 0.7, "context_end_proven": True}]
+        activity_map = {"intervals": [
+            {"start": 0.0, "end": 1.0, "state": speech_activity.SPEECH_ACTIVE, "conflicts": [],
+             "boundary_confidence": {"overall": "high"}},
+            {"start": 3.0, "end": 3.8, "state": speech_activity.NON_SPEECH_AUDIO, "conflicts": [],
+             "boundary_confidence": {"overall": "high"}},
+            {"start": 3.8, "end": 4.0, "state": speech_activity.NOT_CHECKED, "conflicts": [],
+             "boundary_confidence": {"overall": "not_checked"}},
+        ]}
+        report = stage6e.speech_activity_candidate_pool(words, scenes, events, activity_map)
+        counts = report["candidate_pool"]["counts"]
+        self.assertEqual(counts["completed_speech_candidates"], 1)
+        self.assertGreaterEqual(counts["visual_intervals_without_detected_speech"], 1)
+        self.assertGreaterEqual(counts["unconfirmed_intervals"], 1)
+        self.assertTrue(all(row["original_audio_policy"] == "preserve_original"
+                            for row in report["candidate_pool"]["visual_intervals_without_detected_speech"]))
+
     def test_non_speech_activity_does_not_become_speech_capacity(self):
         block = {"id": "block-visual", "source_event_id": "event-visual",
                  "source_intervals": [{"source_id": "s1", "start": 0, "end": 2}],

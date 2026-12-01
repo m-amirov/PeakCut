@@ -24,7 +24,8 @@ import numpy as np
 import soundfile as sf
 
 from . import ai_budget, config, ctx, media
-from . import cinematic_contract, cinematic_stage6c, cinematic_stage6d, cinematic_stage6e, speech_activity, speech_index
+from . import (cinematic_contract, cinematic_stage6c, cinematic_stage6d, cinematic_stage6e,
+               speech_activity, speech_index, speech_vad)
 
 
 ANALYZER_VERSION = "cinematic-audio-1"
@@ -4226,6 +4227,54 @@ def _make_plan_with_dialogue_boundaries(source: Path, source_info: dict, scenes:
     )
 
 
+def _ensure_stage6e2_activity_map(source: Path, source_info: dict, track: dict, asr_metadata: dict,
+                                  canonical_index: dict, options: dict, job: dict, cancel=None) -> tuple[Path, dict] | None:
+    """Build/reuse the opt-in neural map before experimental narrative planning."""
+    model_path = config.MODELS_DIR / speech_vad.MODEL_FILENAME
+    if not model_path.is_file():
+        return None
+    try:
+        vad_config = speech_vad._normalise_config(options.get("_speech_vad_config"))
+        model = speech_vad.model_provenance(model_path, vad_config)
+        metadata = {"source_sha256": asr_metadata.get("source_sha256", ""),
+                    "audio_track_id": speech_index.audio_track_id(track),
+                    "canonical_index_key": asr_metadata.get("cache_key", ""),
+                    "model": model, "config": vad_config,
+                    "algorithm_version": speech_vad.ALGORITHM_VERSION}
+        key = speech_vad.cache_key(metadata["source_sha256"], track, metadata["canonical_index_key"], model, vad_config)
+        metadata["cache_key"] = key
+        root = Path(job.get("dir") or "")
+        found = speech_vad.load_matching_map(root, metadata)
+        if found and found[1].get("status") == "complete":
+            return found
+        output = speech_vad.map_path(root, key)
+        last_reported = [-1]
+
+        def progress(fraction, state, current, limit):
+            mark = int(float(fraction) * 100)
+            if mark == last_reported[0]:
+                return
+            last_reported[0] = mark
+            _update(job, stage="Neural speech VAD: source audio", progress=round(0.34 + 0.06 * fraction, 4))
+
+        inference = speech_vad.infer_source(source, int(track.get("audio_ordinal") or 0), source_info["duration"],
+                                             model_path, vad_config, cancel=cancel, progress=progress)
+        if inference.get("status") == "cancelled":
+            raise Cancelled()
+        activity_map = speech_vad.build_activity_map(metadata["source_sha256"], track, canonical_index,
+                                                     source_info["duration"], inference, model, vad_config,
+                                                     metadata["canonical_index_key"])
+        activity_map["metadata"] = metadata
+        speech_vad.atomic_write(output, activity_map)
+        return output, activity_map
+    except Cancelled:
+        raise
+    except (OSError, RuntimeError, ValueError):
+        # Experimental evidence is fail-closed.  The caller keeps the
+        # NOT_AVAILABLE status rather than silently switching back to RMS.
+        return None
+
+
 def _preplan_dialogue_context(source: Path, scenes: list[dict], options: dict, job: dict,
                               existing_words: list[dict], cancel=None) -> list[dict]:
     """Refresh bounded ASR context for the already-approved candidate reserve."""
@@ -4249,6 +4298,29 @@ def _preplan_dialogue_context(source: Path, scenes: list[dict], options: dict, j
     # needed to prove a saved Director block; truncating it here can turn a
     # finished cross-shot utterance into a false context-boundary failure.
     candidates = candidates[:512]
+    if options.get("speech_activity_mode") == "speech_specific":
+        # Stage 6E.2 is an opt-in evidence layer.  A map is accepted only for
+        # the same source and selected track; a missing map remains explicit
+        # NOT_AVAILABLE and never falls back to RMS-as-speech.
+        context = _speech_job_context(job, source=source, options=options, need_hash=True)
+        if context is not None:
+            source_info, track, _language, metadata = context
+            found_index = speech_index.load_matching_index(Path(job.get("dir") or ""), metadata)
+            canonical_index = found_index[1] if found_index else {}
+            found = _ensure_stage6e2_activity_map(source, source_info, track, metadata, canonical_index,
+                                                   options, job, cancel=cancel) if found_index else None
+            if found:
+                map_path, activity_map = found
+                vad_evidence = activity_map.get("neural_vad_evidence") or {}
+                options["_speech_vad_windows"] = list(vad_evidence.get("padded_intervals") or [])
+                options["_non_speech_audio_windows"] = [
+                    {"start": row.get("start"), "end": row.get("end")}
+                    for row in activity_map.get("intervals") or []
+                    if row.get("state") == speech_activity.NON_SPEECH_AUDIO]
+                options["_speech_activity_map_reference"] = {
+                    "path": str(map_path), "version": activity_map.get("version"),
+                    "metadata": activity_map.get("metadata") or {},
+                }
     fake_plan = {"segments": [{"source_id": row["id"], "source_in": row["start"], "source_out": row["end"],
                                 "timeline_in": 0.0, "timeline_out": row["duration"]}
                                for row in candidates]}
@@ -4278,6 +4350,17 @@ def _prepare_stage6e_narrative_candidates(words: list[dict], scenes: list[dict],
     approved = cached_vertical.get("segments") if isinstance(cached_vertical, dict) else []
     report = cinematic_stage6e.narrative_first_candidates(
         words, scenes, events, approved_intervals=approved, context_seconds=8.0)
+    activity_ref = options.get("_speech_activity_map_reference")
+    if isinstance(activity_ref, dict) and activity_ref.get("path"):
+        activity_map = _json_read(Path(str(activity_ref["path"])), {})
+        if isinstance(activity_map, dict) and activity_map.get("version") == speech_vad.MAP_VERSION:
+            report = cinematic_stage6e.speech_activity_candidate_pool(
+                words, scenes, events, activity_map, approved_intervals=approved, context_seconds=8.0)
+            report["speech_activity_map"] = {
+                "path": str(activity_ref["path"]), "version": activity_map.get("version"),
+                "metadata": activity_map.get("metadata") or {},
+                "stats": activity_map.get("stats") or {},
+            }
     _json_write(output_dir / "stage6e-narrative-candidates.json", report)
     candidate_ids = sorted({str(row.get("source_id") or "")
                             for candidate in report.get("candidates") or []
@@ -6839,7 +6922,7 @@ def _run_job(job: dict):
                 "_allow_local_semantic_capacity_extension", "_cached_strict_vertical_plan",
                 "_dialogue_boundary_excluded_shot_ids", "_dialogue_boundary_speech_intervals",
                 "_dialogue_context_seconds", "_speech_activity_words", "_speech_vad_windows",
-                "_non_speech_audio_windows", "_stage6e_narrative_candidate_ids"):
+                "_non_speech_audio_windows", "_speech_activity_map_reference", "_stage6e_narrative_candidate_ids"):
         if isinstance(job.get(key), dict):
             options[key] = job[key]
         elif isinstance(job.get(key), list):

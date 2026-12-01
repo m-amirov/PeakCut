@@ -14,7 +14,8 @@ SPEECH_ACTIVE = "speech_active"
 NON_SPEECH_AUDIO = "non_speech_audio"
 SILENCE = "silence"
 UNCERTAIN = "uncertain"
-STATES = {SPEECH_ACTIVE, NON_SPEECH_AUDIO, SILENCE, UNCERTAIN}
+NOT_CHECKED = "not_checked"
+STATES = {SPEECH_ACTIVE, NON_SPEECH_AUDIO, SILENCE, UNCERTAIN, NOT_CHECKED}
 
 
 def _bounds(row: dict, start_key: str = "start", end_key: str = "end") -> tuple[float, float] | None:

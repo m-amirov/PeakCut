@@ -1,0 +1,404 @@
+{
+ "version": "stage6e2-neural-speech-vad-r46-1",
+ "status": "complete",
+ "paid_ai_calls": 0,
+ "human_listening_verification": "NOT_RUN",
+ "source": {
+  "path": "data/users/u_local/cinematic/cin-eb7789638f9243/source.mkv",
+  "sha256": "5dea0802699c25765d84b7825e1b8193ae7819da7ad61bfa7b428b727ee6d49c",
+  "duration_seconds": 6898.624
+ },
+ "audio_track": {
+  "audio_ordinal": 0,
+  "index": 1,
+  "language": "rus",
+  "title": "DUB (Line)",
+  "channels": 2,
+  "codec": "ac3",
+  "duration": null
+ },
+ "model": {
+  "model_id": "k2-fsa-silero-vad-onnx",
+  "filename": "silero_vad.onnx",
+  "source_url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx",
+  "sha256": "9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6",
+  "size_bytes": 643854,
+  "license": "MIT",
+  "runtime": "sherpa-onnx",
+  "runtime_version": "2.0.1",
+  "onnxruntime_version": "1.28.2",
+  "provider": "cpu",
+  "sample_rate": 16000
+ },
+ "config": {
+  "sample_rate": 16000,
+  "threshold": 0.5,
+  "min_speech_duration": 0.2,
+  "min_silence_duration": 0.4,
+  "padding_seconds": 0.15,
+  "max_speech_duration": 30.0,
+  "window_size": 512,
+  "num_threads": 1,
+  "provider": "cpu",
+  "buffer_size_seconds": 60.0,
+  "energy_frame_seconds": 0.02,
+  "energy_gap_seconds": 0.12
+ },
+ "canonical_index": {
+  "path": "data/users/u_local/cinematic/cin-stage6d-semantic-guy-r46-audit/speech-index-stage6e1-1f8283041be226e5a0ca9321.json",
+  "key": "1f8283041be226e5a0ca9321537faeb147d2ffc6fb0d08b486f2e74d4912574e",
+  "version": "stage6e1-canonical-speech-index-1"
+ },
+ "metadata": {
+  "source_sha256": "5dea0802699c25765d84b7825e1b8193ae7819da7ad61bfa7b428b727ee6d49c",
+  "audio_track_id": "ordinal=0|stream=1|language=rus|title=DUB (Line)|codec=ac3|channels=2",
+  "canonical_index_key": "1f8283041be226e5a0ca9321537faeb147d2ffc6fb0d08b486f2e74d4912574e",
+  "model": {
+   "model_id": "k2-fsa-silero-vad-onnx",
+   "filename": "silero_vad.onnx",
+   "source_url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx",
+   "sha256": "9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6",
+   "size_bytes": 643854,
+   "license": "MIT",
+   "runtime": "sherpa-onnx",
+   "runtime_version": "2.0.1",
+   "onnxruntime_version": "1.28.2",
+   "provider": "cpu",
+   "sample_rate": 16000
+  },
+  "config": {
+   "sample_rate": 16000,
+   "threshold": 0.5,
+   "min_speech_duration": 0.2,
+   "min_silence_duration": 0.4,
+   "padding_seconds": 0.15,
+   "max_speech_duration": 30.0,
+   "window_size": 512,
+   "num_threads": 1,
+   "provider": "cpu",
+   "buffer_size_seconds": 60.0,
+   "energy_frame_seconds": 0.02,
+   "energy_gap_seconds": 0.12
+  },
+  "algorithm_version": "stage6e2-silero-vad-source-map-1",
+  "cache_key": "1708379fa50e5a93f45200cfe3f5b7db2815c09ca04e3900b77452896b0c69da"
+ },
+ "map_path": "data/users/u_local/cinematic/cin-stage6d-semantic-guy-r46-audit/speech-map-stage6e2-1708379fa50e5a93f45200cf.json",
+ "map_sha256": "b84e90b24009aa3ae5bfdd55d79c0ba984d13b2afbe196e1a46d1053e8574741",
+ "map_size_bytes": 19112879,
+ "cache_reused": true,
+ "coverage": {
+  "checked_seconds": 6898.592,
+  "unprocessed_seconds": 0.032,
+  "processed_source_start": 0.0,
+  "processed_source_end": 6898.592,
+  "sample_rate": 16000,
+  "status": "partial"
+ },
+ "stats": {
+  "speech_active": 4572.34,
+  "non_speech_audio": 1703.576,
+  "not_checked": 0.032,
+  "silence": 622.676,
+  "uncertain": 0,
+  "union_speech_duration": 4572.34,
+  "union_non_speech_audio_duration": 1703.576,
+  "silence_duration": 622.676,
+  "uncertain_duration": 0,
+  "unprocessed_duration": 0.032,
+  "interval_count": 20100,
+  "conflict_count": 3747,
+  "speech_interval_count": 17474,
+  "non_speech_interval_count": 1330,
+  "silence_interval_count": 1295,
+  "uncertain_interval_count": 0,
+  "not_checked_interval_count": 1
+ },
+ "asr": {
+  "window_count": 431,
+  "unverified_window_count": 83,
+  "word_count": 8856
+ },
+ "performance": {
+  "processing_seconds": 59.25,
+  "peak_rss_bytes": 221331456,
+  "wall_seconds": 0.273
+ },
+ "representative_checks": [
+  {
+   "id": "dialogue-0028",
+   "source_start": 1916.66,
+   "source_end": 1923.12,
+   "status": "complete",
+   "speech_segment_count": 1,
+   "checked_seconds": 8.46,
+   "processing_seconds": 0.069
+  },
+  {
+   "id": "dialogue-0030",
+   "source_start": 1960.38,
+   "source_end": 1971.28,
+   "status": "complete",
+   "speech_segment_count": 1,
+   "checked_seconds": 12.9,
+   "processing_seconds": 0.138
+  },
+  {
+   "id": "dialogue-0034",
+   "source_start": 1990.88,
+   "source_end": 1997.48,
+   "status": "complete",
+   "speech_segment_count": 1,
+   "checked_seconds": 8.6,
+   "processing_seconds": 0.103
+  },
+  {
+   "id": "dialogue-0052",
+   "source_start": 3341.76,
+   "source_end": 3345.18,
+   "status": "complete",
+   "speech_segment_count": 1,
+   "checked_seconds": 5.42,
+   "processing_seconds": 0.082
+  },
+  {
+   "id": "dialogue-0054",
+   "source_start": 3353.16,
+   "source_end": 3358.32,
+   "status": "complete",
+   "speech_segment_count": 2,
+   "checked_seconds": 7.16,
+   "processing_seconds": 0.089
+  },
+  {
+   "id": "dialogue-0063",
+   "source_start": 3568.94,
+   "source_end": 3573.8,
+   "status": "complete",
+   "speech_segment_count": 3,
+   "checked_seconds": 6.86,
+   "processing_seconds": 0.087
+  },
+  {
+   "id": "dialogue-0075",
+   "source_start": 3697.46,
+   "source_end": 3703.1,
+   "status": "complete",
+   "speech_segment_count": 1,
+   "checked_seconds": 7.64,
+   "processing_seconds": 0.094
+  },
+  {
+   "id": "dialogue-0093",
+   "source_start": 4602.22,
+   "source_end": 4625.98,
+   "status": "complete",
+   "speech_segment_count": 4,
+   "checked_seconds": 25.76,
+   "processing_seconds": 0.264
+  },
+  {
+   "id": "dialogue-0096",
+   "source_start": 4717.82,
+   "source_end": 4729.14,
+   "status": "complete",
+   "speech_segment_count": 1,
+   "checked_seconds": 13.32,
+   "processing_seconds": 0.14
+  },
+  {
+   "id": "dialogue-0097",
+   "source_start": 4731.38,
+   "source_end": 4735.7,
+   "status": "complete",
+   "speech_segment_count": 1,
+   "checked_seconds": 6.32,
+   "processing_seconds": 0.085
+  }
+ ],
+ "recovery": {
+  "previously_unverified_count": 16,
+  "previously_unverified_duration_seconds": 16.35,
+  "speech_recovered_count": 5,
+  "speech_recovered_duration_seconds": 3.082,
+  "visual_non_speech_recovered_count": 11,
+  "visual_non_speech_recovered_duration_seconds": 11.35,
+  "still_unconfirmed_count": 0,
+  "speech_recovered": [
+   {
+    "source_id": "scene-0322",
+    "source_start": 843.0,
+    "source_end": 844.0,
+    "previous_status": "uncertain",
+    "states": [
+     "speech_active"
+    ],
+    "speech_seconds": 1.0
+   },
+   {
+    "source_id": "scene-0603",
+    "source_start": 1751.5,
+    "source_end": 1752.5,
+    "previous_status": "uncertain",
+    "states": [
+     "non_speech_audio",
+     "speech_active"
+    ],
+    "speech_seconds": 0.186
+   },
+   {
+    "source_id": "scene-0708::sub-1988.850-1989.850",
+    "source_start": 1988.85,
+    "source_end": 1989.85,
+    "previous_status": "uncertain",
+    "states": [
+     "silence",
+     "speech_active"
+    ],
+    "speech_seconds": 0.084
+   },
+   {
+    "source_id": "scene-1114::sub-3689.550-3690.550",
+    "source_start": 3689.55,
+    "source_end": 3690.55,
+    "previous_status": "uncertain",
+    "states": [
+     "silence",
+     "speech_active"
+    ],
+    "speech_seconds": 0.812
+   },
+   {
+    "source_id": "scene-1664",
+    "source_start": 5216.5,
+    "source_end": 5217.5,
+    "previous_status": "uncertain",
+    "states": [
+     "speech_active"
+    ],
+    "speech_seconds": 1.0
+   }
+  ],
+  "visual_non_speech_recovered": [
+   {
+    "source_id": "scene-0289",
+    "source_start": 761.5,
+    "source_end": 763.5,
+    "previous_status": "uncertain",
+    "states": [
+     "non_speech_audio",
+     "silence"
+    ],
+    "speech_seconds": 0
+   },
+   {
+    "source_id": "scene-0729::sub-2047.200-2048.200",
+    "source_start": 2047.2,
+    "source_end": 2048.2,
+    "previous_status": "uncertain",
+    "states": [
+     "silence"
+    ],
+    "speech_seconds": 0
+   },
+   {
+    "source_id": "scene-0729::sub-2048.050-2049.050",
+    "source_start": 2048.05,
+    "source_end": 2049.05,
+    "previous_status": "uncertain",
+    "states": [
+     "silence"
+    ],
+    "speech_seconds": 0
+   },
+   {
+    "source_id": "scene-0729::sub-2048.900-2049.900",
+    "source_start": 2048.9,
+    "source_end": 2049.9,
+    "previous_status": "uncertain",
+    "states": [
+     "silence"
+    ],
+    "speech_seconds": 0
+   },
+   {
+    "source_id": "scene-1022::sub-3381.400-3382.400",
+    "source_start": 3381.4,
+    "source_end": 3382.4,
+    "previous_status": "uncertain",
+    "states": [
+     "silence"
+    ],
+    "speech_seconds": 0
+   },
+   {
+    "source_id": "scene-1022::sub-3382.250-3383.250",
+    "source_start": 3382.25,
+    "source_end": 3383.25,
+    "previous_status": "uncertain",
+    "states": [
+     "silence"
+    ],
+    "speech_seconds": 0
+   },
+   {
+    "source_id": "scene-1024::sub-3403.850-3404.850",
+    "source_start": 3403.85,
+    "source_end": 3404.85,
+    "previous_status": "uncertain",
+    "states": [
+     "non_speech_audio"
+    ],
+    "speech_seconds": 0
+   },
+   {
+    "source_id": "scene-1031::sub-3420.850-3421.850",
+    "source_start": 3420.85,
+    "source_end": 3421.85,
+    "previous_status": "uncertain",
+    "states": [
+     "non_speech_audio"
+    ],
+    "speech_seconds": 0
+   },
+   {
+    "source_id": "scene-1681::sub-5245.200-5246.000",
+    "source_start": 5245.2,
+    "source_end": 5246.0,
+    "previous_status": "uncertain",
+    "states": [
+     "non_speech_audio"
+    ],
+    "speech_seconds": 0
+   },
+   {
+    "source_id": "scene-1710::sub-5314.700-5315.700",
+    "source_start": 5314.7,
+    "source_end": 5315.7,
+    "previous_status": "uncertain",
+    "states": [
+     "non_speech_audio",
+     "silence"
+    ],
+    "speech_seconds": 0
+   },
+   {
+    "source_id": "scene-1935::sub-5855.200-5856.200",
+    "source_start": 5855.2,
+    "source_end": 5856.2,
+    "previous_status": "uncertain",
+    "states": [
+     "non_speech_audio"
+    ],
+    "speech_seconds": 0
+   }
+  ],
+  "still_unconfirmed": []
+ },
+ "limitations": [
+  "VAD-negative means no detected speech under this model/configuration; it is not proof of absolute absence.",
+  "ASR-negative or unverified windows are not independently treated as silence.",
+  "Silero VAD does not guarantee speech/music or singing/music separation.",
+  "Manual listening and artistic acceptance are not part of this artifact."
+ ]
+}

@@ -88,6 +88,96 @@ class SpeechActivityTests(unittest.TestCase):
 
 
 class NarrativeFirstTests(unittest.TestCase):
+    def test_semantic_provenance_changes_when_asr_or_vad_changes(self):
+        base = stage6e.semantic_provenance(
+            source_sha256="a" * 64,
+            asr_reference={"version": "asr-1", "metadata": {"cache_key": "asr-key"},
+                           "word_count": 2, "word_fingerprint": "words-1"},
+            vad_reference={"version": "vad-1", "metadata": {"cache_key": "vad-key"},
+                           "map_sha256": "map-1", "status": "complete"},
+            scenes=[{"id": "s1", "start": 0, "end": 1}], events=[])
+        changed_asr = dict(base["asr"])
+        changed_asr["cache_key"] = "asr-key-2"
+        changed = dict(base)
+        changed["asr"] = changed_asr
+        changed["input_fingerprint"] = stage6e.fingerprint({key: value for key, value in changed.items()
+                                                              if key != "input_fingerprint"})
+        self.assertFalse(stage6e.provenance_matches(base, changed))
+
+        changed_vad = dict(base)
+        changed_vad["vad"] = {**base["vad"], "canonical_index_key": "different-asr-key"}
+        changed_vad["input_fingerprint"] = stage6e.fingerprint({key: value for key, value in changed_vad.items()
+                                                                  if key != "input_fingerprint"})
+        self.assertFalse(stage6e.provenance_matches(base, changed_vad))
+
+    def test_stale_semantic_blocks_are_rebuilt_from_current_words(self):
+        scenes = [{"id": "s1", "start": 0, "end": 2, "visual_group_id": "g1"}]
+        events = [{"id": "e1", "start": 0, "end": 2, "shot_ids": ["s1"]}]
+        words = [{"w": "Current.", "s": 0.2, "e": 0.7, "context_end_proven": True}]
+        current = stage6e.semantic_provenance(
+            source_sha256="b" * 64,
+            asr_reference={"version": "asr-2", "metadata": {"cache_key": "current"},
+                           "word_count": 1, "word_fingerprint": stage6e.fingerprint(words)},
+            vad_reference={"version": "vad-1", "metadata": {"cache_key": "vad-current"},
+                           "map_sha256": "map-current", "status": "complete"},
+            scenes=scenes, events=events)
+        stale = {
+            "semantic_blocks": [{"id": "block-0001", "source_event_id": "e1",
+                                 "source_intervals": [{"source_id": "s1", "start": 0, "end": 2}],
+                                 "dialogue_units": [{"id": "dialogue-old", "text": "Old."}]}],
+            "semantic_provenance": {**current, "input_fingerprint": "old-fingerprint"},
+        }
+        rebuilt = cinematic._semantic_blocks(stale, events, scenes, words, current)
+        self.assertEqual(rebuilt[0]["dialogue_units"][0]["text"], "Current.")
+        self.assertNotEqual(rebuilt[0]["dialogue_units"][0]["id"], "dialogue-old")
+
+    def test_partial_crop_evidence_keeps_parent_unconfirmed(self):
+        scenes = [{"id": "s1", "start": 0, "end": 4, "visual_group_id": "g1"}]
+        events = [{"id": "e1", "start": 0, "end": 4, "shot_ids": ["s1"],
+                   "dominant_visual_group": "g1", "action_or_emotion": "decision"}]
+        words = [{"w": "Choose.", "s": 0.2, "e": 0.7, "context_end_proven": True}]
+        approved = [{"id": "s1::sub-1.000-2.000", "source_in": 1.0, "source_out": 2.0,
+                     "identity_evidence": {"status": "confirmed"},
+                     "crop_evidence": {"status": "confirmed"}}]
+        candidate = stage6e.narrative_first_candidates(words, scenes, events,
+                                                        approved_intervals=approved)["candidates"][0]
+        self.assertEqual(candidate["visual_candidates"][0]["source_id"], "s1::sub-1.000-2.000")
+        self.assertEqual(candidate["visual_candidates"][0]["source_in"], 1.0)
+        self.assertEqual(candidate["visual_candidates"][0]["vertical_crop_status"], "confirmed")
+        self.assertTrue(candidate["strict_vertical_crop_evidence"]["exact_interval_only"])
+
+    def test_conflict_does_not_remove_complete_utterance_candidate(self):
+        scenes = [{"id": "s1", "start": 0, "end": 2, "visual_group_id": "g1"}]
+        events = [{"id": "e1", "start": 0, "end": 2, "shot_ids": ["s1"],
+                   "dominant_visual_group": "g1"}]
+        words = [{"w": "Done.", "s": 0.2, "e": 0.7, "context_end_proven": True}]
+        activity = {"intervals": [{"start": 0, "end": 1, "state": speech_activity.SPEECH_ACTIVE,
+                                    "conflicts": [{"type": "asr_positive_vad_negative"}]}]}
+        report = stage6e.speech_activity_candidate_pool(words, scenes, events, activity)
+        self.assertEqual(report["complete_utterance_count"], 1)
+        self.assertEqual(report["candidates"][0]["text"], "Done.")
+        self.assertEqual(report["candidate_pool"]["counts"]["conflicting_intervals"], 1)
+
+    def test_local_director_sequence_is_passed_to_solver(self):
+        scenes = [{"id": "s1", "start": 0, "end": 2, "visual_group_id": "g1",
+                   "target_subject_evidence": {"status": "confirmed"}}]
+        events = [{"id": "e1", "start": 0, "end": 2, "shot_ids": ["s1"],
+                   "dominant_visual_group": "g1", "action_or_emotion": "decision"}]
+        words = [{"w": "Choose.", "s": 0.2, "e": 0.7, "context_end_proven": True}]
+        approved = [{"id": "s1", "source_in": 0, "source_out": 2,
+                     "identity_evidence": {"status": "confirmed"},
+                     "crop_evidence": {"status": "confirmed"}}]
+        report = stage6e.narrative_first_candidates(words, scenes, events,
+                                                    approved_intervals=approved)
+        blocks = stage6d.build_semantic_blocks(events, scenes, words)
+        director = stage6e.narrative_director_v4(report["candidates"], blocks,
+                                                 target_character="Guy", target_duration=2)
+        self.assertEqual(director["director_version"], stage6e.DIRECTOR_VERSION)
+        variants = stage6d.block_capacity_variants(blocks, scenes, approved)
+        solved = stage6d.solve_semantic_timeline(variants, director["director_sequence"], target_frames=60)
+        self.assertIn(solved["status"], {"PASS", "FEASIBLE"})
+        self.assertEqual(solved["selected_block_ids"], director["director_sequence"]["block_ids"])
+
     def test_finished_utterance_crosses_source_frames(self):
         scenes = [
             {"id": "s1", "start": 0, "end": 1, "visual_group_id": "g1"},

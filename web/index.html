@@ -3943,6 +3943,7 @@ function ceFormOptions() {
     smart_reframe: $("#ce_reframe")?.checked, smooth_transitions: $("#ce_trans")?.checked, transition_style: $("#ce_hard_cut")?.checked ? "hard_cut" : "auto", speed_ramp: $("#ce_speed")?.checked,
     keep_original_dialogue: $("#ce_dialogue")?.checked, audio_ducking: $("#ce_duck")?.checked, ai_scene_selector: $("#ce_ai")?.checked || planning_mode === "semantic_director",
     planning_mode, semantic_director_v3: planning_mode === "semantic_director", semantic_director_only: planning_mode === "semantic_director",
+    speech_activity_mode: planning_mode === "semantic_director" ? "speech_specific" : "legacy_energy",
     edit_focus: val("#ce_focus"), edit_focus_text: val("#ce_focus_text"), edit_mode: val("#ce_edit_mode"),
     discovery_model: val("#ce_discovery_model"), director_model: val("#ce_director_model"), ai_model: val("#ce_discovery_model"),
     audio_mode: val("#ce_audio_mode"), audio_language: val("#ce_audio_language"), audio_track_index: Number(val("#ce_audio_track") || -1),

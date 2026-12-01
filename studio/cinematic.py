@@ -1575,10 +1575,13 @@ def _validated_director_shot_ids(notes: dict | None, scenes: list[dict]) -> list
     return out
 
 
-def _semantic_blocks(notes: dict | None, events: list[dict], scenes: list[dict], words: list[dict] | None = None) -> list[dict]:
-    """Return source-backed Stage 6D blocks, rebuilding only missing caches."""
+def _semantic_blocks(notes: dict | None, events: list[dict], scenes: list[dict], words: list[dict] | None = None,
+                     provenance: dict | None = None) -> list[dict]:
+    """Return blocks only when their ASR/VAD/scene/source provenance is current."""
     cached = notes.get("semantic_blocks") if isinstance(notes, dict) else None
-    if isinstance(cached, list) and cached:
+    cached_provenance = notes.get("semantic_provenance") if isinstance(notes, dict) else None
+    if (isinstance(cached, list) and cached and
+            (provenance is None or cinematic_stage6e.provenance_matches(cached_provenance, provenance))):
         scene_ids = {str(row.get("id")) for row in scenes or [] if isinstance(row, dict)}
         refreshed = []
         for block in cached:
@@ -1592,6 +1595,46 @@ def _semantic_blocks(notes: dict | None, events: list[dict], scenes: list[dict],
             refreshed.append(item)
         return refreshed
     return cinematic_stage6d.build_semantic_blocks(events, scenes, words or [])
+
+
+def _semantic_notes_for_current_inputs(notes: dict | None, blocks: list[dict], provenance: dict,
+                                       candidate_report: dict, options: dict) -> dict:
+    """Rebind or invalidate Director decisions after an evidence change."""
+    cached = notes if isinstance(notes, dict) else {}
+    if cinematic_stage6e.provenance_matches(cached.get("semantic_provenance"), provenance):
+        rebound = dict(cached)
+        rebound["semantic_blocks"] = blocks
+        rebound["semantic_provenance"] = provenance
+        rebound["director_sequence"] = _director_block_sequence(rebound, blocks)
+        rebound["director_version"] = str(rebound.get("director_version") or "cached-source-bound")
+        return rebound
+
+    # Identity/discovery evidence can remain useful for the same source, but
+    # old dialogue-tied Director approvals cannot cross an ASR/VAD update.
+    preserved = {key: cached[key] for key in (
+        "target_subject_reference", "target_subject_id", "target_character",
+        "global_discovery", "global_candidate_shot_ids", "global_candidate_event_ids",
+        "identity_track_evidence", "target_character_present") if key in cached}
+    local = cinematic_stage6e.narrative_director_v4(
+        candidate_report.get("candidates") or [], blocks,
+        target_character=str(options.get("target_character") or options.get("edit_focus_text") or ""),
+        target_duration=float(options.get("duration") or 30.0),
+        approved_intervals=[row for candidate in candidate_report.get("candidates") or []
+                            for row in candidate.get("visual_candidates") or []])
+    result = {**preserved, **local,
+              "status": local.get("status") or "BLOCKED",
+              "semantic_blocks": blocks,
+              "semantic_provenance": provenance,
+              "director_sequence": local.get("director_sequence") or local.get("sequence") or {},
+              "stale_director_decisions": {
+                  "status": "INVALIDATED",
+                  "reason": "ASR/VAD/scene/source provenance changed; dialogue-bound Director approvals were not reused.",
+                  "prior_input_fingerprint": cached.get("semantic_provenance", {}).get("input_fingerprint")
+                  if isinstance(cached.get("semantic_provenance"), dict) else "",
+                  "current_input_fingerprint": provenance.get("input_fingerprint", ""),
+              },
+              "paid_ai_calls": 0, "new_paid_ai_calls": 0}
+    return result
 
 
 def _director_block_sequence(notes: dict | None, blocks: list[dict]) -> dict:
@@ -2137,11 +2180,17 @@ def _safe_visual_intervals_from_vad(source: Path, source_info: dict, start: floa
         samples = _audio_samples(source, start, end - start, audio_ordinal=int(track.get("audio_ordinal") or 0))
         active = _energy_vad_windows(samples, origin=start)
         if selected_options.get("speech_activity_mode") == "speech_specific":
+            def overlapping(rows):
+                return [row for row in (rows or [])
+                        if isinstance(row, dict) and
+                        float(row.get("end") or 0) > start and
+                        float(row.get("start") or 0) < end]
+
             states = speech_activity.classify_interval_states(
                 start, end, energy_windows=active,
-                speech_windows=selected_options.get("_speech_vad_windows") or [],
-                non_speech_windows=selected_options.get("_non_speech_audio_windows") or [],
-                asr_words=selected_options.get("_speech_activity_words") or [],)
+                speech_windows=overlapping(selected_options.get("_speech_vad_windows")),
+                non_speech_windows=overlapping(selected_options.get("_non_speech_audio_windows")),
+                asr_words=overlapping(selected_options.get("_speech_activity_words")),)
             safe = speech_activity.safe_visual_intervals(states)
             uncertain_seconds = sum(float(row["end"]) - float(row["start"]) for row in states
                                     if row.get("state") == speech_activity.UNCERTAIN)
@@ -2487,7 +2536,12 @@ def _strict_vertical_preflight(source: Path, source_info: dict, scenes: list[dic
     is rejected here, before it can become a render fallback.
     """
     approved_ids = set(_validated_director_shot_ids(notes, scenes))
-    approved_ids.update(str(x) for x in ((notes or {}).get("global_candidate_shot_ids") or []))
+    # Semantic Director V4 receives Global Discovery as identity context, but
+    # it may only widen the strict visual reserve through exact candidate
+    # intervals that carry current crop proof.  The stable Stage 6D path keeps
+    # its existing Global Discovery pool unchanged.
+    if not (options or {}).get("semantic_director_v3"):
+        approved_ids.update(str(x) for x in ((notes or {}).get("global_candidate_shot_ids") or []))
     semantic_blocks = _semantic_blocks(notes, events, scenes)
     semantic_completion_ids = {str(value) for value in (options or {}).get("_semantic_completion_source_ids", []) if value}
     approved_ids.update(semantic_completion_ids)
@@ -2497,6 +2551,16 @@ def _strict_vertical_preflight(source: Path, source_info: dict, scenes: list[dic
     # an approval or a bypass of the strict vertical gate.
     narrative_ids = {str(value) for value in (options or {}).get("_stage6e_narrative_candidate_ids", []) if value}
     approved_ids.update(narrative_ids)
+    narrative_segments = {}
+    for row in (options or {}).get("_stage6e_narrative_intervals") or []:
+        if not isinstance(row, dict) or not row.get("source_id"):
+            continue
+        try:
+            left, right = float(row.get("source_in")), float(row.get("source_out"))
+        except (TypeError, ValueError):
+            continue
+        if right > left:
+            narrative_segments[str(row["source_id"])] = {"source_in": left, "source_out": right}
     block_by_event = {}
     for block in semantic_blocks:
         for event_id in block.get("source_event_ids") or [block.get("source_event_id")]:
@@ -2528,6 +2592,8 @@ def _strict_vertical_preflight(source: Path, source_info: dict, scenes: list[dic
             ordered_ids.append(shot_id)
     ordered_ids.extend(sorted((shot_id for shot_id in approved_ids if shot_id in by_id and shot_id not in ordered_ids),
                               key=lambda shot_id: (float(by_id[shot_id].get("start") or 0), shot_id)))
+    ordered_ids.extend(sorted((shot_id for shot_id in narrative_segments if shot_id not in ordered_ids),
+                              key=lambda shot_id: (float(narrative_segments[shot_id]["source_in"]), shot_id)))
     # A verified Stage 6C.5 plan is an immutable technical reserve for the
     # same source.  Keep those exact approved intervals eligible even when a
     # later semantic Director pool narrows the current candidate set.
@@ -2549,6 +2615,16 @@ def _strict_vertical_preflight(source: Path, source_info: dict, scenes: list[dic
         if cancel and cancel():
             raise Cancelled()
         shot = by_id.get(shot_id)
+        if not shot and shot_id in narrative_segments:
+            candidate_segment = narrative_segments[shot_id]
+            parent_id = cinematic_stage6d._base_source_id(shot_id)
+            parent = by_id.get(parent_id)
+            if parent:
+                shot = dict(parent)
+                shot["id"] = shot_id
+                shot["start"] = float(candidate_segment["source_in"])
+                shot["end"] = float(candidate_segment["source_out"])
+                shot["duration"] = max(0.0, shot["end"] - shot["start"])
         if not shot and shot_id in cached_segments:
             cached_segment = cached_segments[shot_id]
             parent_id = cinematic_stage6d._base_source_id(cached_segment.get("parent_shot_id") or shot_id)
@@ -2859,11 +2935,22 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
             raise InsufficientSuitableFootage(
                 "Semantic Director order is unavailable: no source-backed block sequence was provided.")
         director_block_ids = {str(value) for value in director_sequence.get("block_ids") or []}
-        semantic_completion_source_ids = sorted({str(interval.get("source_id"))
-                                                 for block in semantic_blocks
-                                                 if str(block.get("id") or "") in director_block_ids
-                                                 for interval in block.get("source_intervals") or []
-                                                 if interval.get("source_id")})
+        semantic_completion_source_ids = {str(interval.get("source_id"))
+                                          for block in semantic_blocks
+                                          if str(block.get("id") or "") in director_block_ids
+                                          for interval in block.get("source_intervals") or []
+                                          if interval.get("source_id")}
+        # A semantic block can reference a whole event, while Stage 6E.3 may
+        # have exact crop proof for only some of its intervals.  Keep the
+        # solver handoff inside that proven reserve; the block remains useful
+        # for dialogue continuity, but it cannot widen strict preflight to
+        # unverified parent-shot material.
+        proven_ids = {str(value) for value in (options.get("_stage6e_narrative_candidate_ids") or [])}
+        cached_vertical = options.get("_cached_strict_vertical_plan")
+        if isinstance(cached_vertical, dict):
+            proven_ids.update(str(row.get("source_id")) for row in cached_vertical.get("segments") or []
+                              if row.get("source_id"))
+        semantic_completion_source_ids = sorted(semantic_completion_source_ids & proven_ids)
         options = {**options, "_semantic_completion_source_ids": semantic_completion_source_ids}
         accepted, strict_vertical_preflight = _strict_vertical_preflight(
             source, source_info, scenes, events, [], semantic_notes, target_reference,
@@ -3293,6 +3380,8 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
             "timeline_version": TIMELINE_VERSION, "timeline_diagnostics": timeline_diagnostics,
             "edit_mode": options.get("edit_mode"), "pacing_profile": profile,
             "semantic_concept": concept, "target_character": target_character or ((semantic_notes or {}).get("target_character", "") if isinstance(semantic_notes, dict) else ""),
+            "semantic_provenance": (semantic_notes or {}).get("semantic_provenance") if isinstance(semantic_notes, dict) else None,
+            "director_version": (semantic_notes or {}).get("director_version") if isinstance(semantic_notes, dict) else None,
             "target_character_present": (semantic_notes or {}).get("target_character_present") if isinstance(semantic_notes, dict) else None,
             "target_subject_id": (semantic_notes or {}).get("target_subject_id", "") if isinstance(semantic_notes, dict) else "",
             "target_subject_reference": target_reference,
@@ -4280,6 +4369,11 @@ def _preplan_dialogue_context(source: Path, scenes: list[dict], options: dict, j
     """Refresh bounded ASR context for the already-approved candidate reserve."""
     if not (options.get("semantic_director_v3") and options.get("edit_mode") == "character_edit"):
         return existing_words
+    # Never carry a map/index reference from a previous context expansion.
+    # The final canonical index below is the only ASR authority for this run.
+    for key in ("_speech_index_reference", "_speech_activity_map_reference", "_speech_vad_windows",
+                "_non_speech_audio_windows", "_speech_activity_words"):
+        options.pop(key, None)
     notes = job.get("cached_director_notes") if isinstance(job.get("cached_director_notes"), dict) else {}
     ids = set(str(value) for value in (notes.get("approved_shot_ids") or []))
     ids.update(str(value) for value in (notes.get("global_candidate_shot_ids") or []))
@@ -4298,17 +4392,62 @@ def _preplan_dialogue_context(source: Path, scenes: list[dict], options: dict, j
     # needed to prove a saved Director block; truncating it here can turn a
     # finished cross-shot utterance into a false context-boundary failure.
     candidates = candidates[:512]
-    if options.get("speech_activity_mode") == "speech_specific":
-        # Stage 6E.2 is an opt-in evidence layer.  A map is accepted only for
-        # the same source and selected track; a missing map remains explicit
-        # NOT_AVAILABLE and never falls back to RMS-as-speech.
-        context = _speech_job_context(job, source=source, options=options, need_hash=True)
-        if context is not None:
-            source_info, track, _language, metadata = context
-            found_index = speech_index.load_matching_index(Path(job.get("dir") or ""), metadata)
-            canonical_index = found_index[1] if found_index else {}
+    fake_plan = {"segments": [{"source_id": row["id"], "source_in": row["start"], "source_out": row["end"],
+                                "timeline_in": 0.0, "timeline_out": row["duration"]}
+                               for row in candidates]}
+    initial_context = max(4.0, float(options.get("_dialogue_context_seconds") or 1.5))
+    refreshed = existing_words
+    # A Stage 6E.1 index already represents the full-film/context-expanded
+    # canonical source. Do not rebuild it from the older bounded caption cache,
+    # which would silently discard most of the 8856-word index.
+    context = _speech_job_context(job, source=source, options=options, need_hash=True)
+    found_index = None
+    if context is not None:
+        _source_info, _track, _language, metadata = context
+        found_index = speech_index.load_matching_index(Path(job.get("dir") or ""), metadata)
+    if found_index:
+        index_path, canonical_index = found_index
+        refreshed = _canonical_words(canonical_index.get("words"))
+        metadata = canonical_index.get("metadata") or metadata
+        options["_speech_index_reference"] = {
+            "path": str(index_path), "version": canonical_index.get("version"),
+            "metadata": metadata, "stats": canonical_index.get("stats") or {},
+            "word_count": len(canonical_index.get("words") or []),
+            "word_fingerprint": cinematic_stage6e.fingerprint(canonical_index.get("words") or []),
+            "scene_index_version": "cinematic-scenes-6c",
+        }
+    else:
+        for context_seconds in (initial_context, 8.0):
+            context_options = {**options, "_dialogue_context_seconds": min(8.0, context_seconds)}
+            refreshed, _source_kind, _warnings = _extract_selected_words(
+                source, fake_plan, context_options, job, refreshed, cancel=cancel)
+            refreshed = _read_existing_dialogue(job)
+            units = cinematic_stage6d.build_dialogue_units(refreshed, scenes)
+            candidate_ranges = [(float(row.get("start") or 0), float(row.get("end") or 0)) for row in candidates]
+            unresolved = [unit for unit in units if not unit.get("complete") and any(
+                min(float(unit.get("end") or 0), right) - max(float(unit.get("start") or 0), left) > 0.02
+                for left, right in candidate_ranges)]
+            if not unresolved or context_seconds >= 8.0:
+                break
+
+    # Build/reuse Silero only after the final canonical ASR index is known.
+    # Exact metadata matching makes a context-expanded ASR/VAD mismatch fail
+    # closed instead of reusing an old activity map.
+    if context is not None:
+        source_info, track, _language, metadata = context
+        found_index = speech_index.load_matching_index(Path(job.get("dir") or ""), metadata)
+        if found_index:
+            index_path, canonical_index = found_index
+            options.setdefault("_speech_index_reference", {
+                "path": str(index_path), "version": canonical_index.get("version"),
+                "metadata": canonical_index.get("metadata") or metadata,
+                "stats": canonical_index.get("stats") or {},
+                "word_count": len(canonical_index.get("words") or []),
+                "word_fingerprint": cinematic_stage6e.fingerprint(canonical_index.get("words") or []),
+                "scene_index_version": "cinematic-scenes-6c",
+            })
             found = _ensure_stage6e2_activity_map(source, source_info, track, metadata, canonical_index,
-                                                   options, job, cancel=cancel) if found_index else None
+                                                   options, job, cancel=cancel)
             if found:
                 map_path, activity_map = found
                 vad_evidence = activity_map.get("neural_vad_evidence") or {}
@@ -4320,24 +4459,9 @@ def _preplan_dialogue_context(source: Path, scenes: list[dict], options: dict, j
                 options["_speech_activity_map_reference"] = {
                     "path": str(map_path), "version": activity_map.get("version"),
                     "metadata": activity_map.get("metadata") or {},
+                    "status": activity_map.get("status"),
+                    "map_sha256": speech_vad.sha256(map_path) if Path(map_path).is_file() else "",
                 }
-    fake_plan = {"segments": [{"source_id": row["id"], "source_in": row["start"], "source_out": row["end"],
-                                "timeline_in": 0.0, "timeline_out": row["duration"]}
-                               for row in candidates]}
-    initial_context = max(4.0, float(options.get("_dialogue_context_seconds") or 1.5))
-    refreshed = existing_words
-    for context_seconds in (initial_context, 8.0):
-        context_options = {**options, "_dialogue_context_seconds": min(8.0, context_seconds)}
-        refreshed, _source_kind, _warnings = _extract_selected_words(
-            source, fake_plan, context_options, job, refreshed, cancel=cancel)
-        refreshed = _read_existing_dialogue(job)
-        units = cinematic_stage6d.build_dialogue_units(refreshed, scenes)
-        candidate_ranges = [(float(row.get("start") or 0), float(row.get("end") or 0)) for row in candidates]
-        unresolved = [unit for unit in units if not unit.get("complete") and any(
-            min(float(unit.get("end") or 0), right) - max(float(unit.get("start") or 0), left) > 0.02
-            for left, right in candidate_ranges)]
-        if not unresolved or context_seconds >= 8.0:
-            break
     return refreshed
 
 
@@ -4348,6 +4472,28 @@ def _prepare_stage6e_narrative_candidates(words: list[dict], scenes: list[dict],
         return {"status": "NOT_APPLICABLE", "method": "narrative_first_local_asr_saved_index"}
     cached_vertical = options.get("_cached_strict_vertical_plan")
     approved = cached_vertical.get("segments") if isinstance(cached_vertical, dict) else []
+    # Stage 6C.5 stores accepted intervals as the immutable technical reserve;
+    # the detailed identity/crop rows live in its preflight evidence.  Carry
+    # that fact explicitly into the narrative candidate contract, one exact
+    # interval at a time.  This is provenance reuse, not a new identity or
+    # crop approval; ``segments`` also contains cache-rejected rows, so the
+    # immutable accepted-shot list is the authoritative filter.
+    if (isinstance(cached_vertical, dict) and cached_vertical.get("source_reference_verified")
+            and cached_vertical.get("technical_status", "PASS") == "PASS"):
+        accepted_ids = {str(value) for value in (cached_vertical.get("accepted_shot_ids") or [])}
+        approved = []
+        for row in cached_vertical.get("segments") or []:
+            if (not isinstance(row, dict) or not row.get("source_id") or
+                    str(row.get("source_id")) not in accepted_ids):
+                continue
+            item = dict(row)
+            item.setdefault("identity_evidence", {
+                "status": "confirmed", "source": "stage6c5-cache",
+                "source_reference": str(cached_vertical.get("source_reference") or "")})
+            item.setdefault("crop_evidence", {
+                "status": "confirmed", "source": "stage6c5-cache",
+                "source_reference": str(cached_vertical.get("source_reference") or "")})
+            approved.append(item)
     report = cinematic_stage6e.narrative_first_candidates(
         words, scenes, events, approved_intervals=approved, context_seconds=8.0)
     activity_ref = options.get("_speech_activity_map_reference")
@@ -4361,12 +4507,37 @@ def _prepare_stage6e_narrative_candidates(words: list[dict], scenes: list[dict],
                 "metadata": activity_map.get("metadata") or {},
                 "stats": activity_map.get("stats") or {},
             }
+    asr_reference = options.get("_speech_index_reference") if isinstance(options.get("_speech_index_reference"), dict) else {}
+    vad_reference = options.get("_speech_activity_map_reference") if isinstance(options.get("_speech_activity_map_reference"), dict) else {}
+    if not vad_reference:
+        vad_reference = {"status": "NOT_AVAILABLE", "version": speech_vad.MAP_VERSION}
+    provenance = cinematic_stage6e.semantic_provenance(
+        source_sha256=str((asr_reference.get("metadata") or {}).get("source_sha256") or ""),
+        asr_reference=asr_reference, vad_reference=vad_reference, scenes=scenes, events=events)
+    report["provenance"] = provenance
+    options["_stage6e_semantic_provenance"] = provenance
     _json_write(output_dir / "stage6e-narrative-candidates.json", report)
-    candidate_ids = sorted({str(row.get("source_id") or "")
-                            for candidate in report.get("candidates") or []
-                            for row in candidate.get("visual_candidates") or []
-                            if row.get("source_id")})
+    # Only exact intervals that already carry both strict identity and crop
+    # proof may enter the preflight reserve.  The report still retains the
+    # full source-backed visual context, but unconfirmed context must not turn
+    # into hundreds of fresh ffmpeg crop checks or a Director approval.
+    proven_visual = [
+        row
+        for candidate in report.get("candidates") or []
+        for row in candidate.get("visual_candidates") or []
+        if row.get("source_id")
+        and row.get("identity_status") == "confirmed"
+        and row.get("vertical_crop_status") == "confirmed"
+    ]
+    candidate_ids = sorted({str(row.get("source_id") or "") for row in proven_visual})
     options["_stage6e_narrative_candidate_ids"] = candidate_ids
+    options["_stage6e_narrative_intervals"] = [
+        {"source_id": str(row.get("source_id") or ""),
+         "source_in": float(row.get("source_in") or 0),
+         "source_out": float(row.get("source_out") or 0)}
+        for row in proven_visual
+        if row.get("source_id") and float(row.get("source_out") or 0) > float(row.get("source_in") or 0)
+    ]
     if options.get("speech_activity_mode") == "speech_specific":
         # ASR is positive evidence only.  Missing words stay uncertain inside
         # _safe_visual_intervals_from_vad and cannot become silent capacity.
@@ -6899,7 +7070,10 @@ def _persist_plan_only_reports(job: dict, plan: dict, source_duration: float) ->
     _json_write(_job_file(job, "plan-only-gate.json"), gate)
     solver = plan.get("semantic_timeline") if isinstance(plan.get("semantic_timeline"), dict) else None
     if solver is not None:
-        _json_write(_job_file(job, "semantic-timeline-report.json"), solver)
+        _json_write(_job_file(job, "semantic-timeline-report.json"), {
+            **solver, "semantic_provenance": plan.get("semantic_provenance"),
+            "director_version": plan.get("director_version"),
+        })
     audit = plan.get("capacity_audit") if isinstance(plan.get("capacity_audit"), dict) else None
     if audit is not None:
         _json_write(_job_file(job, "capacity-audit.json"), audit)
@@ -6921,8 +7095,9 @@ def _run_job(job: dict):
     for key in ("_cached_target_subject_reference", "_cached_global_discovery", "_cached_discovery_notes",
                 "_allow_local_semantic_capacity_extension", "_cached_strict_vertical_plan",
                 "_dialogue_boundary_excluded_shot_ids", "_dialogue_boundary_speech_intervals",
-                "_dialogue_context_seconds", "_speech_activity_words", "_speech_vad_windows",
-                "_non_speech_audio_windows", "_speech_activity_map_reference", "_stage6e_narrative_candidate_ids"):
+                "_dialogue_context_seconds", "_speech_index_reference", "_speech_activity_words", "_speech_vad_windows",
+                "_non_speech_audio_windows", "_speech_activity_map_reference", "_stage6e_narrative_candidate_ids",
+                "_stage6e_narrative_intervals", "_stage6e_semantic_provenance"):
         if isinstance(job.get(key), dict):
             options[key] = job[key]
         elif isinstance(job.get(key), list):
@@ -6982,11 +7157,12 @@ def _run_job(job: dict):
             ai_notes = _json_read(_job_file(job, "ai-scene-selection.json"), {"status": "not_requested"})
             if not isinstance(ai_notes, dict):
                 ai_notes = {"status": "not_requested"}
+            narrative_report = {"status": "NOT_APPLICABLE", "candidates": []}
             if options.get("edit_mode") == "character_edit":
                 dialogue = _read_existing_dialogue(job)
                 dialogue = _preplan_dialogue_context(source, scenes, options, job, dialogue, cancel=cancelled)
                 events = analyze_events(scenes, Path(job["dir"]), dialogue=dialogue, cancel=cancelled)
-                _prepare_stage6e_narrative_candidates(dialogue, scenes, events, options, Path(job["dir"]))
+                narrative_report = _prepare_stage6e_narrative_candidates(dialogue, scenes, events, options, Path(job["dir"]))
                 options["_resolved_target_reference_shot_ids"] = _resolve_target_reference_shot_ids(scenes, options)
                 saved_reference = ai_notes.get("target_subject_reference") if isinstance(ai_notes.get("target_subject_reference"), dict) else None
                 if saved_reference:
@@ -6997,13 +7173,28 @@ def _run_job(job: dict):
                     ai_notes["global_discovery"] = rebuilt_discovery
                     ai_notes["global_candidate_shot_ids"] = rebuilt_discovery.get("candidate_shot_ids", [])
                     ai_notes["global_candidate_event_ids"] = rebuilt_discovery.get("confirmed_event_ids", [])
-            dialogue = _read_existing_dialogue(job) if options.get("edit_mode") == "character_edit" else []
+            # Keep the canonical index returned by _preplan_dialogue_context;
+            # rereading the older bounded caption cache here would silently
+            # discard the current Stage 6E.1 word set during a rebuild.
+            dialogue = dialogue if options.get("edit_mode") == "character_edit" else []
             semantic_blocks = cinematic_stage6d.build_semantic_blocks(events, scenes, dialogue)
-            ai_notes.setdefault("semantic_blocks", semantic_blocks)
+            if options.get("semantic_director_v3"):
+                provenance = options.get("_stage6e_semantic_provenance") or cinematic_stage6e.semantic_provenance(
+                    source_sha256=str((options.get("_speech_index_reference") or {}).get("metadata", {}).get("source_sha256") or ""),
+                    asr_reference=options.get("_speech_index_reference"),
+                    vad_reference=options.get("_speech_activity_map_reference"), scenes=scenes, events=events)
+                ai_notes = _semantic_notes_for_current_inputs(ai_notes, semantic_blocks, provenance,
+                                                              narrative_report, options)
+            else:
+                # Stable mode keeps its Stage 6C.5 Director policy, but its
+                # dependent semantic blocks must still reflect the current
+                # event/ASR input rather than a stale cached list.
+                ai_notes["semantic_blocks"] = semantic_blocks
             _json_write(_job_file(job, "semantic-blocks.json"), {"version": cinematic_stage6d.SEMANTIC_VERSION,
                                                                   "blocks": ai_notes.get("semantic_blocks") or semantic_blocks,
                                                                   "dialogue_units": [unit for block in (ai_notes.get("semantic_blocks") or semantic_blocks)
-                                                                                     for unit in (block.get("dialogue_units") or [])]})
+                                                                                     for unit in (block.get("dialogue_units") or [])],
+                                                                  "semantic_provenance": ai_notes.get("semantic_provenance")})
             _json_write(_job_file(job, "director-report.json"), {"version": "cinematic-director-6d", **ai_notes})
             reason = job.get("selection_reason") or "Saved local music and scene analysis reused."
             warnings = [x for x in (job.get("warnings") or [])
@@ -7097,7 +7288,7 @@ def _run_job(job: dict):
                 _update(job, stage="Finding complete dialogue", progress=0.34)
                 dialogue = _discover_dialogue(source, Path(job["dir"]), source_info, events, options, cancel=cancelled)
                 events = analyze_events(scenes, Path(job["dir"]), dialogue=dialogue, cancel=cancelled)
-            _prepare_stage6e_narrative_candidates(dialogue, scenes, events, options, Path(job["dir"]))
+            narrative_report = _prepare_stage6e_narrative_candidates(dialogue, scenes, events, options, Path(job["dir"]))
             options["_resolved_target_reference_shot_ids"] = _resolve_target_reference_shot_ids(scenes, options)
             if options.get("edit_mode") == "character_edit" and options.get("_resolved_target_reference_shot_ids"):
                 _update(job, stage="Global Character Discovery: preparing reference frames", progress=0.36)
@@ -7107,7 +7298,23 @@ def _run_job(job: dict):
                                                                   "dialogue_units": [unit for block in semantic_blocks
                                                                                      for unit in (block.get("dialogue_units") or [])]})
             _json_write(_job_file(job, "scene-analysis.json"), {"version": "cinematic-scenes-6c", "source": source.name, "scenes": scenes})
-            if job.get("reuse_cached_director_notes") and isinstance(job.get("cached_director_notes"), dict):
+            if options.get("semantic_director_v3"):
+                base_notes = job.get("cached_director_notes") if isinstance(job.get("cached_director_notes"), dict) else {}
+                if (not base_notes and not isinstance(options.get("_cached_target_subject_reference"), dict)
+                        and not isinstance(options.get("_cached_global_discovery"), dict)):
+                    # Preserve the ordinary UI path for a fresh experimental
+                    # job.  Existing budget/provider gates remain authoritative;
+                    # the Stage 6E.3 evidence runner supplies cached notes and
+                    # therefore never enters this branch.
+                    base_notes = _ai_scene_notes(job, events, options, music_analysis=music_analysis,
+                                                 music=music, dialogue=dialogue, cancel=cancelled)
+                provenance = options.get("_stage6e_semantic_provenance") or cinematic_stage6e.semantic_provenance(
+                    source_sha256=str((options.get("_speech_index_reference") or {}).get("metadata", {}).get("source_sha256") or ""),
+                    asr_reference=options.get("_speech_index_reference"),
+                    vad_reference=options.get("_speech_activity_map_reference"), scenes=scenes, events=events)
+                ai_notes = _semantic_notes_for_current_inputs(base_notes, semantic_blocks, provenance,
+                                                              narrative_report, options)
+            elif job.get("reuse_cached_director_notes") and isinstance(job.get("cached_director_notes"), dict):
                 ai_notes = dict(job["cached_director_notes"])
                 # Rebind the cached Director order to the current source-backed
                 # blocks after any event/ASR cache refresh; no new paid call is
@@ -7118,6 +7325,14 @@ def _run_job(job: dict):
                 ai_notes = _ai_scene_notes(job, events, options, music_analysis=music_analysis, music=music,
                                            dialogue=dialogue, cancel=cancelled)
             _json_write(_job_file(job, "ai-scene-selection.json"), ai_notes)
+            if options.get("semantic_director_v3"):
+                _json_write(_job_file(job, "semantic-blocks.json"), {
+                    "version": cinematic_stage6d.SEMANTIC_VERSION,
+                    "blocks": ai_notes.get("semantic_blocks") or semantic_blocks,
+                    "dialogue_units": [unit for block in (ai_notes.get("semantic_blocks") or semantic_blocks)
+                                       for unit in (block.get("dialogue_units") or [])],
+                    "semantic_provenance": ai_notes.get("semantic_provenance"),
+                })
             _json_write(_job_file(job, "director-report.json"), {"version": "cinematic-director-6d", **ai_notes})
             _update(job, stage="Building music-aligned edit plan", progress=0.48)
             plan, caption_result = _make_plan_with_dialogue_boundaries(

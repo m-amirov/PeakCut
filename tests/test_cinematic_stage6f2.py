@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -109,6 +110,95 @@ class NarrativeProfileTests(unittest.TestCase):
             report = json.loads((root / "director-budget-report.json").read_text(encoding="utf-8"))
             self.assertEqual(report["status"], "BLOCKED_PENDING_PERMISSION")
             self.assertEqual(report["new_paid_ai_calls"], 0)
+
+    def test_source_bound_cache_loader_reuses_response_without_result_mp4(self):
+        with tempfile.TemporaryDirectory(prefix="stage6f2-source-cache-") as tmp:
+            root = Path(tmp)
+            source = root / "source.mkv"
+            source.write_bytes(b"source")
+            cached_dir = root / "cached"
+            cached_dir.mkdir()
+            response = {"status": "available", "sequence": [{"block_id": "block-1"}],
+                        "semantic_provenance": {"source_sha256": "sha-source"}}
+            (cached_dir / "ai-scene-selection.json").write_text(json.dumps(response), encoding="utf-8")
+            current = {"id": "new", "user": "u_local", "dir": str(root / "new"),
+                       "source_path": str(source), "source_sha256": "sha-source"}
+            cached = {"id": "cached", "user": "u_local", "dir": str(cached_dir),
+                      "source_path": str(source), "source_sha256": "sha-source"}
+            blocked_dir = root / "blocked"
+            blocked_dir.mkdir()
+            (blocked_dir / "ai-scene-selection.json").write_text(json.dumps(
+                {"status": "BLOCKED", "director_response_status": "STALE_INVALIDATED",
+                 "director_sequence": [{"block_id": "stale"}],
+                 "semantic_provenance": {"source_sha256": "sha-source"}}), encoding="utf-8")
+            os.utime(blocked_dir / "ai-scene-selection.json", (9999999999, 9999999999))
+            blocked = {"id": "blocked", "user": "u_local", "dir": str(blocked_dir),
+                       "source_path": str(source), "source_sha256": "sha-source"}
+            with patch.object(cinematic, "_all_jobs", return_value=[current, cached, blocked]):
+                loaded, source_name = cinematic._cached_narrative_director_response(current)
+            self.assertEqual(source_name, "cached_job:cached:ai-scene-selection.json")
+            self.assertEqual(loaded["sequence"][0]["block_id"], "block-1")
+            self.assertEqual(loaded["director_response_mode"], "cached_source_bound")
+
+    def test_source_bound_event_cache_accepts_current_semantic_schema(self):
+        current = cinematic.SEMANTIC_VERSION
+        self.assertTrue(cinematic._cached_event_analysis_is_current(
+            {"version": current, "events": [{"id": "event-1"}]}))
+        self.assertFalse(cinematic._cached_event_analysis_is_current(
+            {"version": "cinematic-semantic-4", "events": [{"id": "event-1"}]}))
+
+    def test_director_package_keeps_required_candidates_and_fail_closed_rules(self):
+        with tempfile.TemporaryDirectory(prefix="stage6f2-package-") as tmp:
+            root = Path(tmp)
+            candidates = []
+            for index in range(40):
+                candidates.append({"candidate_id": f"narrative-{1000 + index}", "text": "source text"})
+            for candidate_id in ("narrative-0011", "narrative-0023"):
+                candidates.append({"candidate_id": candidate_id, "text": "source text", "complete_utterance": True,
+                                   "source_timestamps": [{"start": 1, "end": 2}],
+                                   "visual_candidates": [{"source_id": "shot-1", "source_in": 1, "source_out": 2,
+                                                           "duration_seconds": 1, "identity_evidence": {"status": "confirmed"},
+                                                           "strict_vertical_crop_evidence": {"status": "confirmed"}}]})
+            package = cinematic._build_narrative_director_input_package(
+                {"dir": str(root), "source_sha256": "sha-source",
+                 "source": {"name": "source.mkv", "duration": 120}},
+                cinematic.normalize_options({"edit_mode": "narrative_character_edit",
+                                              "planning_mode": "semantic_director",
+                                              "edit_focus_text": "Гай (Guy), главный герой"}),
+                {"candidates": candidates, "provenance": {"source": "local-index"}},
+                [{"id": "shot-1", "start": 1, "end": 2}],
+                [{"id": "event-1", "start": 1, "end": 2, "description": "source event"}])
+            included = {row["candidate_id"] for row in package["candidates"]}
+            self.assertIn("narrative-0011", included)
+            self.assertIn("narrative-0023", included)
+            self.assertTrue(package["director_requirements"]["do_not_invent_dialogue_or_events"])
+            self.assertEqual(package["director_requirements"]["target_policy"],
+                             "experimental_60_percent_target_up_to_40_percent_confirmed_context")
+            self.assertEqual(package["budget_plan"]["proposal_max_usd"], 0.10)
+
+    def test_narrative_solver_caps_context_without_identity_credit(self):
+        rows = [
+            {"block_id": "target", "variants": [{
+                "block_id": "target", "variant_id": "target-v1", "eligible": True,
+                "duration_frames": 540, "duration": 18, "identity_credited": True,
+                "variant_kind": "visual_interlude", "source_intervals": [{"source_id": "s1", "source_in": 0, "source_out": 18}],
+            }]},
+            {"block_id": "context", "variants": [{
+                "block_id": "context", "variant_id": "context-v1", "eligible": True,
+                "duration_frames": 360, "duration": 12, "identity_credited": False,
+                "anchor_classes": ["context_face"], "variant_kind": "visual_interlude",
+                "source_intervals": [{"source_id": "s2", "source_in": 20, "source_out": 32}],
+            }]},
+        ]
+        result = stage6d.solve_semantic_timeline(
+            rows, {"block_ids": ["target", "context"], "rows": [
+                {"block_id": "target", "transition_reason": "target"},
+                {"block_id": "context", "transition_reason": "context"},
+            ]}, 900, max_context_frames=360)
+        self.assertEqual(result["status"], "PASS")
+        self.assertEqual(result["total_frames"], 900)
+        self.assertEqual(result["target_identity_frames"], 540)
+        self.assertEqual(result["context_frames"], 360)
 
 
 if __name__ == "__main__":

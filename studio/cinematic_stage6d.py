@@ -530,9 +530,21 @@ def block_capacity_variants(blocks, scenes, approved_intervals=None, fps=30):
     return out
 
 
-def solve_semantic_timeline(block_variants, director_sequence, target_frames, fps=30, beam_width=8):
-    """Choose whole verified block variants with deterministic frame DP."""
+def solve_semantic_timeline(block_variants, director_sequence, target_frames, fps=30, beam_width=8,
+                            max_context_frames=None):
+    """Choose whole verified block variants with deterministic frame DP.
+
+    ``max_context_frames`` is opt-in for the experimental Narrative profile;
+    the established Stage 6D callers retain the original unconstrained
+    behaviour. Context variants never receive target identity credit.
+    """
     target_frames = max(1, int(target_frames))
+    context_limit = (max(0, int(max_context_frames)) if max_context_frames is not None else None)
+
+    def context_frames(variants):
+        return sum(int(variant.get("duration_frames") or round(float(variant.get("duration") or 0) * float(fps)))
+                   for variant in variants
+                   if variant.get("identity_credited") is False or "context_face" in (variant.get("anchor_classes") or []))
     rows_by_block = {}
     for row in block_variants or []:
         if not isinstance(row, dict) or not row.get("block_id"):
@@ -580,7 +592,7 @@ def solve_semantic_timeline(block_variants, director_sequence, target_frames, fp
                 if any(_source_intervals_overlap(right_interval, left_interval)
                        for left_interval in left_intervals):
                     cross_block_conflicts.setdefault((right_key, right_index), []).append(right_interval)
-    states = {0: {"frames": 0, "variants": [], "used": [], "score": 0.0}}
+    states = {0: {"frames": 0, "context_frames": 0, "variants": [], "used": [], "score": 0.0}}
     missing_required = []
     search_limit_reached = False
     source_overlap_error = False
@@ -620,6 +632,7 @@ def solve_semantic_timeline(block_variants, director_sequence, target_frames, fp
                     used = list(option["used"]) + keys
                     conflict_used = list(option["conflict_used"]) + conflict_keys
                     block_options.append({"frames": option["frames"] + duration,
+                                          "context_frames": option.get("context_frames", 0) + context_frames([variant]),
                                           "variants": option["variants"] + [variant],
                                           "used": used,
                                           "conflict_used": conflict_used,
@@ -628,19 +641,19 @@ def solve_semantic_timeline(block_variants, director_sequence, target_frames, fp
             for option in block_options:
                 if option["frames"] > target_frames:
                     continue
-                key = (option["frames"], _interval_signature(option.get("conflict_used") or []))
+                key = (option["frames"], option.get("context_frames", 0), _interval_signature(option.get("conflict_used") or []))
                 previous = by_frames.get(key)
                 if previous is None or option["score"] > previous["score"]:
                     by_frames[key] = option
             block_options = sorted(by_frames.values(), key=lambda item: (-item["score"], item["frames"],
                                                                            [str(x.get("variant_id")) for x in item["variants"]]))
         else:
-            block_options = [{"frames": duration, "variants": [variant], "used": keys,
+            block_options = [{"frames": duration, "context_frames": context_frames([variant]), "variants": [variant], "used": keys,
                               "conflict_used": conflict_keys,
                               "score": float(variant.get("semantic_score") or 0.0) + duration / target_frames}
                              for duration, keys, conflict_keys, variant in candidates]
             if not mandatory_block:
-                block_options.insert(0, {"frames": 0, "variants": [], "used": [], "conflict_used": [], "score": 0.0})
+                block_options.insert(0, {"frames": 0, "context_frames": 0, "variants": [], "used": [], "conflict_used": [], "score": 0.0})
         if mandatory_block and not block_options:
             missing_required.append(block_id)
         capacity_upper_bound_frames += max((int(option.get("frames") or 0) for option in block_options), default=0)
@@ -648,17 +661,21 @@ def solve_semantic_timeline(block_variants, director_sequence, target_frames, fp
         for state in states.values():
             for option in block_options:
                 new_frames = state["frames"] + option["frames"]
-                if new_frames > target_frames or _interval_sets_overlap(option.get("conflict_used") or [], state["used"]):
+                new_context_frames = state.get("context_frames", 0) + option.get("context_frames", 0)
+                if (new_frames > target_frames or
+                        (context_limit is not None and new_context_frames > context_limit) or
+                        _interval_sets_overlap(option.get("conflict_used") or [], state["used"])):
                     continue
                 # Non-conflicting intervals cannot overlap a later block by
                 # construction.  Keeping only cross-block conflict intervals
                 # makes the duration DP exact for the ordinary case while
                 # preserving the full interval-overlap guard where it matters.
                 used = list(state["used"]) + list(option.get("conflict_used") or [])
-                candidate = {"frames": new_frames, "variants": state["variants"] + option["variants"],
+                candidate = {"frames": new_frames, "context_frames": new_context_frames,
+                             "variants": state["variants"] + option["variants"],
                              "used": used,
                              "score": state["score"] + option["score"]}
-                key = (new_frames, _interval_signature(used))
+                key = (new_frames, new_context_frames, _interval_signature(used))
                 previous = next_states.get(key)
                 if previous is None or candidate["score"] > previous["score"]:
                     next_states[key] = candidate
@@ -666,13 +683,13 @@ def solve_semantic_timeline(block_variants, director_sequence, target_frames, fp
                                                                   [str(x.get("variant_id")) for x in item["variants"]]))
         max_reachable_frames = max(max_reachable_frames, max((state["frames"] for state in ordered), default=0))
         exact = [state for state in ordered if state["frames"] == target_frames]
-        states = {(_state["frames"], _interval_signature(_state["used"])): _state
+        states = {(_state["frames"], _state.get("context_frames", 0), _interval_signature(_state["used"])): _state
                   for _state in exact}
         remaining = max(0, max(1, int(beam_width)) - len(states))
         if len(ordered) > len(states) + remaining:
             search_limit_reached = True
         for state in ordered:
-            key = (state["frames"], _interval_signature(state["used"]))
+            key = (state["frames"], state.get("context_frames", 0), _interval_signature(state["used"]))
             if key in states:
                 continue
             if remaining <= 0:
@@ -687,7 +704,8 @@ def solve_semantic_timeline(block_variants, director_sequence, target_frames, fp
                 "total_frames": 0, "errors": ["no_verified_block_variant"], "selected_block_ids": [],
                 "source_intervals": [], "full_dialogue_text": [], "required_dialogue_unit_ids": [],
                 "reachability_status": "INSUFFICIENT_VERIFIED_MATERIAL", "max_reachable_frames": 0,
-                "variant_counts": {"before_pruning": 0, "after_pruning": 0}}
+                "variant_counts": {"before_pruning": 0, "after_pruning": 0},
+                "context_limit_frames": context_limit}
     selected_variants = best["variants"]
     intervals, seen = [], set()
     selected_blocks, dialogue_text, required_units, transition_reasons = [], [], [], []
@@ -728,8 +746,12 @@ def solve_semantic_timeline(block_variants, director_sequence, target_frames, fp
                                              for row in block_variants or [] if isinstance(row, dict)),
                       "after_pruning": sum(int(row.get("variants_after_pruning") or len(row.get("variants") or []))
                                             for row in block_variants or [] if isinstance(row, dict))}
+    selected_context_frames = int(best.get("context_frames", 0))
     return {"version": "stage6d-semantic-timeline-1", "status": "PASS" if not errors else "BLOCKED",
             "target_frames": target_frames, "fps": fps, "total_frames": int(best["frames"]),
+            "target_identity_frames": int(best["frames"] - selected_context_frames),
+            "context_frames": selected_context_frames,
+            "context_limit_frames": context_limit,
             "max_reachable_frames": int(max(max_reachable_frames, best["frames"])),
             "total_seconds": round(best["frames"] / float(fps), 3), "selected_block_ids": selected_blocks,
             "selected_variant_ids": [str(row.get("variant_id")) for row in selected_variants],

@@ -14,6 +14,68 @@ import uuid
 from pathlib import Path
 
 
+# OpenRouter model prices verified against the provider catalog on 2026-12-02.
+# Keep this table explicit: an unknown model or an unbounded multimodal input
+# must block before a provider request rather than being treated as free.
+OPENROUTER_MODEL_PRICING = {
+    "google/gemini-2.5-flash-lite": {
+        "prompt": 0.0000001, "completion": 0.0000004,
+        "image": 0.0000001, "audio": 0.0000003,
+        "pricing_url": "https://openrouter.ai/google/gemini-2.5-flash-lite/pricing",
+    },
+    "google/gemini-2.5-flash": {
+        "prompt": 0.0000003, "completion": 0.0000025,
+        "image": 0.0000003, "audio": 0.0000010,
+        "pricing_url": "https://openrouter.ai/google/gemini-2.5-flash/pricing",
+    },
+}
+
+
+def model_pricing(model: str) -> dict | None:
+    value = OPENROUTER_MODEL_PRICING.get(str(model or "").strip())
+    return dict(value) if value else None
+
+
+def estimate_text_tokens(value: str) -> int:
+    """Conservative UTF-8 token upper bound for a pre-request reservation."""
+    raw = str(value or "").encode("utf-8")
+    return max(1, (len(raw) + 2) // 3)
+
+
+def estimate_request(model: str, prompt: str, output_tokens: int, *, image_count: int = 0,
+                     audio_count: int = 0, retry_attempts: int = 1) -> dict:
+    pricing = model_pricing(model)
+    if not pricing:
+        return {"status": "NOT_AVAILABLE", "reason": "unknown_model_pricing", "model": str(model)}
+    input_tokens = estimate_text_tokens(prompt)
+    # Gemini multimodal billing is token based and provider metadata does not
+    # expose an exact per-image count before the call. Reserve a documented,
+    # conservative bound per attachment so image input is never priced at 0.
+    image_tokens = max(0, int(image_count or 0)) * 2048
+    audio_tokens = max(0, int(audio_count or 0)) * 32000
+    attempts = max(1, int(retry_attempts or 1))
+    one = (input_tokens * pricing["prompt"] +
+           int(output_tokens or 0) * pricing["completion"] +
+           image_tokens * pricing["image"] + audio_tokens * pricing["audio"])
+    return {"status": "AVAILABLE", "model": str(model), "input_tokens": input_tokens,
+            "output_tokens": int(output_tokens or 0), "image_tokens": image_tokens,
+            "audio_tokens": audio_tokens, "retry_attempts": attempts,
+            "one_attempt_usd": round(one, 8),
+            "max_expected_usd": round(one * attempts, 8),
+            "pricing": pricing}
+
+
+def actual_cost(model: str, input_tokens: int | None, output_tokens: int | None,
+                *, image_tokens: int = 0, audio_tokens: int = 0) -> float | None:
+    pricing = model_pricing(model)
+    if not pricing or input_tokens is None or output_tokens is None:
+        return None
+    return round(max(0.0, int(input_tokens) * pricing["prompt"] +
+                     int(output_tokens) * pricing["completion"] +
+                     int(image_tokens or 0) * pricing["image"] +
+                     int(audio_tokens or 0) * pricing["audio"]), 8)
+
+
 _LEDGER_LOCK = threading.RLock()
 
 
@@ -103,7 +165,7 @@ class BudgetLedger:
                     "estimated_cost_usd": estimate}
 
     def settle(self, reservation_id: str, *, status: str, actual_cost_usd: float | None = None,
-               response_hash: str = "", error: str = "") -> dict:
+               response_hash: str = "", error: str = "", usage_status: str = "NOT_AVAILABLE") -> dict:
         with self._lock:
             ledger = self._read()
             row = next((item for item in ledger["attempts"] if item.get("reservation_id") == reservation_id), None)
@@ -116,7 +178,8 @@ class BudgetLedger:
             ledger["reserved_usd"] = round(max(0.0, float(ledger.get("reserved_usd") or 0) - estimate), 8)
             ledger["spent_usd"] = round(float(ledger.get("spent_usd") or 0) + actual, 8)
             row.update({"status": str(status), "actual_cost_usd": actual,
-                        "response_hash": response_hash, "error": str(error)[:240]})
+                        "usage_status": str(usage_status), "response_hash": response_hash,
+                        "error": str(error)[:240]})
             ledger.setdefault("cache", {})[str(row.get("request_key"))] = dict(row)
             self._write(ledger)
             return ledger

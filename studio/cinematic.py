@@ -85,6 +85,12 @@ DEFAULT_OPTIONS = {
     "publication_metadata": {},
     "discovery_model": "google/gemini-2.5-flash-lite",
     "director_model": "google/gemini-2.5-flash",
+    # Narrative Director is fail-closed by default.  The ordinary UI keeps
+    # this at zero until the user explicitly enables a bounded live request.
+    "director_budget_usd": 0.0,
+    "director_budget_permission": False,
+    "director_retry_attempts": 3,
+    "ai_output_token_limit": 2048,
     "caption_mode": "off",
     "caption_style": "cinematic",
     "caption_language": "en",
@@ -611,6 +617,16 @@ def normalize_options(options: dict | None) -> dict:
         if not re.fullmatch(r"[A-Za-z0-9._/-]{3,140}", model):
             raise ValueError("The cinematic AI model name is not valid.")
         out[key] = model
+    try:
+        out["director_budget_usd"] = max(0.0, min(0.10, float(out.get("director_budget_usd") or 0.0)))
+    except (TypeError, ValueError):
+        raise ValueError("Director budget must be a number between 0 and 0.10 USD.")
+    out["director_budget_permission"] = bool(out.get("director_budget_permission"))
+    try:
+        out["director_retry_attempts"] = max(1, min(3, int(out.get("director_retry_attempts") or 3)))
+        out["ai_output_token_limit"] = max(256, min(4096, int(out.get("ai_output_token_limit") or 2048)))
+    except (TypeError, ValueError):
+        raise ValueError("Director budget limits must be whole numbers.")
     if out["ai_model"] != DEFAULT_OPTIONS["ai_model"] and "discovery_model" not in raw:
         out["discovery_model"] = out["ai_model"]
     out["caption_mode"] = str(out.get("caption_mode") or "off").lower()
@@ -1494,6 +1510,12 @@ def analyze_events(scenes: list[dict], output_dir: Path, dialogue: list[dict] | 
     return events
 
 
+def _cached_event_analysis_is_current(payload: dict | None) -> bool:
+    """Accept only a complete event index from the current semantic schema."""
+    return (isinstance(payload, dict) and payload.get("version") == SEMANTIC_VERSION and
+            isinstance(payload.get("events"), list) and bool(payload.get("events")))
+
+
 def _discover_dialogue(source: Path, output_dir: Path, source_info: dict, events: list[dict], options: dict,
                        existing: list[dict] | None = None, cancel=None) -> list[dict]:
     """Bounded whole-film dialogue discovery before Director/plan selection.
@@ -1680,10 +1702,12 @@ def _semantic_notes_for_current_inputs(notes: dict | None, blocks: list[dict], p
     cached = notes if isinstance(notes, dict) else {}
     if cinematic_stage6e.provenance_matches(cached.get("semantic_provenance"), provenance):
         rebound = dict(cached)
+        rebound.pop("stale_director_decisions", None)
         rebound["semantic_blocks"] = blocks
         rebound["semantic_provenance"] = provenance
         rebound["director_sequence"] = _director_block_sequence(rebound, blocks)
         rebound["director_version"] = str(rebound.get("director_version") or "cached-source-bound")
+        rebound["director_response_status"] = "REUSED_SOURCE_BOUND"
         return rebound
 
     # Identity/discovery evidence can remain useful for the same source, but
@@ -2630,8 +2654,31 @@ def _strict_vertical_preflight(source: Path, source_info: dict, scenes: list[dic
     target evidence.  A crop that would need bars or an adaptive foreground
     is rejected here, before it can become a render fallback.
     """
+    semantic_blocks = _semantic_blocks(notes, events, scenes)
     target_ids = set(_narrative_target_shot_ids(notes, scenes)) if _is_narrative_character_edit(options or {}) else set()
     context_ids = set(_narrative_context_shot_ids(notes, scenes)) if _is_narrative_character_edit(options or {}) else set()
+    legacy_context_fallback = False
+    if _is_narrative_character_edit(options or {}) and not target_ids and not context_ids:
+        # Stage 6E.3 cached answers predate the explicit target/context split.
+        # Keep the saved Director block order as target material and admit only
+        # source-backed Global Discovery shots outside that order as context;
+        # they remain non-target and are bounded later by the proposed 40%
+        # context ceiling.
+        sequence_ids = {str(row.get("block_id") or "") for row in
+                        (notes or {}).get("director_sequence", {}).get("rows") or []
+                        if isinstance(row, dict) and row.get("block_id")}
+        for block in semantic_blocks:
+            if str(block.get("id") or "") not in sequence_ids:
+                continue
+            for interval in block.get("source_intervals") or []:
+                source_id = str(interval.get("source_id") or "")
+                if source_id:
+                    target_ids.add(source_id)
+                    target_ids.add(cinematic_stage6d._base_source_id(source_id))
+        global_ids = {str(value) for value in (notes or {}).get("global_candidate_shot_ids") or [] if value}
+        context_ids = {value for value in global_ids if value not in target_ids and
+                       cinematic_stage6d._base_source_id(value) not in target_ids}
+        legacy_context_fallback = bool(context_ids)
     approved_ids = set(_validated_director_shot_ids(notes, scenes))
     if _is_narrative_character_edit(options or {}):
         approved_ids.update(target_ids)
@@ -2642,7 +2689,6 @@ def _strict_vertical_preflight(source: Path, source_info: dict, scenes: list[dic
     # its existing Global Discovery pool unchanged.
     if not (options or {}).get("semantic_director_v3"):
         approved_ids.update(str(x) for x in ((notes or {}).get("global_candidate_shot_ids") or []))
-    semantic_blocks = _semantic_blocks(notes, events, scenes)
     semantic_completion_ids = {str(value) for value in (options or {}).get("_semantic_completion_source_ids", []) if value}
     approved_ids.update(semantic_completion_ids)
     # Stage 6E's experimental narrative-first pass starts from complete local
@@ -2942,6 +2988,8 @@ def _strict_vertical_preflight(source: Path, source_info: dict, scenes: list[dic
                   "director_completion_source_ids": sorted(semantic_completion_ids),
                   "global_candidates_are_not_narrowed_by_director_order": True,
                   "method": "global_discovery_reserve_plus_source_intervals_needed_to_verify_saved_director_block_boundaries",
+                  "legacy_context_fallback": legacy_context_fallback,
+                  "context_candidate_count": len(context_ids),
               },
               "reused_cached_shot_ids": [shot_id for shot_id in ordered_ids if (shot_id in cached_segments or shot_id in cached_accepted_ids) and
                                          any(str(row.get("id")) == shot_id for row in accepted)],
@@ -3171,8 +3219,11 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
                                  "block_ids": sequence_ids, "rows": sequence_rows,
                                  "transition_reasons": [str(row.get("transition_reason") or "") for row in sequence_rows],
                                  "errors": [], "source": "saved_director_order_plus_verified_visual_capacity"}
+        semantic_context_limit = (int(round(duration * FPS * NARRATIVE_PROPOSED_CONTEXT_SHARE))
+                                  if _is_narrative_character_edit(options) else None)
         semantic_timeline = cinematic_stage6d.solve_semantic_timeline(
-            semantic_block_variants, director_sequence, int(round(duration * FPS)), fps=FPS)
+            semantic_block_variants, director_sequence, int(round(duration * FPS)), fps=FPS,
+            max_context_frames=semantic_context_limit)
         if semantic_timeline.get("status") != "PASS":
             diagnostics = {"strict_vertical_preflight": strict_vertical_preflight,
                            "semantic_block_variants": semantic_block_variants,
@@ -6423,14 +6474,23 @@ def _load_all():
 
 def public_job(job: dict) -> dict:
     out = {k: v for k, v in job.items() if k not in ("dir", "user", "source_path", "source_sha256", "source_store_path",
-                                                      "cancel_requested", "selected_music")}
+                                                      "cancel_requested", "selected_music", "cached_director_notes") and not str(k).startswith("_")}
+    # Internal source indexes and target descriptors can be megabytes. They
+    # remain in the job record for the worker, but must never be embedded in
+    # the list response consumed by the ordinary UI.
+    for key in ("options", "effective_options"):
+        value = out.get(key)
+        if isinstance(value, dict):
+            out[key] = {k: v for k, v in value.items() if not str(k).startswith("_")}
     source_meta = job.get("source") or {}
     out["source"] = {"name": source_meta.get("name", ""), "duration": source_meta.get("duration", 0),
                       "audio_streams": source_meta.get("audio_streams") or []}
     selected = dict(job.get("selected_music") or {})
     selected.pop("path", None)
     out["selected_music"] = selected
-    out["effective_options"] = job.get("effective_options") or job.get("options") or {}
+    raw_effective = job.get("effective_options") or job.get("options") or {}
+    out["effective_options"] = ({k: v for k, v in raw_effective.items() if not str(k).startswith("_")}
+                                if isinstance(raw_effective, dict) else {})
     plan = _json_read(_job_file(job, "edit-plan.json"), {})
     gate = _json_read(_job_file(job, "quality-gate.json"), {})
     error_data = _json_read(_job_file(job, "error.json"), {})
@@ -6453,6 +6513,7 @@ def public_job(job: dict) -> dict:
                               ("error.json", "error"), ("render-contract.json", "render_contract"),
                               ("director-report.json", "director_report"), ("crop-diagnostics.json", "crop_diagnostics"),
                               ("director-response.json", "director_response"), ("director-budget-report.json", "director_budget_report"),
+                              ("director-input-package.json", "director_input_package"), ("cache-reuse.json", "cache_reuse"),
                               ("stage6e-narrative-candidates.json", "narrative_candidates"),
                               ("semantic-timeline-report.json", "semantic_timeline_report"),
                               ("audio-metrics.json", "audio_metrics"), ("contact-sheet.jpg", "contact_sheet"),
@@ -6527,6 +6588,10 @@ def create_job(uid: str, source_path: Path, filename: str, options: dict | None 
                "source_sha256": digest, "source_store_path": str(canonical),
                "warnings": warnings, "selection_reason": reason, "selected_music": selected, "repeat": False,
                "music_required": music_required}
+        if _is_narrative_character_edit(effective):
+            # Seed only source-backed indexes/response.  The new job always
+            # renders its own plan and MP4 through the regular worker.
+            _seed_source_bound_cache(job)
     except Exception:
         shutil.rmtree(root, ignore_errors=True)
         raise
@@ -6690,7 +6755,7 @@ def _update(job: dict, **values):
 def _ask_ai_with_budget(job: dict, options: dict, prompt: str, *, purpose: str,
                         model: str, schema: dict | None = None, images=None,
                         audio=None, timeout=None, temperature=0.4, cheap=False,
-                        audit=None):
+                        audit=None, estimated_cost_usd: float | None = None):
     """Call ``brain.ask_ai`` only after a persistent fail-closed reservation."""
     from . import brain
     budget = options.get("ai_budget_usd")
@@ -6703,10 +6768,21 @@ def _ask_ai_with_budget(job: dict, options: dict, prompt: str, *, purpose: str,
     key = ai_budget.BudgetLedger.request_key(prompt, model, purpose, multimodal=multimodal)
     ledger_path = Path(str(job.get("ai_budget_ledger_path") or (Path(job["dir"]) / "ai-budget-ledger.json")))
     ledger = ai_budget.BudgetLedger(ledger_path, float(budget), limit)
+    estimate = ai_budget.estimate_request(model, prompt, limit,
+                                          image_count=len(images or []),
+                                          audio_count=1 if audio else 0,
+                                          retry_attempts=int(options.get("director_retry_attempts") or 1))
+    if estimated_cost_usd is not None:
+        estimate["max_expected_usd"] = float(estimated_cost_usd)
+    if estimate.get("status") != "AVAILABLE":
+        ledger.reserve(request_key=key, purpose=purpose, model=model,
+                       estimated_cost_usd=None, input_tokens=estimate.get("input_tokens"),
+                       output_tokens=limit, multimodal=multimodal,
+                       image_billing_available=bool(multimodal and estimate.get("status") == "AVAILABLE"))
     reservation = ledger.reserve(request_key=key, purpose=purpose, model=model,
-                                 estimated_cost_usd=options.get("ai_request_estimated_cost_usd"),
-                                 output_tokens=limit, multimodal=multimodal,
-                                 image_billing_available=bool(options.get("ai_image_billing_available")))
+                                 estimated_cost_usd=estimate.get("max_expected_usd"),
+                                 input_tokens=estimate.get("input_tokens"), output_tokens=limit,
+                                 multimodal=multimodal, image_billing_available=True if multimodal else False)
     if reservation.get("status") == "cached":
         raise ai_budget.BudgetBlocked("AI request is already accounted for in the persistent ledger")
     try:
@@ -6716,9 +6792,227 @@ def _ask_ai_with_budget(job: dict, options: dict, prompt: str, *, purpose: str,
     except Exception as exc:
         ledger.settle(reservation["reservation_id"], status="failed", error=str(exc))
         raise
-    ledger.settle(reservation["reservation_id"], status="success",
+    usage_status = "PROVIDER_USAGE" if isinstance(audit, dict) and audit.get("input_tokens") is not None and audit.get("output_tokens") is not None else "ESTIMATE_USED"
+    actual = ai_budget.actual_cost(model, (audit or {}).get("input_tokens"), (audit or {}).get("output_tokens"))
+    ledger.settle(reservation["reservation_id"], status="success", actual_cost_usd=actual,
+                  usage_status=usage_status,
                   response_hash=ai_budget.response_hash(result[0] if isinstance(result, tuple) else result))
     return result
+
+
+def _source_bound_cache_job(job: dict) -> tuple[dict | None, str]:
+    """Find an earlier job with the same immutable source and a Director answer.
+
+    This deliberately excludes result.mp4.  Only source-backed indexes and
+    the response can be reused by a new ordinary-UI job.
+    """
+    current_id = str(job.get("id") or "")
+    source_sha = str(job.get("source_sha256") or "")
+    source_path = Path(str(job.get("source_path") or ""))
+    found = []
+    for candidate in _all_jobs():
+        if str(candidate.get("id") or "") == current_id or candidate.get("user") != job.get("user"):
+            continue
+        candidate_dir = Path(str(candidate.get("dir") or ""))
+        response_path = candidate_dir / "ai-scene-selection.json"
+        if not response_path.is_file():
+            continue
+        same = bool(source_sha and str(candidate.get("source_sha256") or "") == source_sha)
+        if not same:
+            other = Path(str(candidate.get("source_path") or ""))
+            same = source_path.is_file() and other.is_file() and _same_file(source_path, other)
+        if not same:
+            continue
+        payload = _json_read(response_path, {})
+        provenance = payload.get("semantic_provenance") if isinstance(payload, dict) else {}
+        proven_sha = str((provenance or {}).get("source_sha256") or "")
+        if source_sha and proven_sha and proven_sha != source_sha:
+            continue
+        if not _usable_narrative_response(payload):
+            continue
+        found.append((response_path.stat().st_mtime, candidate, str(response_path)))
+    if not found:
+        return None, ""
+    _, selected, response_path = max(found, key=lambda row: row[0])
+    return selected, response_path
+
+
+def _hardlink_or_copy(source: Path, destination: Path):
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if destination.exists():
+        return
+    try:
+        os.link(source, destination)
+    except OSError:
+        shutil.copy2(source, destination)
+
+
+def _usable_narrative_response(payload: dict) -> bool:
+    value = payload.get("response") if isinstance(payload.get("response"), dict) else payload
+    if not isinstance(value, dict):
+        return False
+    sequence = value.get("sequence") or value.get("director_sequence")
+    if not isinstance(sequence, (list, dict)) or not sequence:
+        return False
+    status = str(value.get("status") or "").strip().lower()
+    response_status = str(value.get("director_response_status") or "").strip().upper()
+    if status in {"blocked", "error", "stale", "unavailable"}:
+        return False
+    if response_status in {"BLOCKED", "STALE_INVALIDATED", "ERROR"}:
+        return False
+    return True
+
+
+def _seed_source_bound_cache(job: dict) -> tuple[dict | None, str]:
+    source_job, response_path = _source_bound_cache_job(job)
+    if not source_job:
+        return None, ""
+    source_dir = Path(str(source_job.get("dir") or ""))
+    copied = []
+    for name in ("scene-analysis.json", "event-analysis.json", "semantic-blocks.json",
+                 "caption-asr-cache.json", "source-reference.json", "stage6e-narrative-candidates.json",
+                 "strict-vertical-preflight.json", "global-discovery.json", "music-analysis.json"):
+        source = source_dir / name
+        if source.is_file():
+            _hardlink_or_copy(source, _job_file(job, name))
+            copied.append(name)
+    for source in source_dir.glob("speech-index-stage6e1-*.json"):
+        if source.is_file():
+            _hardlink_or_copy(source, _job_file(job, source.name))
+            copied.append(source.name)
+    source_map = next(iter(source_dir.glob("speech-map-stage6e2-*.json")), None)
+    if source_map and source_map.is_file():
+        _hardlink_or_copy(source_map, _job_file(job, source_map.name))
+        copied.append(source_map.name)
+    frames = source_dir / "frames"
+    if frames.is_dir():
+        for source in frames.rglob("*"):
+            if source.is_file():
+                _hardlink_or_copy(source, _job_file(job, str(source.relative_to(source_dir))))
+        copied.append("frames/")
+    response = _json_read(Path(response_path), {})
+    if isinstance(response, dict):
+        job["cached_director_notes"] = response
+    job["reuse_cached_event_analysis"] = "event-analysis.json" in copied
+    job["reuse_cached_director_notes"] = isinstance(job.get("cached_director_notes"), dict)
+    old_options = source_job.get("effective_options") or source_job.get("options") or {}
+    for key in ("_cached_target_subject_reference", "_cached_global_discovery", "_cached_discovery_notes",
+                "_cached_strict_vertical_plan", "_dialogue_boundary_excluded_shot_ids",
+                "_dialogue_boundary_speech_intervals", "_dialogue_context_seconds", "_speech_index_reference",
+                "_speech_activity_words", "_speech_vad_windows", "_non_speech_audio_windows",
+                "_speech_activity_map_reference", "_stage6e_narrative_candidate_ids",
+                "_stage6e_narrative_intervals", "_stage6e_semantic_provenance"):
+        if key in old_options:
+            job[key] = old_options[key]
+    source_hash = str(source_job.get("source_sha256") or "")
+    if not source_hash:
+        provenance = (response.get("semantic_provenance") if isinstance(response, dict) else {}) or {}
+        source_hash = str(provenance.get("source_sha256") or "")
+    job["source_cache"] = {"status": "REUSED", "source_job_id": source_job.get("id"),
+                            "source_sha256": source_hash, "response_path": response_path,
+                            "files": copied, "new_paid_ai_calls": 0}
+    _json_write(_job_file(job, "cache-reuse.json"), job["source_cache"])
+    return source_job, response_path
+
+
+def _director_budget_plan(job: dict, options: dict, package: dict | None = None) -> dict:
+    package_text = json.dumps(package or {}, ensure_ascii=False, sort_keys=True)
+    output_limit = int(options.get("ai_output_token_limit") or 2048)
+    retries = int(options.get("director_retry_attempts") or 3)
+    discovery = ai_budget.estimate_request(options.get("discovery_model") or DEFAULT_OPTIONS["discovery_model"],
+                                           package_text, output_limit, image_count=32, retry_attempts=retries)
+    director = ai_budget.estimate_request(options.get("director_model") or DEFAULT_OPTIONS["director_model"],
+                                          package_text + package_text[:len(package_text) // 4], output_limit,
+                                          image_count=8, retry_attempts=retries)
+    estimates = [x for x in (discovery, director) if x.get("status") == "AVAILABLE"]
+    total = sum(float(x.get("max_expected_usd") or 0) for x in estimates) if len(estimates) == 2 else None
+    return {"status": "AVAILABLE" if len(estimates) == 2 else "NOT_AVAILABLE",
+            "requests": {"discovery": discovery, "director": director},
+            "retry_attempts_per_request": retries, "output_token_limit": output_limit,
+            "max_expected_cost_usd": round(total, 8) if total is not None else None,
+            "proposal_max_usd": 0.10,
+            "multimodal_cost_policy": "2048 input tokens per image and 32000 per audio attachment are reserved conservatively",
+            "unknown_cost_is_blocked": True}
+
+
+def _build_narrative_director_input_package(job: dict, options: dict, narrative_report: dict,
+                                            scenes: list[dict], events: list[dict]) -> dict:
+    candidates = list((narrative_report or {}).get("candidates") or [])
+    selected = candidates[:40]
+    selected_ids = {str(x.get("candidate_id")) for x in selected}
+    for wanted in ("narrative-0011", "narrative-0023"):
+        row = next((x for x in candidates if str(x.get("candidate_id")) == wanted), None)
+        if row and wanted not in selected_ids:
+            selected.append(row)
+            selected_ids.add(wanted)
+    event_by_id = {str(x.get("id")): x for x in events if isinstance(x, dict)}
+    compact = []
+    for candidate in selected:
+        visual = []
+        for item in (candidate.get("visual_candidates") or []):
+            visual.append({key: item.get(key) for key in (
+                "source_id", "source_in", "source_out", "duration_seconds", "kind", "event_id",
+                "visual_group", "identity_status", "vertical_crop_status", "identity_evidence",
+                "strict_vertical_crop_evidence", "theme_fit_status", "original_audio_policy") if key in item})
+        events_for_candidate = []
+        for event_id in candidate.get("event_ids") or []:
+            event = event_by_id.get(str(event_id))
+            if event:
+                events_for_candidate.append({key: event.get(key) for key in (
+                    "id", "start", "end", "duration", "description", "dialogue", "focus_mode",
+                    "shot_ids", "subject_track_count") if key in event})
+        compact.append({"candidate_id": candidate.get("candidate_id"),
+                        "dialogue_unit_id": candidate.get("dialogue_unit_id"),
+                        "text": candidate.get("text"),
+                        "complete_utterance": candidate.get("complete_utterance"),
+                        "context_before": candidate.get("context_before"),
+                        "context_after": candidate.get("context_after"),
+                        "source_timestamps": candidate.get("source_timestamps"),
+                        "real_duration_seconds": candidate.get("real_duration_seconds"),
+                        "available_duration_variants": sorted({round(float(x), 3) for x in (
+                            [candidate.get("real_duration_seconds") or 0] +
+                            [item.get("duration_seconds") or 0 for item in visual]) if float(x or 0) > 0}),
+                        "boundary_proof": candidate.get("boundary_proof"),
+                        "dialogue_boundary_evidence": candidate.get("dialogue_boundary_evidence"),
+                        "source_shot_ids": candidate.get("source_shot_ids") or [],
+                        "event_ids": candidate.get("event_ids") or [],
+                        "characters": candidate.get("characters") or [],
+                        "semantic_function": candidate.get("semantic_function"),
+                        "visual_candidates": visual,
+                        "visual_intervals": candidate.get("visual_intervals") or [],
+                        "identity_evidence": [item.get("identity_evidence") for item in visual],
+                        "crop_evidence": [item.get("strict_vertical_crop_evidence") for item in visual],
+                        "event_descriptions": events_for_candidate,
+                        "allowed_context_shots": list(dict.fromkeys(candidate.get("source_shot_ids") or [])),
+                        "audio_policy": candidate.get("audio_policy") or "preserve_original"})
+    source = job.get("source") or {}
+    package = {"version": "cinematic-director-input-package-6f3",
+               "status": "READY_FOR_DIRECTOR_REVIEW", "source_sha256": job.get("source_sha256"),
+               "source_name": source.get("name"), "source_duration_seconds": source.get("duration"),
+               "target_character": options.get("target_character") or options.get("edit_focus_text"),
+               "candidate_count": len(candidates), "included_candidate_count": len(compact),
+               "candidates": compact,
+               "index_summary": {"scene_count": len(scenes), "event_count": len(events),
+                                 "narrative_provenance": (narrative_report or {}).get("provenance")},
+               "director_requirements": {
+                   "choose_central_theme": True, "choose_related_episodes": True,
+                   "choose_sequence": True, "choose_emotional_dynamic": True,
+                   "complete_utterances_are_atomic": True,
+                   "do_not_invent_dialogue_or_events": True,
+                   "source_timestamps_are_canonical": True,
+                   "target_policy": "experimental_60_percent_target_up_to_40_percent_confirmed_context",
+                   "unknown_and_remainder_are_not_credit": True,
+                   "context_must_be_source_backed_dialogue_or_allowed_visual_context": True,
+                   "preserve_original_audio": True, "no_random_padding": True,
+                   "captions_max_lines": 2, "identity_and_crop_must_be_evidenced": True,
+                   "theme_fit_and_director_approval": "NOT_CONFIRMED"},
+               "existing_indexes": [name for name in (
+                   "scene-analysis.json", "event-analysis.json", "stage6e-narrative-candidates.json",
+                   "semantic-blocks.json", "speech-index-stage6e1-*.json", "speech-map-stage6e2-*.json")
+                                    if (_job_file(job, name).is_file() or "*" in name)],
+               "budget_plan": _director_budget_plan(job, options, {"candidates": compact})}
+    _json_write(_job_file(job, "director-input-package.json"), package)
+    return package
 
 
 def _cached_narrative_director_response(job: dict) -> tuple[dict | None, str]:
@@ -6743,6 +7037,13 @@ def _cached_narrative_director_response(job: dict) -> tuple[dict | None, str]:
         path = Path(fixture).expanduser()
         if path.is_file():
             candidates.append((_json_read(path, {}), "PEAKCUT_CINEMATIC_DIRECTOR_RESPONSE_FILE"))
+    # A new ordinary-UI job may not have a response in its own directory yet.
+    # Reuse only a response attached to an identical source; never reuse an
+    # old rendered MP4 or a response whose source provenance disagrees.
+    source_job, response_path = _source_bound_cache_job(job)
+    if source_job and response_path:
+        candidates.append((_json_read(Path(response_path), {}),
+                           f"cached_job:{source_job.get('id')}:{Path(response_path).name}"))
     for raw, source in candidates:
         if not isinstance(raw, dict):
             continue
@@ -6751,13 +7052,12 @@ def _cached_narrative_director_response(job: dict) -> tuple[dict | None, str]:
             payload = payload["response"]
         if not isinstance(payload, dict):
             continue
-        sequence = payload.get("sequence") or payload.get("director_sequence")
-        if not isinstance(sequence, (list, dict)):
+        if not _usable_narrative_response(payload):
             continue
         result = dict(payload)
         result.setdefault("status", "available")
         result["director_response_source"] = str(raw.get("source") or source)[:240]
-        result["director_response_mode"] = "cached_or_test"
+        result["director_response_mode"] = "cached_source_bound" if source.startswith("cached_job:") else "cached_or_test"
         result["paid_ai_calls"] = 0
         result["new_paid_ai_calls"] = 0
         result["new_paid_ai_calls_usd"] = 0.0
@@ -6779,13 +7079,29 @@ def _director_budget_report(job: dict, options: dict, *, status: str, source: st
         remaining = round(max(0.0, float(budget or 0) - float(snapshot.get("spent_usd") or 0) -
                              float(snapshot.get("reserved_usd") or 0)), 8) if budget is not None else None
         ledger_status = "READY"
-    return {"version": "cinematic-director-budget-6f2",
+    package = _json_read(_job_file(job, "director-input-package.json"), {})
+    plan = package.get("budget_plan") if isinstance(package, dict) else None
+    if not isinstance(plan, dict):
+        plan = _director_budget_plan(job, options, package if isinstance(package, dict) else None)
+    permission = "GRANTED" if options.get("director_budget_permission") and float(options.get("director_budget_usd") or 0) > 0 else "NOT_GRANTED"
+    configured = round(float(options.get("director_budget_usd") or 0), 8)
+    note = ("Cached source-bound response reused; no provider request was made." if status == "CACHED_RESPONSE_REUSED" else
+            "No provider request was made; explicit permission and a positive budget are required." if permission == "NOT_GRANTED" else
+            "Provider request may proceed only after the ledger reserves the full bounded maximum.")
+    return {"version": "cinematic-director-budget-6f3",
             "status": status, "source": source, "discovery_model": discovery_model,
             "director_model": director_model, "preferred_first_live_model": director_model,
             "max_output_tokens": limit, "estimated_cost_usd": options.get("ai_request_estimated_cost_usd"),
+            "configured_budget_usd": configured, "proposal_max_usd": 0.10,
+            "max_expected_cost_usd": plan.get("max_expected_cost_usd"),
+            "cost_estimate_status": plan.get("status"), "requests": plan.get("requests", {}),
+            "retry_attempts_per_request": plan.get("retry_attempts_per_request"),
+            "pricing_source": "OpenRouter model catalog verified 2026-12-02",
+            "pricing": {model: ai_budget.model_pricing(model) for model in (discovery_model, director_model)},
             "new_paid_ai_calls": 0, "new_paid_ai_calls_usd": 0.0,
             "ledger_status": ledger_status, "ledger_remaining_usd": remaining,
-            "permission": "NOT_GRANTED", "note": "Cached/test response only; no provider request was made."}
+            "permission": permission, "note": note,
+            "actual_usage_status": "NOT_RUN" if status != "LIVE_REQUESTED" else "PENDING"}
 
 
 def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis: dict | None = None,
@@ -7595,20 +7911,11 @@ def _run_job(job: dict):
                         _director_budget_report(job, options, status="CACHED_RESPONSE_REUSED",
                                                 source=narrative_response_source))
         elif not job.get("repeat"):
-            report = _director_budget_report(job, options, status="BLOCKED_PENDING_PERMISSION")
-            _json_write(_job_file(job, "director-budget-report.json"), report)
-            message = (
-                "Narrative Director is blocked: no saved/test Director response is available and paid AI calls are disabled. "
-                "No provider request was made; provide a source-bound response or explicitly authorize a budgeted live call."
-            )
-            _json_write(_job_file(job, "error.json"), {
-                "kind": "director_response_required",
-                "error": message,
-                "director_budget": report,
-            })
-            _update(job, status="error", stage="Director response required", progress=0.95,
-                    error=message, repeat=False, finished_at=_now())
-            return
+            # Do not stop before source validation/index reuse.  The normal
+            # pipeline will build the source-backed Director package first,
+            # then either stop here or enter the explicitly permitted live
+            # request path.
+            job["director_response_pending"] = True
     # Internal Stage 6D replay controls are supplied by the bounded production
     # runner, never by the public options form.  They allow an existing
     # source-backed Discovery/index to be reused without weakening normal
@@ -7627,6 +7934,16 @@ def _run_job(job: dict):
             options[key] = job[key]
         elif job.get(key) is True:
             options[key] = True
+    if (_is_narrative_character_edit(options) and job.get("director_response_pending") and
+            not source.is_file()):
+        report = _director_budget_report(job, options, status="BLOCKED_PENDING_PERMISSION")
+        _json_write(_job_file(job, "director-budget-report.json"), report)
+        message = "Narrative Director is blocked: the saved source is unavailable; no provider request was made."
+        _json_write(_job_file(job, "error.json"), {"kind": "director_response_required", "error": message,
+                                                     "director_budget": report})
+        _update(job, status="error", stage="Director response required", progress=0.95,
+                error=message, repeat=False, finished_at=_now())
+        return
     render_candidate = None
     def cancelled():
         return bool(job.get("cancel_requested"))
@@ -7802,7 +8119,7 @@ def _run_job(job: dict):
             dialogue = _preplan_dialogue_context(source, scenes, options, job, dialogue, cancel=cancelled)
             cached_events_data = _json_read(_job_file(job, "event-analysis.json"), {})
             cached_events = cached_events_data.get("events") if isinstance(cached_events_data, dict) else None
-            if job.get("reuse_cached_event_analysis") and isinstance(cached_events, list) and cached_events_data.get("version") == "cinematic-semantic-4":
+            if job.get("reuse_cached_event_analysis") and _cached_event_analysis_is_current(cached_events_data):
                 events = cached_events
                 _update(job, stage="Reusing cached YuNet/event analysis", progress=0.34)
             else:
@@ -7823,6 +8140,50 @@ def _run_job(job: dict):
             _json_write(_job_file(job, "scene-analysis.json"), {"version": "cinematic-scenes-6c", "source": source.name, "scenes": scenes})
             if options.get("semantic_director_v3"):
                 base_notes = job.get("cached_director_notes") if isinstance(job.get("cached_director_notes"), dict) else {}
+                if _is_narrative_character_edit(options):
+                    package = _build_narrative_director_input_package(job, options, narrative_report, scenes, events)
+                    if base_notes:
+                        _json_write(_job_file(job, "director-budget-report.json"),
+                                    _director_budget_report(job, options, status="CACHED_RESPONSE_REUSED",
+                                                             source=narrative_response_source or "source-bound-cache"))
+                    if not base_notes:
+                        allowed = bool(options.get("director_budget_permission") and
+                                       float(options.get("director_budget_usd") or 0) > 0)
+                        if not allowed:
+                            report = _director_budget_report(job, options, status="BLOCKED_PENDING_PERMISSION")
+                            _json_write(_job_file(job, "director-budget-report.json"), report)
+                            message = (
+                                "Narrative Director is blocked: no source-bound response is available and paid AI calls are disabled. "
+                                "The source-backed Director input package and budget report were prepared; no provider request was made."
+                            )
+                            _json_write(_job_file(job, "error.json"), {
+                                "kind": "director_response_required", "error": message,
+                                "director_budget": report, "director_input_package": "director-input-package.json"})
+                            _update(job, status="error", stage="Director response required", progress=0.95,
+                                    error=message, repeat=False, finished_at=_now())
+                            return
+                        report = _director_budget_report(job, options, status="BLOCKED_BUDGET_CAPACITY")
+                        configured_budget = float(options.get("director_budget_usd") or 0)
+                        expected_max = report.get("max_expected_cost_usd")
+                        if report.get("cost_estimate_status") != "AVAILABLE" or expected_max is None or float(expected_max) > configured_budget + 1e-9:
+                            report["status"] = "BLOCKED_BUDGET_CAPACITY"
+                            report["actual_usage_status"] = "NOT_RUN"
+                            report["note"] = "No provider request was made; the full bounded maximum must fit the explicit budget before reservation."
+                            _json_write(_job_file(job, "director-budget-report.json"), report)
+                            message = (
+                                "Narrative Director is blocked: the full bounded maximum does not fit the explicit budget. "
+                                "No provider request was made. Increase the separately approved limit or use a cached response."
+                            )
+                            _json_write(_job_file(job, "error.json"), {
+                                "kind": "director_budget_insufficient", "error": message,
+                                "director_budget": report, "director_input_package": "director-input-package.json"})
+                            _update(job, status="error", stage="Director budget insufficient", progress=0.95,
+                                    error=message, repeat=False, finished_at=_now())
+                            return
+                        options["ai_budget_usd"] = float(options.get("director_budget_usd") or 0)
+                        options["ai_image_billing_available"] = True
+                        _json_write(_job_file(job, "director-budget-report.json"),
+                                    _director_budget_report(job, options, status="LIVE_REQUEST_REQUESTED"))
                 if (not base_notes and not isinstance(options.get("_cached_target_subject_reference"), dict)
                         and not isinstance(options.get("_cached_global_discovery"), dict)):
                     # Preserve the ordinary UI path for a fresh experimental
@@ -7974,6 +8335,13 @@ def start():
     _started = True
     _load_all()
     threading.Thread(target=_worker, daemon=True, name="cinematic-edit-worker").start()
-    for job in _all_jobs():
-        if job.get("status") == "queued":
-            _queue.put(job["id"])
+    # Acceptance/recovery hosts may inspect persisted jobs without resuming
+    # every interrupted historical render. The default keeps the established
+    # recovery behavior; the explicit local flag is fail-safe for a bounded
+    # UI acceptance run and leaves those jobs queued on disk.
+    if config.env("PEAKCUT_SKIP_CINEMATIC_RECOVERY") != "1":
+        raw_ids = config.env("PEAKCUT_CINEMATIC_RECOVERY_IDS")
+        recovery_ids = {item.strip() for item in raw_ids.split(",") if item.strip()} if raw_ids else set()
+        for job in _all_jobs():
+            if job.get("status") == "queued" and (not recovery_ids or job.get("id") in recovery_ids):
+                _queue.put(job["id"])

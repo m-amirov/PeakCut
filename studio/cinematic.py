@@ -25,6 +25,7 @@ import soundfile as sf
 
 from . import ai_budget, config, ctx, media
 from . import (cinematic_contract, cinematic_stage6c, cinematic_stage6d, cinematic_stage6e,
+               cinematic_stage6f, cinematic_finishing,
                speech_activity, speech_index, speech_vad)
 
 
@@ -54,6 +55,14 @@ DEFAULT_OPTIONS = {
     "atmosphere": "dramatic",
     "duration": 30,
     "effects_intensity": "medium",
+    "visual_preset": "natural_cinematic",
+    "effects_intensity_percent": 25,
+    "effect_color_grading": True,
+    "effect_micro_zoom": True,
+    "effect_vignette": True,
+    "effect_film_grain": False,
+    "effect_music_accents": True,
+    "effect_transitions": True,
     "beat_sync": True,
     "dynamic_zoom": True,
     "color_grading": True,
@@ -71,6 +80,9 @@ DEFAULT_OPTIONS = {
     "edit_focus_text": "",
     "ai_model": "google/gemini-2.5-flash-lite",
     "edit_mode": "cinematic_story",
+    "narrative_context_policy": "strict_target_only",
+    "export_metadata": {},
+    "publication_metadata": {},
     "discovery_model": "google/gemini-2.5-flash-lite",
     "director_model": "google/gemini-2.5-flash",
     "caption_mode": "off",
@@ -97,7 +109,7 @@ DEFAULT_OPTIONS = {
 ALLOWED_ATMOSPHERES = set(ATMOSPHERE_TAGS)
 ALLOWED_INTENSITY = set(INTENSITY)
 EDIT_FOCUS = {"auto", "character", "event", "emotional", "action"}
-EDIT_MODES = {"cinematic_story", "character_edit", "action_edit", "emotional_edit", "phonk_aura"}
+EDIT_MODES = {"cinematic_story", "character_edit", "narrative_character_edit", "action_edit", "emotional_edit", "phonk_aura"}
 CAPTION_MODES = {"off", "dialogue_only", "key_dialogue", "all_dialogue"}
 CAPTION_STYLES = {"cinematic", "aura_phonk", "dynamic", "movie_original"}
 CAPTION_POSITIONS = {"top", "middle", "bottom"}
@@ -108,6 +120,7 @@ CAPTION_LANGUAGES = {"en", "ru", "ar"}
 PACING_PROFILES = {
     "cinematic_story": {"name": "Cinematic", "min": 2.0, "max": 5.0, "target": 3.3},
     "character_edit": {"name": "Character", "min": 2.0, "max": 5.5, "target": 3.5},
+    "narrative_character_edit": {"name": "Narrative Character", "min": 2.0, "max": 5.5, "target": 3.5},
     "emotional_edit": {"name": "Emotional", "min": 3.0, "max": 6.0, "target": 4.5},
     "action_edit": {"name": "Action", "min": 0.8, "max": 2.5, "target": 1.45},
     "phonk_aura": {"name": "Phonk / Aura", "min": 0.5, "max": 2.0, "target": 1.1},
@@ -115,6 +128,16 @@ PACING_PROFILES = {
 _HEX = re.compile(r"^[0-9A-Fa-f]{6}$")
 _SAFE = re.compile(r"[^A-Za-z0-9_.-]+")
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+def _is_character_edit(value) -> bool:
+    mode = value.get("edit_mode") if isinstance(value, dict) else value
+    return str(mode or "") in {"character_edit", "narrative_character_edit"}
+
+
+def _is_narrative_character_edit(value) -> bool:
+    mode = value.get("edit_mode") if isinstance(value, dict) else value
+    return str(mode or "") == "narrative_character_edit"
 
 MUSIC_DIR = config.DATA_DIR / "music"
 MUSIC_FILES = MUSIC_DIR / "tracks"
@@ -556,6 +579,22 @@ def normalize_options(options: dict | None) -> dict:
                         "phonk": "phonk_aura"}.get(out["edit_mode"], out["edit_mode"])
     if out["edit_mode"] not in EDIT_MODES:
         raise ValueError("Choose a supported cinematic edit mode.")
+    visual_input = dict(out)
+    if "visual_preset" in raw:
+        for key in cinematic_finishing.EFFECT_KEYS.values():
+            if key not in raw:
+                visual_input.pop(key, None)
+    if "effects_intensity_percent" not in raw and "effects_intensity" in raw:
+        visual_input["effects_intensity_percent"] = raw.get("effects_intensity")
+    visual = cinematic_finishing.normalize_visual_options(visual_input)
+    out.update(visual)
+    out["narrative_context_policy"] = str(out.get("narrative_context_policy") or "strict_target_only").lower()
+    if out["narrative_context_policy"] not in {"strict_target_only", "allow_dialogue_context"}:
+        raise ValueError("Choose a supported Narrative Character context policy.")
+    if _is_narrative_character_edit(out) and "narrative_context_policy" not in raw:
+        out["narrative_context_policy"] = "allow_dialogue_context"
+    out["export_metadata"] = cinematic_finishing.normalize_export_metadata(out.get("export_metadata"))
+    out["publication_metadata"] = dict(out.get("publication_metadata") or {}) if isinstance(out.get("publication_metadata"), dict) else {}
     for key, fallback in (("ai_model", DEFAULT_OPTIONS["ai_model"]), ("discovery_model", DEFAULT_OPTIONS["discovery_model"]),
                           ("director_model", DEFAULT_OPTIONS["director_model"])):
         model = str(out.get(key) or fallback).strip()
@@ -613,7 +652,7 @@ def normalize_options(options: dict | None) -> dict:
             out[key] = max(low, min(high, float(out.get(key, default))))
         except (TypeError, ValueError):
             raise ValueError("Audio volume controls must be numeric.")
-    if out["edit_mode"] == "character_edit" and "music_volume_db" not in raw:
+    if _is_character_edit(out) and "music_volume_db" not in raw:
         # The music branch is loudness-normalized to -16 LUFS before this
         # control. With the balanced 6 dB envelope this base trim keeps both
         # the decoded music and dialogue inside the audibility target.
@@ -624,7 +663,7 @@ def normalize_options(options: dict | None) -> dict:
         except (TypeError, ValueError):
             raise ValueError("Ducking timing controls must be numeric.")
     out["target_character"] = str(out.get("target_character") or "").strip()[:160]
-    if out.get("edit_mode") == "character_edit" and not out["target_character"]:
+    if _is_character_edit(out) and not out["target_character"]:
         out["target_character"] = str(out.get("edit_focus_text") or "").strip()[:160]
     for key, maximum in (("target_reference_times", 12), ("target_reference_shot_ids", 24)):
         raw_values = out.get(key) if isinstance(out.get(key), list) else []
@@ -2227,7 +2266,7 @@ def _select_paced_shots(events: list[dict], scenes: list[dict], arc: list[dict],
     recommendations = _validated_event_recommendations(notes, events)
     director_shot_ids = _validated_director_shot_ids(notes, scenes)
     global_shot_ids = {str(x) for x in ((notes or {}).get("global_candidate_shot_ids") or [])}
-    character_pool_ids = set(director_shot_ids) | global_shot_ids if options.get("edit_mode") == "character_edit" else set(director_shot_ids)
+    character_pool_ids = set(director_shot_ids) | global_shot_ids if _is_character_edit(options) else set(director_shot_ids)
     blocks = _semantic_blocks(notes, events, scenes)
     block_by_event = {str(block.get("source_event_id")): block for block in blocks}
     block_by_id = {str(block.get("id")): block for block in blocks}
@@ -2245,7 +2284,7 @@ def _select_paced_shots(events: list[dict], scenes: list[dict], arc: list[dict],
                            if block_id in block_by_event}
     strict_vertical_ids = {str(x) for x in (options.get("_strict_vertical_candidate_ids") or [])}
     director_rank = {shot_id: rank for rank, shot_id in enumerate(director_shot_ids)}
-    target_only = options.get("edit_mode") == "character_edit" and any(
+    target_only = _is_character_edit(options) and any(
         isinstance(scene, dict) and "target_subject_evidence" in scene for scene in scenes)
     dialogue_confirmed_ids = {
         str(scene.get("id")) for scene in scenes
@@ -2881,7 +2920,7 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
                         "source": "stage6c5-quality-gate", "prior_source_id": str(scene.get("id"))}
         target_confirmed_shots = max(target_confirmed_shots, len(cached_ids))
     target_identity_available = bool(isinstance(target_reference, dict) and target_confirmed_shots >= 3)
-    strict_character_request = options.get("edit_mode") == "character_edit" and (
+    strict_character_request = _is_character_edit(options) and (
         options.get("ai_scene_selector") or (isinstance(semantic_notes, dict) and
                                                (semantic_notes.get("target_subject_reference") or semantic_notes.get("global_discovery"))))
     if (strict_character_request and
@@ -2929,7 +2968,7 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
     strict_vertical_preflight = None
     semantic_block_variants = []
     shots = []
-    if (options.get("edit_mode") == "character_edit" and options.get("semantic_director_v3") and
+    if (_is_character_edit(options) and options.get("semantic_director_v3") and
             target_identity_available and isinstance(target_reference, dict)):
         if not director_sequence.get("block_ids"):
             raise InsufficientSuitableFootage(
@@ -3097,7 +3136,7 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
             warnings.append("Smooth transitions were disabled because their overlap would exceed the approved source capacity.")
         if _selection_capacity(shots, options) < duration - 2 / 30:
             expanded = []
-            expansion_events = [] if options.get("edit_mode") == "character_edit" and target_identity_available else _related_event_expansion(events, arc)
+            expansion_events = [] if _is_character_edit(options) and target_identity_available else _related_event_expansion(events, arc)
             for event in expansion_events:
                 arc.append(event)
                 expanded.append(str(event.get("id")))
@@ -3107,7 +3146,7 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
                     break
             if expanded and _selection_capacity(shots, options) < duration - 2 / 30:
                 warnings.append("Approved related events were exhausted before the requested duration could be met.")
-        if options.get("edit_mode") == "character_edit" and target_identity_available and isinstance(target_reference, dict):
+        if _is_character_edit(options) and target_identity_available and isinstance(target_reference, dict):
             accepted, strict_vertical_preflight = _strict_vertical_preflight(
                 source, source_info, scenes, events, shots, semantic_notes, target_reference,
                 cached_vertical=options.get("_cached_strict_vertical_plan"),
@@ -3339,7 +3378,7 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
     transition_max = max((float((segment.get("transition") or {}).get("duration") or 0) for segment in segments), default=0.0)
     capacity_details = _selection_capacity_details(shots, options)
     character_capacity = _character_capacity_report(shots, events, options, music_analysis, requested_duration=duration) \
-        if options.get("edit_mode") == "character_edit" else None
+        if _is_character_edit(options) else None
     selected_source_duration = sum(max(0.0, float(x.get("source_out") or 0) - float(x.get("source_in") or 0))
                                    for x in segments)
     timeline_diagnostics = {**(_planning_diagnostics or {}),
@@ -3376,7 +3415,7 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
             "atmosphere": options["atmosphere"], "intensity": options["effects_intensity"], "requested_duration": options["duration"],
             "total_duration": total, "transition_overlap": transition_max, "selection_reason": reason,
             "character_capacity": character_capacity,
-            "strict_vertical_required": bool(options.get("edit_mode") == "character_edit" and target_reference),
+            "strict_vertical_required": bool(_is_character_edit(options) and target_reference),
             "timeline_version": TIMELINE_VERSION, "timeline_diagnostics": timeline_diagnostics,
             "edit_mode": options.get("edit_mode"), "pacing_profile": profile,
             "semantic_concept": concept, "target_character": target_character or ((semantic_notes or {}).get("target_character", "") if isinstance(semantic_notes, dict) else ""),
@@ -3389,7 +3428,7 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
             "semantic_block_capacity_variants": semantic_block_variants,
             "semantic_dialogue_units": [dict(unit) for block in semantic_blocks for unit in (block.get("dialogue_units") or [])],
             "director_sequence": director_sequence,
-            "semantic_director_required": bool(options.get("ai_scene_selector") and options.get("edit_mode") == "character_edit"),
+            "semantic_director_required": bool(options.get("ai_scene_selector") and _is_character_edit(options)),
             "target_identity_status": "confirmed" if target_identity_available else "not_available",
             "approved_director_shot_ids": approved_director_shots,
             "director_scene_order": [str(x) for x in ((semantic_notes or {}).get("scene_order") or [])] if isinstance(semantic_notes, dict) else [],
@@ -4367,7 +4406,7 @@ def _ensure_stage6e2_activity_map(source: Path, source_info: dict, track: dict, 
 def _preplan_dialogue_context(source: Path, scenes: list[dict], options: dict, job: dict,
                               existing_words: list[dict], cancel=None) -> list[dict]:
     """Refresh bounded ASR context for the already-approved candidate reserve."""
-    if not (options.get("semantic_director_v3") and options.get("edit_mode") == "character_edit"):
+    if not (options.get("semantic_director_v3") and _is_character_edit(options)):
         return existing_words
     # Never carry a map/index reference from a previous context expansion.
     # The final canonical index below is the only ASR authority for this run.
@@ -4468,7 +4507,7 @@ def _preplan_dialogue_context(source: Path, scenes: list[dict], options: dict, j
 def _prepare_stage6e_narrative_candidates(words: list[dict], scenes: list[dict], events: list[dict],
                                           options: dict, output_dir: Path) -> dict:
     """Persist opt-in narrative-first candidates and widen only the checked pool."""
-    if not (options.get("semantic_director_v3") and options.get("edit_mode") == "character_edit"):
+    if not (options.get("semantic_director_v3") and _is_character_edit(options)):
         return {"status": "NOT_APPLICABLE", "method": "narrative_first_local_asr_saved_index"}
     cached_vertical = options.get("_cached_strict_vertical_plan")
     approved = cached_vertical.get("segments") if isinstance(cached_vertical, dict) else []
@@ -5547,16 +5586,27 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
     music_only_reference_label = None
     audio_filter_parts = []
     crop_diagnostics = []
-    target_reference = plan.get("target_subject_reference") if options.get("edit_mode") == "character_edit" else None
-    require_target = options.get("edit_mode") == "character_edit" and bool(target_reference)
-    strict_vertical = require_target
+    effects_rows = []
+    external_plan = _is_narrative_character_edit(options) and bool(plan.get("external_director"))
+    target_reference = plan.get("target_subject_reference") if _is_character_edit(options) else None
+    require_target = _is_character_edit(options) and bool(target_reference)
+    strict_vertical = _is_narrative_character_edit(options) or require_target
     if strict_vertical and not options.get("smart_reframe"):
         raise ValueError("Strict vertical Character Edit requires smart reframe with target YuNet/SFace tracking.")
     grading = {"dramatic": (1.08, 0.94, -0.015), "dark_cinematic": (1.12, 0.82, -0.05), "emotional": (1.03, 0.92, 0.01),
                "epic": (1.10, 1.10, 0.0), "natural_film": (1.02, 1.0, 0.0), "phonk": (1.15, 1.16, -0.01)}[options["atmosphere"]]
+    if "visual_preset" in options:
+        visual_contrast, visual_saturation, visual_brightness = cinematic_finishing.visual_grade(options)
+        grading = (visual_contrast, visual_saturation, visual_brightness)
     for i, seg in enumerate(segments):
         speed = float(seg.get("playback_speed") or 1.0)
-        zoom = float((seg.get("crop") or {}).get("zoom") or 1.0)
+        crop_meta = seg.get("crop") or {}
+        external_anchor = seg.get("external_anchor") if external_plan else None
+        anchor_class = str((external_anchor or {}).get("anchor_class") or crop_meta.get("anchor_class") or "")
+        crop_verified = bool(external_anchor and external_anchor.get("actual_safe_vertical"))
+        zoom = float(crop_meta.get("zoom") or 1.0) if not external_anchor else 1.0
+        if not crop_verified and strict_vertical:
+            zoom = 1.0
         clip_duration = max(0.25, float(seg["timeline_out"]) - float(seg["timeline_in"]))
         if zoom > 1:
             if options["dynamic_zoom"]:
@@ -5566,7 +5616,6 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
                 scale = f"scale=1080*{zoom:.4f}:1920*{zoom:.4f}:force_original_aspect_ratio=increase:flags=lanczos"
         else:
             scale = "scale=1080:1920:force_original_aspect_ratio=increase:flags=lanczos"
-        crop_meta = seg.get("crop") or {}
         center_x = float(crop_meta.get("center_x") or 0.5)
         center_y = float(crop_meta.get("center_y") or 0.5)
         safe_letterbox = crop_meta.get("mode") == "letterbox_safe" and not strict_vertical
@@ -5575,7 +5624,17 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
         adaptive_foreground = False
         crop_details = {"sample_count": 0, "matched_count": 0, "coverage": 0.0,
                         "source_letterbox_detected": False, "target_reference_id": (target_reference or {}).get("id", "")}
-        if options["smart_reframe"] and (strict_vertical or not safe_letterbox):
+        if external_anchor:
+            saved_center = external_anchor.get("crop_anchor_center") or [center_x, center_y]
+            center_x, center_y = float(saved_center[0]), float(saved_center[1])
+            trajectory = external_anchor.get("trajectory") or []
+            crop_reason = "saved external Director strict-vertical trajectory"
+            crop_details = {"sample_count": len(trajectory), "matched_count": len(trajectory),
+                            "coverage": float(external_anchor.get("target_identity_detection_coverage") or 0)
+                            if anchor_class == "target_character" else 0.0,
+                            "source_letterbox_detected": False,
+                            "target_reference_id": (target_reference or {}).get("id", "")}
+        elif options["smart_reframe"] and (strict_vertical or not safe_letterbox):
             sampled_center, crop_reason, trajectory, crop_details = _sample_segment_crop(
                 source, seg, source_info, cancel=cancel, target_reference=target_reference,
                 require_target=require_target)
@@ -5625,8 +5684,22 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
                                  "trajectory_applied": bool(trajectory),
                                  "fallback_reason": crop_reason if safe_letterbox else "none",
                                  "foreground_geometry": foreground_geometry,
-                                 "target_subject": crop_meta.get("target_subject") or {}})
-        eq = f"eq=contrast={grading[0]:.3f}:saturation={grading[1]:.3f}:brightness={grading[2]:.3f}" if options["color_grading"] else "null"
+                                 "target_subject": crop_meta.get("target_subject") or {},
+                                 "anchor_class": anchor_class or "target_character",
+                                 "identity_status": (external_anchor or {}).get("identity_status", "NOT_MEASURED"),
+                                 "identity_credited": anchor_class != "context_face"})
+        eq = f"eq=contrast={grading[0]:.3f}:saturation={grading[1]:.3f}:brightness={grading[2]:.3f}" if options["color_grading"] and options.get("effect_color_grading", True) else "null"
+        effect_options = dict(options)
+        effect_options["effect_micro_zoom"] = bool(options.get("effect_micro_zoom") and
+                                                   (crop_verified or crop_mode in STRICT_VERTICAL_MODES) and
+                                                   crop_meta.get("zoom_safe", True))
+        effect_graph, effect_row = cinematic_finishing.effect_filter(effect_options,
+                                                                       crop_verified=crop_verified or crop_mode in STRICT_VERTICAL_MODES)
+        if options.get("effect_micro_zoom") and not effect_options.get("effect_micro_zoom"):
+            effect_row.setdefault("requested", {})["micro_zoom"] = True
+            effect_row["micro_zoom"] = "BLOCKED_NO_COMPOSITION_RESERVE"
+        effect_row.update({"segment_index": i, "source_id": seg.get("source_id"), "anchor_class": anchor_class or "target_character"})
+        effects_rows.append(effect_row)
         video_chain = f"[{i}:v]setpts=PTS/{speed:.5f},fps={FPS}"
         if safe_letterbox:
             # Keep the source aspect ratio but replace dominant black bars by
@@ -5640,7 +5713,7 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
                          if adaptive_foreground else "(H-h)/2")
             filters.append(video_chain + f",split=2[bg{i}][fg{i}];[bg{i}]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=20:10,eq=brightness=-0.08[bgf{i}];[fg{i}]{foreground_scale},format=rgba[fgf{i}];[bgf{i}][fgf{i}]overlay=x='{overlay_x}':y='{overlay_y}',{eq},setsar=1[v{i}]")
         else:
-            filters.append(video_chain + f",{scale},{crop},{eq},setsar=1[v{i}]")
+            filters.append(video_chain + f",{scale},{crop},{eq},{effect_graph},setsar=1[v{i}]")
         video_labels.append((f"v{i}", float(seg["timeline_out"]) - float(seg["timeline_in"])))
         retain_audio = options.get("audio_mode") in {"dialogue_intro_music", "music_key_dialogue", "dialogue_music", "original_audio"} or options["keep_original_dialogue"]
         if retain_audio and source_has_audio:
@@ -5720,7 +5793,7 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
                                       # single-pass loudnorm target survives
                                       # amix and codec quantisation unchanged.
                                       + ",volume=-2.4dB,alimiter=limit=-4dB"
-                                      if options.get("edit_mode") == "character_edit" else
+                                      if _is_character_edit(options) else
                                       "alimiter=limit=-1dB," + cinematic_contract.canonical_audio())
             music_mix = "music_for_mix"
             if options.get("audio_mode") == "dialogue_intro_music":
@@ -5782,6 +5855,14 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
                                                             "detector": "YuNet frequent sampling with cross-event target appearance matching",
                                                             "trajectory_renderer": "ffmpeg dynamic crop window from smoothed normalized centres",
                                                             "identity_note": "Every character-edit crop is tied to the Director-approved target reference; arbitrary face tracks are rejected."})
+    _json_write(output.parent / "effects-report.json", {
+        "version": "cinematic-effects-6f1", "preset": options.get("visual_preset", "natural_cinematic"),
+        "intensity_percent": options.get("effects_intensity_percent", 25),
+        "individual_effects": {key: bool(options.get(key)) for key in cinematic_finishing.EFFECT_KEYS.values()},
+        "rows": effects_rows, "random_distortions": False, "subtitle_filter_isolated": True,
+        "quality_policy": {"micro_zoom": "only_with_saved_or_measured_strict_crop",
+                            "no_mirroring": True, "no_letterbox_or_blur_for_narrative_character": bool(strict_vertical)},
+    })
     # Render into a unique candidate and publish only after the complete
     # encode, caption pass and music fingerprint check succeed.  A repeat
     # render must never destroy the last successful result while it is being
@@ -5796,6 +5877,8 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
     cmd += ["-t", f"{planned_duration:.3f}", "-c:v", "libx264", "-preset", "medium", "-crf", "19", "-r", "30", "-pix_fmt", "yuv420p"]
     if audio:
         cmd += ["-c:a", "aac", "-b:a", "192k", "-ac", "2"]
+    cmd += cinematic_finishing.ffmpeg_metadata_args(options.get("export_metadata") or {},
+                                                     audio_language=options.get("audio_language") or options.get("caption_language") or "")
     cmd += ["-movflags", "+faststart", str(render_output)]
     if voice_component_label:
         voice_label = "voice_stem" if voice_component_label == "voice_stem" else "aout"
@@ -5815,7 +5898,10 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
             caption_cmd = ["ffmpeg", "-y", "-v", "error", "-i", str(render_output), "-vf", subtitle_filter,
                            "-map", "0:v:0", "-map", "0:a?", "-c:v", "libx264", "-preset", "medium", "-crf", "19",
                            "-pix_fmt", "yuv420p", "-r", str(FPS), "-fps_mode", "cfr", "-t", f"{planned_duration:.3f}",
-                           "-c:a", "copy", "-movflags", "+faststart", str(candidate)]
+                           "-c:a", "copy"]
+            caption_cmd += cinematic_finishing.ffmpeg_metadata_args(options.get("export_metadata") or {},
+                                                                      audio_language=options.get("audio_language") or options.get("caption_language") or "")
+            caption_cmd += ["-movflags", "+faststart", str(candidate)]
             _ffmpeg_cancel(caption_cmd, cancel=cancel)
         caption_comparison = _compare_caption_frames(candidate, render_output if render_output != candidate else None,
                                                       output.parent / "captions-timeline.json",
@@ -5891,7 +5977,7 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
                 shutil.copyfile(speech_stem, output.parent / "original-audio-component.wav")
             except OSError as exc:
                 stem_errors.append(f"original_audio_component: {str(exc)[:180]}")
-        _json_write(output.parent / "audio-metrics.json", {"version": "cinematic-audio-6c5", "stems": audio_stems,
+        _json_write(output.parent / "audio-metrics.json", {"version": "cinematic-audio-6f1", "stems": audio_stems,
                                                              "final_mix": final_mix_metrics,
                                                              "final_mix_windows": _audio_window_metrics(candidate, retained_windows),
                                                              "speech_component_windows": speech_window_metrics,
@@ -5996,6 +6082,27 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
         if audio and not cinematic_contract.duration_matches(output_info.get("audio_duration"), planned_duration, DURATION_TOLERANCE):
             raise RuntimeError(f"The audio stream duration does not match the edit timeline: "
                                f"actual={output_info.get('audio_duration')!r}s, planned={planned_duration:.3f}s.")
+        probe_raw = media.run(["ffprobe", "-v", "error", "-print_format", "json", "-show_format", "-show_streams", str(candidate)], timeout=120)
+        probe_data = json.loads(probe_raw)
+        probe_streams = probe_data.get("streams") or []
+        format_tags = (probe_data.get("format") or {}).get("tags") or {}
+        data_streams = [str(row.get("codec_type") or "") for row in probe_streams
+                        if str(row.get("codec_type") or "") not in {"video", "audio"}]
+        requested_metadata = options.get("export_metadata") or {}
+        _json_write(output.parent / "metadata-report.json", {
+            "version": "cinematic-metadata-6f1", "requested": requested_metadata,
+            "actual_format_tags": {key: format_tags.get(key) for key in ("title", "description", "artist", "author", "comment", "language", "creation_time", "copyright") if format_tags.get(key)},
+            "stream_types": [str(row.get("codec_type") or "") for row in probe_streams],
+            "data_streams": data_streams, "chapters": "NOT_COPIED",
+            "inherited_source_metadata": "CLEARED_EXPLICITLY", "status": "PASS" if not data_streams else "BLOCKED",
+            "policy": "Only explicitly supplied metadata and valid video/audio coding metadata are retained.",
+        })
+        _json_write(output.parent / "source-provenance.json", cinematic_finishing.source_provenance(
+            source={**source_info, "name": source.name}, source_sha256=str(plan.get("source_sha256") or "NOT_RECORDED"),
+            music={"track_id": plan.get("track_id") or options.get("music_track_id") or ""},
+            license_data=plan.get("license") or {}, external_director=plan.get("external_director")))
+        _json_write(output.parent / "publication-metadata.json", cinematic_finishing.publication_package(
+            metadata=requested_metadata, plan=plan, license_data=plan.get("license") or {}, output_name=output.name))
         foreground_pixels = _foreground_pixel_verification(candidate, plan, crop_diagnostics)
         for item in foreground_pixels.get("segments") or []:
             index = int(item.get("segment_index") or 0)
@@ -6128,7 +6235,9 @@ def public_job(job: dict) -> dict:
                               ("captions.ass", "captions_ass"), ("captions.srt", "captions_srt"), ("quality-gate.json", "quality_gate"),
                               ("error.json", "error"), ("render-contract.json", "render_contract"),
                              ("director-report.json", "director_report"), ("crop-diagnostics.json", "crop_diagnostics"),
-                             ("audio-metrics.json", "audio_metrics"), ("contact-sheet.jpg", "contact_sheet"),
+                              ("audio-metrics.json", "audio_metrics"), ("contact-sheet.jpg", "contact_sheet"),
+                              ("effects-report.json", "effects_report"), ("metadata-report.json", "metadata_report"),
+                              ("source-provenance.json", "source_provenance"), ("publication-metadata.json", "publication_metadata"),
                               ("global-discovery.json", "global_discovery"), ("director-shot-report.json", "director_shot_report"),
                               ("selection-audit.json", "selection_audit"), ("target-material-blocker.json", "target_material_blocker"),
                               ("character-coverage.json", "character_coverage"), ("crop-trajectory.json", "crop_trajectory"),
@@ -6252,7 +6361,9 @@ def rerender(uid: str, jid: str, changes: dict | None = None) -> dict:
         old = normalize_options(job.get("effective_options") or job.get("options") or {})
         allowed = {key: changes[key] for key in ("caption_mode", "caption_style", "caption_language", "caption_size", "caption_position",
                                                    "caption_color", "caption_highlight_color", "audio_mode", "keep_original_dialogue",
-                                                   "audio_ducking") if key in changes}
+                                                   "audio_ducking", "visual_preset", "effects_intensity_percent", "effect_color_grading",
+                                                   "effect_micro_zoom", "effect_vignette", "effect_film_grain", "effect_music_accents",
+                                                   "effect_transitions", "narrative_context_policy", "export_metadata", "publication_metadata") if key in changes}
         if allowed:
             updated = normalize_options({**old, **allowed})
             job["effective_options"] = updated
@@ -6416,7 +6527,7 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                                                        float(job.get("source", {}).get("duration") or 0),
                                                        output_dir=job_dir, cancel=cancel)
     if not options.get("ai_scene_selector"):
-        if options.get("edit_mode") == "character_edit" and user_reference:
+        if _is_character_edit(options) and user_reference:
             return {"status": "available" if global_report.get("status") == "ready" else "fallback_local",
                     "model": "local-global-retrieval", "discovery_model": "local-global-retrieval",
                     "director_model": director_model, "calls": 0, "tokens": 0, "estimated_cost_usd": 0.0,
@@ -6436,7 +6547,7 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
         return {"status": "not_requested", "model": "", "discovery_model": primary_model, "director_model": director_model,
                 "calls": 0, "estimated_cost_usd": None,
                 "semantic": False}
-    candidates = _event_candidates(events, 32 if options.get("edit_mode") == "character_edit" else 8)
+    candidates = _event_candidates(events, 32 if _is_character_edit(options) else 8)
     if not candidates:
         return {"status": "fallback_local", "model": primary_model, "calls": 0,
                 "estimated_cost_usd": None, "semantic": False, "error": "No grouped events for AI review."}
@@ -6603,9 +6714,9 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
         # a false billing claim. A user can opt out by using one model.
         ranked_recommendations = [event_id for event_id, _ in sorted(recs.items(), key=lambda item: (-float(item[1].get("score") or 0), item[1].get("rank", 0)))]
         retrieved_events = list((global_report or {}).get("confirmed_event_ids") or [])
-        director_limit = 8 if options.get("edit_mode") == "character_edit" else 4
+        director_limit = 8 if _is_character_edit(options) else 4
         candidate_priority = (retrieved_events + ranked_recommendations
-                              if options.get("edit_mode") == "character_edit" and retrieved_events
+                              if _is_character_edit(options) and retrieved_events
                               else ranked_recommendations + retrieved_events)
         director_ids = list(dict.fromkeys(candidate_priority + [str(x["event_id"]) for x in discovery_rows]))[:director_limit]
         if not director_ids:
@@ -6795,6 +6906,7 @@ def character_coverage_report(plan: dict, crop_rows: list[dict] | None) -> dict:
     total = sum(max(0.0, float(row.get("timeline_out") or 0) - float(row.get("timeline_in") or 0))
                  for row in segments)
     target_seconds = 0.0
+    context_seconds = 0.0
     mode_seconds = {}
     fallback_rows = 0
     adaptive_seconds = 0.0
@@ -6804,7 +6916,10 @@ def character_coverage_report(plan: dict, crop_rows: list[dict] | None) -> dict:
         length = max(0.0, float(segment.get("timeline_out") or 0) - float(segment.get("timeline_in") or 0))
         mode = str(crop.get("mode") or "unknown")
         mode_seconds[mode] = round(mode_seconds.get(mode, 0.0) + length, 3)
-        target_seconds += length * max(0.0, min(1.0, float(crop.get("target_time_coverage") or 0)))
+        if str(crop.get("anchor_class") or "") == "context_face" or crop.get("identity_credited") is False:
+            context_seconds += length
+        else:
+            target_seconds += length * max(0.0, min(1.0, float(crop.get("target_time_coverage") or 0)))
         if mode not in {"crop_dynamic", "crop_static"}:
             fallback_rows += 1
         if mode == "adaptive_foreground":
@@ -6826,6 +6941,9 @@ def character_coverage_report(plan: dict, crop_rows: list[dict] | None) -> dict:
             "target_presence_seconds": round(target_seconds, 3),
             "target_presence_share": round(target_seconds / denominator, 4), "target_presence_target": 0.80,
             "target_presence_status": "PASS" if target_seconds / denominator >= 0.80 else "BLOCKED",
+            "context_frame_seconds": round(context_seconds, 3),
+            "context_frame_share": round(context_seconds / denominator, 4),
+            "context_frames_identity_credit": 0.0,
             "vertical_composition_seconds": round(vertical_seconds, 3),
             "vertical_composition_share": round(vertical_seconds / denominator, 4),
             "vertical_composition_target": 1.0,
@@ -6905,7 +7023,8 @@ def quality_gate(plan: dict, output: Path, captions_timeline: Path | None = None
                 crop_valid = False
     checks["crop_trajectory"] = crop_valid
     coverage = character_coverage_report(plan, crop_rows)
-    character_edit = plan.get("edit_mode") == "character_edit" and bool(plan.get("target_subject_reference"))
+    character_edit = _is_character_edit(plan) and (bool(plan.get("target_subject_reference")) or
+                                                    bool(plan.get("external_director")))
     if character_edit:
         checks["character_presence_target"] = coverage["target_presence_status"] == "PASS"
         checks["vertical_composition_target"] = coverage["vertical_composition_status"] == "PASS"
@@ -6920,7 +7039,7 @@ def quality_gate(plan: dict, output: Path, captions_timeline: Path | None = None
             coverage["adaptive_foreground_visibility_status"] = "BLOCKED"
     audio_metrics_path = output.parent / "audio-metrics.json" if output else None
     audio_metrics = _json_read(audio_metrics_path, {}) if audio_metrics_path else {}
-    checks["audio_component_diagnostics"] = isinstance(audio_metrics, dict) and audio_metrics.get("version") in {"cinematic-audio-6c", "cinematic-audio-6c1", "cinematic-audio-6c4", "cinematic-audio-6c5"}
+    checks["audio_component_diagnostics"] = isinstance(audio_metrics, dict) and audio_metrics.get("version") in {"cinematic-audio-6c", "cinematic-audio-6c1", "cinematic-audio-6c4", "cinematic-audio-6c5", "cinematic-audio-6f1"}
     true_peak = ((audio_metrics.get("final_mix") or {}).get("true_peak") or {}) if isinstance(audio_metrics, dict) else {}
     checks["true_peak_measured"] = true_peak.get("status") == "MEASURED"
     balance = audio_metrics.get("speech_music_balance") if isinstance(audio_metrics, dict) else None
@@ -6964,6 +7083,15 @@ def quality_gate(plan: dict, output: Path, captions_timeline: Path | None = None
         checks["integrated_loudness_target"] = (loudness.get("status") == "MEASURED" and integrated is not None and -16.0 <= float(integrated) <= -14.0)
         checks["short_term_loudness_measured"] = isinstance(short_term, dict) and int(short_term.get("samples") or 0) > 0
         checks["true_peak_target"] = true_peak.get("status") == "MEASURED" and peak is not None and float(peak) <= -1.0
+    if _is_narrative_character_edit(plan):
+        effects_report = _json_read(output.parent / "effects-report.json", {}) if output else {}
+        metadata_report = _json_read(output.parent / "metadata-report.json", {}) if output else {}
+        checks["effects_report"] = isinstance(effects_report, dict) and effects_report.get("version") == "cinematic-effects-6f1"
+        checks["metadata_report"] = isinstance(metadata_report, dict) and metadata_report.get("status") == "PASS"
+        checks["strict_narrative_context_policy"] = plan.get("narrative_context_policy") == "allow_dialogue_context"
+        checks["context_not_identity_credit"] = all(
+            str(row.get("anchor_class") or "") != "context_face" or not bool(row.get("identity_credited"))
+            for row in (crop_rows or []))
     caption_pixel_check = {"status": "NOT_APPLICABLE", "checked_frames": 0}
     if not captions_disabled:
         caption_pixel_check = _verify_caption_pixels(output, captions_timeline, str(caption_meta.get("position") or "bottom"))
@@ -7158,7 +7286,7 @@ def _run_job(job: dict):
             if not isinstance(ai_notes, dict):
                 ai_notes = {"status": "not_requested"}
             narrative_report = {"status": "NOT_APPLICABLE", "candidates": []}
-            if options.get("edit_mode") == "character_edit":
+            if _is_character_edit(options):
                 dialogue = _read_existing_dialogue(job)
                 dialogue = _preplan_dialogue_context(source, scenes, options, job, dialogue, cancel=cancelled)
                 events = analyze_events(scenes, Path(job["dir"]), dialogue=dialogue, cancel=cancelled)
@@ -7176,7 +7304,7 @@ def _run_job(job: dict):
             # Keep the canonical index returned by _preplan_dialogue_context;
             # rereading the older bounded caption cache here would silently
             # discard the current Stage 6E.1 word set during a rebuild.
-            dialogue = dialogue if options.get("edit_mode") == "character_edit" else []
+            dialogue = dialogue if _is_character_edit(options) else []
             semantic_blocks = cinematic_stage6d.build_semantic_blocks(events, scenes, dialogue)
             if options.get("semantic_director_v3"):
                 provenance = options.get("_stage6e_semantic_provenance") or cinematic_stage6e.semantic_provenance(
@@ -7290,7 +7418,7 @@ def _run_job(job: dict):
                 events = analyze_events(scenes, Path(job["dir"]), dialogue=dialogue, cancel=cancelled)
             narrative_report = _prepare_stage6e_narrative_candidates(dialogue, scenes, events, options, Path(job["dir"]))
             options["_resolved_target_reference_shot_ids"] = _resolve_target_reference_shot_ids(scenes, options)
-            if options.get("edit_mode") == "character_edit" and options.get("_resolved_target_reference_shot_ids"):
+            if _is_character_edit(options) and options.get("_resolved_target_reference_shot_ids"):
                 _update(job, stage="Global Character Discovery: preparing reference frames", progress=0.36)
             semantic_blocks = cinematic_stage6d.build_semantic_blocks(events, scenes, dialogue)
             _json_write(_job_file(job, "semantic-blocks.json"), {"version": cinematic_stage6d.SEMANTIC_VERSION,

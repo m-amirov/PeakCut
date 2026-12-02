@@ -13,9 +13,85 @@ sys.path.insert(0, str(ROOT))
 from studio import cinematic
 from studio import cinematic_stage6d
 from studio import cinematic_stage6e
+from tools import stage6f4_production_parity as parity
 
 
 class ProductionParityDirectorTests(unittest.TestCase):
+    def _complete_dialogue_sequence(self, prefix, start, shot_count):
+        unit_start = float(start)
+        unit_end = unit_start + float(shot_count)
+        segments = [{"source_id": f"{prefix}::sub-scene-{index:04d}",
+                     "candidate_id": prefix, "source_in": unit_start + index,
+                     "source_out": unit_start + index + 1.0,
+                     "timeline_in": float(index), "timeline_out": float(index + 1)}
+                    for index in range(shot_count)]
+        blocks = [{"source_intervals": [{"source_id": f"{prefix}::sub-scene-{index:04d}",
+                                         "start": unit_start + index,
+                                         "end": unit_start + index + 1.0}
+                                        for index in range(shot_count)],
+                   "dialogue_units": [{"id": f"dialogue-{shot_count}",
+                                       "start": unit_start, "end": unit_end, "complete": True,
+                                       "boundary_proof": "pause_after"}]}]
+        return segments, blocks
+
+    def test_parity_accepts_complete_dialogue_across_three_source_shots(self):
+        segments, blocks = self._complete_dialogue_sequence("director-candidate-0012", 100.0, 3)
+        for index, segment in enumerate(segments):
+            result = parity.speech_status([], blocks, segment["source_id"],
+                                          segment["source_in"], segment["source_out"],
+                                          external_segments=segments, segment_index=index)
+            self.assertEqual(result["status"], "PASS")
+            self.assertEqual(result["reason"], "complete_dialogue_unit_is_contained_in_contiguous_source_sequence")
+
+    def test_parity_accepts_complete_dialogue_across_seven_source_shots(self):
+        segments, blocks = self._complete_dialogue_sequence("director-candidate-0029", 200.0, 7)
+        for index, segment in enumerate(segments):
+            result = parity.speech_status([], blocks, segment["source_id"],
+                                          segment["source_in"], segment["source_out"],
+                                          external_segments=segments, segment_index=index)
+            self.assertEqual(result["status"], "PASS")
+
+    def test_parity_keeps_partial_dialogue_and_sequence_gaps_blocked(self):
+        segments, blocks = self._complete_dialogue_sequence("director-candidate-0011", 300.0, 3)
+        partial = dict(segments[1])
+        partial["source_id"] = "director-candidate-0023"
+        partial["candidate_id"] = "director-candidate-0023"
+        result = parity.speech_status([], blocks, partial["source_id"],
+                                      partial["source_in"], partial["source_out"],
+                                      external_segments=[partial], segment_index=0)
+        self.assertEqual(result["status"], "FAIL")
+        self.assertEqual(result["reason"], "interval_truncates_complete_dialogue_unit")
+
+        broken = [dict(segments[0]), dict(segments[1]), dict(segments[2])]
+        broken[1]["source_in"] += 0.25
+        broken[1]["source_out"] += 0.25
+        result = parity.speech_status([], blocks, broken[0]["source_id"],
+                                      broken[0]["source_in"], broken[0]["source_out"],
+                                      external_segments=broken, segment_index=0)
+        self.assertEqual(result["status"], "FAIL")
+        self.assertEqual(result["reason"], "source_sequence_gap")
+
+    def test_narrative_package_selection_deduplicates_cache_and_reserves_visual_only(self):
+        candidates = [
+            {"candidate_id": "dialogue-0219", "complete_utterance": True,
+             "source_timestamps": {"start": 1.0, "end": 3.0},
+             "visual_candidates": [{"source_id": "scene-1", "source_in": 1.0, "source_out": 3.0,
+                                     "identity_status": "confirmed", "vertical_crop_status": "confirmed"}]},
+            {"candidate_id": "visual-0001", "candidate_kind": "visual_interval_without_detected_speech",
+             "visual_candidates": [{"source_id": "scene-2", "source_in": 4.0, "source_out": 5.0,
+                                     "identity_status": "confirmed", "vertical_crop_status": "confirmed"}]},
+            {"candidate_id": "ordinary", "complete_utterance": True,
+             "visual_candidates": [{"source_id": "scene-3", "source_in": 6.0, "source_out": 7.0,
+                                     "identity_status": "not_confirmed", "vertical_crop_status": "not_confirmed"}]},
+        ]
+        selected, metadata = cinematic._select_narrative_candidates(
+            candidates, {"duration": 30}, {"candidate_ids": ["dialogue-0219", "dialogue-0219"]})
+        ids = [row["candidate_id"] for row in selected]
+        self.assertEqual(len(ids), len(set(ids)))
+        self.assertIn("dialogue-0219", ids)
+        self.assertIn("visual-0001", ids)
+        self.assertFalse(metadata["cached_scope_proven"])
+
     def _fixture(self, root: Path):
         scenes = [{"id": "shot-1", "start": 0.0, "end": 2.0, "duration": 2.0}]
         events = [{"id": "event-1", "start": 0.0, "end": 2.0, "duration": 2.0,

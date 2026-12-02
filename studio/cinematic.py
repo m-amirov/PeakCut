@@ -6978,10 +6978,78 @@ def _director_budget_plan(job: dict, options: dict, package: dict | None = None)
 
 
 def _narrative_candidate_source_seconds(candidate: dict) -> float:
-    values = [candidate.get("real_duration_seconds") or 0.0]
-    values.extend(item.get("duration_seconds") or 0.0
-                  for item in (candidate.get("visual_candidates") or []) if isinstance(item, dict))
-    return max([float(value or 0.0) for value in values] + [0.0])
+    intervals = []
+    for item in (candidate.get("visual_candidates") or []):
+        if not isinstance(item, dict):
+            continue
+        identity = str(item.get("identity_status") or "").lower()
+        crop = str(item.get("vertical_crop_status") or "").lower()
+        if identity not in {"confirmed", "pass"} or crop not in {"confirmed", "pass"}:
+            continue
+        try:
+            left, right = float(item.get("source_in")), float(item.get("source_out"))
+        except (TypeError, ValueError):
+            continue
+        if right > left:
+            intervals.append((str(item.get("source_id") or ""), left, right))
+    # Candidate context windows can be much wider than the independently
+    # crop-confirmed source intervals.  Count only the unique verified source
+    # footprints when ranking package reserve; never sum surrounding context.
+    merged = []
+    by_parent = {}
+    for source_id, left, right in intervals:
+        parent = source_id.split("::sub-", 1)[0]
+        by_parent.setdefault(parent, []).append((left, right))
+    for rows in by_parent.values():
+        for left, right in sorted(rows):
+            if merged and left <= merged[-1][1] + 0.001:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], right))
+            else:
+                merged.append((left, right))
+    return round(sum(right - left for left, right in merged), 3)
+
+
+def _merge_narrative_candidates(candidates: list[dict]) -> tuple[list[dict], int]:
+    """Deduplicate logical candidate IDs while retaining distinct variants."""
+    merged = {}
+    duplicate_count = 0
+    list_fields = ("visual_candidates", "visual_intervals", "source_shot_ids", "event_ids", "characters")
+
+    def unique_values(values):
+        unique, seen = [], set()
+        for value in values or []:
+            marker = json.dumps(value, ensure_ascii=False, sort_keys=True) if isinstance(value, dict) else str(value)
+            if marker in seen:
+                continue
+            seen.add(marker)
+            unique.append(value)
+        return unique
+
+    for row in candidates:
+        if not isinstance(row, dict) or not row.get("candidate_id"):
+            continue
+        candidate_id = str(row.get("candidate_id"))
+        if candidate_id not in merged:
+            merged[candidate_id] = dict(row)
+            for key in list_fields:
+                merged[candidate_id][key] = unique_values(row.get(key) or [])
+            continue
+        duplicate_count += 1
+        target = merged[candidate_id]
+        for key in list_fields:
+            target[key] = unique_values(list(target.get(key) or []) + list(row.get(key) or []))
+        for key in ("complete_utterance", "boundary_proof", "dialogue_unit_id", "text", "source_timestamps",
+                    "real_duration_seconds", "semantic_function", "audio_policy"):
+            if target.get(key) in (None, "", [], {}) and row.get(key) not in (None, "", [], {}):
+                target[key] = row.get(key)
+    return list(merged.values()), duplicate_count
+
+
+def _has_verified_visual_candidate(candidate: dict) -> bool:
+    return any(isinstance(item, dict) and
+               str(item.get("identity_status") or "").lower() in {"confirmed", "pass"} and
+               str(item.get("vertical_crop_status") or "").lower() in {"confirmed", "pass"}
+               for item in (candidate.get("visual_candidates") or []))
 
 
 def _narrative_candidate_score(candidate: dict) -> tuple:
@@ -7005,21 +7073,52 @@ def _narrative_candidate_score(candidate: dict) -> tuple:
 
 def _select_narrative_candidates(candidates: list[dict], options: dict, cached_notes: dict | None = None) -> tuple[list[dict], dict]:
     """Select a deterministic, source-backed Director subset without ID exceptions."""
-    usable = [row for row in candidates if isinstance(row, dict) and row.get("candidate_id")]
+    usable, duplicate_count = _merge_narrative_candidates(candidates)
     ranked = sorted(usable, key=_narrative_candidate_score)
     by_id = {str(row.get("candidate_id")): row for row in usable}
     cached_ids = []
-    if isinstance(cached_notes, dict):
-        cached_ids = [str(value) for value in cached_notes.get("candidate_ids") or [] if str(value) in by_id]
+    cached_scope_proven = isinstance(cached_notes, dict) and bool(
+        cached_notes.get("director_scope_fingerprint") or cached_notes.get("package_scope_fingerprint"))
+    if cached_scope_proven:
+        cached_ids = list(dict.fromkeys(str(value) for value in cached_notes.get("candidate_ids") or []
+                                       if str(value) in by_id))
     target_seconds = max(24.0, float(options.get("duration") or 30.0) * 1.6)
     max_count = min(len(ranked), max(48, min(128, int(math.ceil(target_seconds / 0.75)))) )
     selected, selected_ids, selected_events = [], set(), set()
     reserve_seconds = 0.0
-    # A cached source-bound response is a legitimate relevance signal, but the
-    # IDs are still filtered through the current index and never hard-coded.
+    protected_speech = [row for row in ranked if row.get("complete_utterance") is True and
+                        _has_verified_visual_candidate(row)]
+    visual_only_reserve = [row for row in ranked
+                           if row.get("candidate_kind") == "visual_interval_without_detected_speech" and
+                           _has_verified_visual_candidate(row)]
+    # Current complete speech with exact crop evidence and independently
+    # verified visual-only intervals are both required Director inputs.  They
+    # are reserved before any cached relevance so stale cache IDs cannot evict
+    # source-backed material from the package.
+    protected = []
+    protected_ids = set()
+    for row in protected_speech + visual_only_reserve:
+        candidate_id = str(row.get("candidate_id"))
+        if candidate_id in protected_ids:
+            continue
+        protected_ids.add(candidate_id)
+        protected.append(row)
+    max_count = max(max_count, len(protected))
+    for row in protected:
+        candidate_id = str(row.get("candidate_id"))
+        if candidate_id in selected_ids:
+            continue
+        selected.append(row)
+        selected_ids.add(candidate_id)
+        selected_events.update(str(value) for value in row.get("event_ids") or [] if value)
+        reserve_seconds += _narrative_candidate_source_seconds(row)
+    # A cached source-bound response is a relevance signal only after an
+    # explicit scope fingerprint is present; older cache entries fail closed.
     for candidate_id in cached_ids:
         if len(selected) >= max_count:
             break
+        if candidate_id in selected_ids:
+            continue
         row = by_id[candidate_id]
         selected.append(row)
         selected_ids.add(candidate_id)
@@ -7045,8 +7144,13 @@ def _select_narrative_candidates(candidates: list[dict], options: dict, cached_n
         reserve_seconds += _narrative_candidate_source_seconds(row)
         if len(selected) >= 24 and reserve_seconds >= target_seconds:
             break
-    return selected, {"method": "complete_utterance_then_technical_duration_event_diversity_visual_reserve",
+    return selected, {"method": "unique_complete_speech_plus_verified_visual_reserve_then_event_diversity",
                       "full_candidate_count": len(usable), "submitted_candidate_count": len(selected),
+                      "submitted_unique_candidate_count": len({str(row.get("candidate_id")) for row in selected}),
+                      "duplicate_candidate_count_removed": duplicate_count,
+                      "cached_scope_proven": cached_scope_proven,
+                      "protected_complete_speech_candidate_ids": [str(row.get("candidate_id")) for row in protected_speech],
+                      "verified_visual_only_candidate_ids": [str(row.get("candidate_id")) for row in visual_only_reserve],
                       "submitted_candidate_ids": [str(row.get("candidate_id")) for row in selected],
                       "submitted_source_reserve_seconds": round(reserve_seconds, 3),
                       "target_source_reserve_seconds": round(target_seconds, 3),

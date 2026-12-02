@@ -120,7 +120,82 @@ def matching_block(blocks, source_id, left, right):
     return result
 
 
-def speech_status(candidates, blocks, source_id, left, right):
+def _external_sequence_rows(external_segments, segment_index):
+    """Return the source/timeline sequence owning one external row."""
+    if not isinstance(external_segments, list) or not (0 <= int(segment_index) < len(external_segments)):
+        return []
+    current = external_segments[int(segment_index)]
+    current_candidate = str(current.get("candidate_id") or "")
+    current_base = str(current.get("source_id") or "").split("::sub-", 1)[0]
+    current_block = str(current.get("semantic_block_id") or "")
+    scoped = []
+    for ordinal, row in enumerate(external_segments):
+        if not isinstance(row, dict):
+            continue
+        row_candidate = str(row.get("candidate_id") or "")
+        row_base = str(row.get("source_id") or "").split("::sub-", 1)[0]
+        row_block = str(row.get("semantic_block_id") or "")
+        if ((current_candidate and row_candidate == current_candidate) or
+                (current_base and row_base == current_base) or
+                (current_block and row_block == current_block)):
+            scoped.append((ordinal, row))
+    if not scoped:
+        scoped = [(int(segment_index), current)]
+    return [row for _ordinal, row in sorted(
+        scoped, key=lambda item: (number(item[1].get("source_in")),
+                                  number(item[1].get("timeline_in")), item[0]))]
+
+
+def _sequence_integrity(rows, tolerance=0.02):
+    """Require ordered, gap-free, non-overlapping source and timeline rows."""
+    if not rows:
+        return {"status": "FAIL", "reason": "empty_source_sequence"}
+    source_gaps, source_overlaps, timeline_gaps, timeline_overlaps = [], [], [], []
+    for previous, current in zip(rows, rows[1:]):
+        source_delta = number(current.get("source_in")) - number(previous.get("source_out"))
+        if source_delta > tolerance:
+            source_gaps.append(round(source_delta, 6))
+        elif source_delta < -tolerance:
+            source_overlaps.append(round(-source_delta, 6))
+        if previous.get("timeline_out") is not None and current.get("timeline_in") is not None:
+            timeline_delta = number(current.get("timeline_in")) - number(previous.get("timeline_out"))
+            if timeline_delta > tolerance:
+                timeline_gaps.append(round(timeline_delta, 6))
+            elif timeline_delta < -tolerance:
+                timeline_overlaps.append(round(-timeline_delta, 6))
+    if source_gaps:
+        return {"status": "FAIL", "reason": "source_sequence_gap", "gaps_seconds": source_gaps}
+    if source_overlaps:
+        return {"status": "FAIL", "reason": "source_sequence_overlap_or_repeat", "overlaps_seconds": source_overlaps}
+    if timeline_gaps:
+        return {"status": "FAIL", "reason": "timeline_sequence_gap", "gaps_seconds": timeline_gaps}
+    if timeline_overlaps:
+        return {"status": "FAIL", "reason": "timeline_sequence_overlap_or_repeat", "overlaps_seconds": timeline_overlaps}
+    return {"status": "PASS", "reason": "ordered_gap_free_source_and_timeline_sequence",
+            "source_ids": [str(row.get("source_id") or "") for row in rows]}
+
+
+def _sequence_covers(rows, left, right):
+    ranges = sorted((number(row.get("source_in")), number(row.get("source_out")))
+                    for row in rows if number(row.get("source_out")) > number(row.get("source_in")))
+    cursor = number(left)
+    for row_left, row_right in ranges:
+        if row_right <= cursor + 0.001:
+            continue
+        if row_left > cursor + 0.02:
+            return False
+        cursor = max(cursor, row_right)
+        if cursor >= number(right) - 0.02:
+            return True
+    return cursor >= number(right) - 0.02
+
+
+def speech_status(candidates, blocks, source_id, left, right, *, external_segments=None, segment_index=None):
+    sequence_rows = _external_sequence_rows(external_segments, segment_index) if segment_index is not None else []
+    sequence_integrity = _sequence_integrity(sequence_rows) if sequence_rows else None
+    if sequence_integrity and sequence_integrity.get("status") != "PASS":
+        return {"status": "FAIL", "reason": sequence_integrity.get("reason"),
+                "sequence_integrity": sequence_integrity}
     matches = matching_candidates(candidates, source_id, left, right)
     units = []
     for block in matching_block(blocks, source_id, left, right):
@@ -137,8 +212,9 @@ def speech_status(candidates, blocks, source_id, left, right):
                 return {"status": "FAIL", "reason": "candidate_incomplete_utterance",
                         "candidate_ids": [str(candidate.get("candidate_id"))]}
             if candidate.get("complete_utterance") is True and not covers(left, right, boundary[0], boundary[1]):
-                return {"status": "FAIL", "reason": "interval_truncates_complete_utterance",
-                        "candidate_ids": [str(candidate.get("candidate_id"))], "utterance_interval": boundary}
+                if not sequence_rows or not _sequence_covers(sequence_rows, boundary[0], boundary[1]):
+                    return {"status": "FAIL", "reason": "interval_truncates_complete_utterance",
+                            "candidate_ids": [str(candidate.get("candidate_id"))], "utterance_interval": boundary}
     for unit in units:
         uleft, uright = number(unit.get("start")), number(unit.get("end"))
         if not overlap(left, right, uleft, uright):
@@ -147,11 +223,17 @@ def speech_status(candidates, blocks, source_id, left, right):
             return {"status": "FAIL", "reason": "incomplete_or_unproven_dialogue_unit",
                     "dialogue_unit_id": unit.get("id"), "utterance_interval": [uleft, uright]}
         if not covers(left, right, uleft, uright):
-            return {"status": "FAIL", "reason": "interval_truncates_complete_dialogue_unit",
-                    "dialogue_unit_id": unit.get("id"), "utterance_interval": [uleft, uright]}
+            if not sequence_rows or not _sequence_covers(sequence_rows, uleft, uright):
+                return {"status": "FAIL", "reason": "interval_truncates_complete_dialogue_unit",
+                        "dialogue_unit_id": unit.get("id"), "utterance_interval": [uleft, uright],
+                        "sequence_integrity": sequence_integrity}
+            return {"status": "PASS", "reason": "complete_dialogue_unit_is_contained_in_contiguous_source_sequence",
+                    "dialogue_unit_id": unit.get("id"), "utterance_interval": [uleft, uright],
+                    "sequence_integrity": sequence_integrity}
         return {"status": "PASS", "reason": "complete_dialogue_unit_is_contained",
-                "dialogue_unit_id": unit.get("id")}
-    return {"status": "NOT_APPLICABLE", "reason": "no_current_dialogue_unit_overlaps_interval"}
+                "dialogue_unit_id": unit.get("id"), "sequence_integrity": sequence_integrity}
+    return {"status": "NOT_APPLICABLE", "reason": "no_current_dialogue_unit_overlaps_interval",
+            "sequence_integrity": sequence_integrity}
 
 
 def solver_status(capacity, source_id, left, right):
@@ -311,7 +393,8 @@ def main() -> int:
         classification = {"status": classification_status,
                           "external": external_class, "current": current_class,
                           "unknown_or_remainder_credited": False}
-        speech = speech_status(candidates, blocks, source_id, left, right)
+        speech = speech_status(candidates, blocks, source_id, left, right,
+                               external_segments=external_segments, segment_index=index)
         solver = solver_status(capacity, source_id, left, right)
         reasons = []
         if index_result["status"] != "PASS":

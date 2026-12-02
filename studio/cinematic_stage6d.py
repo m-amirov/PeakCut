@@ -338,6 +338,8 @@ def block_capacity_variants(blocks, scenes, approved_intervals=None, fps=30):
                          "identity_evidence": item.get("identity_evidence") or item.get("target_subject_evidence") or {},
                          "crop_evidence": item.get("crop_evidence") or {"status": "not_checked"},
                          "dialogue_boundary_evidence": evidence or {"status": "not_checked"},
+                         "anchor_class": str(item.get("anchor_class") or "target_character"),
+                         "crop_anchor": item.get("crop_anchor") or {},
                          "cache_status": item.get("cache_status") or "fresh_checked",
                          "reframe_center_x": item.get("reframe_center_x"),
                          "reframe_center_y": item.get("reframe_center_y"), "face_box": item.get("face_box"),
@@ -435,7 +437,11 @@ def block_capacity_variants(blocks, scenes, approved_intervals=None, fps=30):
                     continue
                 variant_required = covered_dialogue_ids
                 duration = round(_interval_union_seconds(group), 3)
-                identity_ok = all(_interval_evidence_status(row, "identity_evidence") == "confirmed" for row in group)
+                identity_ok = all(
+                    _interval_evidence_status(row, "identity_evidence") == "confirmed" or
+                    (str(row.get("anchor_class") or "") == "context_face" and
+                     (row.get("identity_evidence") or {}).get("identity_credited") is False)
+                    for row in group)
                 crop_ok = all(_interval_evidence_status(row, "crop_evidence") == "confirmed" for row in group)
                 boundary_ok = all(_interval_evidence_status(row, "dialogue_boundary_evidence") != "rejected" for row in group)
                 variant = {
@@ -453,6 +459,8 @@ def block_capacity_variants(blocks, scenes, approved_intervals=None, fps=30):
                                                      "reason": "no dialogue unit overlaps this visual interlude" if visual_only else "selected dialogue unit remains atomic"},
                     "crop_evidence": {"status": "PASS" if crop_ok else "NOT_CHECKED"},
                     "identity_evidence": {"status": "PASS" if identity_ok else "NOT_CHECKED"},
+                    "anchor_classes": sorted(set(str(row.get("anchor_class") or "target_character") for row in group)),
+                    "identity_credited": not any(str(row.get("anchor_class") or "") == "context_face" for row in group),
                     "dialogue_boundary_evidence": {"status": "PASS" if boundary_ok else "BLOCKED"},
                     "allowed_edit_boundaries": sorted(set(
                         [float(value) for value in (block.get("allowed_edit_boundaries") or [])] +

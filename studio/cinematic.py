@@ -139,6 +139,13 @@ def _is_narrative_character_edit(value) -> bool:
     mode = value.get("edit_mode") if isinstance(value, dict) else value
     return str(mode or "") == "narrative_character_edit"
 
+
+# Narrative Character Edit deliberately has a separate, proposed contract.  It
+# must never lower the established Strict Character Montage 80% threshold.
+NARRATIVE_PROPOSED_CONTRACT_VERSION = "narrative-character-edit-6f2-proposed"
+NARRATIVE_PROPOSED_TARGET_SHARE = 0.60
+NARRATIVE_PROPOSED_CONTEXT_SHARE = 0.40
+
 MUSIC_DIR = config.DATA_DIR / "music"
 MUSIC_FILES = MUSIC_DIR / "tracks"
 MUSIC_ANALYSIS = MUSIC_DIR / "analysis"
@@ -557,6 +564,9 @@ def normalize_options(options: dict | None) -> dict:
               "semantic_director_only"):
         out[k] = bool(out[k])
     requested_semantic_mode = bool(raw.get("semantic_director_v3") or raw.get("semantic_director_only"))
+    # The experimental automatic Narrative profile is opt-in through the
+    # explicit planning_mode sent by the ordinary UI.  A bare saved/legacy
+    # edit_mode must retain the Stage 6C.5 planner contract.
     out["planning_mode"] = str(raw.get("planning_mode") or
                                 ("semantic_director" if requested_semantic_mode else "stage6c5")).lower()
     if out["planning_mode"] not in {"stage6c5", "semantic_director"}:
@@ -1614,6 +1624,34 @@ def _validated_director_shot_ids(notes: dict | None, scenes: list[dict]) -> list
     return out
 
 
+def _validated_narrative_shot_ids(notes: dict | None, scenes: list[dict], key: str) -> list[str]:
+    """Return source shot IDs from the explicit Narrative Director split.
+
+    ``approved_shot_ids`` remains the backwards-compatible target list for
+    older cached Director responses.  New Narrative responses should provide
+    ``target_shot_ids`` and ``context_shot_ids`` separately so contextual
+    faces can never be credited as target identity.
+    """
+    if not isinstance(notes, dict) or notes.get("status") != "available":
+        return []
+    known = {str(x.get("id")) for x in scenes or [] if isinstance(x, dict)}
+    raw = notes.get(key)
+    if not isinstance(raw, list):
+        return []
+    return list(dict.fromkeys(str(value) for value in raw if str(value) in known))
+
+
+def _narrative_target_shot_ids(notes: dict | None, scenes: list[dict]) -> list[str]:
+    explicit = _validated_narrative_shot_ids(notes, scenes, "target_shot_ids")
+    return explicit or _validated_director_shot_ids(notes, scenes)
+
+
+def _narrative_context_shot_ids(notes: dict | None, scenes: list[dict]) -> list[str]:
+    target = set(_narrative_target_shot_ids(notes, scenes))
+    return [shot_id for shot_id in _validated_narrative_shot_ids(notes, scenes, "context_shot_ids")
+            if shot_id not in target]
+
+
 def _semantic_blocks(notes: dict | None, events: list[dict], scenes: list[dict], words: list[dict] | None = None,
                      provenance: dict | None = None) -> list[dict]:
     """Return blocks only when their ASR/VAD/scene/source provenance is current."""
@@ -1654,6 +1692,24 @@ def _semantic_notes_for_current_inputs(notes: dict | None, blocks: list[dict], p
         "target_subject_reference", "target_subject_id", "target_character",
         "global_discovery", "global_candidate_shot_ids", "global_candidate_event_ids",
         "identity_track_evidence", "target_character_present") if key in cached}
+    if _is_narrative_character_edit(options):
+        # Do not silently replace a stale Narrative response with the old
+        # local chronological/template Director.  A changed ASR/VAD/scene
+        # index requires a new source-bound response, which remains blocked
+        # until an explicitly authorized provider call is available.
+        return {**preserved, "status": "BLOCKED", "semantic_blocks": blocks,
+                "semantic_provenance": provenance, "director_sequence": {
+                    "status": "NOT_AVAILABLE", "block_ids": [], "rows": [],
+                    "transition_reasons": [], "errors": ["cached_director_response_stale"]},
+                "director_response_status": "STALE_INVALIDATED",
+                "stale_director_decisions": {
+                    "status": "INVALIDATED",
+                    "reason": "ASR/VAD/scene/source provenance changed; Narrative Director response was not reused.",
+                    "prior_input_fingerprint": cached.get("semantic_provenance", {}).get("input_fingerprint")
+                    if isinstance(cached.get("semantic_provenance"), dict) else "",
+                    "current_input_fingerprint": provenance.get("input_fingerprint", ""),
+                }, "paid_ai_calls": 0, "new_paid_ai_calls": 0,
+                "new_paid_ai_calls_usd": 0.0}
     local = cinematic_stage6e.narrative_director_v4(
         candidate_report.get("candidates") or [], blocks,
         target_character=str(options.get("target_character") or options.get("edit_focus_text") or ""),
@@ -2574,7 +2630,12 @@ def _strict_vertical_preflight(source: Path, source_info: dict, scenes: list[dic
     target evidence.  A crop that would need bars or an adaptive foreground
     is rejected here, before it can become a render fallback.
     """
+    target_ids = set(_narrative_target_shot_ids(notes, scenes)) if _is_narrative_character_edit(options or {}) else set()
+    context_ids = set(_narrative_context_shot_ids(notes, scenes)) if _is_narrative_character_edit(options or {}) else set()
     approved_ids = set(_validated_director_shot_ids(notes, scenes))
+    if _is_narrative_character_edit(options or {}):
+        approved_ids.update(target_ids)
+        approved_ids.update(context_ids)
     # Semantic Director V4 receives Global Discovery as identity context, but
     # it may only widen the strict visual reserve through exact candidate
     # intervals that carry current crop proof.  The stable Stage 6D path keeps
@@ -2679,6 +2740,8 @@ def _strict_vertical_preflight(source: Path, source_info: dict, scenes: list[dic
         event_id = str(shot.get("event_id") or event_by_shot.get(shot_id) or "")
         block = block_by_event.get(event_id) or {}
         block_id = str(block.get("id") or shot.get("semantic_block_id") or "")
+        context_only = bool(shot_id in context_ids and shot_id not in target_ids)
+        anchor_class = "context_face" if context_only else "target_character"
         available_duration = round(float(shot.get("end") or 0) - float(shot.get("start") or 0), 3)
         cached_segment = cached_segments.get(shot_id)
         if (shot_id in cached_rejected and shot_id not in cached_accepted_ids and shot_id not in boundary_excluded and
@@ -2703,8 +2766,11 @@ def _strict_vertical_preflight(source: Path, source_info: dict, scenes: list[dic
             shot["_semantic_event_id"] = event_id
             shot["_semantic_block_id"] = block_id
             shot["cache_status"] = "reused_cached"
-            shot["identity_evidence"] = shot.get("target_subject_evidence") or {
-                "status": "confirmed", "source": "stage6c5-cache"}
+            shot["anchor_class"] = anchor_class
+            shot["identity_evidence"] = ({"status": "not_applicable", "classification": "context_face",
+                                           "identity_credited": False, "source": "narrative-context-policy"}
+                                          if context_only else shot.get("target_subject_evidence") or {
+                                              "status": "confirmed", "source": "stage6c5-cache"})
             shot["crop_evidence"] = {
                 "status": "confirmed", "source": "stage6c5-cache",
                 "source_reference": str((cached_vertical or {}).get("source_reference") or "")}
@@ -2733,7 +2799,8 @@ def _strict_vertical_preflight(source: Path, source_info: dict, scenes: list[dic
         try:
             center, reason, trajectory, details = _sample_segment_crop(
                 source, segment, source_info, cancel=cancel,
-                target_reference=target_reference, require_target=True)
+                target_reference=None if context_only else target_reference,
+                require_target=not context_only)
             safe = bool(center is not None and trajectory and
                         not details.get("source_letterbox_detected"))
         except Exception as exc:  # noqa: BLE001
@@ -2749,7 +2816,10 @@ def _strict_vertical_preflight(source: Path, source_info: dict, scenes: list[dic
             visual_ranges, vad_evidence = [], {"status": "NOT_AVAILABLE", "reason": str(exc)[:180]}
         record = {"source_id": shot_id, "parent_shot_id": shot_id, "event_id": event_id,
                   "semantic_block_id": block_id,
-                  "identity_evidence": shot.get("target_subject_evidence") or {"status": "not_checked"},
+                  "identity_evidence": ({"status": "not_applicable", "classification": "context_face",
+                                         "identity_credited": False, "source": "narrative-context-policy"}
+                                        if context_only else shot.get("target_subject_evidence") or {"status": "not_checked"}),
+                  "anchor_class": anchor_class,
                   "crop_evidence": {"status": "confirmed" if safe else "rejected", "reason": reason,
                                     "trajectory_points": len(trajectory or []),
                                     "source_letterbox_detected": bool(details.get("source_letterbox_detected"))},
@@ -2766,6 +2836,14 @@ def _strict_vertical_preflight(source: Path, source_info: dict, scenes: list[dic
         if safe:
             shot["_semantic_event_id"] = event_id
             shot["_semantic_block_id"] = block_id
+            shot["anchor_class"] = anchor_class
+            shot["reframe_center_x"], shot["reframe_center_y"] = center if center else (None, None)
+            shot["crop_trajectory"] = trajectory or []
+            shot["crop_anchor"] = {"anchor_class": anchor_class, "actual_safe_vertical": True,
+                                    "crop_anchor_center": [center[0], center[1]] if center else [0.5, 0.5],
+                                    "trajectory": trajectory or [],
+                                    "target_identity_detection_coverage": details.get("coverage", 0.0),
+                                    "identity_status": "NOT_APPLICABLE" if context_only else "CONFIRMED"}
             shot["identity_evidence"] = record["identity_evidence"]
             shot["crop_evidence"] = record["crop_evidence"]
             shot["dialogue_boundary_evidence"] = record["dialogue_boundary_evidence"]
@@ -2806,8 +2884,9 @@ def _strict_vertical_preflight(source: Path, source_info: dict, scenes: list[dic
                     sub_segment = {"source_in": cursor, "source_out": sub_end}
                     try:
                         sub_center, sub_reason, sub_trajectory, sub_details = _sample_segment_crop(
-                            source, sub_segment, source_info, cancel=cancel, target_reference=target_reference,
-                            require_target=True)
+                            source, sub_segment, source_info, cancel=cancel,
+                            target_reference=None if context_only else target_reference,
+                            require_target=not context_only)
                         sub_safe = bool(sub_center is not None and sub_trajectory and
                                         not sub_details.get("source_letterbox_detected"))
                     except Exception:  # noqa: BLE001
@@ -2819,12 +2898,20 @@ def _strict_vertical_preflight(source: Path, source_info: dict, scenes: list[dic
                         clone["duration"] = round(sub_end - cursor, 3)
                         clone["_semantic_event_id"] = event_id
                         clone["_semantic_block_id"] = block_id
+                        clone["anchor_class"] = anchor_class
                         clone["reframe_center_x"], clone["reframe_center_y"] = sub_center
                         clone["strict_vertical_subsegment"] = True
                         clone["speech_exclusion_evidence"] = vad_evidence or {"status": "NOT_AVAILABLE"}
-                        clone["identity_evidence"] = {"status": "confirmed", "source": "strict_vertical_subinterval"}
+                        clone["identity_evidence"] = ({"status": "not_applicable", "classification": "context_face",
+                                                        "identity_credited": False, "source": "narrative-context-policy"}
+                                                       if context_only else {"status": "confirmed", "source": "strict_vertical_subinterval"})
                         clone["crop_evidence"] = {"status": "confirmed", "source": "strict_vertical_subinterval",
                                                    "trajectory_points": len(sub_trajectory or [])}
+                        clone["crop_anchor"] = {"anchor_class": anchor_class, "actual_safe_vertical": True,
+                                                 "crop_anchor_center": [sub_center[0], sub_center[1]],
+                                                 "trajectory": sub_trajectory or [],
+                                                 "target_identity_detection_coverage": sub_details.get("coverage", 0.0),
+                                                 "identity_status": "NOT_APPLICABLE" if context_only else "CONFIRMED"}
                         clone["dialogue_boundary_evidence"] = vad_evidence or {"status": "not_checked"}
                         clone["cache_status"] = "fresh_checked"
                         accepted.append(clone)
@@ -2884,13 +2971,16 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
         block = block_by_event.get(str(event.get("id")))
         if block:
             event["semantic_block_id"] = block.get("id")
-    approved_director_shots = _validated_director_shot_ids(semantic_notes, scenes)
+    approved_director_shots = (_narrative_target_shot_ids(semantic_notes, scenes)
+                               if _is_narrative_character_edit(options)
+                               else _validated_director_shot_ids(semantic_notes, scenes))
     target_reference = (semantic_notes or {}).get("target_subject_reference") if isinstance(semantic_notes, dict) else None
     if not isinstance(target_reference, dict):
         target_reference = cinematic_stage6c.build_target_subject_reference(
             events, approved_director_shots, (semantic_notes or {}).get("target_subject_id", "") if isinstance(semantic_notes, dict) else "",
             (semantic_notes or {}).get("target_character", target_character) if isinstance(semantic_notes, dict) else target_character)
     target_confirmed_shots = 0
+    target_ids = set(_narrative_target_shot_ids(semantic_notes, scenes)) if _is_narrative_character_edit(options) else set()
     if isinstance(target_reference, dict):
         for event in events:
             confirmed = 0
@@ -2918,7 +3008,8 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
                     scene["target_subject_evidence"] = {
                         "status": "confirmed", "reason": "Reused exact Stage 6C.5 source-backed vertical/identity evidence",
                         "source": "stage6c5-quality-gate", "prior_source_id": str(scene.get("id"))}
-        target_confirmed_shots = max(target_confirmed_shots, len(cached_ids))
+        cached_target_count = len(cached_ids & target_ids) if _is_narrative_character_edit(options) else len(cached_ids)
+        target_confirmed_shots = max(target_confirmed_shots, cached_target_count)
     target_identity_available = bool(isinstance(target_reference, dict) and target_confirmed_shots >= 3)
     strict_character_request = _is_character_edit(options) and (
         options.get("ai_scene_selector") or (isinstance(semantic_notes, dict) and
@@ -3321,6 +3412,10 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
         focus_x = float(shot["reframe_center_x"]) if shot.get("reframe_center_x") is not None else 0.5
         focus_y = float(shot["reframe_center_y"]) if shot.get("reframe_center_y") is not None else 0.5
         face_box = shot.get("face_box")
+        semantic_interval = shot.get("_semantic_interval") or {}
+        crop_anchor = shot.get("crop_anchor") or semantic_interval.get("crop_anchor") or {}
+        anchor_class = str(shot.get("anchor_class") or semantic_interval.get("anchor_class") or
+                           ("context_face" if shot.get("identity_credited") is False else "target_character"))
         crop_mode = ("face_or_person" if semantic_mode or
                      (options["smart_reframe"] and (shot.get("face_detected") or face_box)) else "letterbox_safe")
         ai_rec = recommendations.get(event_id, {}) if semantic_status in {"ai_semantic", "ai_character"} else {}
@@ -3334,7 +3429,9 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
                                    "reframe_limit": "Smoothed face anchor when available; letterbox fallback when a safe crop is not proven",
                                    "center_x": round(max(0.12, min(0.88, focus_x)), 4), "center_y": round(max(0.12, min(0.88, focus_y)), 4),
                                    "face_box": face_box, "zoom": 1.05 if options["dynamic_zoom"] and crop_mode != "letterbox_safe" else 1.0,
-                                   "target_subject": target_evidence},
+                                   "target_subject": target_evidence, "anchor_class": anchor_class,
+                                   "identity_credited": anchor_class != "context_face",
+                                   "crop_anchor": crop_anchor},
                          "transition": {"type": "crossfade" if transition_in else "hard_cut", "duration": round(transition_in, 3)},
                          "effects": {"color_grading": options["color_grading"], "intensity": options["effects_intensity"],
                                      "dynamic_zoom": "time-varying-scale" if options["dynamic_zoom"] else "off",
@@ -3424,11 +3521,27 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
             "target_character_present": (semantic_notes or {}).get("target_character_present") if isinstance(semantic_notes, dict) else None,
             "target_subject_id": (semantic_notes or {}).get("target_subject_id", "") if isinstance(semantic_notes, dict) else "",
             "target_subject_reference": target_reference,
+            "narrative_edit_contract": ({"version": NARRATIVE_PROPOSED_CONTRACT_VERSION,
+                                          "status": "EXPERIMENTAL_PROPOSED_NOT_USER_APPROVED",
+                                          "target_identity_min_share": NARRATIVE_PROPOSED_TARGET_SHARE,
+                                          "context_max_share": NARRATIVE_PROPOSED_CONTEXT_SHARE,
+                                          "unknown_max_share": 0.0,
+                                          "strict_fullscreen_vertical": True,
+                                          "complete_utterances_required": True,
+                                          "semantic_linkage_required": True,
+                                          "context_identity_credit": 0.0,
+                                          "threshold_policy": "proposed_evaluation_policy_only"}
+                                     if _is_narrative_character_edit(options) else None),
+            "director_response_source": (semantic_notes or {}).get("director_response_source") if isinstance(semantic_notes, dict) else "",
+            "director_response_mode": (semantic_notes or {}).get("director_response_mode") if isinstance(semantic_notes, dict) else "",
+            "narrative_target_shot_ids": _narrative_target_shot_ids(semantic_notes, scenes) if _is_narrative_character_edit(options) else [],
+            "narrative_context_shot_ids": _narrative_context_shot_ids(semantic_notes, scenes) if _is_narrative_character_edit(options) else [],
             "semantic_blocks": semantic_blocks,
             "semantic_block_capacity_variants": semantic_block_variants,
             "semantic_dialogue_units": [dict(unit) for block in semantic_blocks for unit in (block.get("dialogue_units") or [])],
             "director_sequence": director_sequence,
-            "semantic_director_required": bool(options.get("ai_scene_selector") and _is_character_edit(options)),
+            "semantic_director_required": bool((options.get("ai_scene_selector") or options.get("semantic_director_v3"))
+                                                and _is_character_edit(options)),
             "target_identity_status": "confirmed" if target_identity_available else "not_available",
             "approved_director_shot_ids": approved_director_shots,
             "director_scene_order": [str(x) for x in ((semantic_notes or {}).get("scene_order") or [])] if isinstance(semantic_notes, dict) else [],
@@ -4415,6 +4528,8 @@ def _preplan_dialogue_context(source: Path, scenes: list[dict], options: dict, j
         options.pop(key, None)
     notes = job.get("cached_director_notes") if isinstance(job.get("cached_director_notes"), dict) else {}
     ids = set(str(value) for value in (notes.get("approved_shot_ids") or []))
+    ids.update(str(value) for value in (notes.get("target_shot_ids") or []))
+    ids.update(str(value) for value in (notes.get("context_shot_ids") or []))
     ids.update(str(value) for value in (notes.get("global_candidate_shot_ids") or []))
     ids.update(str(value) for value in (options.get("target_reference_shot_ids") or []))
     cached_vertical = options.get("_cached_strict_vertical_plan")
@@ -5668,8 +5783,10 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
         speed = float(seg.get("playback_speed") or 1.0)
         crop_meta = seg.get("crop") or {}
         external_anchor = seg.get("external_anchor") if external_plan else None
-        anchor_class = str((external_anchor or {}).get("anchor_class") or crop_meta.get("anchor_class") or "")
-        crop_verified = bool(external_anchor and external_anchor.get("actual_safe_vertical"))
+        saved_anchor = (external_anchor or crop_meta.get("crop_anchor") or {})
+        anchor_class = str(saved_anchor.get("anchor_class") or crop_meta.get("anchor_class") or "")
+        context_anchor = anchor_class == "context_face"
+        crop_verified = bool(saved_anchor and saved_anchor.get("actual_safe_vertical"))
         zoom = float(crop_meta.get("zoom") or 1.0) if not external_anchor else 1.0
         if not crop_verified and strict_vertical:
             zoom = 1.0
@@ -5691,20 +5808,22 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
         adaptive_foreground = False
         crop_details = {"sample_count": 0, "matched_count": 0, "coverage": 0.0,
                         "source_letterbox_detected": False, "target_reference_id": (target_reference or {}).get("id", "")}
-        if external_anchor:
-            saved_center = external_anchor.get("crop_anchor_center") or [center_x, center_y]
+        if saved_anchor:
+            saved_center = saved_anchor.get("crop_anchor_center") or [center_x, center_y]
             center_x, center_y = float(saved_center[0]), float(saved_center[1])
-            trajectory = external_anchor.get("trajectory") or []
-            crop_reason = "saved external Director strict-vertical trajectory"
+            trajectory = saved_anchor.get("trajectory") or []
+            crop_reason = ("saved external Director strict-vertical trajectory" if external_anchor
+                           else "saved source-backed Narrative crop anchor")
             crop_details = {"sample_count": len(trajectory), "matched_count": len(trajectory),
-                            "coverage": float(external_anchor.get("target_identity_detection_coverage") or 0)
+                            "coverage": float(saved_anchor.get("target_identity_detection_coverage") or 0)
                             if anchor_class == "target_character" else 0.0,
                             "source_letterbox_detected": False,
                             "target_reference_id": (target_reference or {}).get("id", "")}
         elif options["smart_reframe"] and (strict_vertical or not safe_letterbox):
             sampled_center, crop_reason, trajectory, crop_details = _sample_segment_crop(
-                source, seg, source_info, cancel=cancel, target_reference=target_reference,
-                require_target=require_target)
+                source, seg, source_info, cancel=cancel,
+                target_reference=None if context_anchor else target_reference,
+                require_target=require_target and not context_anchor)
             if strict_vertical and sampled_center is None:
                 raise ValueError(f"Strict vertical crop unavailable for segment {seg.get('source_id')}: {crop_reason}")
             safe_letterbox = sampled_center is None and not strict_vertical
@@ -6332,7 +6451,10 @@ def public_job(job: dict) -> dict:
                               ("license.json", "license"), ("metrics.json", "metrics"), ("captions-timeline.json", "captions_timeline"),
                               ("captions.ass", "captions_ass"), ("captions.srt", "captions_srt"), ("quality-gate.json", "quality_gate"),
                               ("error.json", "error"), ("render-contract.json", "render_contract"),
-                             ("director-report.json", "director_report"), ("crop-diagnostics.json", "crop_diagnostics"),
+                              ("director-report.json", "director_report"), ("crop-diagnostics.json", "crop_diagnostics"),
+                              ("director-response.json", "director_response"), ("director-budget-report.json", "director_budget_report"),
+                              ("stage6e-narrative-candidates.json", "narrative_candidates"),
+                              ("semantic-timeline-report.json", "semantic_timeline_report"),
                               ("audio-metrics.json", "audio_metrics"), ("contact-sheet.jpg", "contact_sheet"),
                               ("effects-report.json", "effects_report"), ("metadata-report.json", "metadata_report"),
                               ("source-provenance.json", "source_provenance"), ("publication-metadata.json", "publication_metadata"),
@@ -6599,6 +6721,73 @@ def _ask_ai_with_budget(job: dict, options: dict, prompt: str, *, purpose: str,
     return result
 
 
+def _cached_narrative_director_response(job: dict) -> tuple[dict | None, str]:
+    """Load a source-bound/test Director answer without contacting a provider.
+
+    The ordinary UI can use a locally supplied response fixture while paid
+    calls are disabled.  A response saved in the job directory is preferred;
+    the environment path exists only for isolated integration tests and local
+    operator-controlled experiments.
+    """
+    candidates = []
+    inline = job.get("cached_director_notes")
+    if isinstance(inline, dict):
+        candidates.append((inline, "job.cached_director_notes"))
+    job_dir = Path(str(job.get("dir") or ""))
+    if job_dir:
+        path = job_dir / "director-response.json"
+        if path.is_file():
+            candidates.append((_json_read(path, {}), "job/director-response.json"))
+    fixture = str(os.getenv("PEAKCUT_CINEMATIC_DIRECTOR_RESPONSE_FILE") or "").strip()
+    if fixture:
+        path = Path(fixture).expanduser()
+        if path.is_file():
+            candidates.append((_json_read(path, {}), "PEAKCUT_CINEMATIC_DIRECTOR_RESPONSE_FILE"))
+    for raw, source in candidates:
+        if not isinstance(raw, dict):
+            continue
+        payload = raw.get("director_response") if isinstance(raw.get("director_response"), dict) else raw
+        if isinstance(payload.get("response"), dict):
+            payload = payload["response"]
+        if not isinstance(payload, dict):
+            continue
+        sequence = payload.get("sequence") or payload.get("director_sequence")
+        if not isinstance(sequence, (list, dict)):
+            continue
+        result = dict(payload)
+        result.setdefault("status", "available")
+        result["director_response_source"] = str(raw.get("source") or source)[:240]
+        result["director_response_mode"] = "cached_or_test"
+        result["paid_ai_calls"] = 0
+        result["new_paid_ai_calls"] = 0
+        result["new_paid_ai_calls_usd"] = 0.0
+        return result, source
+    return None, ""
+
+
+def _director_budget_report(job: dict, options: dict, *, status: str, source: str = "") -> dict:
+    """Persistable first-live-call budget evidence; never authorizes a call."""
+    discovery_model = str(options.get("discovery_model") or DEFAULT_OPTIONS["discovery_model"])
+    director_model = str(options.get("director_model") or DEFAULT_OPTIONS["director_model"])
+    limit = int(options.get("ai_output_token_limit") or 2048)
+    ledger_path = Path(str(job.get("ai_budget_ledger_path") or (Path(job["dir"]) / "ai-budget-ledger.json")))
+    remaining = None
+    ledger_status = "NOT_CONFIGURED"
+    if ledger_path.is_file():
+        snapshot = ai_budget.BudgetLedger(ledger_path, float(options.get("ai_budget_usd") or 0), limit).snapshot()
+        budget = snapshot.get("budget_usd")
+        remaining = round(max(0.0, float(budget or 0) - float(snapshot.get("spent_usd") or 0) -
+                             float(snapshot.get("reserved_usd") or 0)), 8) if budget is not None else None
+        ledger_status = "READY"
+    return {"version": "cinematic-director-budget-6f2",
+            "status": status, "source": source, "discovery_model": discovery_model,
+            "director_model": director_model, "preferred_first_live_model": director_model,
+            "max_output_tokens": limit, "estimated_cost_usd": options.get("ai_request_estimated_cost_usd"),
+            "new_paid_ai_calls": 0, "new_paid_ai_calls_usd": 0.0,
+            "ledger_status": ledger_status, "ledger_remaining_usd": remaining,
+            "permission": "NOT_GRANTED", "note": "Cached/test response only; no provider request was made."}
+
+
 def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis: dict | None = None,
                     music: dict | None = None, dialogue: list[dict] | None = None, cancel=None) -> dict:
     primary_model = options.get("discovery_model") or options.get("ai_model") or "google/gemini-2.5-flash-lite"
@@ -6711,7 +6900,8 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
               "A transition_reason is mandatory for every adjacent pair. Do not join unrelated phrases from different source conversations merely because the same character speaks. "
               "Keep a complete utterance atomic; it may span several sequential source shots. Music accents may guide cuts only at allowed boundaries and may not cut a required utterance. "
               "Also return target_character (only a neutral visual description unless the frames/dialogue prove a name), target_character_present (boolean), target_subject_id (subject-XXX only when temporal observations support it), "
-              "recommendations (event_id, score 0-100, phase hook/build_up/climax/resolution, reason), scene_order, approved_shot_ids, structure and caption_intent. "
+              "recommendations (event_id, score 0-100, phase hook/build_up/climax/resolution, reason), scene_order, approved_shot_ids, target_shot_ids, context_shot_ids, structure and caption_intent. "
+              "For Narrative Character Edit, target_shot_ids and context_shot_ids must be disjoint source shot IDs; context is allowed only as source-backed dialogue context and never counts as target identity. "
               "Prefer character/event continuity over motion or sharpness. Character Edit may select related events across the whole source, not only one event arc. "
               "The attached images are in the frame_labels order in each row. Atmosphere=" + options["atmosphere"] + "; Edit Mode=" + options.get("edit_mode", "cinematic_story") +
               "; Edit Focus=" + focus + (f" ({focus_text})" if focus_text else "") + ". Music context:\n" + json.dumps(music_context, ensure_ascii=False) +
@@ -6739,6 +6929,8 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                                                        "required_dialogue_unit_ids": {"type": "array", "items": {"type": "string"}},
                                                        "allowed_visual_interludes": {"type": "array", "items": {"type": "string"}}}}},
                                                    "scene_order": {"type": "array"}, "approved_shot_ids": {"type": "array", "items": {"type": "string"}},
+                                                   "target_shot_ids": {"type": "array", "items": {"type": "string"}},
+                                                   "context_shot_ids": {"type": "array", "items": {"type": "string"}},
                                                    "structure": {"type": "array"}, "caption_intent": {"type": "string"}}}
     try:
         from . import brain
@@ -6914,7 +7106,13 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
         allowed_director_shots = {str(shot.get("shot_id")) for row in director_rows for shot in (row.get("shots") or [])}
         raw_approved_shots = (answer or {}).get("approved_shot_ids", []) if isinstance(answer, dict) else []
         approved_shots = [str(x) for x in raw_approved_shots if str(x) in allowed_director_shots]
-        all_reference_shots = list(dict.fromkeys(reference_shot_ids + approved_shots))
+        raw_target_shots = (answer or {}).get("target_shot_ids", []) if isinstance(answer, dict) else []
+        raw_context_shots = (answer or {}).get("context_shot_ids", []) if isinstance(answer, dict) else []
+        target_shots = [str(x) for x in raw_target_shots if str(x) in allowed_director_shots]
+        if _is_narrative_character_edit(options) and not target_shots:
+            target_shots = list(approved_shots)
+        context_shots = [str(x) for x in raw_context_shots if str(x) in allowed_director_shots and str(x) not in set(target_shots)]
+        all_reference_shots = list(dict.fromkeys(reference_shot_ids + (target_shots if _is_narrative_character_edit(options) else approved_shots)))
         if all_reference_shots and not (options.get("semantic_director_only") and isinstance(options.get("_cached_global_discovery"), dict)
                                        and options.get("_cached_global_discovery", {}).get("status") in {"ready", "available"}):
             target_reference = cinematic_stage6c.build_target_subject_reference(
@@ -6945,6 +7143,8 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                   "structure": (answer or {}).get("structure", []), "scene_order": (answer or {}).get("scene_order", []),
                   "semantic_blocks": semantic_blocks, "director_sequence": sequence,
                   "approved_shot_ids": approved_shots,
+                  "target_shot_ids": target_shots,
+                  "context_shot_ids": context_shots,
                   "global_candidate_shot_ids": (global_report or {}).get("candidate_shot_ids", []),
                   "global_candidate_event_ids": (global_report or {}).get("confirmed_event_ids", []),
                   "global_discovery": global_report,
@@ -7006,6 +7206,7 @@ def character_coverage_report(plan: dict, crop_rows: list[dict] | None) -> dict:
     target_seconds = 0.0
     context_seconds = 0.0
     unknown_seconds = 0.0
+    remaining_seconds = 0.0
     mode_seconds = {}
     fallback_rows = 0
     adaptive_seconds = 0.0
@@ -7021,7 +7222,9 @@ def character_coverage_report(plan: dict, crop_rows: list[dict] | None) -> dict:
         elif anchor_class == "unknown":
             unknown_seconds += length
         else:
-            target_seconds += length * max(0.0, min(1.0, float(crop.get("target_time_coverage") or 0)))
+            target_coverage = max(0.0, min(1.0, float(crop.get("target_time_coverage") or 0)))
+            target_seconds += length * target_coverage
+            remaining_seconds += length * (1.0 - target_coverage)
         if mode not in {"crop_dynamic", "crop_static"}:
             fallback_rows += 1
         if mode == "adaptive_foreground":
@@ -7031,6 +7234,11 @@ def character_coverage_report(plan: dict, crop_rows: list[dict] | None) -> dict:
             if pixel_verified:
                 adaptive_verified_seconds += length
                 adaptive_area_equivalent_seconds += length * max(0.0, min(1.0, visible_area))
+    # A missing crop row is not silently treated as target identity.  It is an
+    # explicitly classified unproven remainder of the actual timeline.
+    measured_seconds = target_seconds + context_seconds + unknown_seconds + remaining_seconds
+    if measured_seconds < total:
+        remaining_seconds += total - measured_seconds
     # Adaptive foreground and letterbox are never equivalent to a strict,
     # sharp 9:16 crop.  The latter must be the only credited composition in a
     # Character Edit, even if a foreground-pixel diagnostic passes.
@@ -7039,16 +7247,30 @@ def character_coverage_report(plan: dict, crop_rows: list[dict] | None) -> dict:
     denominator = max(total, 0.001)
     foreground_status = ("NOT_APPLICABLE" if not adaptive_seconds else
                          "PASS" if adaptive_verified_seconds >= adaptive_seconds else "BLOCKED")
-    return {"version": "cinematic-character-coverage-6c4", "total_edit_seconds": round(total, 3),
+    accounting_sum = target_seconds + context_seconds + unknown_seconds + remaining_seconds
+    proposed_target_share = target_seconds / denominator
+    proposed_context_share = context_seconds / denominator
+    return {"version": "cinematic-character-coverage-6c4", "accounting_version": "cinematic-character-accounting-6f2",
+            "total_edit_seconds": round(total, 3),
             "target_presence_seconds": round(target_seconds, 3),
             "target_presence_share": round(target_seconds / denominator, 4), "target_presence_target": 0.80,
             "target_presence_status": "PASS" if target_seconds / denominator >= 0.80 else "BLOCKED",
+            "narrative_proposed_target_target": NARRATIVE_PROPOSED_TARGET_SHARE,
+            "narrative_proposed_target_status": "PASS" if proposed_target_share >= NARRATIVE_PROPOSED_TARGET_SHARE else "BLOCKED",
             "context_frame_seconds": round(context_seconds, 3),
             "context_frame_share": round(context_seconds / denominator, 4),
+            "narrative_proposed_context_max": NARRATIVE_PROPOSED_CONTEXT_SHARE,
+            "narrative_proposed_context_status": "PASS" if proposed_context_share <= NARRATIVE_PROPOSED_CONTEXT_SHARE + 1e-6 else "BLOCKED",
             "context_frames_identity_credit": 0.0,
             "unknown_frame_seconds": round(unknown_seconds, 3),
             "unknown_frame_share": round(unknown_seconds / denominator, 4),
             "unknown_frames_identity_credit": 0.0,
+            "remaining_frame_seconds": round(remaining_seconds, 3),
+            "remaining_frame_share": round(remaining_seconds / denominator, 4),
+            "remaining_frame_classification": "unproven_or_unclassified_time",
+            "accounting_sum_seconds": round(accounting_sum, 3),
+            "accounting_sum_share": round(accounting_sum / denominator, 4),
+            "accounting_status": "PASS" if abs(accounting_sum - total) <= DURATION_TOLERANCE else "BLOCKED",
             "vertical_composition_seconds": round(vertical_seconds, 3),
             "vertical_composition_share": round(vertical_seconds / denominator, 4),
             "vertical_composition_target": 1.0,
@@ -7146,8 +7368,13 @@ def quality_gate(plan: dict, output: Path, captions_timeline: Path | None = None
             coverage["adaptive_foreground_visibility_status"] = "BLOCKED"
         if _is_narrative_character_edit(plan):
             contract = plan.get("narrative_edit_contract") or {}
-            checks["narrative_contract_declared"] = contract.get("version") == "narrative-character-edit-6f1-proposed"
+            checks["narrative_contract_declared"] = contract.get("version") in {
+                "narrative-character-edit-6f1-proposed", NARRATIVE_PROPOSED_CONTRACT_VERSION}
+            checks["narrative_target_proposed_policy"] = coverage.get("narrative_proposed_target_status") == "PASS"
+            checks["narrative_context_limit"] = coverage.get("narrative_proposed_context_status") == "PASS"
             checks["narrative_unknown_coverage"] = float(coverage.get("unknown_frame_seconds") or 0) <= DURATION_TOLERANCE
+            checks["narrative_remaining_coverage"] = float(coverage.get("remaining_frame_seconds") or 0) <= DURATION_TOLERANCE
+            checks["narrative_accounting"] = coverage.get("accounting_status") == "PASS"
             checks["narrative_context_identity_credit"] = float(coverage.get("context_frames_identity_credit") or 0) == 0.0
     audio_metrics_path = output.parent / "audio-metrics.json" if output else None
     audio_metrics = _json_read(audio_metrics_path, {}) if audio_metrics_path else {}
@@ -7245,13 +7472,16 @@ def quality_gate(plan: dict, output: Path, captions_timeline: Path | None = None
     if narrative_edit:
         target_share = float(coverage.get("target_presence_share") or 0.0)
         narrative_target_identity = {
-            "status": "PASS_STRICT_REFERENCE" if target_share >= 0.80 else "MEASURED_BELOW_STRICT_REFERENCE",
+            "status": "PASS_PROPOSED_POLICY" if target_share >= NARRATIVE_PROPOSED_TARGET_SHARE else "BLOCKED_BELOW_PROPOSED_POLICY",
             "share": round(target_share, 4), "strict_reference": 0.80,
+            "proposed_target": NARRATIVE_PROPOSED_TARGET_SHARE,
             "context_share": coverage.get("context_frame_share"),
+            "proposed_context_max": NARRATIVE_PROPOSED_CONTEXT_SHARE,
             "unknown_share": coverage.get("unknown_frame_share"),
+            "remaining_share": coverage.get("remaining_frame_share"),
             "context_identity_credit": coverage.get("context_frames_identity_credit"),
             "unknown_identity_credit": coverage.get("unknown_frames_identity_credit"),
-            "note": "The 80% strict-montage reference is not lowered; narrative context and unknown coverage remain separate measurements.",
+            "note": "The 80% strict-montage reference is not lowered; 60%/40% is an experimental proposed policy only, and context, unknown and explicitly classified remainder stay separate.",
         }
         if target_share < 0.80:
             artistic_warnings.append("Narrative target identity is below the strict 80% reference; context frames are not credited and separate owner/director acceptance remains required.")
@@ -7352,6 +7582,33 @@ def _run_job(job: dict):
     uid = job["user"]
     source = Path(job["source_path"])
     options = normalize_options(job.get("effective_options") or job.get("options"))
+    narrative_response_source = ""
+    if _is_narrative_character_edit(options):
+        cached_response, narrative_response_source = _cached_narrative_director_response(job)
+        if cached_response is not None:
+            job["cached_director_notes"] = cached_response
+            _json_write(_job_file(job, "director-response.json"), {
+                "version": "cinematic-director-response-cache-6f2",
+                "source": narrative_response_source, "mode": "cached_or_test",
+                "response": cached_response})
+            _json_write(_job_file(job, "director-budget-report.json"),
+                        _director_budget_report(job, options, status="CACHED_RESPONSE_REUSED",
+                                                source=narrative_response_source))
+        elif not job.get("repeat"):
+            report = _director_budget_report(job, options, status="BLOCKED_PENDING_PERMISSION")
+            _json_write(_job_file(job, "director-budget-report.json"), report)
+            message = (
+                "Narrative Director is blocked: no saved/test Director response is available and paid AI calls are disabled. "
+                "No provider request was made; provide a source-bound response or explicitly authorize a budgeted live call."
+            )
+            _json_write(_job_file(job, "error.json"), {
+                "kind": "director_response_required",
+                "error": message,
+                "director_budget": report,
+            })
+            _update(job, status="error", stage="Director response required", progress=0.95,
+                    error=message, repeat=False, finished_at=_now())
+            return
     # Internal Stage 6D replay controls are supplied by the bounded production
     # runner, never by the public options form.  They allow an existing
     # source-backed Discovery/index to be reused without weakening normal
@@ -7421,6 +7678,8 @@ def _run_job(job: dict):
             ai_notes = _json_read(_job_file(job, "ai-scene-selection.json"), {"status": "not_requested"})
             if not isinstance(ai_notes, dict):
                 ai_notes = {"status": "not_requested"}
+            if _is_narrative_character_edit(options) and isinstance(job.get("cached_director_notes"), dict):
+                ai_notes = dict(job["cached_director_notes"])
             narrative_report = {"status": "NOT_APPLICABLE", "candidates": []}
             if _is_character_edit(options):
                 dialogue = _read_existing_dialogue(job)

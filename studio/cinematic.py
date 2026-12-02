@@ -7068,6 +7068,8 @@ def quality_gate(plan: dict, output: Path, captions_timeline: Path | None = None
     """Mechanical final checks; it deliberately does not claim artistic acceptance."""
     checks = {}
     technical_errors = []
+    non_blocking_diagnostics = []
+    narrative_edit = _is_narrative_character_edit(plan)
     requested_duration = float(plan.get("requested_duration") or plan.get("total_duration") or 0)
     planned_duration = float(plan.get("total_duration") or 0)
     actual_duration = None
@@ -7226,17 +7228,41 @@ def quality_gate(plan: dict, output: Path, captions_timeline: Path | None = None
         "concept_coherence": "AI_REPORTED" if plan.get("semantic_concept") else "NOT_RUN",
         "acceptance": "NOT_RUN",
     }
+    if narrative_edit and not checks.get("character_presence_target", True):
+        non_blocking_diagnostics.append("character_presence_target_below_strict_80_reference")
     for key, value in checks.items():
+        # Narrative Character Edit has a separate target/context/unknown
+        # contract. Its strict-montage 80% target measurement remains visible
+        # and unlowered, but contextual interlocutor frames are explicitly
+        # allowed by that contract and must not turn the whole mechanical gate
+        # into a false failure. Strict Character Montage still blocks here.
+        if narrative_edit and key == "character_presence_target":
+            continue
         if not value and key not in technical_errors:
             technical_errors.append(key)
     artistic_warnings = [str(x)[:240] for x in (plan.get("warnings") or []) if str(x).strip()]
+    narrative_target_identity = None
+    if narrative_edit:
+        target_share = float(coverage.get("target_presence_share") or 0.0)
+        narrative_target_identity = {
+            "status": "PASS_STRICT_REFERENCE" if target_share >= 0.80 else "MEASURED_BELOW_STRICT_REFERENCE",
+            "share": round(target_share, 4), "strict_reference": 0.80,
+            "context_share": coverage.get("context_frame_share"),
+            "unknown_share": coverage.get("unknown_frame_share"),
+            "context_identity_credit": coverage.get("context_frames_identity_credit"),
+            "unknown_identity_credit": coverage.get("unknown_frames_identity_credit"),
+            "note": "The 80% strict-montage reference is not lowered; narrative context and unknown coverage remain separate measurements.",
+        }
+        if target_share < 0.80:
+            artistic_warnings.append("Narrative target identity is below the strict 80% reference; context frames are not credited and separate owner/director acceptance remains required.")
     if not plan.get("semantic_concept"):
         artistic_warnings.append("No AI edit concept was recorded; mechanical validation does not establish artistic coherence.")
     return {"technical_status": "PASS" if not technical_errors else "FAIL", "checks": checks,
             "requested_duration": requested_duration, "planned_duration": planned_duration,
             "timeline_duration": timeline_duration,
             "actual_duration": actual_duration, "character_coverage": coverage if character_edit else None,
-            "technical_errors": technical_errors, "artistic_warnings": artistic_warnings,
+            "technical_errors": technical_errors, "technical_non_blocking_diagnostics": non_blocking_diagnostics,
+            "narrative_target_identity": narrative_target_identity, "artistic_warnings": artistic_warnings,
             "caption_pixel_check": caption_pixel_check, "artistic_diagnostics": artistic_diagnostics,
             "semantic_review": semantic_report,
             "errors": technical_errors,

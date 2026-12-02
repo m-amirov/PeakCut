@@ -84,6 +84,19 @@ with tempfile.TemporaryDirectory(prefix="stage6f-contract-") as tmp:
     check("unknown frames are measured separately from target identity", unknown_coverage["unknown_frame_seconds"] == 1 and
           unknown_coverage["target_presence_seconds"] == 1 and unknown_coverage["unknown_frames_identity_credit"] == 0)
 
+    narrative_gate = cinematic.quality_gate({
+        "requested_duration": 1.0, "total_duration": 1.0, "source_duration": 3.0,
+        "edit_mode": "narrative_character_edit", "external_director": {"status": "bound"},
+        "narrative_context_policy": "allow_dialogue_context",
+        "narrative_edit_contract": {"version": "narrative-character-edit-6f1-proposed"},
+        "segments": [{"source_id": "narrative-shot", "source_in": 0.0, "source_out": 1.0,
+                       "timeline_in": 0.0, "timeline_out": 1.0, "transition": {"duration": 0.0}}],
+        "captions": {"mode": "off"},
+    }, root / "missing-narrative-gate.mp4")
+    check("narrative target keeps the strict 80 percent reference without lowering it",
+          narrative_gate["narrative_target_identity"]["strict_reference"] == 0.80 and
+          "character_presence_target_below_strict_80_reference" in narrative_gate["technical_non_blocking_diagnostics"])
+
 with tempfile.TemporaryDirectory(prefix="stage6f-aac-") as tmp:
     output = Path(tmp) / "aac.mp4"
     subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:d=1",

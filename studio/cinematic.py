@@ -4785,8 +4785,56 @@ def _audio_window_metrics(path: Path, windows: list[dict]) -> dict:
         return {"status": "NOT_AVAILABLE", "error": str(exc)[:180]}
 
 
+def _signal_correlation(source_samples: np.ndarray, processed_samples: np.ndarray) -> float:
+    count = min(len(source_samples), len(processed_samples))
+    if count < 2:
+        return 0.0
+    x = source_samples[:count].astype(np.float64)
+    y = processed_samples[:count].astype(np.float64)
+    x -= float(np.mean(x))
+    y -= float(np.mean(y))
+    denom = float(np.linalg.norm(x) * np.linalg.norm(y))
+    return float(np.dot(x, y) / denom) if denom > 1e-9 else 0.0
+
+
+def _bounded_signal_alignment(source_samples: np.ndarray, processed_samples: np.ndarray,
+                              sample_rate: int = 8000, max_shift_seconds: float = 0.12,
+                              sync_tolerance_seconds: float = 0.02) -> dict:
+    """Find a bounded signal offset without converting A/V sync errors to PASS."""
+    source_samples = np.asarray(source_samples, dtype=np.float32)
+    processed_samples = np.asarray(processed_samples, dtype=np.float32)
+    direct = _signal_correlation(source_samples, processed_samples)
+    maximum = min(int(round(max_shift_seconds * sample_rate)), max(len(source_samples), len(processed_samples)))
+    best = {"correlation": direct, "lag_samples": 0, "overlap_samples": min(len(source_samples), len(processed_samples))}
+    for lag in range(-maximum, maximum + 1):
+        if lag >= 0:
+            source_start, processed_start = 0, lag
+        else:
+            source_start, processed_start = -lag, 0
+        overlap = min(len(source_samples) - source_start, len(processed_samples) - processed_start)
+        if overlap < max(160, int(round(sample_rate * 0.08))):
+            continue
+        correlation = _signal_correlation(source_samples[source_start:source_start + overlap],
+                                           processed_samples[processed_start:processed_start + overlap])
+        if correlation > best["correlation"]:
+            best = {"correlation": correlation, "lag_samples": lag, "overlap_samples": overlap}
+    denominator = max(len(source_samples), len(processed_samples), 1)
+    lag = int(best["lag_samples"])
+    return {"direct_correlation": round(direct, 4),
+            "aligned_correlation": round(float(best["correlation"]), 4),
+            "alignment_lag_samples": lag,
+            "alignment_lag_ms": round(1000.0 * lag / sample_rate, 3),
+            "alignment_applied": lag != 0,
+            "overlap_samples": int(best["overlap_samples"]),
+            "overlap_fraction": round(float(best["overlap_samples"]) / denominator, 4),
+            "sync_status": "PASS" if abs(lag) <= int(round(sync_tolerance_seconds * sample_rate)) else "FAIL",
+            "sync_tolerance_ms": round(sync_tolerance_seconds * 1000.0, 3),
+            "max_search_ms": round(max_shift_seconds * 1000.0, 3)}
+
+
 def _verify_source_audio_preservation(source: Path, dialogue_component: Path, plan: dict,
-                                      options: dict, audio_ordinal: int) -> dict:
+                                      options: dict, audio_ordinal: int,
+                                      reference_component: Path | None = None) -> dict:
     """Compare each selected source segment with the processed speech component.
 
     This is a preservation check, not an intelligibility claim: the source
@@ -4796,7 +4844,8 @@ def _verify_source_audio_preservation(source: Path, dialogue_component: Path, pl
     dialogue = plan.get("retained_dialogue_timeline") or {}
     if dialogue.get("source_audio_policy") != "full_selected_segment":
         return {"status": "NOT_APPLICABLE", "reason": "audio mode does not require full selected segments"}
-    if not source.is_file() or not dialogue_component.is_file():
+    reference = reference_component or dialogue_component
+    if not source.is_file() or not reference.is_file():
         return {"status": "NOT_AVAILABLE", "reason": "source or dialogue component is missing"}
     rows = []
     try:
@@ -4806,39 +4855,54 @@ def _verify_source_audio_preservation(source: Path, dialogue_component: Path, pl
             timeline_start = float(segment.get("timeline_in") or 0)
             timeline_duration = max(0.02, float(segment.get("timeline_out") or 0) - timeline_start)
             source_samples = _audio_samples(source, source_start, source_duration, audio_ordinal=audio_ordinal)
-            processed_samples = _audio_samples(dialogue_component, timeline_start, timeline_duration)
-            count = min(len(source_samples), len(processed_samples))
-            if count < 160:
+            processed_samples = _audio_samples(reference, timeline_start, timeline_duration)
+            if min(len(source_samples), len(processed_samples)) < 160:
                 rows.append({"segment_index": index, "source_segment": str(segment.get("source_id") or ""),
                              "status": "NOT_ENOUGH_SAMPLES", "source_samples": len(source_samples),
                              "processed_samples": len(processed_samples)})
                 continue
-            x = source_samples[:count].astype(np.float64)
-            y = processed_samples[:count].astype(np.float64)
-            x -= float(np.mean(x))
-            y -= float(np.mean(y))
+            x = source_samples.astype(np.float64) - float(np.mean(source_samples))
+            y = processed_samples.astype(np.float64) - float(np.mean(processed_samples))
             source_rms = float(np.sqrt(np.mean(x * x) + 1e-12))
             processed_rms = float(np.sqrt(np.mean(y * y) + 1e-12))
-            denom = float(np.linalg.norm(x) * np.linalg.norm(y))
-            correlation = float(np.dot(x, y) / denom) if denom > 1e-9 else 0.0
+            alignment = _bounded_signal_alignment(source_samples, processed_samples)
             source_silent = source_rms < 1e-4
-            preserved = source_silent or (processed_rms >= 1e-5 and correlation >= 0.02)
+            overlap_ok = alignment["overlap_fraction"] >= 0.90
+            correlation_ok = alignment["aligned_correlation"] >= 0.02
+            sync_ok = alignment["sync_status"] == "PASS"
+            preserved = source_silent or (processed_rms >= 1e-5 and overlap_ok and correlation_ok and sync_ok)
+            reason = None
+            if not preserved:
+                reason = ("source_audio_sync_offset_exceeds_tolerance" if not sync_ok else
+                          "source_audio_overlap_below_threshold" if not overlap_ok else
+                          "source_audio_signal_correlation_below_threshold")
             rows.append({"segment_index": index, "source_segment": str(segment.get("source_id") or ""),
                          "source_s": round(source_start, 3), "source_e": round(source_start + source_duration, 3),
                          "timeline_s": round(timeline_start, 3),
                          "timeline_e": round(timeline_start + timeline_duration, 3),
                          "source_rms": round(source_rms, 6), "processed_rms": round(processed_rms, 6),
                          "processed_to_source_rms": round(processed_rms / max(source_rms, 1e-9), 4),
-                         "normalized_correlation": round(correlation, 4),
-                         "source_silent": source_silent, "status": "PASS" if preserved else "FAIL"})
+                         "normalized_correlation": alignment["direct_correlation"],
+                         "aligned_correlation": alignment["aligned_correlation"],
+                         "alignment_lag_samples": alignment["alignment_lag_samples"],
+                         "alignment_lag_ms": alignment["alignment_lag_ms"],
+                         "alignment_applied": alignment["alignment_applied"],
+                         "overlap_samples": alignment["overlap_samples"],
+                         "overlap_fraction": alignment["overlap_fraction"],
+                         "sync_status": alignment["sync_status"],
+                         "source_silent": source_silent, "reason": reason,
+                         "status": "PASS" if preserved else "FAIL"})
         measured = [row for row in rows if row.get("status") in {"PASS", "FAIL"}]
         return {"status": "PASS" if measured and all(row.get("status") == "PASS" for row in measured) else "FAIL",
-                "method": "decoded-selected-MKV-track-vs-same-graph-dialogue-component",
+                "method": "decoded-selected-MKV-track-vs-raw-selected-audio-component-bounded-alignment",
                 "audio_ordinal": int(audio_ordinal), "expected_segments": len(plan.get("segments") or []),
                 "checked_segments": len(measured), "segments": rows,
-                "immutable_source_intervals": dialogue.get("immutable_source_intervals") or []}
+                "immutable_source_intervals": dialogue.get("immutable_source_intervals") or [],
+                "reference_component": reference.name,
+                "alignment_policy": {"max_shift_ms": 120.0, "sync_tolerance_ms": 20.0,
+                                      "minimum_overlap_fraction": 0.90, "minimum_correlation": 0.02}}
     except Exception as exc:  # noqa: BLE001
-        return {"status": "NOT_AVAILABLE", "method": "decoded-selected-MKV-track-vs-same-graph-dialogue-component",
+        return {"status": "NOT_AVAILABLE", "method": "decoded-selected-MKV-track-vs-raw-selected-audio-component-bounded-alignment",
                 "error": str(exc)[:240], "segments": rows}
 
 
@@ -5378,7 +5442,7 @@ def _render_dialogue_component(source: Path, plan: dict, options: dict, output: 
     filters, labels = [], []
     all_source_audio = bool((plan.get("retained_dialogue_timeline") or {}).get("all_source_audio"))
     for i, segment in enumerate(segments):
-        clip_duration = max(0.25, float(segment["timeline_out"]) - float(segment["timeline_in"]))
+        clip_duration = max(0.02, float(segment["timeline_out"]) - float(segment["timeline_in"]))
         speed = float(segment.get("playback_speed") or 1.0)
         audio_format = cinematic_contract.canonical_audio()
         fit_segment = cinematic_contract.fit_audio_segment(clip_duration)
@@ -5564,6 +5628,7 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
         raise ValueError("Invalid duration contract: " + " ".join(duration_errors))
     segments = plan["segments"]
     options = normalize_options(options)
+    options["export_metadata"] = cinematic_finishing.production_export_metadata(options.get("export_metadata"), plan)
     if options.get("audio_mode") == "original_audio":
         music_path = None
     source_info = _probe(source)
@@ -5582,6 +5647,7 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
         cmd += ["-ss", f"{float(plan.get('music_offset') or 0):.3f}", "-i", str(music_path)]
     filters, video_labels, audio_labels = [], [], []
     voice_component_label = None
+    original_audio_component_label = None
     music_component_label = None
     music_only_reference_label = None
     audio_filter_parts = []
@@ -5608,6 +5674,7 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
         if not crop_verified and strict_vertical:
             zoom = 1.0
         clip_duration = max(0.25, float(seg["timeline_out"]) - float(seg["timeline_in"]))
+        audio_duration = max(0.02, float(seg["timeline_out"]) - float(seg["timeline_in"]))
         if zoom > 1:
             if options["dynamic_zoom"]:
                 growth = f"(1+0.025*sin(2*PI*t/{clip_duration:.5f}))"
@@ -5718,7 +5785,7 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
         retain_audio = options.get("audio_mode") in {"dialogue_intro_music", "music_key_dialogue", "dialogue_music", "original_audio"} or options["keep_original_dialogue"]
         if retain_audio and source_has_audio:
             audio_format = cinematic_contract.canonical_audio()
-            fit_segment = cinematic_contract.fit_audio_segment(clip_duration)
+            fit_segment = cinematic_contract.fit_audio_segment(audio_duration)
             intro_silence = ",volume=0" if options.get("audio_mode") == "dialogue_intro_music" and i > 0 else ""
             windows = _segment_dialogue_windows(plan, seg, i, speed)
             audio_ref = _audio_input_ref(i, audio_ordinal)
@@ -5773,6 +5840,9 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
                 filters.append(f"[{audio}][{label}]concat=n=2:v=0:a=1[{out}]")
             audio = out
             audio_accumulated = audio_accumulated + length - trans
+        filters.append(f"[{audio}]asplit=2[original_audio_stem][audio_for_processing]")
+        original_audio_component_label = "original_audio_stem"
+        audio = "audio_for_processing"
         if music_path:
             filters.append(_music_filter(plan, options, music_index, planned_duration))
             filters.append("[music]asplit=2[music_for_mix][music_stem]")
@@ -5843,6 +5913,8 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
                        "output_trim": round(planned_duration, 3),
                        "crop_diagnostics": crop_diagnostics,
                        "audio_selection": selected_audio,
+                       "audio_components": {"original": "original-audio-component.wav" if original_audio_component_label else "NOT_AVAILABLE",
+                                            "dialogue": "dialogue-component.wav" if voice_component_label else "NOT_AVAILABLE"},
                        "ducking": (plan.get("retained_dialogue_timeline") or {}).get("ducking", {}),
                        "segments": [{"source_id": str(seg.get("source_id") or ""),
                                      "source_in": seg.get("source_in"), "source_out": seg.get("source_out"),
@@ -5871,10 +5943,12 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
     caption_events = cinematic_contract.ass_dialogue_count(captions_ass) if options.get("caption_mode") != "off" and options.get("audio_mode") != "music_only" else 0
     render_output = candidate.with_name(candidate.stem + ".base.mp4") if caption_events else candidate
     graph_speech_stem = output.parent / "dialogue-component.wav"
+    graph_original_audio = output.parent / "original-audio-component.wav"
     graph_music_stem = output.parent / "music-component.wav"
     graph_music_only_reference = output.parent / "music-only-reference.wav"
     planned_duration = planned_duration or accumulated
-    cmd += ["-t", f"{planned_duration:.3f}", "-c:v", "libx264", "-preset", "medium", "-crf", "19", "-r", "30", "-pix_fmt", "yuv420p"]
+    cmd += ["-t", f"{planned_duration:.3f}", "-c:v", "libx264", "-preset", "medium", "-crf", "19", "-r", "30", "-pix_fmt", "yuv420p",
+            "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", "-color_range", "tv"]
     if audio:
         cmd += ["-c:a", "aac", "-b:a", "192k", "-ac", "2"]
     cmd += cinematic_finishing.ffmpeg_metadata_args(options.get("export_metadata") or {},
@@ -5883,6 +5957,9 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
     if voice_component_label:
         voice_label = "voice_stem" if voice_component_label == "voice_stem" else "aout"
         cmd += ["-map", f"[{voice_label}]", "-t", f"{planned_duration:.3f}", "-c:a", "pcm_s16le", str(graph_speech_stem)]
+    if original_audio_component_label:
+        cmd += ["-map", f"[{original_audio_component_label}]", "-t", f"{planned_duration:.3f}",
+                "-c:a", "pcm_s16le", str(graph_original_audio)]
     if music_path and music_component_label == "music_stem":
         cmd += ["-map", "[music_stem]", "-t", f"{planned_duration:.3f}", "-c:a", "pcm_s16le", str(graph_music_stem)]
     if music_only_reference_label:
@@ -5897,7 +5974,8 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
             subtitle_filter = f"ass=filename='{ass_file}':fontsdir='{fonts_dir}'"
             caption_cmd = ["ffmpeg", "-y", "-v", "error", "-i", str(render_output), "-vf", subtitle_filter,
                            "-map", "0:v:0", "-map", "0:a?", "-c:v", "libx264", "-preset", "medium", "-crf", "19",
-                           "-pix_fmt", "yuv420p", "-r", str(FPS), "-fps_mode", "cfr", "-t", f"{planned_duration:.3f}",
+                           "-pix_fmt", "yuv420p", "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", "-color_range", "tv",
+                           "-r", str(FPS), "-fps_mode", "cfr", "-t", f"{planned_duration:.3f}",
                            "-c:a", "copy"]
             caption_cmd += cinematic_finishing.ffmpeg_metadata_args(options.get("export_metadata") or {},
                                                                       audio_language=options.get("audio_language") or options.get("caption_language") or "")
@@ -5964,6 +6042,9 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
             graph_music_only_reference) \
             if speech_stem.is_file() else {"status": "NOT_AVAILABLE", "reason": "dialogue component was not rendered"}
         source_audio_preservation = _verify_source_audio_preservation(
+            source, graph_original_audio, plan, options, audio_ordinal) if graph_original_audio.is_file() else {
+                "status": "NOT_AVAILABLE", "reason": "raw selected audio component was not rendered"}
+        dialogue_component_alignment = _verify_source_audio_preservation(
             source, speech_stem, plan, options, audio_ordinal) if speech_stem.is_file() else {
                 "status": "NOT_AVAILABLE", "reason": "dialogue component was not rendered"}
         final_mix_wav = output.parent / "final-mix.wav"
@@ -5972,11 +6053,6 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
                        "-c:a", "pcm_s16le", str(final_mix_wav)], timeout=180)
         except Exception as exc:  # noqa: BLE001
             stem_errors.append(f"final_mix: {str(exc)[:180]}")
-        if speech_stem.is_file():
-            try:
-                shutil.copyfile(speech_stem, output.parent / "original-audio-component.wav")
-            except OSError as exc:
-                stem_errors.append(f"original_audio_component: {str(exc)[:180]}")
         _json_write(output.parent / "audio-metrics.json", {"version": "cinematic-audio-6f1", "stems": audio_stems,
                                                              "final_mix": final_mix_metrics,
                                                              "final_mix_windows": _audio_window_metrics(candidate, retained_windows),
@@ -5984,6 +6060,7 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
                                                              "music_component_windows": music_window_metrics,
                                                              "source_audio_verification": retained_dialogue.get("source_audio_verification", {}),
                                                              "source_audio_preservation": source_audio_preservation,
+                                                             "dialogue_component_alignment": dialogue_component_alignment,
                                                              "final_audio_verification": final_audio_verification,
                                                              "final_audio_asr": final_audio_asr,
                                                              "speech_music_balance": balance,
@@ -6048,6 +6125,7 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
             "immutable_source_intervals": retained_dialogue.get("immutable_source_intervals") or [],
             "immutable_speech_intervals": retained_windows,
             "source_audio_preservation": source_audio_preservation,
+            "dialogue_component_alignment": dialogue_component_alignment,
             "same_graph_final_verification": final_audio_verification,
             "final_aac_asr": final_audio_asr,
             "status": "PASS" if source_audio_preservation.get("status") in {"PASS", "NOT_APPLICABLE"} and
@@ -6089,13 +6167,33 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
         data_streams = [str(row.get("codec_type") or "") for row in probe_streams
                         if str(row.get("codec_type") or "") not in {"video", "audio"}]
         requested_metadata = options.get("export_metadata") or {}
+        expected_language = cinematic_finishing.normalize_mp4_language(
+            requested_metadata.get("language") or options.get("audio_language") or options.get("caption_language") or "")
+        actual_streams = [{"index": row.get("index"), "codec_type": row.get("codec_type"),
+                           "codec_name": row.get("codec_name"),
+                           "language": (row.get("tags") or {}).get("language"),
+                           "color_primaries": row.get("color_primaries"),
+                           "color_transfer": row.get("color_transfer"),
+                           "colorspace": row.get("color_space"),
+                           "color_range": row.get("color_range")}
+                          for row in probe_streams]
+        actual_audio_languages = [row.get("language") for row in actual_streams if row.get("codec_type") == "audio"]
+        actual_video_languages = [row.get("language") for row in actual_streams if row.get("codec_type") == "video"]
+        metadata_ok = (not data_streams and len(probe_streams) == 2 and
+                       {str(row.get("codec_type") or "") for row in probe_streams} == {"video", "audio"} and
+                       (not expected_language or (actual_audio_languages and actual_audio_languages[0] == expected_language)))
         _json_write(output.parent / "metadata-report.json", {
             "version": "cinematic-metadata-6f1", "requested": requested_metadata,
             "actual_format_tags": {key: format_tags.get(key) for key in ("title", "description", "artist", "author", "comment", "language", "creation_time", "copyright") if format_tags.get(key)},
             "stream_types": [str(row.get("codec_type") or "") for row in probe_streams],
-            "data_streams": data_streams, "chapters": "NOT_COPIED",
-            "inherited_source_metadata": "CLEARED_EXPLICITLY", "status": "PASS" if not data_streams else "BLOCKED",
-            "policy": "Only explicitly supplied metadata and valid video/audio coding metadata are retained.",
+            "streams": actual_streams, "data_streams": data_streams, "chapters": "NOT_COPIED",
+            "container_stream_language": {"expected_iso_639_2": expected_language,
+                                           "video": actual_video_languages, "audio": actual_audio_languages},
+            "encoder": format_tags.get("encoder"),
+            "color_policy": "BT.709 video metadata is retained from the final post-subtitle pass.",
+            "provenance_artifact": "source-provenance.json",
+            "inherited_source_metadata": "CLEARED_EXPLICITLY", "status": "PASS" if metadata_ok else "BLOCKED",
+            "policy": "Only explicitly supplied metadata and valid video/audio coding metadata are retained; author and rights are not inferred.",
         })
         _json_write(output.parent / "source-provenance.json", cinematic_finishing.source_provenance(
             source={**source_info, "name": source.name}, source_sha256=str(plan.get("source_sha256") or "NOT_RECORDED"),
@@ -6907,6 +7005,7 @@ def character_coverage_report(plan: dict, crop_rows: list[dict] | None) -> dict:
                  for row in segments)
     target_seconds = 0.0
     context_seconds = 0.0
+    unknown_seconds = 0.0
     mode_seconds = {}
     fallback_rows = 0
     adaptive_seconds = 0.0
@@ -6916,8 +7015,11 @@ def character_coverage_report(plan: dict, crop_rows: list[dict] | None) -> dict:
         length = max(0.0, float(segment.get("timeline_out") or 0) - float(segment.get("timeline_in") or 0))
         mode = str(crop.get("mode") or "unknown")
         mode_seconds[mode] = round(mode_seconds.get(mode, 0.0) + length, 3)
-        if str(crop.get("anchor_class") or "") == "context_face" or crop.get("identity_credited") is False:
+        anchor_class = str(crop.get("anchor_class") or "")
+        if anchor_class == "context_face":
             context_seconds += length
+        elif anchor_class == "unknown":
+            unknown_seconds += length
         else:
             target_seconds += length * max(0.0, min(1.0, float(crop.get("target_time_coverage") or 0)))
         if mode not in {"crop_dynamic", "crop_static"}:
@@ -6944,6 +7046,9 @@ def character_coverage_report(plan: dict, crop_rows: list[dict] | None) -> dict:
             "context_frame_seconds": round(context_seconds, 3),
             "context_frame_share": round(context_seconds / denominator, 4),
             "context_frames_identity_credit": 0.0,
+            "unknown_frame_seconds": round(unknown_seconds, 3),
+            "unknown_frame_share": round(unknown_seconds / denominator, 4),
+            "unknown_frames_identity_credit": 0.0,
             "vertical_composition_seconds": round(vertical_seconds, 3),
             "vertical_composition_share": round(vertical_seconds / denominator, 4),
             "vertical_composition_target": 1.0,
@@ -7037,6 +7142,11 @@ def quality_gate(plan: dict, output: Path, captions_timeline: Path | None = None
         checks["foreground_pixel_verification"] = not adaptive_rows or foreground_pixels.get("status") == "PASS"
         if adaptive_rows and foreground_pixels.get("status") != "PASS":
             coverage["adaptive_foreground_visibility_status"] = "BLOCKED"
+        if _is_narrative_character_edit(plan):
+            contract = plan.get("narrative_edit_contract") or {}
+            checks["narrative_contract_declared"] = contract.get("version") == "narrative-character-edit-6f1-proposed"
+            checks["narrative_unknown_coverage"] = float(coverage.get("unknown_frame_seconds") or 0) <= DURATION_TOLERANCE
+            checks["narrative_context_identity_credit"] = float(coverage.get("context_frames_identity_credit") or 0) == 0.0
     audio_metrics_path = output.parent / "audio-metrics.json" if output else None
     audio_metrics = _json_read(audio_metrics_path, {}) if audio_metrics_path else {}
     checks["audio_component_diagnostics"] = isinstance(audio_metrics, dict) and audio_metrics.get("version") in {"cinematic-audio-6c", "cinematic-audio-6c1", "cinematic-audio-6c4", "cinematic-audio-6c5", "cinematic-audio-6f1"}

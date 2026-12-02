@@ -33,10 +33,17 @@ check("visual intensity is bounded and Off disables toggles", off["effects_inten
 filter_a, row_a = cinematic_finishing.effect_filter(opts, crop_verified=True)
 filter_b, row_b = cinematic_finishing.effect_filter(opts, crop_verified=True)
 check("visual filters are deterministic and have no temporal random noise", filter_a == filter_b and "random" not in filter_a.lower() and "soft_vignette" in row_a["applied"])
+full_filter, _ = cinematic_finishing.effect_filter({**opts, "effects_intensity_percent": 100}, crop_verified=True)
+check("vignette strength scales with intensity", filter_a != full_filter and "PI/5*0.2500" in filter_a)
+zero_filter, zero_row = cinematic_finishing.effect_filter({**opts, "effects_intensity_percent": 0}, crop_verified=True)
+check("zero intensity disables every visual filter", zero_filter == "null" and not zero_row["applied"])
 blocked_filter, blocked_row = cinematic_finishing.effect_filter(opts, crop_verified=False)
 check("microzoom is blocked without composition proof", blocked_filter == filter_a and blocked_row["micro_zoom"] == "BLOCKED_NO_COMPOSITION_RESERVE")
+check("microzoom is not reported as applied without an executed zoom filter", "micro_zoom_guarded_by_crop" not in row_a["applied"])
+check("beat sync is not claimed as musical accent alignment", row_a["music_accents"] == "NOT_PROVEN_BEAT_SYNC_ONLY")
 metadata_args = cinematic_finishing.ffmpeg_metadata_args({"title": "Stage 6F", "channel": "Channel", "language": "ru"})
 check("metadata export clears inherited tracks and chapters", "-map_metadata" in metadata_args and "-1" in metadata_args and "-dn" in metadata_args and "artist=Channel" in metadata_args)
+check("metadata export uses ISO 639-2 MP4 language", "language=rus" in metadata_args)
 try:
     cinematic_finishing.normalize_export_metadata({"language": "not a language"})
 except ValueError:
@@ -70,6 +77,12 @@ with tempfile.TemporaryDirectory(prefix="stage6f-contract-") as tmp:
           bound["segments"][1]["external_anchor"]["anchor_class"] == "context_face")
     check("context frames never count toward the 80 percent identity gate", coverage["context_frame_seconds"] == 1 and
           coverage["context_frames_identity_credit"] == 0 and coverage["target_presence_status"] == "BLOCKED")
+    unknown_coverage = cinematic.character_coverage_report(bound, [
+        {"mode": "crop_dynamic", "anchor_class": "target_character", "target_time_coverage": 1},
+        {"mode": "crop_dynamic", "anchor_class": "unknown", "target_time_coverage": 1, "identity_credited": False},
+    ])
+    check("unknown frames are measured separately from target identity", unknown_coverage["unknown_frame_seconds"] == 1 and
+          unknown_coverage["target_presence_seconds"] == 1 and unknown_coverage["unknown_frames_identity_credit"] == 0)
 
 with tempfile.TemporaryDirectory(prefix="stage6f-aac-") as tmp:
     output = Path(tmp) / "aac.mp4"

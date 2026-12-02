@@ -34,6 +34,7 @@ EFFECT_KEYS = {
     "transitions": "effect_transitions",
 }
 _LANGUAGE = re.compile(r"^[A-Za-z]{2,3}(?:-[A-Za-z]{2,4})?$")
+_ISO_639_2 = {"ar": "ara", "ara": "ara", "en": "eng", "eng": "eng", "ru": "rus", "rus": "rus"}
 
 
 def _text(value: Any, maximum: int = 240) -> str:
@@ -89,12 +90,12 @@ def effect_filter(options: dict, *, crop_verified: bool) -> tuple[str, dict]:
     filters = []
     applied = []
     if options.get("effect_vignette") and intensity > 0:
-        filters.append(f"vignette=angle=PI/5:eval=init")
+        filters.append(f"vignette=angle=PI/5*{intensity:.4f}:eval=init")
         applied.append("soft_vignette")
     if options.get("effect_film_grain") and intensity > 0:
         # Pattern noise is frame-stable; temporal random noise is deliberately
         # excluded because it can look like an encoding defect.
-        filters.append(f"noise=alls={max(1, round(2 * intensity))}:allf=p")
+        filters.append(f"noise=alls={2.0 * intensity:.3f}:allf=p")
         applied.append("delicate_film_grain")
     row = {"requested": {name: bool(options.get(key)) for name, key in EFFECT_KEYS.items()},
            "intensity_percent": int(options.get("effects_intensity_percent") or 0),
@@ -103,14 +104,13 @@ def effect_filter(options: dict, *, crop_verified: bool) -> tuple[str, dict]:
         applied.append("bounded_color_grade")
     if options.get("effect_micro_zoom"):
         if crop_verified:
-            applied.append("micro_zoom_guarded_by_crop")
-            row["micro_zoom"] = "renderer_per_segment_only_when_crop_verified"
+            row["micro_zoom"] = "NOT_APPLIED_NO_EXECUTED_ZOOM_FILTER"
         else:
             row["micro_zoom"] = "BLOCKED_NO_COMPOSITION_RESERVE"
     if options.get("effect_music_accents"):
-        row["music_accents"] = "beat_sync_boundaries_only"
+        row["music_accents"] = "NOT_PROVEN_BEAT_SYNC_ONLY"
     if options.get("effect_transitions"):
-        row["transitions"] = "existing_transition_contract_only"
+        row["transitions"] = "NOT_APPLIED_NO_CONFIRMED_TRANSITION"
     return (",".join(filters) if filters else "null"), row
 
 
@@ -138,6 +138,29 @@ def normalize_export_metadata(raw: dict | None) -> dict:
     }
 
 
+def normalize_mp4_language(language: str) -> str:
+    """Return the ISO 639-2 code expected by MP4 stream language tags."""
+    value = _text(language, 16).lower()
+    if not value:
+        return ""
+    base = value.split("-", 1)[0]
+    return _ISO_639_2.get(value) or _ISO_639_2.get(base) or (base if len(base) == 3 else "")
+
+
+def production_export_metadata(raw: dict | None, plan: dict) -> dict:
+    """Fill empty export fields with truthful, non-authorial production text."""
+    metadata = normalize_export_metadata(raw)
+    target = _text((plan or {}).get("target_character"), 120) or "Character"
+    metadata["title"] = metadata.get("title") or f"PeakCut — Narrative Character Edit: {target}"
+    metadata["description"] = metadata.get("description") or (
+        f"Source-backed vertical narrative edit centered on {target}; selected source audio is preserved."
+    )
+    metadata["comment"] = metadata.get("comment") or (
+        "PeakCut local render. Artistic, listening, rights, owner and publication acceptance remain separate gates."
+    )
+    return metadata
+
+
 def ffmpeg_metadata_args(metadata: dict, *, audio_language: str = "") -> list[str]:
     """Explicitly clear inherited metadata/chapters/data before adding fields."""
     metadata = normalize_export_metadata(metadata)
@@ -150,7 +173,7 @@ def ffmpeg_metadata_args(metadata: dict, *, audio_language: str = "") -> list[st
     for key, value in fields:
         if value:
             args += ["-metadata", f"{key}={value}"]
-    language = metadata.get("language") or _text(audio_language, 16).lower()
+    language = normalize_mp4_language(metadata.get("language") or audio_language)
     if language:
         args += ["-metadata:s:v:0", f"language={language}", "-metadata:s:a:0", f"language={language}"]
     return args

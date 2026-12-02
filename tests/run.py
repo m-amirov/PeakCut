@@ -62,6 +62,7 @@ def main() -> int:
                 ("cinematic Stage 6D: semantic blocks, solver and plan-only gate", ["tests/test_cinematic_stage6d.py"]),
                 ("cinematic Stage 6E.0/6E.3: speech states, provenance and narrative Director", ["tests/test_cinematic_stage6e.py"]),
                 ("cinematic Stage 6F: finishing, crop policy, metadata and AAC peak", ["tests/test_cinematic_stage6f.py"]),
+                ("cinematic Stage 6F: source audio preservation regressions", ["tests/test_cinematic_stage6f_audio.py"]),
                 ("cinematic Stage 6E.1: canonical source speech index", ["tests/test_speech_index.py"]),
                 ("cinematic Stage 6E.2: neural speech VAD and verified activity map", ["tests/test_speech_vad.py"]),
                 ("cinematic Stage 6D: zero-budget AI ledger", ["tests/test_ai_budget.py"]),

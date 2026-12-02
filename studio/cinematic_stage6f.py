@@ -17,6 +17,7 @@ from typing import Any
 TARGET_ANCHOR = "target_character"
 CONTEXT_ANCHOR = "context_face"
 ALLOWED_ANCHORS = {TARGET_ANCHOR, CONTEXT_ANCHOR}
+NARRATIVE_CONTRACT_VERSION = "narrative-character-edit-6f1-proposed"
 
 
 def _read(path: Path) -> dict:
@@ -67,6 +68,8 @@ def bind_external_director_plan(plan_path: Path, proposal_path: Path, anchors_pa
         anchor = anchor_by_id.get(sid) or anchor_by_id.get(candidate)
         if not anchor:
             raise ValueError(f"No saved crop anchor for external segment {sid}.")
+        if sid not in selected and candidate not in selected:
+            raise ValueError(f"External segment {sid} is not in the saved proposal selection.")
         anchor_class = str(anchor.get("anchor_class") or (segment.get("crop") or {}).get("anchor_class") or "")
         if anchor_class not in ALLOWED_ANCHORS:
             raise ValueError(f"Unsupported external anchor class for {sid}: {anchor_class}")
@@ -103,12 +106,25 @@ def bind_external_director_plan(plan_path: Path, proposal_path: Path, anchors_pa
     plan["edit_mode"] = "narrative_character_edit"
     plan["target_identity_threshold"] = 0.80
     plan["narrative_context_policy"] = "allow_dialogue_context"
+    plan["narrative_edit_contract"] = {
+        "version": NARRATIVE_CONTRACT_VERSION,
+        "status": "PROPOSED_NOT_USER_APPROVED",
+        "target_identity_threshold": 0.80,
+        "target_identity_credit": "target_character_only",
+        "context_policy": "confirmed_dialogue_context_only",
+        "context_identity_credit": 0.0,
+        "unknown_policy": "measure_separately_and_block_production_acceptance",
+        "geometry_policy": "100_percent_strict_vertical_crop_without_letterbox_blur_or_adaptive_foreground",
+        "irrelevant_material_policy": "reject_unbound_or_unconfirmed_external_segments",
+        "approval_boundary": "director_and_user_approval_not_provided",
+    }
     plan["external_crop_anchors"] = bound_rows
     plan["external_director"] = {
         "status": "SOURCE_BACKED_EXTERNAL_PROPOSAL_BOUND_NOT_APPROVED",
         "proposal_sha256": _sha256(proposal_path), "proposal_status": proposal.get("status"),
         "paid_ai_calls_usd": 0.0, "context_policy": "allow_dialogue_context",
         "target_identity_threshold": 0.80,
+        "narrative_edit_contract": NARRATIVE_CONTRACT_VERSION,
         "artistic_acceptance": "NOT_CONFIRMED", "listening_acceptance": "NOT_RUN",
         "rights_acceptance": "NOT_PROVIDED", "publication_acceptance": "NOT_RUN",
     }
@@ -119,7 +135,11 @@ def context_policy_report(plan: dict) -> dict:
     rows = plan.get("external_crop_anchors") or []
     target = sum(1 for row in rows if row.get("anchor_class") == TARGET_ANCHOR)
     context = sum(1 for row in rows if row.get("anchor_class") == CONTEXT_ANCHOR)
+    unknown = sum(1 for row in rows if row.get("anchor_class") == "unknown")
     return {"policy": plan.get("narrative_context_policy") or "strict_target_only",
-            "target_segments": target, "context_segments": context,
+            "contract": plan.get("narrative_edit_contract") or {"status": "NOT_DECLARED"},
+            "target_segments": target, "context_segments": context, "unknown_segments": unknown,
             "context_identity_credit": 0.0,
-            "note": "Context interlocutor frames may preserve dialogue continuity but never count as target identity."}
+            "unknown_identity_credit": 0.0,
+            "production_status": "BLOCKED_UNKNOWN_COVERAGE" if unknown else "MECHANICALLY_BOUND_NOT_APPROVED",
+            "note": "Context interlocutor frames may preserve dialogue continuity but never count as target identity; unknown coverage is not eligible for production acceptance."}

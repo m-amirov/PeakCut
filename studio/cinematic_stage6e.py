@@ -470,30 +470,120 @@ def speech_activity_candidate_pool(words: list[dict], scenes: list[dict], events
             unconfirmed.append(item)
 
     visual = []
+    visual_candidates = []
     scene_rows = [row for row in scenes or [] if isinstance(row, dict)]
     approved = approved_intervals or []
-    for row in rows:
+    event_by_scene = _scene_event_map(events)
+    for ordinal, row in enumerate(rows):
         if row.get("state") not in {"non_speech_audio", "silence"}:
             continue
         left, right = float(row.get("start") or 0), float(row.get("end") or 0)
         if right <= left:
             continue
         matching = [scene for scene in scene_rows if overlaps(scene, left, right)]
-        visual_candidates = []
+        interval_visual_candidates = []
         for scene in matching:
-            identity, crop = _interval_status(scene, approved)
-            visual_candidates.append({"source_id": str(scene.get("id") or ""),
-                                      "identity_status": identity, "vertical_crop_status": crop})
+            scene_id = str(scene.get("id") or "")
+            scene_start = max(left, float(scene.get("start") or 0))
+            scene_end = min(right, float(scene.get("end") or scene_start))
+            evidence = _approved_visual_intervals(scene, approved)
+            exact = []
+            for item in evidence:
+                item_start = max(scene_start, float(item.get("source_in") or 0))
+                item_end = min(scene_end, float(item.get("source_out") or item_start))
+                if item_end <= item_start:
+                    continue
+                exact.append({**item, "source_in": round(item_start, 3), "source_out": round(item_end, 3),
+                              "duration_seconds": round(item_end - item_start, 3),
+                              "kind": "visual_without_detected_speech", "speech_overlap_seconds": 0.0,
+                              "event_id": str((event_by_scene.get(scene_id) or {}).get("id") or ""),
+                              "visual_group": str((event_by_scene.get(scene_id) or {}).get("dominant_visual_group") or
+                                                   scene.get("visual_group_id") or ""),
+                              "strict_vertical_crop_evidence": item.get("crop_evidence") or {},
+                              "original_audio_policy": "preserve_original", "theme_fit_status": "not_confirmed"})
+            if exact:
+                interval_visual_candidates.extend(exact)
+            else:
+                identity, crop = _interval_status(scene, approved)
+                interval_visual_candidates.append({"source_id": scene_id,
+                                                   "source_in": round(scene_start, 3),
+                                                   "source_out": round(scene_end, 3),
+                                                   "duration_seconds": round(max(0.0, scene_end - scene_start), 3),
+                                                   "kind": "visual_without_detected_speech",
+                                                   "speech_overlap_seconds": 0.0,
+                                                   "identity_status": identity,
+                                                   "vertical_crop_status": crop,
+                                                   "identity_evidence": scene.get("target_subject_evidence") or {},
+                                                   "strict_vertical_crop_evidence": {},
+                                                   "event_id": str((event_by_scene.get(scene_id) or {}).get("id") or ""),
+                                                   "visual_group": str((event_by_scene.get(scene_id) or {}).get("dominant_visual_group") or
+                                                                        scene.get("visual_group_id") or ""),
+                                                   "original_audio_policy": "preserve_original",
+                                                   "theme_fit_status": "not_confirmed"})
         visual.append({
             "source_start": round(left, 3), "source_end": round(right, 3),
             "state": row.get("state"), "reason": row.get("reason"),
-            "visual_candidates": visual_candidates,
+            "visual_candidates": interval_visual_candidates,
             "boundary_confidence": row.get("boundary_confidence") or {},
             "original_audio_policy": "preserve_original",
         })
+        if interval_visual_candidates:
+            event_ids = sorted({str(item.get("event_id")) for item in interval_visual_candidates if item.get("event_id")})
+            shot_ids = list(dict.fromkeys(str(item.get("source_id") or "") for item in interval_visual_candidates
+                                         if item.get("source_id")))
+            event_rows = [event for event in events or [] if str(event.get("id") or "") in set(event_ids)]
+            semantic_function = next((str(event.get("action_or_emotion") or event.get("semantic_function") or
+                                             event.get("focus_mode") or "").strip()[:240]
+                                      for event in event_rows if str(event.get("action_or_emotion") or
+                                                                       event.get("semantic_function") or
+                                                                       event.get("focus_mode") or "").strip()),
+                                     "visual continuity")
+            visual_candidates.append({
+                "candidate_id": f"visual-interval-{ordinal + 1:05d}",
+                "candidate_kind": "visual_interval_without_detected_speech",
+                "dialogue_unit_id": "",
+                "source_timestamps": {"start": round(left, 3), "end": round(right, 3)},
+                "real_duration_seconds": round(right - left, 3),
+                "complete_utterance": False,
+                "boundary_proof": "neural_vad_interval_without_detected_speech",
+                "dialogue_boundary_evidence": {"status": "NOT_APPLICABLE", "speech_state": row.get("state"),
+                                                 "source_start": round(left, 3), "source_end": round(right, 3)},
+                "text": "",
+                "context_before": "", "context_after": "",
+                "source_shot_ids": shot_ids, "event_ids": event_ids,
+                "characters": _event_characters(events, event_ids),
+                "semantic_function": semantic_function,
+                "visual_candidates": interval_visual_candidates,
+                "visual_intervals": [{"source_id": item.get("source_id"), "start": item.get("source_in"),
+                                      "end": item.get("source_out"), "duration_seconds": item.get("duration_seconds"),
+                                      "identity_status": item.get("identity_status"),
+                                      "vertical_crop_status": item.get("vertical_crop_status")}
+                                     for item in interval_visual_candidates],
+                "strict_vertical_crop_evidence": {
+                    "status": "confirmed" if any(item.get("vertical_crop_status") == "confirmed"
+                                                  for item in interval_visual_candidates) else "not_confirmed",
+                    "intervals": [{"source_id": item.get("source_id"), "source_in": item.get("source_in"),
+                                   "source_out": item.get("source_out"), "status": item.get("vertical_crop_status")}
+                                  for item in interval_visual_candidates],
+                    "exact_interval_only": True,
+                },
+                "speech_activity": {"state": row.get("state"), "reason": row.get("reason"),
+                                    "boundary_confidence": row.get("boundary_confidence") or {},
+                                    "audio_policy": "preserve_original"},
+                "adaptive_context": {"requested_seconds": 0.0, "start": round(left, 3), "end": round(right, 3),
+                                      "source": "neural_speech_activity_map"},
+                "relation_status": "source_backed_visual_interval_without_detected_speech",
+                "theme_fit_status": "not_confirmed", "director_approval": "NOT_PROVIDED",
+                "audio_policy": "preserve_original",
+            })
 
+    all_candidates = list(base.get("candidates") or []) + visual_candidates
     return {
         **base,
+        "candidates": all_candidates,
+        "candidate_count": len(all_candidates),
+        "complete_utterance_count": len(base.get("candidates") or []),
+        "visual_interval_candidate_count": len(visual_candidates),
         "method": "narrative_first_local_asr_plus_silero_vad_activity_map",
         "candidate_pool": {
             "completed_speech_candidates": completed,

@@ -1,0 +1,40 @@
+{
+  "version": "stage6f4-external-plan-fixture-1",
+  "external_job": "data/users/u_local/cinematic/cin-external-director-final-poc-r2-stage6f1-r2-30s",
+  "blocked_ui_job": "data/users/u_local/cinematic/cin-2e3a5d324be24c",
+  "cached_director_job": "data/users/u_local/cinematic/cin-e6fdf72aa9f848",
+  "source_sha256": "5dea0802699c25765d84b7825e1b8193ae7819da7ad61bfa7b428b727ee6d49c",
+  "external_plan": {
+    "path": "edit-plan.json",
+    "sha256": "581e3751ed337c4fc3f6164eea33a468c828fb9a5d67e94667ded8e8e19b3c4a",
+    "segment_count": 18,
+    "target_frames": 900
+  },
+  "evidence_sha256": {
+    "render-contract.json": "382674ed9cdc3935c4fa8085bd1d0784b7d64fd4945472b8967d03ea32fb9371",
+    "anchors-30s.json": "10f9053c7df2bc515db286153c9fd93f4cca89ad231845675d3f7da8868ae649",
+    "source-provenance.json": "01fe70543361deb505a7a026659a6ff547f1ad26ab4803c53b0849faa184b3ed",
+    "quality-gate.json": "45bfe9c97dd9a4f1009bbe4aefd719233fa6131a4520114bbc1ea8e5bf905086"
+  },
+  "segment_source_ids": [
+    "director-candidate-0005",
+    "director-candidate-0011",
+    "director-candidate-0012::sub-scene-0702",
+    "director-candidate-0012::sub-scene-0703",
+    "director-candidate-0012::sub-scene-0704",
+    "director-candidate-0019",
+    "director-candidate-0020",
+    "director-candidate-0023",
+    "director-candidate-0029::sub-scene-1456",
+    "director-candidate-0029::sub-scene-1457",
+    "director-candidate-0029::sub-scene-1458",
+    "director-candidate-0029::sub-scene-1459",
+    "director-candidate-0029::sub-scene-1460",
+    "director-candidate-0029::sub-scene-1461",
+    "director-candidate-0029::sub-scene-1462",
+    "director-candidate-0031",
+    "director-candidate-0033",
+    "director-candidate-0036"
+  ],
+  "paid_ai_calls": 0
+}

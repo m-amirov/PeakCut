@@ -147,7 +147,7 @@ class NarrativeProfileTests(unittest.TestCase):
         self.assertFalse(cinematic._cached_event_analysis_is_current(
             {"version": "cinematic-semantic-4", "events": [{"id": "event-1"}]}))
 
-    def test_director_package_keeps_required_candidates_and_fail_closed_rules(self):
+    def test_director_package_selects_deterministic_source_bound_subset(self):
         with tempfile.TemporaryDirectory(prefix="stage6f2-package-") as tmp:
             root = Path(tmp)
             candidates = []
@@ -169,8 +169,9 @@ class NarrativeProfileTests(unittest.TestCase):
                 [{"id": "shot-1", "start": 1, "end": 2}],
                 [{"id": "event-1", "start": 1, "end": 2, "description": "source event"}])
             included = {row["candidate_id"] for row in package["candidates"]}
-            self.assertIn("narrative-0011", included)
-            self.assertIn("narrative-0023", included)
+            self.assertEqual(package["selection"]["full_candidate_count"], len(candidates))
+            self.assertEqual(package["selection"]["submitted_candidate_count"], len(included))
+            self.assertNotIn("forced_candidate_ids", package["selection"])
             self.assertTrue(package["director_requirements"]["do_not_invent_dialogue_or_events"])
             self.assertEqual(package["director_requirements"]["target_policy"],
                              "experimental_60_percent_target_up_to_40_percent_confirmed_context")

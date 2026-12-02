@@ -43,16 +43,29 @@ def estimate_text_tokens(value: str) -> int:
 
 
 def estimate_request(model: str, prompt: str, output_tokens: int, *, image_count: int = 0,
-                     audio_count: int = 0, retry_attempts: int = 1) -> dict:
+                     audio_count: int = 0, retry_attempts: int = 1,
+                     image_tokens_per_image: int | None = None,
+                     audio_tokens_per_attachment: int | None = None) -> dict:
     pricing = model_pricing(model)
     if not pricing:
         return {"status": "NOT_AVAILABLE", "reason": "unknown_model_pricing", "model": str(model)}
     input_tokens = estimate_text_tokens(prompt)
-    # Gemini multimodal billing is token based and provider metadata does not
-    # expose an exact per-image count before the call. Reserve a documented,
-    # conservative bound per attachment so image input is never priced at 0.
-    image_tokens = max(0, int(image_count or 0)) * 2048
-    audio_tokens = max(0, int(audio_count or 0)) * 32000
+    # Gemini multimodal billing is token based. The provider does not expose a
+    # guaranteed maximum per image/audio attachment before the request, so a
+    # caller must supply a separately verified bound. Never turn an unknown
+    # multimodal payload into a zero-cost estimate.
+    image_count = max(0, int(image_count or 0))
+    audio_count = max(0, int(audio_count or 0))
+    if image_count and image_tokens_per_image is None:
+        return {"status": "NOT_AVAILABLE", "reason": "image_token_bound_unverified",
+                "model": str(model), "input_tokens": input_tokens, "output_tokens": int(output_tokens or 0),
+                "image_count": image_count, "audio_count": audio_count, "pricing": pricing}
+    if audio_count and audio_tokens_per_attachment is None:
+        return {"status": "NOT_AVAILABLE", "reason": "audio_token_bound_unverified",
+                "model": str(model), "input_tokens": input_tokens, "output_tokens": int(output_tokens or 0),
+                "image_count": image_count, "audio_count": audio_count, "pricing": pricing}
+    image_tokens = image_count * max(0, int(image_tokens_per_image or 0))
+    audio_tokens = audio_count * max(0, int(audio_tokens_per_attachment or 0))
     attempts = max(1, int(retry_attempts or 1))
     one = (input_tokens * pricing["prompt"] +
            int(output_tokens or 0) * pricing["completion"] +

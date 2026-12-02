@@ -63,6 +63,7 @@ def main() -> int:
                 ("cinematic Stage 6E.0/6E.3: speech states, provenance and narrative Director", ["tests/test_cinematic_stage6e.py"]),
                 ("cinematic Stage 6F: finishing, crop policy, metadata and AAC peak", ["tests/test_cinematic_stage6f.py"]),
                 ("cinematic Stage 6F.2: automatic Narrative Director and accounting", ["tests/test_cinematic_stage6f2.py"]),
+                ("cinematic Stage 6F.4: production parity and Director wiring", ["tests/test_cinematic_stage6f4.py"]),
                 ("cinematic Stage 6F: source audio preservation regressions", ["tests/test_cinematic_stage6f_audio.py"]),
                 ("cinematic Stage 6E.1: canonical source speech index", ["tests/test_speech_index.py"]),
                 ("cinematic Stage 6E.2: neural speech VAD and verified activity map", ["tests/test_speech_vad.py"]),

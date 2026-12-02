@@ -1697,10 +1697,21 @@ def _semantic_blocks(notes: dict | None, events: list[dict], scenes: list[dict],
 
 
 def _semantic_notes_for_current_inputs(notes: dict | None, blocks: list[dict], provenance: dict,
-                                       candidate_report: dict, options: dict) -> dict:
+                                       candidate_report: dict, options: dict,
+                                       director_package: dict | None = None) -> dict:
     """Rebind or invalidate Director decisions after an evidence change."""
     cached = notes if isinstance(notes, dict) else {}
     if cinematic_stage6e.provenance_matches(cached.get("semantic_provenance"), provenance):
+        if _is_narrative_character_edit(options) and isinstance(director_package, dict):
+            validation = _validate_narrative_director_response(cached, director_package, provenance, blocks)
+            if validation.get("status") != "PASS":
+                return {"status": "BLOCKED", "semantic_blocks": blocks,
+                        "semantic_provenance": provenance, "director_sequence": {
+                            "status": "NOT_AVAILABLE", "block_ids": [], "rows": [],
+                            "transition_reasons": [], "errors": validation.get("errors") or ["director_response_not_source_bound"]},
+                        "director_response_status": "INVALID_SOURCE_BOUND_RESPONSE",
+                        "director_validation": validation, "paid_ai_calls": 0,
+                        "new_paid_ai_calls": 0, "new_paid_ai_calls_usd": 0.0}
         rebound = dict(cached)
         rebound.pop("stale_director_decisions", None)
         rebound["semantic_blocks"] = blocks
@@ -1708,6 +1719,9 @@ def _semantic_notes_for_current_inputs(notes: dict | None, blocks: list[dict], p
         rebound["director_sequence"] = _director_block_sequence(rebound, blocks)
         rebound["director_version"] = str(rebound.get("director_version") or "cached-source-bound")
         rebound["director_response_status"] = "REUSED_SOURCE_BOUND"
+        if _is_narrative_character_edit(options) and isinstance(director_package, dict):
+            rebound["director_validation"] = _validate_narrative_director_response(
+                cached, director_package, provenance, blocks)
         return rebound
 
     # Identity/discovery evidence can remain useful for the same source, but
@@ -2790,8 +2804,17 @@ def _strict_vertical_preflight(source: Path, source_info: dict, scenes: list[dic
         anchor_class = "context_face" if context_only else "target_character"
         available_duration = round(float(shot.get("end") or 0) - float(shot.get("start") or 0), 3)
         cached_segment = cached_segments.get(shot_id)
+        crop_anchor_policy = "context_independent_v1" if context_only else "target_reference_v1"
+        crop_cache_key = cinematic_stage6e.fingerprint({
+            "source_id": shot_id,
+            "source_in": round(float(shot.get("start") or 0), 6),
+            "source_out": round(float(shot.get("end") or 0), 6),
+            "reference": cinematic_stage6e.fingerprint(target_reference) if not context_only else "none",
+            "anchor_policy": crop_anchor_policy,
+            "crop_algorithm_version": "cinematic-strict-vertical-preflight-6f4",
+        })
         if (shot_id in cached_rejected and shot_id not in cached_accepted_ids and shot_id not in boundary_excluded and
-                not shot.get("excluded") and float(shot.get("duration") or 0) >= 0.65):
+                not context_only and not shot.get("excluded") and float(shot.get("duration") or 0) >= 0.65):
             prior = dict(cached_rejected[shot_id])
             prior.update({"source_id": shot_id, "parent_shot_id": shot_id, "semantic_block_id": block_id,
                           "event_id": event_id, "available_duration": available_duration,
@@ -2805,6 +2828,7 @@ def _strict_vertical_preflight(source: Path, source_info: dict, scenes: list[dic
             continue
         if ((cached_segment or shot_id in cached_accepted_ids) and shot_id not in boundary_excluded and not shot.get("excluded") and
                 float(shot.get("duration") or 0) >= 0.65 and
+                (not context_only or str((cached_segment or {}).get("anchor_policy") or "") == "context_independent_v1") and
                 (not cached_segment or
                  (float(cached_segment.get("source_in") or 0) >= float(shot.get("start") or 0) - 0.15 and
                   float(cached_segment.get("source_out") or 0) <= float(shot.get("end") or 0) + 0.15 and
@@ -2838,7 +2862,9 @@ def _strict_vertical_preflight(source: Path, source_info: dict, scenes: list[dic
                                    "source_in": round(float(shot.get("start") or 0), 3),
                                    "source_out": round(float(shot.get("end") or 0), 3),
                                    "available_duration": available_duration, "status": "reused_cached",
-                                   "stage": "cache_reuse", "reason": "verified immutable Stage 6C.5 interval reused"})
+                                   "stage": "cache_reuse", "reason": "verified immutable Stage 6C.5 interval reused",
+                                   "anchor_policy": crop_anchor_policy, "crop_cache_key": crop_cache_key,
+                                   "crop_algorithm_version": "cinematic-strict-vertical-preflight-6f4"})
             continue
         segment = {"source_in": float(shot.get("start") or 0),
                    "source_out": float(shot.get("end") or 0)}
@@ -2875,6 +2901,8 @@ def _strict_vertical_preflight(source: Path, source_info: dict, scenes: list[dic
                   "source_out": round(float(shot.get("end") or 0), 3),
                   "available_duration": available_duration,
                   "status": "checked_accepted" if safe else "rejected", "stage": "crop_and_identity", "reason": reason,
+                  "anchor_policy": crop_anchor_policy, "crop_cache_key": crop_cache_key,
+                  "crop_algorithm_version": "cinematic-strict-vertical-preflight-6f4",
                   "coverage": details.get("coverage", 0.0),
                   "source_letterbox_detected": bool(details.get("source_letterbox_detected")),
                   "trajectory_points": len(trajectory or []),
@@ -2969,7 +2997,14 @@ def _strict_vertical_preflight(source: Path, source_info: dict, scenes: list[dic
                                                "theme_fit": {"status": "not_selected", "reason": "technical reserve"},
                                                "source_in": clone["start"], "source_out": clone["end"],
                                                "available_duration": clone["duration"], "status": "checked_accepted",
-                                               "stage": "safe_subinterval", "reason": "safe source-backed vertical sub-interval"})
+                                               "stage": "safe_subinterval", "reason": "safe source-backed vertical sub-interval",
+                                               "anchor_policy": crop_anchor_policy,
+                                               "crop_cache_key": cinematic_stage6e.fingerprint({
+                                                   "source_id": clone["id"], "source_in": clone["start"], "source_out": clone["end"],
+                                                   "reference": cinematic_stage6e.fingerprint(target_reference) if not context_only else "none",
+                                                   "anchor_policy": crop_anchor_policy,
+                                                   "crop_algorithm_version": "cinematic-strict-vertical-preflight-6f4"}),
+                                               "crop_algorithm_version": "cinematic-strict-vertical-preflight-6f4"})
                         sub_count += 1
         if safe:
             interval_audit.append(record)
@@ -2990,6 +3025,13 @@ def _strict_vertical_preflight(source: Path, source_info: dict, scenes: list[dic
                   "method": "global_discovery_reserve_plus_source_intervals_needed_to_verify_saved_director_block_boundaries",
                   "legacy_context_fallback": legacy_context_fallback,
                   "context_candidate_count": len(context_ids),
+              },
+              "crop_cache_policy": {
+                  "version": "cinematic-crop-cache-policy-6f4",
+                  "algorithm_version": "cinematic-strict-vertical-preflight-6f4",
+                  "key_fields": ["exact_source_interval", "reference", "anchor_policy", "crop_algorithm_version"],
+                  "context_reuses_target_rejections": False,
+                  "parent_shot_promoted_from_subinterval": False,
               },
               "reused_cached_shot_ids": [shot_id for shot_id in ordered_ids if (shot_id in cached_segments or shot_id in cached_accepted_ids) and
                                          any(str(row.get("id")) == shot_id for row in accepted)],
@@ -6920,10 +6962,10 @@ def _director_budget_plan(job: dict, options: dict, package: dict | None = None)
     output_limit = int(options.get("ai_output_token_limit") or 2048)
     retries = int(options.get("director_retry_attempts") or 3)
     discovery = ai_budget.estimate_request(options.get("discovery_model") or DEFAULT_OPTIONS["discovery_model"],
-                                           package_text, output_limit, image_count=32, retry_attempts=retries)
+                                           package_text, output_limit, image_count=0, audio_count=0, retry_attempts=retries)
     director = ai_budget.estimate_request(options.get("director_model") or DEFAULT_OPTIONS["director_model"],
                                           package_text + package_text[:len(package_text) // 4], output_limit,
-                                          image_count=8, retry_attempts=retries)
+                                          image_count=0, audio_count=0, retry_attempts=retries)
     estimates = [x for x in (discovery, director) if x.get("status") == "AVAILABLE"]
     total = sum(float(x.get("max_expected_usd") or 0) for x in estimates) if len(estimates) == 2 else None
     return {"status": "AVAILABLE" if len(estimates) == 2 else "NOT_AVAILABLE",
@@ -6931,20 +6973,200 @@ def _director_budget_plan(job: dict, options: dict, package: dict | None = None)
             "retry_attempts_per_request": retries, "output_token_limit": output_limit,
             "max_expected_cost_usd": round(total, 8) if total is not None else None,
             "proposal_max_usd": 0.10,
-            "multimodal_cost_policy": "2048 input tokens per image and 32000 per audio attachment are reserved conservatively",
+            "multimodal_cost_policy": "no image/audio attachments are sent by the source-bound package request; any future attachment requires a verified token bound",
             "unknown_cost_is_blocked": True}
+
+
+def _narrative_candidate_source_seconds(candidate: dict) -> float:
+    values = [candidate.get("real_duration_seconds") or 0.0]
+    values.extend(item.get("duration_seconds") or 0.0
+                  for item in (candidate.get("visual_candidates") or []) if isinstance(item, dict))
+    return max([float(value or 0.0) for value in values] + [0.0])
+
+
+def _narrative_candidate_score(candidate: dict) -> tuple:
+    visual = [item for item in (candidate.get("visual_candidates") or []) if isinstance(item, dict)]
+    confirmed_identity = sum(1 for item in visual
+                             if str(item.get("identity_status") or "").lower() in {"confirmed", "pass"}
+                             or str((item.get("identity_evidence") or {}).get("status") or "").lower() == "confirmed")
+    confirmed_crop = sum(1 for item in visual
+                         if str(item.get("vertical_crop_status") or "").lower() in {"confirmed", "pass"}
+                         or str((item.get("strict_vertical_crop_evidence") or {}).get("status") or "").lower() == "confirmed")
+    technical = confirmed_identity + confirmed_crop
+    event_diversity = len({str(value) for value in (candidate.get("event_ids") or []) if value})
+    visual_diversity = len({str(item.get("visual_group") or item.get("source_id") or "")
+                            for item in visual if item.get("visual_group") or item.get("source_id")})
+    context_reserve = sum(1 for item in visual if str(item.get("kind") or "") == "visual_context")
+    return (0 if candidate.get("complete_utterance") else 1,
+            -technical, -event_diversity, -visual_diversity,
+            -min(_narrative_candidate_source_seconds(candidate), 12.0), -context_reserve,
+            str(candidate.get("candidate_id") or ""))
+
+
+def _select_narrative_candidates(candidates: list[dict], options: dict, cached_notes: dict | None = None) -> tuple[list[dict], dict]:
+    """Select a deterministic, source-backed Director subset without ID exceptions."""
+    usable = [row for row in candidates if isinstance(row, dict) and row.get("candidate_id")]
+    ranked = sorted(usable, key=_narrative_candidate_score)
+    by_id = {str(row.get("candidate_id")): row for row in usable}
+    cached_ids = []
+    if isinstance(cached_notes, dict):
+        cached_ids = [str(value) for value in cached_notes.get("candidate_ids") or [] if str(value) in by_id]
+    target_seconds = max(24.0, float(options.get("duration") or 30.0) * 1.6)
+    max_count = min(len(ranked), max(48, min(128, int(math.ceil(target_seconds / 0.75)))) )
+    selected, selected_ids, selected_events = [], set(), set()
+    reserve_seconds = 0.0
+    # A cached source-bound response is a legitimate relevance signal, but the
+    # IDs are still filtered through the current index and never hard-coded.
+    for candidate_id in cached_ids:
+        if len(selected) >= max_count:
+            break
+        row = by_id[candidate_id]
+        selected.append(row)
+        selected_ids.add(candidate_id)
+        selected_events.update(str(value) for value in row.get("event_ids") or [] if value)
+        reserve_seconds += _narrative_candidate_source_seconds(row)
+    for row in ranked:
+        candidate_id = str(row.get("candidate_id"))
+        if candidate_id in selected_ids or len(selected) >= max_count:
+            continue
+        event_ids = {str(value) for value in row.get("event_ids") or [] if value}
+        # Cover new source events before filling the remaining budget. This is
+        # diversity, not a preference for the early part of the film.
+        if event_ids and event_ids.isdisjoint(selected_events):
+            selected.append(row)
+            selected_ids.add(candidate_id)
+            selected_events.update(event_ids)
+            reserve_seconds += _narrative_candidate_source_seconds(row)
+    for row in ranked:
+        if len(selected) >= max_count or str(row.get("candidate_id")) in selected_ids:
+            continue
+        selected.append(row)
+        selected_ids.add(str(row.get("candidate_id")))
+        reserve_seconds += _narrative_candidate_source_seconds(row)
+        if len(selected) >= 24 and reserve_seconds >= target_seconds:
+            break
+    return selected, {"method": "complete_utterance_then_technical_duration_event_diversity_visual_reserve",
+                      "full_candidate_count": len(usable), "submitted_candidate_count": len(selected),
+                      "submitted_candidate_ids": [str(row.get("candidate_id")) for row in selected],
+                      "submitted_source_reserve_seconds": round(reserve_seconds, 3),
+                      "target_source_reserve_seconds": round(target_seconds, 3),
+                      "cached_relevance_ids": cached_ids}
+
+
+def _narrative_director_prompt(package: dict) -> str:
+    """Build the authoritative source-bound prompt used by the final Director."""
+    return ("Create a bounded Narrative Character Edit decision from this authoritative source-bound input package. "
+            "Use only IDs, dialogue, events, intervals and evidence present in the package. "
+            "Choose one central theme, related episodes, an ordered sequence and emotional dynamics. "
+            "Complete utterances are atomic; do not invent dialogue/events; preserve original audio; "
+            "context must be tied to a supplied dialogue or semantic block and never earns target identity. "
+            "Return semantic block IDs, event IDs, dialogue unit IDs and source shot IDs from this package only, "
+            "and echo the exact director_scope.fingerprint as director_scope_fingerprint, "
+            "plus target_shot_ids/context_shot_ids, transition_reason for each adjacent pair and the required narrative fields.\n"
+            "AUTHORITATIVE_INPUT_PACKAGE_JSON:\n" + json.dumps(package, ensure_ascii=False, sort_keys=True))
+
+
+def _narrative_director_request(job: dict, options: dict, package: dict, *, audit: dict | None = None):
+    """Send the exact prepared package through the existing budget/provider path."""
+    schema = {"type": "object", "properties": {
+        "theme": {"type": "string"}, "concept": {"type": "string"},
+        "emotional_direction": {"type": "string"}, "opening_hook": {"type": "string"},
+        "build_up": {"type": "string"}, "climax": {"type": "string"}, "resolution": {"type": "string"},
+        "target_character_present": {"type": "boolean"}, "target_subject_id": {"type": "string"},
+        "sequence": {"type": "array"}, "recommendations": {"type": "array"},
+        "approved_shot_ids": {"type": "array"}, "target_shot_ids": {"type": "array"},
+        "context_shot_ids": {"type": "array"}, "caption_intent": {"type": "string"}}}
+    schema["properties"]["director_scope_fingerprint"] = {"type": "string"}
+    return _ask_ai_with_budget(
+        job, options, _narrative_director_prompt(package), schema=schema,
+        purpose="Narrative Character Edit Director", timeout=120, cheap=False,
+        images=None, audit=audit, model=str(options.get("director_model") or DEFAULT_OPTIONS["director_model"]))
+
+
+def _narrative_response_value(response: dict | None) -> dict:
+    if not isinstance(response, dict):
+        return {}
+    value = response.get("response") if isinstance(response.get("response"), dict) else response
+    return value if isinstance(value, dict) else {}
+
+
+def _narrative_sequence_rows(response: dict) -> list[dict]:
+    value = _narrative_response_value(response)
+    sequence = value.get("director_sequence") or value.get("sequence")
+    if isinstance(sequence, dict):
+        sequence = sequence.get("rows") or []
+    return [row for row in sequence or [] if isinstance(row, dict)]
+
+
+def _validate_narrative_director_response(response: dict, package: dict, provenance: dict,
+                                          blocks: list[dict] | None = None) -> dict:
+    """Validate model references and exact semantic provenance locally."""
+    value = _narrative_response_value(response)
+    errors = []
+    package_provenance = package.get("semantic_provenance") if isinstance(package, dict) else None
+    response_provenance = value.get("semantic_provenance")
+    if not cinematic_stage6e.provenance_matches(response_provenance, provenance):
+        errors.append("semantic_provenance_mismatch")
+    if isinstance(response_provenance, dict) and isinstance(provenance, dict):
+        supplied = dict(response_provenance)
+        supplied_fp = supplied.pop("input_fingerprint", "")
+        if supplied_fp != cinematic_stage6e.fingerprint(supplied) or supplied != {k: v for k, v in provenance.items() if k != "input_fingerprint"}:
+            errors.append("semantic_provenance_not_locally_verified")
+    if isinstance(package_provenance, dict) and package_provenance != provenance:
+        errors.append("package_provenance_mismatch")
+    # A cached response is reusable only when it proves that it was produced
+    # for the exact current candidate/block scope.  Older source-bound cache
+    # files intentionally fail closed here; provenance alone cannot prove
+    # that the candidate set and interval boundaries stayed unchanged.
+    if str(value.get("director_response_mode") or "").lower() == "cached_source_bound":
+        expected_scope = ((package.get("director_scope") or {}).get("fingerprint")
+                          if isinstance(package, dict) else "")
+        supplied_scope = str(value.get("director_scope_fingerprint") or
+                             value.get("package_scope_fingerprint") or "")
+        if not supplied_scope:
+            errors.append("director_response_scope_unproven")
+        elif not expected_scope or supplied_scope != str(expected_scope):
+            errors.append("director_response_scope_mismatch")
+    known_candidates = {str(row.get("candidate_id")) for row in package.get("candidates") or [] if row.get("candidate_id")}
+    known_events = {str(event_id) for row in package.get("candidates") or [] for event_id in row.get("event_ids") or []}
+    known_shots = {str(shot_id) for row in package.get("candidates") or []
+                   for shot_id in row.get("allowed_context_shots") or []}
+    known_shots.update(str(item.get("source_id")) for row in package.get("candidates") or []
+                       for item in row.get("visual_candidates") or [] if item.get("source_id"))
+    known_blocks = {str(row.get("id")) for row in package.get("semantic_blocks") or [] if row.get("id")}
+    known_units = {str(unit_id) for row in package.get("semantic_blocks") or []
+                   for unit_id in row.get("dialogue_unit_ids") or []}
+    known_blocks.update(str(row.get("block_id")) for row in blocks or [] if row.get("block_id"))
+    for row in _narrative_sequence_rows(value):
+        block_id = str(row.get("block_id") or "")
+        if block_id and block_id not in known_blocks:
+            errors.append(f"unknown_block_id:{block_id}")
+        for key in ("required_dialogue_unit_ids", "dialogue_unit_ids"):
+            for unit_id in row.get(key) or []:
+                if str(unit_id) not in known_units:
+                    errors.append(f"unknown_dialogue_unit_id:{unit_id}")
+        for shot_id in row.get("allowed_visual_interludes") or []:
+            if str(shot_id) not in known_shots and str(shot_id) not in known_blocks:
+                errors.append(f"unknown_visual_id:{shot_id}")
+    for key, known in (("candidate_ids", known_candidates), ("approved_shot_ids", known_shots),
+                       ("target_shot_ids", known_shots), ("context_shot_ids", known_shots)):
+        for item in value.get(key) or []:
+            if str(item) not in known:
+                errors.append(f"unknown_{key}:{item}")
+    for item in value.get("recommendations") or []:
+        if isinstance(item, dict) and item.get("event_id") and str(item["event_id"]) not in known_events:
+            errors.append(f"unknown_event_id:{item['event_id']}")
+    errors = list(dict.fromkeys(errors))
+    return {"status": "PASS" if not errors else "BLOCKED", "errors": errors,
+            "checked_candidate_count": len(known_candidates), "checked_block_count": len(known_blocks),
+            "checked_dialogue_unit_count": len(known_units), "source_bound": not errors}
 
 
 def _build_narrative_director_input_package(job: dict, options: dict, narrative_report: dict,
                                             scenes: list[dict], events: list[dict]) -> dict:
     candidates = list((narrative_report or {}).get("candidates") or [])
-    selected = candidates[:40]
-    selected_ids = {str(x.get("candidate_id")) for x in selected}
-    for wanted in ("narrative-0011", "narrative-0023"):
-        row = next((x for x in candidates if str(x.get("candidate_id")) == wanted), None)
-        if row and wanted not in selected_ids:
-            selected.append(row)
-            selected_ids.add(wanted)
+    selected, selection = _select_narrative_candidates(
+        candidates, options, job.get("cached_director_notes") if isinstance(job.get("cached_director_notes"), dict) else None)
     event_by_id = {str(x.get("id")): x for x in events if isinstance(x, dict)}
     compact = []
     for candidate in selected:
@@ -6986,12 +7208,37 @@ def _build_narrative_director_input_package(job: dict, options: dict, narrative_
                         "allowed_context_shots": list(dict.fromkeys(candidate.get("source_shot_ids") or [])),
                         "audio_policy": candidate.get("audio_policy") or "preserve_original"})
     source = job.get("source") or {}
-    package = {"version": "cinematic-director-input-package-6f3",
+    semantic_provenance = (narrative_report or {}).get("provenance")
+    semantic_rows = _semantic_blocks(job.get("cached_director_notes") if isinstance(job.get("cached_director_notes"), dict) else None,
+                                     events, scenes, [], semantic_provenance)
+    director_scope_payload = {
+        "candidate_intervals": [{
+            "candidate_id": row.get("candidate_id"),
+            "source_timestamps": row.get("source_timestamps") or [],
+            "visual_candidates": [{key: item.get(key) for key in ("source_id", "source_in", "source_out", "kind")}
+                                  for item in row.get("visual_candidates") or [] if isinstance(item, dict)],
+        } for row in compact if isinstance(row, dict)],
+        "semantic_blocks": [{"id": row.get("id"), "source_intervals": row.get("source_intervals") or []}
+                            for row in semantic_rows if isinstance(row, dict)],
+    }
+    package = {"version": "cinematic-director-input-package-6f4",
                "status": "READY_FOR_DIRECTOR_REVIEW", "source_sha256": job.get("source_sha256"),
                "source_name": source.get("name"), "source_duration_seconds": source.get("duration"),
                "target_character": options.get("target_character") or options.get("edit_focus_text"),
                "candidate_count": len(candidates), "included_candidate_count": len(compact),
+               "selection": selection,
                "candidates": compact,
+               "semantic_provenance": semantic_provenance,
+               "director_scope": {
+                   "fingerprint": cinematic_stage6e.fingerprint(director_scope_payload),
+                   "candidate_count": len(director_scope_payload["candidate_intervals"]),
+                   "semantic_block_count": len(director_scope_payload["semantic_blocks"]),
+               },
+               "semantic_blocks": [{key: row.get(key) for key in (
+                   "id", "source_event_id", "source_event_ids", "source_intervals", "source_start", "source_end",
+                   "block_type", "content", "full_original_dialogue", "dialogue_context", "dialogue_units",
+                   "dialogue_unit_ids", "required_dialogue_unit_ids", "allowed_edit_boundaries") if key in row}
+                                   for row in semantic_rows if isinstance(row, dict)],
                "index_summary": {"scene_count": len(scenes), "event_count": len(events),
                                  "narrative_provenance": (narrative_report or {}).get("provenance")},
                "director_requirements": {
@@ -7096,7 +7343,7 @@ def _director_budget_report(job: dict, options: dict, *, status: str, source: st
             "max_expected_cost_usd": plan.get("max_expected_cost_usd"),
             "cost_estimate_status": plan.get("status"), "requests": plan.get("requests", {}),
             "retry_attempts_per_request": plan.get("retry_attempts_per_request"),
-            "pricing_source": "OpenRouter model catalog verified 2026-12-02",
+            "pricing_source": "local OpenRouter price snapshot; live model availability/pricing recheck required before any paid request",
             "pricing": {model: ai_budget.model_pricing(model) for model in (discovery_model, director_model)},
             "new_paid_ai_calls": 0, "new_paid_ai_calls_usd": 0.0,
             "ledger_status": ledger_status, "ledger_remaining_usd": remaining,
@@ -7114,6 +7361,52 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
     scenes = scenes if isinstance(scenes, list) else []
     semantic_blocks = cinematic_stage6d.build_semantic_blocks(events, scenes, dialogue or [])
     target_character = str(options.get("target_character") or options.get("edit_focus_text") or "target character")[:160]
+    if _is_narrative_character_edit(options):
+        package = _json_read(job_dir / "director-input-package.json", {})
+        if not isinstance(package, dict) or not package.get("candidates"):
+            return {"status": "BLOCKED", "model": director_model, "calls": 0, "tokens": 0,
+                    "estimated_cost_usd": None, "semantic": True,
+                    "director_response_status": "INPUT_PACKAGE_REQUIRED",
+                    "error": "Narrative Director request requires the current source-bound input package."}
+        package_provenance = package.get("semantic_provenance")
+        current_provenance = options.get("_stage6e_semantic_provenance")
+        if not cinematic_stage6e.provenance_matches(package_provenance, current_provenance):
+            return {"status": "BLOCKED", "model": director_model, "calls": 0, "tokens": 0,
+                    "estimated_cost_usd": None, "semantic": True,
+                    "director_response_status": "INPUT_PACKAGE_PROVENANCE_MISMATCH",
+                    "error": "Narrative Director input package is not bound to the current semantic provenance."}
+        audit = {}
+        try:
+            answer, model, spent = _narrative_director_request(job, options, package, audit=audit)
+        except Exception as exc:  # noqa: BLE001 - provider/budget failure is fail-closed
+            return {"status": "BLOCKED", "model": director_model, "calls": 1, "tokens": 0,
+                    "estimated_cost_usd": None, "semantic": True,
+                    "director_response_status": "REQUEST_FAILED", "error": str(exc)[:240],
+                    "paid_ai_calls": 0, "new_paid_ai_calls": 0, "new_paid_ai_calls_usd": 0.0}
+        answer = answer if isinstance(answer, dict) else {"sequence": answer}
+        validation = _validate_narrative_director_response(answer, package, package_provenance, semantic_blocks)
+        if validation.get("status") != "PASS":
+            return {"status": "BLOCKED", "model": model, "calls": 1, "tokens": spent,
+                    "estimated_cost_usd": None, "semantic": True,
+                    "director_response_status": "INVALID_SOURCE_BOUND_RESPONSE",
+                    "director_validation": validation, "semantic_provenance": package_provenance,
+                    "semantic_blocks": semantic_blocks, "paid_ai_calls": 0,
+                    "new_paid_ai_calls": 0, "new_paid_ai_calls_usd": 0.0}
+        sequence = cinematic_stage6d.director_sequence(answer, semantic_blocks)
+        if sequence.get("status") != "PASS":
+            return {"status": "BLOCKED", "model": model, "calls": 1, "tokens": spent,
+                    "estimated_cost_usd": None, "semantic": True,
+                    "director_response_status": "INVALID_SEQUENCE", "director_validation": validation,
+                    "director_sequence": sequence, "semantic_provenance": package_provenance,
+                    "semantic_blocks": semantic_blocks, "paid_ai_calls": 0,
+                    "new_paid_ai_calls": 0, "new_paid_ai_calls_usd": 0.0}
+        return {**answer, "status": "available", "model": model, "calls": 1, "tokens": spent,
+                "input_tokens": audit.get("input_tokens", 0), "output_tokens": audit.get("output_tokens", 0),
+                "estimated_cost_usd": None, "semantic": True, "director_sequence": sequence,
+                "semantic_blocks": semantic_blocks, "semantic_provenance": package_provenance,
+                "director_validation": validation, "director_response_status": "LIVE_SOURCE_BOUND",
+                "paid_ai_calls": 1, "new_paid_ai_calls": 1,
+                "new_paid_ai_calls_usd": None}
     reference_shot_ids = options.get("_resolved_target_reference_shot_ids") or _resolve_target_reference_shot_ids(scenes, options)
     cached_reference = options.get("_cached_target_subject_reference")
     user_reference = cached_reference if isinstance(cached_reference, dict) else (
@@ -7899,6 +8192,7 @@ def _run_job(job: dict):
     source = Path(job["source_path"])
     options = normalize_options(job.get("effective_options") or job.get("options"))
     narrative_response_source = ""
+    director_package = None
     if _is_narrative_character_edit(options):
         cached_response, narrative_response_source = _cached_narrative_director_response(job)
         if cached_response is not None:
@@ -8019,12 +8313,15 @@ def _run_job(job: dict):
             dialogue = dialogue if _is_character_edit(options) else []
             semantic_blocks = cinematic_stage6d.build_semantic_blocks(events, scenes, dialogue)
             if options.get("semantic_director_v3"):
+                if _is_narrative_character_edit(options):
+                    director_package = _build_narrative_director_input_package(
+                        job, options, narrative_report, scenes, events)
                 provenance = options.get("_stage6e_semantic_provenance") or cinematic_stage6e.semantic_provenance(
                     source_sha256=str((options.get("_speech_index_reference") or {}).get("metadata", {}).get("source_sha256") or ""),
                     asr_reference=options.get("_speech_index_reference"),
                     vad_reference=options.get("_speech_activity_map_reference"), scenes=scenes, events=events)
                 ai_notes = _semantic_notes_for_current_inputs(ai_notes, semantic_blocks, provenance,
-                                                              narrative_report, options)
+                                                              narrative_report, options, director_package)
             else:
                 # Stable mode keeps its Stage 6C.5 Director policy, but its
                 # dependent semantic blocks must still reflect the current
@@ -8141,7 +8438,7 @@ def _run_job(job: dict):
             if options.get("semantic_director_v3"):
                 base_notes = job.get("cached_director_notes") if isinstance(job.get("cached_director_notes"), dict) else {}
                 if _is_narrative_character_edit(options):
-                    package = _build_narrative_director_input_package(job, options, narrative_report, scenes, events)
+                    director_package = _build_narrative_director_input_package(job, options, narrative_report, scenes, events)
                     if base_notes:
                         _json_write(_job_file(job, "director-budget-report.json"),
                                     _director_budget_report(job, options, status="CACHED_RESPONSE_REUSED",
@@ -8197,7 +8494,7 @@ def _run_job(job: dict):
                     asr_reference=options.get("_speech_index_reference"),
                     vad_reference=options.get("_speech_activity_map_reference"), scenes=scenes, events=events)
                 ai_notes = _semantic_notes_for_current_inputs(base_notes, semantic_blocks, provenance,
-                                                              narrative_report, options)
+                                                              narrative_report, options, director_package)
             elif job.get("reuse_cached_director_notes") and isinstance(job.get("cached_director_notes"), dict):
                 ai_notes = dict(job["cached_director_notes"])
                 # Rebind the cached Director order to the current source-backed

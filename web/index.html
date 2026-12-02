@@ -3801,8 +3801,34 @@ document.addEventListener("change", async e => {
 });
 
 function ceTrackLabel(t) { return `${t.title || t.file_name || "Untitled"}${t.artist ? ` · ${t.artist}` : ""}${t.license?.status !== "confirmed" ? ` · ${tr("cinematic.license_unknown", "Licence unknown — excluded from Auto")}` : ""}`; }
-function drawCinematic() {
+function ceFormSnapshot() {
+  const state = {};
+  $("#cinematic")?.querySelectorAll("input[id], select[id], textarea[id]").forEach(el => {
+    state[el.id] = {node: el.type === "file" ? el : null, type: el.type, value: el.value, checked: el.checked};
+  });
+  return state;
+}
+function ceRestoreFormSnapshot(state) {
+  if (!state) return;
+  for (const [id, saved] of Object.entries(state)) {
+    const current = $("#" + id);
+    if (!current) continue;
+    if (saved.node && current.type === "file") { current.replaceWith(saved.node); continue; }
+    if (saved.type === "checkbox" || saved.type === "radio") current.checked = !!saved.checked;
+    else if (saved.value !== undefined) current.value = saved.value;
+  }
+  const source = $("#ce_video")?.files?.[0];
+  if (source) cePreviewVideo(source);
+  const musicSource = $("#ce_music_source")?.value || "auto";
+  if ($("#ce_track_wrap")) $("#ce_track_wrap").hidden = musicSource !== "library";
+  if ($("#ce_upload_wrap")) $("#ce_upload_wrap").hidden = musicSource !== "upload";
+  if ($("#ce_save_wrap")) $("#ce_save_wrap").hidden = musicSource !== "upload";
+  if ($("#ce_focus_text_wrap")) $("#ce_focus_text_wrap").hidden = $("#ce_focus")?.value === "auto" && $("#ce_edit_mode")?.value !== "narrative_character_edit";
+  cePreviewCaption();
+}
+function drawCinematic(preserveForm = false) {
   const box = $("#cinematic"); if (!box) return;
+  const formState = preserveForm ? ceFormSnapshot() : null;
   const ce = S.ce, tracks = ce.tracks || [], filters = ce.filters || {};
   const source = $("#ce_music_source")?.value || "auto";
   const query = $("#ce_lib_query")?.value || filters.q || "";
@@ -3888,6 +3914,7 @@ function drawCinematic() {
   const effectRange = $("#ce_effect_percent"), effectValue = $("#ce_effect_percent_value");
   if (effectRange && effectValue) effectRange.addEventListener("input", () => { effectValue.value = `${effectRange.value}%`; effectValue.textContent = `${effectRange.value}%`; });
   cePreviewCaption();
+  ceRestoreFormSnapshot(formState);
 }
 function ceMessage(value) {
   if (UI_LOCALE !== "ru" || typeof value !== "string") return value;
@@ -3949,7 +3976,7 @@ async function loadCinematic() {
   const v = id => $(id)?.value || "";
   S.ce.filters = {q:v("#ce_lib_query"), genre:v("#ce_lib_genre"), mood:v("#ce_lib_mood"), min_bpm:v("#ce_lib_min_bpm"), max_bpm:v("#ce_lib_max_bpm"), min_duration:v("#ce_lib_min_duration"), max_duration:v("#ce_lib_max_duration")};
   const p = new URLSearchParams(Object.entries(S.ce.filters).filter(([,x]) => x !== ""));
-  try { const [tracks, jobs] = await Promise.all([api("/api/music?" + p.toString()), api("/api/cinematic/jobs")]); S.ce.tracks = tracks.tracks || []; S.ce.categories = tracks.categories || []; S.ce.jobs = jobs || []; drawCinematic(); await cePreviewMusic(); }
+  try { const [tracks, jobs] = await Promise.all([api("/api/music?" + p.toString()), api("/api/cinematic/jobs")]); S.ce.tracks = tracks.tracks || []; S.ce.categories = tracks.categories || []; S.ce.jobs = jobs || []; drawCinematic(Boolean($("#ce_edit_mode"))); await cePreviewMusic(); }
   catch (e) { if (S.view === "cinematic") toast(e.message, "bad"); }
 }
 function ceFormOptions() {
@@ -3957,7 +3984,7 @@ function ceFormOptions() {
   const edit_mode = val("#ce_edit_mode");
   const planning_mode = edit_mode === "narrative_character_edit" ? "semantic_director" : (val("#ce_planning_mode") || "stage6c5");
   const target_reference_times = [...document.querySelectorAll("#ce_reference_picker input[data-ref-time]:checked")].map(x => Number(x.dataset.refTime)).filter(Number.isFinite).slice(0, 12);
-  return {music_source: val("#ce_music_source"), music_track_id: val("#ce_track"), music_upload_id: S.ce.musicUpload?.id || "", music_genre: val("#ce_genre"), atmosphere: val("#ce_atmosphere"),
+  return {music_source: val("#ce_music_source"), music_track_id: val("#ce_track"), music_upload_id: S.ce.musicUpload?.id || "", music_genre: val("#ce_genre"), music_start_offset: Number(val("#ce_offset") || 0), atmosphere: val("#ce_atmosphere"),
     duration: Number(val("#ce_duration")), effects_intensity: "medium", visual_preset: val("#ce_visual_preset") || "natural_cinematic", effects_intensity_percent: Number(val("#ce_effect_percent") || 25),
     beat_sync: $("#ce_beat")?.checked, dynamic_zoom: $("#ce_zoom")?.checked, color_grading: $("#ce_grade")?.checked,
     smart_reframe: $("#ce_reframe")?.checked, smooth_transitions: $("#ce_trans")?.checked, transition_style: $("#ce_hard_cut")?.checked ? "hard_cut" : "auto", speed_ramp: $("#ce_speed")?.checked,

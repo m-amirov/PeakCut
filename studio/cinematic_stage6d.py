@@ -530,6 +530,51 @@ def block_capacity_variants(blocks, scenes, approved_intervals=None, fps=30):
     return out
 
 
+def _variant_frame_accounting(variant, fps):
+    """Partition planned frames by interval, not by the enclosing dialogue.
+
+    This is planning evidence, not measured identity coverage of rendered
+    pixels. Quantize cumulative duration within the atomic variant so the
+    category counts sum exactly to its declared output frame count. Never
+    infer a target from the presence of a face or from a mixed block flag.
+    """
+    total = int(variant.get("duration_frames") or round(float(variant.get("duration") or 0) * float(fps)))
+    counts = {"target": 0, "context": 0, "unknown": 0, "remainder": 0}
+    intervals = variant.get("source_intervals") or []
+    if total <= 0 or not intervals:
+        counts["remainder"] = max(0, total)
+        return counts
+    spans = []
+    previous = 0
+    for row in intervals:
+        if not isinstance(row, dict):
+            return {"target": 0, "context": 0, "unknown": 0, "remainder": total}
+        bounds = _interval_bounds(row)
+        if not bounds or not all(math.isfinite(x) for x in bounds) or bounds[1] <= bounds[0]:
+            return {"target": 0, "context": 0, "unknown": 0, "remainder": total}
+        spans.append(bounds[1] - bounds[0])
+        boundary = int(round(round(math.fsum(spans), 9) * float(fps)))
+        if boundary > total:
+            return {"target": 0, "context": 0, "unknown": 0, "remainder": total}
+        frames = boundary - previous
+        previous = boundary
+        anchor = row.get("anchor_class")
+        evidence = row.get("identity_evidence") or {}
+        if not isinstance(evidence, dict):
+            evidence = {}
+        if (anchor == "target_character" and evidence.get("identity_credited") is not False and
+                _interval_evidence_status(row, "identity_evidence") == "confirmed"):
+            category = "target"
+        elif (anchor == "context_face" and
+              evidence.get("identity_credited") is False):
+            category = "context"
+        else:
+            category = "unknown"
+        counts[category] += frames
+    counts["remainder"] = total - previous
+    return counts
+
+
 def solve_semantic_timeline(block_variants, director_sequence, target_frames, fps=30, beam_width=8,
                             max_context_frames=None):
     """Choose whole verified block variants with deterministic frame DP.
@@ -541,7 +586,19 @@ def solve_semantic_timeline(block_variants, director_sequence, target_frames, fp
     target_frames = max(1, int(target_frames))
     context_limit = (max(0, int(max_context_frames)) if max_context_frames is not None else None)
 
+    # Keep the unconstrained legacy solver's selection behavior unchanged.
+    # Narrative mode must enforce the context limit using interval-level counts.
+    accounting_cache = {}
+
+    def accounting(variant):
+        key = id(variant)
+        if key not in accounting_cache:
+            accounting_cache[key] = _variant_frame_accounting(variant, fps)
+        return accounting_cache[key]
+
     def context_frames(variants):
+        if context_limit is not None:
+            return sum(accounting(variant)["context"] for variant in variants)
         return sum(int(variant.get("duration_frames") or round(float(variant.get("duration") or 0) * float(fps)))
                    for variant in variants
                    if variant.get("identity_credited") is False or "context_face" in (variant.get("anchor_classes") or []))
@@ -611,6 +668,11 @@ def solve_semantic_timeline(block_variants, director_sequence, target_frames, fp
         candidates = []
         for variant_index, variant in sorted(enumerate(variants), key=lambda item: str(item[1].get("variant_id") or "")):
             duration = int(variant.get("duration_frames") or round(float(variant.get("duration") or 0) * float(fps)))
+            if context_limit is not None:
+                partition = accounting(variant)
+                # Unknown or unallocated frames cannot satisfy either category.
+                if partition["unknown"] or partition["remainder"]:
+                    continue
             intervals = [_compact_interval(interval) for interval in variant.get("source_intervals") or []]
             if any(_source_intervals_overlap(left, right)
                    for index, left in enumerate(intervals)
@@ -747,10 +809,22 @@ def solve_semantic_timeline(block_variants, director_sequence, target_frames, fp
                       "after_pruning": sum(int(row.get("variants_after_pruning") or len(row.get("variants") or []))
                                             for row in block_variants or [] if isinstance(row, dict))}
     selected_context_frames = int(best.get("context_frames", 0))
+    selected_target_frames = int(best["frames"] - selected_context_frames)
+    accounting_report = {}
+    if context_limit is not None:
+        totals = {key: sum(accounting(variant)[key] for variant in selected_variants)
+                  for key in ("target", "context", "unknown", "remainder")}
+        selected_target_frames = totals["target"]
+        if (totals["context"] != selected_context_frames or sum(totals.values()) != best["frames"] or
+                totals["unknown"] or totals["remainder"] or totals["context"] > context_limit):
+            errors.append("context_accounting_inconsistent")
+        accounting_report = {"frame_accounting_method": "interval_cumulative_quantization_v1",
+                             "unknown_frames": totals["unknown"], "remainder_frames": totals["remainder"],
+                             "unfilled_target_frames": max(0, target_frames - int(best["frames"]))}
     return {"version": "stage6d-semantic-timeline-1", "status": "PASS" if not errors else "BLOCKED",
             "target_frames": target_frames, "fps": fps, "total_frames": int(best["frames"]),
-            "target_identity_frames": int(best["frames"] - selected_context_frames),
-            "context_frames": selected_context_frames,
+            "target_identity_frames": selected_target_frames,
+            "context_frames": selected_context_frames, **accounting_report,
             "context_limit_frames": context_limit,
             "max_reachable_frames": int(max(max_reachable_frames, best["frames"])),
             "total_seconds": round(best["frames"] / float(fps), 3), "selected_block_ids": selected_blocks,

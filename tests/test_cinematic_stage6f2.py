@@ -182,13 +182,13 @@ class NarrativeProfileTests(unittest.TestCase):
             {"block_id": "target", "variants": [{
                 "block_id": "target", "variant_id": "target-v1", "eligible": True,
                 "duration_frames": 540, "duration": 18, "identity_credited": True,
-                "variant_kind": "visual_interlude", "source_intervals": [{"source_id": "s1", "source_in": 0, "source_out": 18}],
+                "variant_kind": "visual_interlude", "source_intervals": [{"source_id": "s1", "source_in": 0, "source_out": 18, "anchor_class": "target_character", "identity_evidence": {"status": "confirmed", "identity_credited": True}}],
             }]},
             {"block_id": "context", "variants": [{
                 "block_id": "context", "variant_id": "context-v1", "eligible": True,
                 "duration_frames": 360, "duration": 12, "identity_credited": False,
                 "anchor_classes": ["context_face"], "variant_kind": "visual_interlude",
-                "source_intervals": [{"source_id": "s2", "source_in": 20, "source_out": 32}],
+                "source_intervals": [{"source_id": "s2", "source_in": 20, "source_out": 32, "anchor_class": "context_face", "identity_evidence": {"status": "not_applicable", "identity_credited": False}}],
             }]},
         ]
         result = stage6d.solve_semantic_timeline(
@@ -200,6 +200,104 @@ class NarrativeProfileTests(unittest.TestCase):
         self.assertEqual(result["total_frames"], 900)
         self.assertEqual(result["target_identity_frames"], 540)
         self.assertEqual(result["context_frames"], 360)
+
+
+
+class IntervalContextAccountingRegression(unittest.TestCase):
+    @staticmethod
+    def interval(name, start, end, anchor):
+        return {"source_id": name, "source_in": start, "source_out": end,
+                "anchor_class": anchor,
+                "identity_evidence": {"status": "confirmed", "identity_credited": anchor == "target_character"},
+                "crop_evidence": {"status": "confirmed"}}
+
+    def variant(self, block, intervals, frames, unit=None):
+        classes = sorted({str(row.get("anchor_class") or "unknown") for row in intervals})
+        return {"block_id": block, "variant_id": block + ":v1", "source_intervals": intervals,
+                "duration_frames": frames, "duration": frames / 30,
+                "eligible": True, "anchor_classes": classes,
+                "identity_credited": classes == ["target_character"],
+                "required_dialogue_unit_ids": [unit] if unit else [],
+                "variant_kind": "dialogue_block" if unit else "visual_interlude"}
+
+    def solve(self, variants, frames, limit, required=True):
+        return stage6d.solve_semantic_timeline(
+            [{"block_id": v["block_id"], "variants": [v]} for v in variants],
+            {"block_ids": [v["block_id"] for v in variants],
+             "rows": [{"block_id": v["block_id"], "required": required,
+                       "required_dialogue_unit_ids": v["required_dialogue_unit_ids"],
+                       "transition_reason": "source-backed"} for v in variants]},
+            frames, fps=30, max_context_frames=limit)
+
+    def test_two_atomic_mixed_dialogues_keep_both_under_context_limit(self):
+        # Three and seven source shots, with fractional frame boundaries.
+        a = self.variant("a", [self.interval("a1", 10, 13.06, "target_character"),
+                                self.interval("a2", 13.06, 15.06, "context_face"),
+                                self.interval("a3", 15.06, 15.72, "target_character")], 172, "ua")
+        spans = [(0.58, "context_face"), (4, "target_character"), (2, "context_face"),
+                 (1, "context_face"), (1.5, "context_face"), (2, "target_character"), (0.16, "context_face")]
+        cursor, rows = 30.0, []
+        for i, (duration, anchor) in enumerate(spans):
+            rows.append(self.interval("b" + str(i), cursor, round(cursor + duration, 3), anchor))
+            cursor = round(cursor + duration, 3)
+        b = self.variant("b", rows, 337, "ub")
+        visuals = self.variant("visual", [self.interval("v", 60, 73.033, "target_character")], 391)
+        result = self.solve([a, b, visuals], 900, 360)
+        self.assertEqual(result["status"], "PASS", result)
+        self.assertEqual(result["required_dialogue_unit_ids"], ["ua", "ub"])
+        self.assertEqual(result["target_identity_frames"], 683)
+        self.assertEqual(result["context_frames"], 217)
+        self.assertEqual(result["unknown_frames"], 0)
+        self.assertEqual(result["remainder_frames"], 0)
+        self.assertEqual(len(result["source_intervals"]), 11)
+        blocked = self.solve([a, b, visuals], 900, 216)
+        self.assertEqual(blocked["status"], "BLOCKED")
+
+    def test_unknown_and_missing_frames_cannot_receive_identity_credit(self):
+        for anchor in ("unknown", "unclassified", "", None):
+            with self.subTest(anchor=anchor):
+                interval = self.interval("u", 0, 2, anchor)
+                variant = self.variant("u", [interval], 60)
+                variant["identity_credited"] = True  # stale/misleading aggregate
+                result = self.solve([variant], 60, 24)
+                self.assertEqual(result["status"], "BLOCKED")
+        row = self.interval("missing", 0, 2, "target_character")
+        del row["anchor_class"]
+        v = self.variant("missing", [row], 60)
+        v["identity_credited"] = True
+        self.assertEqual(self.solve([v], 60, 24)["status"], "BLOCKED")
+        v = self.variant("short", [self.interval("s", 0, 1, "target_character")], 60)
+        self.assertEqual(self.solve([v], 60, 24)["status"], "BLOCKED")
+        v = self.variant("long", [self.interval("s", 0, 2, "target_character")], 30)
+        self.assertEqual(self.solve([v], 30, 12)["status"], "BLOCKED")
+
+    def test_unverified_target_not_credited(self):
+        row = self.interval("u", 0, 2, "target_character")
+        row["identity_evidence"] = {"status": "not_confirmed"}
+        self.assertEqual(self.solve([self.variant("u", [row], 60)], 60, 24)["status"], "BLOCKED")
+
+    def test_cumulative_rounding_does_not_create_or_lose_frames(self):
+        rows = [self.interval("a", 0, .051, "target_character"),
+                self.interval("b", .051, .102, "context_face"),
+                self.interval("c", .102, .153, "target_character")]
+        v = self.variant("rounding", rows, 5, "u")
+        counts = stage6d._variant_frame_accounting(v, 30)
+        self.assertEqual(sum(counts.values()), 5)
+        self.assertEqual(counts, {"target": 4, "context": 1, "unknown": 0, "remainder": 0})
+        self.assertEqual(self.solve([v], 5, 1)["status"], "PASS")
+
+    def test_context_limit_still_blocks_over_budget(self):
+        v = self.variant("mixed", [self.interval("a", 0, 5, "target_character"),
+                                   self.interval("b", 5, 10, "context_face")], 300, "u")
+        self.assertEqual(self.solve([v], 300, 120)["status"], "BLOCKED")
+        self.assertEqual(self.solve([v], 300, 150)["status"], "PASS")
+
+    def test_legacy_unconstrained_behavior_remains_available(self):
+        v = self.variant("mixed", [self.interval("a", 0, 5, "target_character"),
+                                   self.interval("b", 5, 10, "context_face")], 300, "u")
+        result = self.solve([v], 300, None)
+        self.assertEqual(result["status"], "PASS")
+        self.assertEqual(result["context_frames"], 300)
 
 
 if __name__ == "__main__":

@@ -384,6 +384,10 @@ def ask_ai(prompt, schema=None, purpose="AI call", timeout=None, audio=None, tem
             ai.clear_problem()
             if audit is not None:
                 audit.update(model=model, input_tokens=sent, output_tokens=wrote, tokens=sent + wrote)
+                try:
+                    audit.update(ai.last_usage())
+                except AttributeError:
+                    pass
             return out, model, sent + wrote
     ai.note_problem(last)
     _provider_trouble(last)
@@ -500,8 +504,16 @@ meaningful reaction when the timestamps support them.
 
 # Catalog prices verified against OpenRouter's /models response on 2026-11-27. They are estimates only: provider
 # invoices and image-token accounting are not returned by a completion response.
-VIEWER_TOKEN_PRICES = {"google/gemini-2.5-flash": (0.0000003, 0.0000025),
-                       "google/gemini-2.5-flash-lite": (0.0000001, 0.0000004)}
+VIEWER_TOKEN_PRICES = {
+    # Historical viewer prices remain for old usage records.
+    "google/gemini-2.5-flash": (0.0000003, 0.0000025),
+    "google/gemini-2.5-flash-lite": (0.0000001, 0.0000004),
+    # Current OpenRouter catalog snapshot used by cinematic routing.
+    "google/gemini-3.1-flash-lite": (0.00000025, 0.0000015),
+    "google/gemini-3.1-pro-preview": (0.000002, 0.000012),
+    "google/gemini-3-flash-preview": (0.0000005, 0.000003),
+    "google/gemini-3.5-flash": (0.0000015, 0.000009),
+}
 
 
 def find_clips(words, db, duration, title="", uploader="", max_clips=6, min_len=15, max_len=60, log=print, game=None,

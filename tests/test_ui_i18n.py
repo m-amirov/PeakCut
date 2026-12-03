@@ -47,7 +47,7 @@ for control in required_controls:
     check(f"Cinematic control is present: {control}", f'id="{control}"' in HTML)
 check("translation helper has an English fallback", "UI_LOCALE === \"ru\"" in HTML and "fallback = key" in HTML)
 check("interface locale is separate from media language contracts", "ui_locale" in HTML and "ce_caption_language" in HTML and "o_lang" in HTML)
-check("Cinematic API enum values remain stable", 'value="cinematic_story"' in HTML and 'value="original_audio"' in HTML and 'value="google/gemini-2.5-flash-lite"' in HTML)
+check("Cinematic API enum values remain stable", 'value="cinematic_story"' in HTML and 'value="original_audio"' in HTML and 'value="google/gemini-3.1-flash-lite"' in HTML)
 check("stale Auto to Original Audio wording is absent", "Auto → Original Audio" not in HTML)
 
 response = server._page("index.html")

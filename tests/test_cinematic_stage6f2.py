@@ -175,7 +175,7 @@ class NarrativeProfileTests(unittest.TestCase):
             self.assertTrue(package["director_requirements"]["do_not_invent_dialogue_or_events"])
             self.assertEqual(package["director_requirements"]["target_policy"],
                              "experimental_60_percent_target_up_to_40_percent_confirmed_context")
-            self.assertEqual(package["budget_plan"]["proposal_max_usd"], 0.10)
+            self.assertEqual(package["budget_plan"]["proposal_max_usd"], 0.20)
 
     def test_narrative_solver_caps_context_without_identity_credit(self):
         rows = [

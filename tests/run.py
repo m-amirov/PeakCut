@@ -71,6 +71,7 @@ def main() -> int:
                 ("cinematic Stage 6E.1: canonical source speech index", ["tests/test_speech_index.py"]),
                 ("cinematic Stage 6E.2: neural speech VAD and verified activity map", ["tests/test_speech_vad.py"]),
                 ("cinematic Stage 6D: zero-budget AI ledger", ["tests/test_ai_budget.py"]),
+                ("cinematic AI Director activation and multimodal budget", ["tests/test_cinematic_ai_activation.py"]),
                 ("cinematic source storage: dry-run, hard links and deletion", ["tests/test_storage_dedup.py"]),
                 ("cinematic Stage 6B.2: Russian locale and runtime UI provenance", ["tests/test_ui_i18n.py"]),
                 ("abuse and limits", ["tests/test_abuse.py", BASE, str(ROOT)]),

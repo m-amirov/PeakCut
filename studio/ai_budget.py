@@ -14,10 +14,34 @@ import uuid
 from pathlib import Path
 
 
-# OpenRouter model prices verified against the provider catalog on 2026-12-02.
+# OpenRouter model prices verified against the provider catalog on 2026-12-03.
 # Keep this table explicit: an unknown model or an unbounded multimodal input
 # must block before a provider request rather than being treated as free.
 OPENROUTER_MODEL_PRICING = {
+    "google/gemini-3.1-flash-lite": {
+        "prompt": 0.00000025, "completion": 0.0000015,
+        "image": 0.00000025, "audio": 0.00000025,
+        "pricing_url": "https://openrouter.ai/google/gemini-3.1-flash-lite/pricing",
+        "context_window": 1048576, "multimodal": True,
+    },
+    "google/gemini-3.1-pro-preview": {
+        "prompt": 0.000002, "completion": 0.000012,
+        "image": 0.000002, "audio": 0.000002,
+        "pricing_url": "https://openrouter.ai/google/gemini-3.1-pro-preview/pricing",
+        "context_window": 1048576, "multimodal": True,
+    },
+    "google/gemini-3-flash-preview": {
+        "prompt": 0.0000005, "completion": 0.000003,
+        "image": 0.0000005, "audio": 0.0000005,
+        "pricing_url": "https://openrouter.ai/google/gemini-3-flash-preview/pricing",
+        "context_window": 1048576, "multimodal": True,
+    },
+    "google/gemini-3.5-flash": {
+        "prompt": 0.0000015, "completion": 0.000009,
+        "image": 0.0000015, "audio": 0.0000015,
+        "pricing_url": "https://openrouter.ai/google/gemini-3.5-flash/pricing",
+        "context_window": 1048576, "multimodal": True,
+    },
     "google/gemini-2.5-flash-lite": {
         "prompt": 0.0000001, "completion": 0.0000004,
         "image": 0.0000001, "audio": 0.0000003,
@@ -29,6 +53,13 @@ OPENROUTER_MODEL_PRICING = {
         "pricing_url": "https://openrouter.ai/google/gemini-2.5-flash/pricing",
     },
 }
+
+# The cinematic input builder keeps each source frame <=512 KiB and sends no
+# more than one representative frame per grouped event to Discovery/Director.
+# Reserve against this explicit local upper bound; if a future route needs a
+# different billing rule it must add a verified bound instead of falling back
+# to zero-cost accounting.
+IMAGE_TOKENS_PER_IMAGE = 4096
 
 
 def model_pricing(model: str) -> dict | None:

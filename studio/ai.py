@@ -36,7 +36,7 @@ PROVIDERS = {
     "openai": ("OpenAI", "https://api.openai.com/v1", "openai", "https://platform.openai.com/api-keys", "gpt-4o-mini"),
     "xai": ("Grok", "https://api.x.ai/v1", "openai", "https://console.x.ai", "grok-4"),
     "groq": ("Groq", "https://api.groq.com/openai/v1", "openai", "https://console.groq.com/keys", "llama-3.3-70b-versatile"),
-    "openrouter": ("OpenRouter", "https://openrouter.ai/api/v1", "openai", "https://openrouter.ai/keys", "google/gemini-2.5-flash"),
+    "openrouter": ("OpenRouter", "https://openrouter.ai/api/v1", "openai", "https://openrouter.ai/keys", "google/gemini-3.1-flash-lite"),
     "anthropic": ("Claude", "https://api.anthropic.com/v1", "anthropic", "https://console.anthropic.com", ""),
     "deepseek": ("DeepSeek", "https://api.deepseek.com/v1", "openai", "https://platform.deepseek.com/api_keys", "deepseek-chat"),
     "mistral": ("Mistral", "https://api.mistral.ai/v1", "openai", "https://console.mistral.ai/api-keys", "mistral-small-latest"),
@@ -56,6 +56,16 @@ NO_KEY = {"ollama", "lmstudio", "custom"}       # a model running on your own ma
 # ---------------------------------------------------------------- the settings in use
 _lock = threading.Lock()
 _saved = {"at": None, "data": {}}
+_usage_local = threading.local()
+
+
+def _set_last_usage(**values):
+    _usage_local.value = {key: value for key, value in values.items() if value is not None}
+
+
+def last_usage() -> dict:
+    """Return provider usage metadata for the most recent call in this thread."""
+    return dict(getattr(_usage_local, "value", {}) or {})
 
 
 def _file():
@@ -462,6 +472,7 @@ def call(model: str, prompt: str, schema: dict, timeout: float | None = None, te
     answer must not stop the recording. `images`: pictures shown with the question, as (bytes, type) pairs,
     for the models that can look at them. `thinking` is only understood by Gemini (a number is a thinking
     budget, a word a thinking level) and is left out for every other service."""
+    _set_last_usage()
     how = PROVIDERS[provider()][2]
     if how == "gemini":
         return _gemini(model, prompt, schema, timeout, temperature, images=images, thinking=thinking,
@@ -635,6 +646,7 @@ def _gemini(model, prompt, schema, timeout=None, temperature=0.4, images=None, a
     u = data.get("usageMetadata", {})
     sent = int(u.get("promptTokenCount") or 0)
     wrote = max(0, int(u.get("totalTokenCount") or 0) - sent)    # the answer, and any thinking counted with it
+    _set_last_usage(provider_cost_usd=None, image_tokens=0, audio_tokens=0, raw_usage=u)
     try:
         text = "".join(p.get("text", "") for p in data["candidates"][0]["content"]["parts"])
         parsed = _parse(text) if used_plain else json.loads(text)
@@ -703,8 +715,21 @@ def _openai(model, prompt, schema, timeout=None, temperature=0.4, images=None, m
     body = {"model": model, "messages": [{"role": "user", "content": content}], "stream": False}
     if max_output_tokens:
         body["max_tokens"] = int(max_output_tokens)
-    # Most services accept these two extras; a few models refuse one of them, so they are dropped on a refusal.
-    extras = [{"temperature": temperature, "response_format": {"type": "json_object"}}, {"response_format": {"type": "json_object"}}, {}]
+    # OpenRouter supports JSON Schema on the current multimodal routes. Keep
+    # the existing JSON-object fallback because provider/model capabilities can
+    # differ even when the catalog advertises structured output.
+    extras = []
+    is_director_schema = (isinstance(schema, dict) and
+                          isinstance(schema.get("properties"), dict) and
+                          ("theme" in schema["properties"] or "sequence" in schema["properties"]))
+    if provider() == "openrouter" and is_director_schema:
+        extras.append({"temperature": temperature, "response_format": {
+            "type": "json_schema", "json_schema": {
+                "name": "peakcut_director_response", "strict": False, "schema": schema}}})
+    # Most services accept these two extras; a few models refuse one of them,
+    # so they are dropped on a refusal.
+    extras.extend([{"temperature": temperature, "response_format": {"type": "json_object"}},
+                   {"response_format": {"type": "json_object"}}, {}])
     r = None
     for extra in extras:
         r = httpx.post(f"{base_url()}/chat/completions", json={**body, **extra}, headers=headers, timeout=timeout or 180)
@@ -714,6 +739,24 @@ def _openai(model, prompt, schema, timeout=None, temperature=0.4, images=None, m
         _fail(r, model)
     data = _openai_body(r)
     u = data.get("usage") or {}
+    details = u.get("prompt_tokens_details") if isinstance(u.get("prompt_tokens_details"), dict) else {}
+    provider_cost = u.get("cost", data.get("cost"))
+    try:
+        provider_cost = float(provider_cost) if provider_cost is not None else None
+    except (TypeError, ValueError):
+        provider_cost = None
+    image_tokens = details.get("image_tokens", details.get("image"))
+    audio_tokens = details.get("audio_tokens", details.get("audio"))
+    try:
+        image_tokens = int(image_tokens or 0)
+    except (TypeError, ValueError):
+        image_tokens = 0
+    try:
+        audio_tokens = int(audio_tokens or 0)
+    except (TypeError, ValueError):
+        audio_tokens = 0
+    _set_last_usage(provider_cost_usd=provider_cost, image_tokens=image_tokens,
+                    audio_tokens=audio_tokens, raw_usage=u)
     return _parse(data["choices"][0]["message"].get("content")), int(u.get("prompt_tokens") or 0), int(u.get("completion_tokens") or 0)
 
 
@@ -729,4 +772,5 @@ def _anthropic(model, prompt, schema, timeout=None, temperature=0.4, images=None
     data = r.json()
     text = "".join(b.get("text", "") for b in data.get("content", []) if b.get("type") == "text")
     u = data.get("usage") or {}
+    _set_last_usage(provider_cost_usd=None, image_tokens=0, audio_tokens=0, raw_usage=u)
     return _parse(text), int(u.get("input_tokens") or 0), int(u.get("output_tokens") or 0)

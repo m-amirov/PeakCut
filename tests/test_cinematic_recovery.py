@@ -1,0 +1,135 @@
+"""Recovery, mode-routing and accounting regressions for Cinematic Story."""
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from studio import ai_budget, cinematic
+
+
+class CinematicRecoveryTests(unittest.TestCase):
+    def test_story_reference_is_ignored_but_character_reference_is_kept(self):
+        story = cinematic.normalize_options({"edit_mode": "cinematic_story", "target_reference_times": [5929.775],
+                                             "target_reference_shot_ids": ["scene-2320"]})
+        character = cinematic.normalize_options({"edit_mode": "character_edit", "target_reference_times": [5929.775],
+                                                 "target_reference_shot_ids": ["scene-2320"], "target_character": "Guy"})
+        self.assertEqual(story["target_reference_times"], [])
+        self.assertEqual(story["target_reference_shot_ids"], [])
+        self.assertEqual(character["target_reference_times"], [5929.775])
+        self.assertEqual(character["target_reference_shot_ids"], ["scene-2320"])
+
+    def test_story_does_not_run_global_character_discovery(self):
+        with tempfile.TemporaryDirectory(prefix="peakcut-story-mode-") as tmp:
+            root = Path(tmp)
+            (root / "scene-analysis.json").write_text(json.dumps({"scenes": []}), encoding="utf-8")
+            options = cinematic.normalize_options({"edit_mode": "cinematic_story", "ai_mode": "disabled",
+                                                   "target_reference_times": [1.0]})
+            job = {"dir": str(root), "source": {"duration": 10.0}}
+            with patch.object(cinematic, "global_character_discovery", side_effect=AssertionError("story must not discover a face globally")):
+                result = cinematic._ai_scene_notes(job, [], options)
+            self.assertEqual(result["status"], "not_requested")
+
+    def test_invalid_discovery_response_is_blocked_with_validation_reason(self):
+        with tempfile.TemporaryDirectory(prefix="peakcut-invalid-ai-") as tmp:
+            root = Path(tmp)
+            frame = root / "frame.jpg"
+            frame.write_bytes(b"not-a-real-image-but-a-bounded-fixture")
+            scenes = [{"id": "scene-1", "start": 0.0, "end": 2.0, "duration": 2.0,
+                       "representative_frame": "frame.jpg", "excluded": False,
+                       "subject_detections": [], "subject_detector": "none", "face_detected": False,
+                       "reframe_center_x": 0.5, "reframe_center_y": 0.5, "focus_mode": "saliency_or_center",
+                       "brightness": 0.5, "motion_intensity": 0.1, "sharpness": 1.0, "visual_group_id": "g1"}]
+            event = {"id": "event-1", "start": 0.0, "end": 2.0, "duration": 2.0, "shot_ids": ["scene-1"],
+                     "representative_frames": ["frame.jpg"], "representative_frame_times": [1.0], "shot_count": 1,
+                     "dialogue": "", "focus_mode": "saliency_or_center", "subject_track_count": 0,
+                     "subject_tracks": [], "face_shot_count": 0, "local_discovery_score": 0.1}
+            (root / "scene-analysis.json").write_text(json.dumps({"version": "cinematic-scenes-6c", "scenes": scenes}), encoding="utf-8")
+            options = cinematic.normalize_options({"edit_mode": "cinematic_story", "ai_mode": "enabled",
+                                                   "director_budget_usd": 0.2, "director_budget_permission": True,
+                                                   "duration": 15})
+            options["ai_budget_usd"] = 0.2
+            job = {"dir": str(root), "source": {"duration": 2.0}}
+            fake_plan = {"status": "AVAILABLE", "max_expected_cost_usd": 0.01,
+                         "requests": {"discovery": {"status": "AVAILABLE"}, "director": {"status": "AVAILABLE"}}}
+            with patch.object(cinematic, "_director_budget_plan", return_value=fake_plan), \
+                 patch.object(cinematic, "_ask_ai_with_budget", return_value=({}, "google/gemini-3.1-flash-lite", 5)):
+                result = cinematic._ai_scene_notes(job, [event], options)
+            self.assertEqual(result["status"], "blocked")
+            self.assertEqual(result["director_response_status"], "RESPONSE_VALIDATION_FAILED")
+            self.assertEqual(result["failure_kind"], "RESPONSE_VALIDATION")
+            self.assertNotEqual(result["status"], "fallback_local")
+
+    def test_budget_report_uses_manifest_payload_and_provider_usage(self):
+        with tempfile.TemporaryDirectory(prefix="peakcut-budget-report-") as tmp:
+            root = Path(tmp)
+            ledger = ai_budget.BudgetLedger(root / "ai-budget-ledger.json", 0.20, 2048)
+            reservation = ledger.reserve(request_key="k", purpose="discovery", model="google/gemini-3.1-flash-lite",
+                                         estimated_cost_usd=0.17, input_tokens=100, output_tokens=2048)
+            ledger.settle(reservation["reservation_id"], status="success", actual_cost_usd=0.1275855075,
+                          usage_status="PROVIDER_USAGE", response_hash="hash")
+            (root / "ai-request-discovery.json").write_text(json.dumps({
+                "status": "SUCCESS", "model": "google/gemini-3.1-flash-lite", "paid_call_made": True,
+                "payload": {"prompt_bytes": 551021, "image_count": 8},
+                "estimate": {"status": "AVAILABLE", "one_attempt_usd": 0.0571825, "max_expected_usd": 0.1715475},
+                "actual_cost_usd": 0.1275855075, "usage_status": "PROVIDER_USAGE", "response_hash": "hash",
+                "audit": {"input_tokens": 513457, "output_tokens": 340, "provider_cost_usd": 0.1275855075,
+                          "provider_request_id": "gen-test", "structured_output_mode": "json_schema"}
+            }), encoding="utf-8")
+            options = cinematic.normalize_options({"edit_mode": "cinematic_story", "ai_mode": "enabled",
+                                                   "director_budget_usd": 0.20, "director_budget_permission": True})
+            options["ai_budget_usd"] = 0.20
+            report = cinematic._director_budget_report({"dir": str(root)}, options,
+                                                       status="RESPONSE_VALIDATION_FAILED", source="ai-scene-selection")
+            self.assertEqual(report["new_paid_ai_calls"], 1)
+            self.assertAlmostEqual(report["new_paid_ai_calls_usd"], 0.1275855075, places=8)
+            self.assertEqual(report["requests"]["discovery"]["payload"]["image_count"], 8)
+            self.assertEqual(report["provider_usage"][0]["provider_request_id"], "gen-test")
+            self.assertAlmostEqual(report["ledger_remaining_usd"], 0.07241449, places=8)
+
+    def test_rebuild_preserves_failed_diagnostics_and_marks_ai_resume(self):
+        with tempfile.TemporaryDirectory(prefix="peakcut-rebuild-") as tmp:
+            root = Path(tmp)
+            source = root / "source.mkv"
+            source.write_bytes(b"source")
+            for name, value in (("scene-analysis.json", {"scenes": [{"id": "s"}]}),
+                                ("event-analysis.json", {"version": cinematic.SEMANTIC_VERSION, "events": [{"id": "e"}]}),
+                                ("music-analysis.json", {"duration": 60}),
+                                ("error.json", {"error": "old provider failure"}),
+                                ("director-budget-report.json", {"status": "REQUEST_FAILED"}),
+                                ("ai-request-discovery.json", {"status": "FAILED"})):
+                (root / name).write_text(json.dumps(value), encoding="utf-8")
+            job = {"id": "cin-recovery-test", "user": "u_local", "dir": str(root), "source_path": str(source),
+                   "source_sha256": "sha", "status": "error", "options": {"edit_mode": "cinematic_story", "ai_mode": "enabled"},
+                   "effective_options": {"edit_mode": "cinematic_story", "ai_mode": "enabled"}, "progress": 0.95}
+            cinematic._jobs[job["id"]] = job
+            try:
+                with patch.object(cinematic._queue, "put"):
+                    result = cinematic.rebuild("u_local", job["id"])
+                self.assertTrue(result["resume_from_ai_stage"])
+                self.assertTrue(result["reuse_cached_event_analysis"])
+                self.assertTrue((root / "recovery-history").is_dir())
+                snapshots = list((root / "recovery-history").glob("*/error.json"))
+                self.assertEqual(len(snapshots), 1)
+                self.assertEqual(json.loads(snapshots[0].read_text(encoding="utf-8"))["error"], "old provider failure")
+            finally:
+                cinematic._jobs.pop(job["id"], None)
+
+    def test_event_analysis_reuses_existing_face_features(self):
+        with tempfile.TemporaryDirectory(prefix="peakcut-events-cache-") as tmp:
+            root = Path(tmp)
+            scenes = [{"id": "s1", "start": 0.0, "end": 2.0, "duration": 2.0,
+                       "representative_frame": "", "excluded": False, "subject_detector": "none",
+                       "subject_detections": [], "face_detected": False, "reframe_center_x": 0.5,
+                       "reframe_center_y": 0.5, "focus_mode": "saliency_or_center", "brightness": 0.5,
+                       "motion_intensity": 0.1, "sharpness": 1.0}]
+            with patch.object(cinematic, "_detect_face_boxes", side_effect=AssertionError("face detector repeated")):
+                events = cinematic.analyze_events(scenes, root)
+            self.assertEqual(len(events), 1)
+            self.assertTrue((root / "event-analysis.json").is_file())
+
+
+if __name__ == "__main__":
+    unittest.main()

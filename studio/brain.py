@@ -323,7 +323,7 @@ MAX_WAIT = 60             # never wait longer than this for one retry
 LIVE_MAX_WAIT = 15        # a live check has a short budget of its own
 
 
-def retry_wait(e, attempt, timeout=None):
+def retry_wait(e, attempt, timeout=None, max_attempts=TRIES):
     """How long to wait before asking the same model again, or None when asking again won't help.
 
     Free keys are limited per minute, so a few seconds is not enough: the wait the service asks for is used
@@ -331,7 +331,7 @@ def retry_wait(e, attempt, timeout=None):
     model (if there is one) is tried instead. Nothing is waited after the last try."""
     text = str(e)
     rate = "HTTP 429" in text
-    if not (rate or "HTTP 5" in text) or attempt >= TRIES - 1:
+    if not (rate or "HTTP 5" in text) or attempt >= max(1, int(max_attempts)) - 1:
         return None
     if rate and (getattr(e, "daily", False) or re.search(r"per ?day|daily", text, re.I)):
         return None
@@ -341,7 +341,7 @@ def retry_wait(e, attempt, timeout=None):
 
 
 def ask_ai(prompt, schema=None, purpose="AI call", timeout=None, audio=None, temperature=0.4, cheap=False, images=None, audit=None,
-           model_override=None, max_output_tokens=None):
+           model_override=None, max_output_tokens=None, max_attempts=None):
     """Try each model in order, with retries for rate limits and overloads (see retry_wait).
     Returns (the answer, the model that gave it, tokens used) and notes the tokens in the usage record.
 
@@ -355,8 +355,9 @@ def ask_ai(prompt, schema=None, purpose="AI call", timeout=None, audio=None, tem
     names = [model_override] if model_override else (ai.audio_models() if audio else ai.fix_models() if cheap else ai.models())
     thinking = ai.fix_thinking() if cheap else ""
     last = None
+    attempt_limit = max(1, min(TRIES, int(max_attempts))) if max_attempts is not None else TRIES
     for model in names:
-        for attempt in range(TRIES):
+        for attempt in range(attempt_limit):
             try:
                 if audio:
                     hear_options = {}
@@ -375,7 +376,7 @@ def ask_ai(prompt, schema=None, purpose="AI call", timeout=None, audio=None, tem
                 continue
             except Exception as e:  # noqa: BLE001
                 last = e
-                wait = retry_wait(e, attempt, timeout)
+                wait = retry_wait(e, attempt, timeout, attempt_limit)
                 if wait is None or ("HTTP 5" in str(e) and model != names[-1]):
                     break                    # a busy model is not waited on when another one can answer straight away
                 time.sleep(wait)

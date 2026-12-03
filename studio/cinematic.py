@@ -735,6 +735,13 @@ def normalize_options(options: dict | None) -> dict:
             if parsed not in values:
                 values.append(parsed)
         out[key] = values
+    # A reference frame is an identity constraint, not a generic story hint.
+    # Keep it available for Strict Character and Narrative Character only;
+    # ordinary Story/Action jobs must not inherit a face filter from an old UI
+    # selection or from a copied job record.
+    if not _is_character_edit(out):
+        out["target_reference_times"] = []
+        out["target_reference_shot_ids"] = []
     out["transition_style"] = str(out.get("transition_style") or "auto").lower()
     if out["transition_style"] not in TRANSITION_STYLES:
         raise ValueError("Choose a supported transition style.")
@@ -1171,9 +1178,10 @@ def _detect_face_boxes(image) -> list[dict]:
         return []
 
 
-def _frame_features(path: Path, out_dir: Path, cancel=None) -> list[dict]:
+def _frame_features(path: Path, out_dir: Path, cancel=None, progress=None) -> list[dict]:
     info = validate_video(path)
     duration = info["duration"]
+    started = time.monotonic()
     frame_size = 320 * 180 * 3
     proc = subprocess.Popen(["ffmpeg", "-v", "error", "-i", str(path), "-an", "-sn", "-vf", "fps=2,scale=320:180:flags=bilinear,format=rgb24",
                              "-f", "rawvideo", "pipe:1"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=_NO_WINDOW)
@@ -1183,6 +1191,10 @@ def _frame_features(path: Path, out_dir: Path, cancel=None) -> list[dict]:
             if cancel and cancel():
                 proc.terminate()
                 raise Cancelled()
+            elapsed = time.monotonic() - started
+            if elapsed > config.CINEMATIC_ANALYSIS_TIMEOUT_SECONDS:
+                proc.terminate()
+                raise TimeoutError("Cinematic scene analysis exceeded its configured time limit.")
             raw = proc.stdout.read(frame_size)
             if len(raw) != frame_size:
                 break
@@ -1194,6 +1206,9 @@ def _frame_features(path: Path, out_dir: Path, cancel=None) -> list[dict]:
             sharp = float((gx[:, :-1] ** 2).mean() + (gy[:-1, :] ** 2).mean())
             records.append({"t": round(index / 2.0, 3), "motion": round(diff, 6), "sharpness": round(sharp, 4),
                             "brightness": round(float(gray.mean() / 255.0), 6), "black_ratio": round(float((gray < 8).mean()), 6)})
+            if progress and index % 120 == 0:
+                progress(min(0.82, float(records[-1]["t"]) / max(1.0, duration) * 0.82),
+                         "scene_features", index, max(1, int(duration * 2)), elapsed)
             previous, index = frame, index + 1
     finally:
         if proc.poll() is None:
@@ -1216,6 +1231,8 @@ def _frame_features(path: Path, out_dir: Path, cancel=None) -> list[dict]:
     frame_dir = out_dir / "frames"
     frame_dir.mkdir(parents=True, exist_ok=True)
     for n, (a, b) in enumerate(zip(points, points[1:]), 1):
+        if time.monotonic() - started > config.CINEMATIC_ANALYSIS_TIMEOUT_SECONDS:
+            raise TimeoutError("Cinematic scene analysis exceeded its configured time limit.")
         rows = [x for x in records if a <= x["t"] < b] or [min(records, key=lambda x: abs(x["t"] - (a + b) / 2))]
         black = float(np.mean([x["black_ratio"] for x in rows]))
         excluded = black >= 0.94 or b - a < 0.65
@@ -1245,6 +1262,9 @@ def _frame_features(path: Path, out_dir: Path, cancel=None) -> list[dict]:
                        "subject_detections": subject_detections, "subject_detector": "yunet" if subject_detections else "none",
                        "black_frame": black >= 0.94, "excluded": excluded,
                        "exclusion_reason": "black-frame" if black >= 0.94 else "too-short" if b - a < 0.65 else ""})
+        if progress and n % 32 == 0:
+            progress(0.82 + 0.18 * n / max(1, len(points) - 1),
+                     "scene_representatives", n, max(1, len(points) - 1), time.monotonic() - started)
     return scenes
 
 
@@ -1290,8 +1310,8 @@ def _assign_visual_groups(scenes: list[dict], output_dir: Path) -> list[dict]:
     return scenes
 
 
-def analyze_scenes(path: Path, output_dir: Path, cancel=None) -> list[dict]:
-    scenes = _frame_features(path, output_dir, cancel=cancel)
+def analyze_scenes(path: Path, output_dir: Path, cancel=None, progress=None) -> list[dict]:
+    scenes = _frame_features(path, output_dir, cancel=cancel, progress=progress)
     scenes = _assign_visual_groups(scenes, output_dir)
     _json_write(output_dir / "scene-analysis.json", {"version": "cinematic-scenes-1", "source": path.name, "scenes": scenes})
     return scenes
@@ -1415,7 +1435,7 @@ def _dialogue_between(words: list[dict], start: float, end: float) -> str:
     return " ".join(str(x.get("text") or "") for x in words if float(x.get("end") or 0) >= start and float(x.get("start") or 0) <= end).strip()[:600]
 
 
-def analyze_events(scenes: list[dict], output_dir: Path, dialogue: list[dict] | None = None, cancel=None) -> list[dict]:
+def analyze_events(scenes: list[dict], output_dir: Path, dialogue: list[dict] | None = None, cancel=None, progress=None) -> list[dict]:
     """Group adjacent detected shots into bounded events with several frame anchors."""
     # Upgrade older cached scene analysis in place with the bundled YuNet
     # detector. Cache reuse remains bounded, but a legacy Haar flag is never
@@ -1423,9 +1443,16 @@ def analyze_events(scenes: list[dict], output_dir: Path, dialogue: list[dict] | 
     try:
         import cv2
         root = Path(output_dir).resolve()
-        for scene in scenes:
+        for index, scene in enumerate(scenes, 1):
             if cancel and cancel():
                 raise Cancelled()
+            # analyze_scenes already ran the same detector on every retained
+            # representative frame.  Reuse that bounded result instead of
+            # decoding and detecting every frame a second time after ASR.
+            if "subject_detections" in scene and str(scene.get("subject_detector") or "") in {"yunet", "none"}:
+                if progress and index % 64 == 0:
+                    progress(index / max(1, len(scenes)) * 0.35, "event_features", index, len(scenes), 0)
+                continue
             rel = str(scene.get("representative_frame") or "")
             frame = (root / rel).resolve() if rel else None
             if not frame or root not in frame.parents or not frame.is_file():
@@ -1441,6 +1468,8 @@ def analyze_events(scenes: list[dict], output_dir: Path, dialogue: list[dict] | 
                 scene["reframe_mode"] = "face_yunet"
                 scene["reframe_center_x"] = round(float(best.get("x") or 0) + float(best.get("w") or 0) / 2, 4)
                 scene["reframe_center_y"] = round(float(best.get("y") or 0) + float(best.get("h") or 0) / 2, 4)
+            if progress and index % 64 == 0:
+                progress(index / max(1, len(scenes)) * 0.35, "event_features", index, len(scenes), 0)
     except Cancelled:
         raise
     except Exception:
@@ -1549,12 +1578,18 @@ def analyze_events(scenes: list[dict], output_dir: Path, dialogue: list[dict] | 
                        "local_discovery_score": round(local_score, 6), "shot_count": len(shots)})
         current.clear()
 
-    for shot in usable:
+    started = time.monotonic()
+    for index, shot in enumerate(usable, 1):
         if cancel and cancel():
             raise Cancelled()
+        if time.monotonic() - started > config.CINEMATIC_ANALYSIS_TIMEOUT_SECONDS:
+            raise TimeoutError("Cinematic event analysis exceeded its configured time limit.")
         if current and (float(shot["end"]) - float(current[0]["start"]) > 11.0 or len(current) >= 6):
             flush()
         current.append(shot)
+        if progress and index % 64 == 0:
+            progress(0.35 + index / max(1, len(usable)) * 0.65,
+                     "event_grouping", index, len(usable), time.monotonic() - started)
     flush()
     result = {"version": SEMANTIC_VERSION, "dialogue_source": "existing-local-files-only" if dialogue else "not_available",
               "events": events}
@@ -1562,14 +1597,45 @@ def analyze_events(scenes: list[dict], output_dir: Path, dialogue: list[dict] | 
     return events
 
 
-def _cached_event_analysis_is_current(payload: dict | None) -> bool:
+def _cached_event_analysis_is_current(payload: dict | None, job: dict | None = None) -> bool:
     """Accept only a complete event index from the current semantic schema."""
-    return (isinstance(payload, dict) and payload.get("version") == SEMANTIC_VERSION and
-            isinstance(payload.get("events"), list) and bool(payload.get("events")))
+    if not (isinstance(payload, dict) and payload.get("version") == SEMANTIC_VERSION and
+            isinstance(payload.get("events"), list) and bool(payload.get("events"))):
+        return False
+    provenance = _json_read(_job_file(job, "analysis-provenance.json"), {}) if isinstance(job, dict) else {}
+    expected = str((job or {}).get("source_sha256") or "") if isinstance(job, dict) else ""
+    recorded = str(provenance.get("source_sha256") or "") if isinstance(provenance, dict) else ""
+    return not recorded or not expected or recorded == expected
+
+
+def _write_analysis_provenance(job: dict, scenes: list[dict], events: list[dict], dialogue: list[dict]) -> None:
+    source = Path(str(job.get("source_path") or ""))
+    try:
+        stat = source.stat()
+        source_size, source_mtime = int(stat.st_size), int(stat.st_mtime_ns)
+    except OSError:
+        source_size, source_mtime = None, None
+    _json_write(_job_file(job, "analysis-provenance.json"), {
+        "version": "peakcut-analysis-provenance-1",
+        "source_sha256": str(job.get("source_sha256") or ""), "source_size": source_size,
+        "source_mtime_ns": source_mtime, "scene_analysis_version": "cinematic-scenes-6c",
+        "event_analysis_version": SEMANTIC_VERSION, "scene_count": len(scenes or []),
+        "event_count": len(events or []), "dialogue_word_count": len(dialogue or []),
+        "source_time_space": "canonical_source_seconds", "reused_ai": False})
+    _json_write(_job_file(job, "analysis-profile.json"), {
+        "version": "peakcut-analysis-profile-1",
+        "status": "MEASURED_STAGE_TRANSITIONS" if job.get("stage_profile") else "PARTIAL_NO_STAGE_TIMERS_IN_SOURCE_JOB",
+        "stages": list(job.get("stage_profile") or []),
+        "scene_count": len(scenes or []), "event_count": len(events or []),
+        "dialogue_word_count": len(dialogue or []),
+        "cache_reuse": {"scene_analysis": bool(job.get("reuse_cached_scene_analysis")),
+                        "event_analysis": bool(job.get("reuse_cached_event_analysis")),
+                        "dialogue": bool(job.get("reuse_cached_dialogue"))},
+        "note": "Stage timers are recorded on future runs; an incident job without persisted timers is not assigned invented durations."})
 
 
 def _discover_dialogue(source: Path, output_dir: Path, source_info: dict, events: list[dict], options: dict,
-                       existing: list[dict] | None = None, cancel=None) -> list[dict]:
+                       existing: list[dict] | None = None, cancel=None, progress=None) -> list[dict]:
     """Bounded whole-film dialogue discovery before Director/plan selection.
 
     Visual discovery covers the whole source.  ASR is then spent only on a
@@ -1595,9 +1661,12 @@ def _discover_dialogue(source: Path, output_dir: Path, source_info: dict, events
     attempts = []
     try:
         from . import transcribe
-        for event in candidates:
+        started = time.monotonic()
+        for index, event in enumerate(candidates, 1):
             if cancel and cancel():
                 raise Cancelled()
+            if time.monotonic() - started > config.CINEMATIC_ANALYSIS_TIMEOUT_SECONDS:
+                raise TimeoutError("Cinematic dialogue discovery exceeded its configured time limit.")
             start = max(0.0, float(event.get("start") or 0) - 0.35)
             end = min(float(source_info["duration"]), float(event.get("end") or start) + 0.35)
             if end - start < 0.5:
@@ -1619,6 +1688,8 @@ def _discover_dialogue(source: Path, output_dir: Path, source_info: dict, events
                 row.update(status="failed", error=str(exc)[:180])
             finally:
                 wav.unlink(missing_ok=True)
+            if progress:
+                progress(index / max(1, len(candidates)), "dialogue_search", index, len(candidates), time.monotonic() - started)
     except Cancelled:
         raise
     except Exception as exc:  # noqa: BLE001
@@ -6686,8 +6757,32 @@ def public_job(job: dict) -> dict:
     cached_summary = error_data.get("duration_summary") if isinstance(error_data, dict) and isinstance(error_data.get("duration_summary"), dict) else None
     active_without_plan = job.get("status") in {"queued", "running", "interrupted", "cancelled"} and not plan
     out["duration_summary"] = _duration_summary(job, plan, gate) if active_without_plan or not cached_summary else cached_summary
+    failure = error_data.get("ai_failure") if isinstance(error_data, dict) and isinstance(error_data.get("ai_failure"), dict) else {}
+    budget = error_data.get("director_budget") if isinstance(error_data, dict) and isinstance(error_data.get("director_budget"), dict) else {}
+    if failure or budget:
+        out["ai_failure"] = {
+            "kind": error_data.get("failure_kind") or failure.get("failure_kind") or budget.get("failure_kind") or "",
+            "status": failure.get("director_response_status") or budget.get("status") or "",
+            "error": str(error_data.get("error") or failure.get("error") or "")[:300],
+            "provider": failure.get("provider") or "openrouter",
+            "model": failure.get("model") or budget.get("director_model") or "",
+            "discovery_model": budget.get("discovery_model") or failure.get("discovery_model") or "",
+            "director_model": budget.get("director_model") or "",
+            "http_status": error_data.get("http_status") if error_data.get("http_status") is not None else budget.get("http_status"),
+            "actual_usage_status": budget.get("actual_usage_status") or "NOT_RUN",
+            "actual_cost_usd": budget.get("new_paid_ai_calls_usd"),
+            "ledger_remaining_usd": budget.get("ledger_remaining_usd"),
+            "provider_usage": budget.get("provider_usage") or failure.get("provider_usage") or [],
+            "retry_allowed": bool(job.get("status") == "error"),
+        }
     if out.get("status") == "error":
-        out["error"] = "Cinematic edit could not be prepared." if out["duration_summary"].get("reason_key") else "Cinematic edit stopped."
+        # Preserve the actionable provider/validation error.  A generic UI
+        # sentence previously hid the exact failure and made Diagnosis look
+        # like an unrelated planning problem.
+        out["error"] = str(job.get("error") or error_data.get("error") or
+                           ("Cinematic edit could not be prepared." if out["duration_summary"].get("reason_key")
+                            else "Cinematic edit stopped."))[:500]
+        out["progress"] = None
     out["music_status"] = "required" if job.get("status") == "music_required" else "selected" if selected.get("title") else "original_audio" if (job.get("options") or {}).get("music_source") == "original_audio" else "pending"
     out["files"] = {}
     for name, public_name in (("result.mp4", "video"), ("edit-plan.json", "plan"), ("music-analysis.json", "music_analysis"),
@@ -6699,6 +6794,8 @@ def public_job(job: dict) -> dict:
                               ("director-response.json", "director_response"), ("director-budget-report.json", "director_budget_report"),
                               ("ai-request-discovery.json", "ai_request_discovery"), ("ai-request-director.json", "ai_request_director"),
                               ("director-input-package.json", "director_input_package"), ("cache-reuse.json", "cache_reuse"),
+                              ("analysis-profile.json", "analysis_profile"),
+                              ("recovery-plan.json", "recovery_plan"),
                               ("stage6e-narrative-candidates.json", "narrative_candidates"),
                               ("semantic-timeline-report.json", "semantic_timeline_report"),
                               ("audio-metrics.json", "audio_metrics"), ("contact-sheet.jpg", "contact_sheet"),
@@ -6775,7 +6872,11 @@ def create_job(uid: str, source_path: Path, filename: str, options: dict | None 
                "source_sha256": digest, "source_store_path": str(canonical),
                "warnings": warnings, "selection_reason": reason, "selected_music": selected, "repeat": False,
                "music_required": music_required, "ai_cache_key": _ai_cache_key(effective)}
-        if _is_narrative_character_edit(effective) or effective.get("ai_mode") == "cached":
+        if effective.get("ai_mode") == "enabled":
+            # A new AI request may reuse source-bound analysis, but never a
+            # prior editorial answer whose options/provenance may differ.
+            _seed_source_analysis_cache(job)
+        elif _is_narrative_character_edit(effective) or effective.get("ai_mode") == "cached":
             # Seed only source-backed indexes/response.  The new job always
             # renders its own plan and MP4 through the regular worker.
             _seed_source_bound_cache(job)
@@ -6889,6 +6990,27 @@ def rerender(uid: str, jid: str, changes: dict | None = None) -> dict:
     return public_job(job)
 
 
+def _preserve_recovery_snapshot(job: dict) -> str:
+    """Keep the failed job's diagnostics before a same-source recovery mutates them."""
+    root = Path(str(job.get("dir") or ""))
+    stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime()) + "-" + uuid.uuid4().hex[:6]
+    target = root / "recovery-history" / stamp
+    target.mkdir(parents=True, exist_ok=True)
+    names = ("job.json", "error.json", "director-budget-report.json", "ai-scene-selection.json",
+             "ai-request-discovery.json", "ai-request-director.json", "global-discovery.json")
+    copied = []
+    for name in names:
+        source = root / name
+        if source.is_file():
+            shutil.copy2(source, target / name)
+            copied.append(name)
+    _json_write(target / "snapshot.json", {"version": "peakcut-recovery-snapshot-1",
+                                           "source_sha256": job.get("source_sha256"),
+                                           "job_id": job.get("id"), "files": copied,
+                                           "created_at": _now()})
+    return str(target.relative_to(root)).replace("\\", "/")
+
+
 def rebuild(uid: str, jid: str) -> dict:
     """Replan a failed edit from its persisted source, analyses and local caches."""
     job = get_job(uid, jid)
@@ -6898,12 +7020,31 @@ def rebuild(uid: str, jid: str) -> dict:
         raise ValueError("This cinematic edit is still running.")
     if not Path(str(job.get("source_path") or "")).is_file():
         raise ValueError("The saved source video is no longer available; upload it again to rebuild the edit.")
-    required = ("scene-analysis.json", "event-analysis.json", "ai-scene-selection.json", "music-analysis.json")
+    required = ("scene-analysis.json", "event-analysis.json", "music-analysis.json")
     missing = [name for name in required if not _job_file(job, name).is_file()]
     if missing:
         raise ValueError("Saved analysis is incomplete; upload the source again to rebuild the edit.")
-    job.update(status="queued", stage="Waiting to rebuild edit plan", progress=0.0, error="",
-               cancel_requested=False, repeat=False, rebuild_plan=True)
+    snapshot = _preserve_recovery_snapshot(job)
+    saved_ai = _json_read(_job_file(job, "ai-scene-selection.json"), {})
+    resume_ai = (str((job.get("effective_options") or job.get("options") or {}).get("ai_mode") or "").lower() == "enabled" and
+                 (not isinstance(saved_ai, dict) or str(saved_ai.get("status") or "").lower() != "available"))
+    job.update(status="queued", stage="Waiting to retry AI from saved analysis" if resume_ai else "Waiting to rebuild edit plan",
+               progress=0.0, error="", cancel_requested=False, repeat=False,
+               rebuild_plan=True,
+               resume_from_ai_stage=bool(resume_ai), reuse_cached_scene_analysis=True,
+               reuse_cached_event_analysis=True, reuse_cached_dialogue=True,
+               recovery_snapshot=snapshot)
+    _json_write(_job_file(job, "recovery-plan.json"), {
+        "version": "peakcut-recovery-plan-1",
+        "status": "READY_TO_RETRY_FROM_SAVED_ANALYSIS" if resume_ai else "READY_TO_REBUILD_FROM_SAVED_ANALYSIS",
+        "job_id": job.get("id"), "source_sha256": job.get("source_sha256"),
+        "resume_from": "ai_scene_selection" if resume_ai else "saved_analysis",
+        "new_paid_ai_call_made": False,
+        "reusable_artifacts": ["scene-analysis.json", "event-analysis.json", "frames/",
+                                "dialogue-search.json", "music-analysis.json", "source-provenance.json"],
+        "failed_diagnostics_preserved_at": snapshot,
+        "note": "The worker reuses compatible source-bound analysis and applies the budget preflight before any provider request."
+    })
     _save_job(job)
     _queue.put(jid)
     return public_job(job)
@@ -6983,6 +7124,16 @@ def _write_ai_request_artifact(job: dict, purpose: str, payload: dict):
 
 def _update(job: dict, **values):
     with _lock:
+        now = time.time()
+        new_stage = values.get("stage")
+        old_stage = job.get("stage")
+        if new_stage and new_stage != old_stage:
+            started = job.get("_stage_started_at")
+            profile = job.setdefault("stage_profile", [])
+            if started is not None and old_stage:
+                profile.append({"stage": str(old_stage), "elapsed_seconds": round(max(0.0, now - float(started)), 3)})
+            values.setdefault("elapsed_seconds", round(max(0.0, now - float(job.get("created") or now)), 3))
+            values["_stage_started_at"] = now
         job.update(values)
     _save_job(job)
 
@@ -6990,7 +7141,8 @@ def _update(job: dict, **values):
 def _ask_ai_with_budget(job: dict, options: dict, prompt: str, *, purpose: str,
                         model: str, schema: dict | None = None, images=None,
                         audio=None, timeout=None, temperature=0.4, cheap=False,
-                        audit=None, estimated_cost_usd: float | None = None):
+                        audit=None, estimated_cost_usd: float | None = None,
+                        attempts: int = 1):
     """Call ``brain.ask_ai`` only after a persistent fail-closed reservation."""
     from . import brain
     budget = options.get("ai_budget_usd")
@@ -7000,18 +7152,23 @@ def _ask_ai_with_budget(job: dict, options: dict, prompt: str, *, purpose: str,
                             model_override=model)
     limit = int(options.get("ai_output_token_limit") or 2048)
     multimodal = bool(images or audio)
-    key = ai_budget.BudgetLedger.request_key(prompt, model, purpose, multimodal=multimodal)
+    ledger_purpose = purpose
+    if job.get("resume_from_ai_stage"):
+        ledger_purpose = f"{purpose} retry-{int(job.get('recovery_attempt') or 1)}"
+    key = ai_budget.BudgetLedger.request_key(prompt, model, ledger_purpose, multimodal=multimodal)
     ledger_path = Path(str(job.get("ai_budget_ledger_path") or (Path(job["dir"]) / "ai-budget-ledger.json")))
     ledger = ai_budget.BudgetLedger(ledger_path, float(budget), limit)
     image_bound = ai_budget.IMAGE_TOKENS_PER_IMAGE if images else None
     estimate = ai_budget.estimate_request(model, prompt, limit,
                                           image_count=len(images or []),
                                           audio_count=1 if audio else 0,
-                                          retry_attempts=int(options.get("director_retry_attempts") or 1),
+                                          retry_attempts=max(1, int(attempts or 1)),
                                           image_tokens_per_image=image_bound)
     if estimated_cost_usd is not None:
         estimate["max_expected_usd"] = float(estimated_cost_usd)
-    artifact = {"version": "peakcut-ai-request-1", "purpose": purpose, "model": model,
+    artifact = {"version": "peakcut-ai-request-1", "purpose": purpose, "ledger_purpose": ledger_purpose,
+                "attempt_kind": "explicit_retry" if job.get("resume_from_ai_stage") else "initial",
+                "model": model,
                 "budget_usd": round(float(budget), 8), "output_token_limit": limit,
                 "payload": _ai_payload_manifest(prompt, images, audio),
                 "estimate": estimate, "status": "PENDING_RESERVATION", "paid_call_made": False}
@@ -7019,12 +7176,12 @@ def _ask_ai_with_budget(job: dict, options: dict, prompt: str, *, purpose: str,
     if estimate.get("status") != "AVAILABLE":
         artifact.update(status="BLOCKED", block_reason=estimate.get("reason", "cost_estimate_unavailable"))
         _write_ai_request_artifact(job, purpose, artifact)
-        ledger.reserve(request_key=key, purpose=purpose, model=model,
+        ledger.reserve(request_key=key, purpose=ledger_purpose, model=model,
                        estimated_cost_usd=None, input_tokens=estimate.get("input_tokens"),
                        output_tokens=limit, multimodal=multimodal,
                        image_billing_available=False)
     try:
-        reservation = ledger.reserve(request_key=key, purpose=purpose, model=model,
+        reservation = ledger.reserve(request_key=key, purpose=ledger_purpose, model=model,
                                      estimated_cost_usd=estimate.get("max_expected_usd"),
                                      input_tokens=estimate.get("input_tokens"), output_tokens=limit,
                                      multimodal=multimodal,
@@ -7041,12 +7198,16 @@ def _ask_ai_with_budget(job: dict, options: dict, prompt: str, *, purpose: str,
                     request_key=key, paid_call_made=True)
     _write_ai_request_artifact(job, purpose, artifact)
     try:
-        result = brain.ask_ai(prompt, schema, purpose=purpose, timeout=timeout, audio=audio,
+                result = brain.ask_ai(prompt, schema, purpose=purpose, timeout=timeout, audio=audio,
                               temperature=temperature, cheap=cheap, images=images, audit=audit,
-                              model_override=model, max_output_tokens=limit)
+                              model_override=model, max_output_tokens=limit,
+                              max_attempts=max(1, int(attempts or 1)))
     except Exception as exc:
-        ledger.settle(reservation["reservation_id"], status="failed", error=str(exc))
-        artifact.update(status="FAILED", error=str(exc)[:240], paid_call_made=True)
+        ledger.settle(reservation["reservation_id"], status="failed", error=str(exc),
+                      usage_status="PROVIDER_ERROR" if getattr(exc, "status_code", None) else "REQUEST_ERROR")
+        artifact.update(status="FAILED", error=str(exc)[:240], paid_call_made=True,
+                        failure_kind="PROVIDER_REQUEST_FAILED",
+                        http_status=getattr(exc, "status_code", None))
         _write_ai_request_artifact(job, purpose, artifact)
         raise
     usage_status = "PROVIDER_USAGE" if isinstance(audit, dict) and audit.get("input_tokens") is not None and audit.get("output_tokens") is not None else "ESTIMATE_USED"
@@ -7110,6 +7271,26 @@ def _source_bound_cache_job(job: dict) -> tuple[dict | None, str]:
         return None, ""
     _, selected, response_path = max(found, key=lambda row: row[0])
     return selected, response_path
+
+
+def _source_analysis_cache_job(job: dict) -> dict | None:
+    """Find the newest same-source job with reusable local analysis only."""
+    source_sha = str(job.get("source_sha256") or "")
+    source_path = Path(str(job.get("source_path") or ""))
+    found = []
+    for candidate in _all_jobs():
+        if str(candidate.get("id") or "") == str(job.get("id") or "") or candidate.get("user") != job.get("user"):
+            continue
+        candidate_dir = Path(str(candidate.get("dir") or ""))
+        if not (candidate_dir / "scene-analysis.json").is_file() or not (candidate_dir / "event-analysis.json").is_file():
+            continue
+        same = bool(source_sha and str(candidate.get("source_sha256") or "") == source_sha)
+        if not same:
+            other = Path(str(candidate.get("source_path") or ""))
+            same = source_path.is_file() and other.is_file() and _same_file(source_path, other)
+        if same:
+            found.append((float(candidate.get("created") or 0), candidate))
+    return max(found, key=lambda row: row[0])[1] if found else None
 
 
 def _hardlink_or_copy(source: Path, destination: Path):
@@ -7190,23 +7371,81 @@ def _seed_source_bound_cache(job: dict) -> tuple[dict | None, str]:
     return source_job, response_path
 
 
-def _director_budget_plan(job: dict, options: dict, package: dict | None = None) -> dict:
-    package_text = json.dumps(package or {}, ensure_ascii=False, sort_keys=True)
+def _seed_source_analysis_cache(job: dict) -> dict | None:
+    """Reuse same-source local indexes for a new AI job without reusing a plan."""
+    source_job = _source_analysis_cache_job(job)
+    if not source_job:
+        return None
+    source_dir = Path(str(source_job.get("dir") or ""))
+    copied = []
+    for name in ("scene-analysis.json", "event-analysis.json", "semantic-blocks.json", "music-analysis.json",
+                 "dialogue-search.json", "analysis-provenance.json"):
+        source = source_dir / name
+        if source.is_file():
+            _hardlink_or_copy(source, _job_file(job, name))
+            copied.append(name)
+    frames = source_dir / "frames"
+    if frames.is_dir():
+        for source in frames.rglob("*"):
+            if source.is_file():
+                _hardlink_or_copy(source, _job_file(job, str(source.relative_to(source_dir))))
+        copied.append("frames/")
+    job["reuse_cached_scene_analysis"] = "scene-analysis.json" in copied
+    job["reuse_cached_event_analysis"] = "event-analysis.json" in copied
+    source_hash = str(source_job.get("source_sha256") or job.get("source_sha256") or "")
+    job["source_cache"] = {"status": "REUSED_ANALYSIS", "source_job_id": source_job.get("id"),
+                            "source_sha256": source_hash, "files": copied, "new_paid_ai_calls": 0,
+                            "response_reused": False}
+    _json_write(_job_file(job, "cache-reuse.json"), job["source_cache"])
+    return source_job
+
+
+def _director_budget_plan(job: dict, options: dict, package: dict | None = None,
+                          request_previews: dict | None = None) -> dict:
+    """Estimate both stages from their real request shape, never an empty package.
+
+    ``request_previews`` is used by the live path before the first provider
+    call.  Persisted manifests are the authoritative post-call evidence and
+    are read by ``_director_budget_report``.
+    """
     output_limit = int(options.get("ai_output_token_limit") or 2048)
-    retries = int(options.get("director_retry_attempts") or 3)
-    discovery = ai_budget.estimate_request(options.get("discovery_model") or DEFAULT_OPTIONS["discovery_model"],
-                                           package_text, output_limit, image_count=0, audio_count=0, retry_attempts=retries)
-    director = ai_budget.estimate_request(options.get("director_model") or DEFAULT_OPTIONS["director_model"],
-                                          package_text + package_text[:len(package_text) // 4], output_limit,
-                                          image_count=0, audio_count=0, retry_attempts=retries)
-    estimates = [x for x in (discovery, director) if x.get("status") == "AVAILABLE"]
+    configured_retries = max(1, min(3, int(options.get("director_retry_attempts") or 3)))
+    requests = {}
+    previews = request_previews if isinstance(request_previews, dict) else {}
+    for key, model_key, purpose in (("discovery", "discovery_model", "Cinematic semantic montage"),
+                                    ("director", "director_model", "Cinematic final semantic plan")):
+        preview = previews.get(key) if isinstance(previews.get(key), dict) else None
+        if preview:
+            images = preview.get("images") or []
+            estimate = ai_budget.estimate_request(
+                preview.get("model") or options.get(model_key) or DEFAULT_OPTIONS[model_key],
+                str(preview.get("prompt") or ""), output_limit,
+                image_count=len(images), audio_count=1 if preview.get("audio") else 0,
+                retry_attempts=1,
+                image_tokens_per_image=ai_budget.IMAGE_TOKENS_PER_IMAGE if images else None)
+            estimate["attempt_policy"] = "one_initial_attempt; retry reserved separately"
+            requests[key] = estimate
+            continue
+        package_text = json.dumps(package, ensure_ascii=False, sort_keys=True) if isinstance(package, dict) and package else ""
+        if not package_text:
+            requests[key] = {"status": "NOT_AVAILABLE", "reason": "request_manifest_or_preview_required",
+                             "model": options.get(model_key) or DEFAULT_OPTIONS[model_key],
+                             "output_tokens": output_limit, "retry_attempts": 1}
+            continue
+        model = options.get(model_key) or DEFAULT_OPTIONS[model_key]
+        text = package_text if key == "discovery" else package_text + package_text[:len(package_text) // 4]
+        requests[key] = ai_budget.estimate_request(model, text, output_limit, image_count=0, audio_count=0,
+                                                   retry_attempts=1)
+        requests[key]["attempt_policy"] = "one_initial_attempt; retry reserved separately"
+    estimates = [x for x in requests.values() if x.get("status") == "AVAILABLE"]
     total = sum(float(x.get("max_expected_usd") or 0) for x in estimates) if len(estimates) == 2 else None
     return {"status": "AVAILABLE" if len(estimates) == 2 else "NOT_AVAILABLE",
-            "requests": {"discovery": discovery, "director": director},
-            "retry_attempts_per_request": retries, "output_token_limit": output_limit,
+            "requests": requests, "configured_retry_attempts": configured_retries,
+            "initial_attempts_per_request": 1, "retry_reservation": "separate_on_explicit_retry",
+            "output_token_limit": output_limit,
             "max_expected_cost_usd": round(total, 8) if total is not None else None,
             "proposal_max_usd": 0.20,
-            "multimodal_cost_policy": "no image/audio attachments are sent by the source-bound package request; any future attachment requires a verified token bound",
+            "multimodal_cost_policy": "every attached image uses the verified local token bound; unknown multimodal cost blocks",
             "unknown_cost_is_blocked": True}
 
 
@@ -7665,8 +7904,44 @@ def _director_budget_report(job: dict, options: dict, *, status: str, source: st
         ledger_status = "READY"
     package = _json_read(_job_file(job, "director-input-package.json"), {})
     plan = package.get("budget_plan") if isinstance(package, dict) else None
+    if not isinstance(plan, dict) and isinstance(job.get("_director_budget_preflight"), dict):
+        plan = job.get("_director_budget_preflight")
     if not isinstance(plan, dict):
         plan = _director_budget_plan(job, options, package if isinstance(package, dict) else None)
+    manifest_rows = {}
+    for key, name in (("discovery", "ai-request-discovery.json"), ("director", "ai-request-director.json")):
+        payload = _json_read(_job_file(job, name), {})
+        if isinstance(payload, dict) and payload.get("status"):
+            manifest_rows[key] = payload
+    requests = dict(plan.get("requests") or {})
+    paid_calls = 0
+    paid_cost = 0.0
+    usage_rows = []
+    for key, manifest in manifest_rows.items():
+        estimate = manifest.get("estimate") if isinstance(manifest.get("estimate"), dict) else {}
+        row = {**estimate, "status": manifest.get("status"), "model": manifest.get("model"),
+               "payload": manifest.get("payload") or {}, "paid_call_made": bool(manifest.get("paid_call_made")),
+               "actual_cost_usd": manifest.get("actual_cost_usd"), "usage_status": manifest.get("usage_status"),
+               "response_hash": manifest.get("response_hash"), "http_status": manifest.get("http_status"),
+               "failure_kind": manifest.get("failure_kind")}
+        requests[key] = row
+        if manifest.get("paid_call_made"):
+            paid_calls += 1
+        if manifest.get("actual_cost_usd") is not None:
+            paid_cost += max(0.0, float(manifest.get("actual_cost_usd") or 0))
+        audit = manifest.get("audit") if isinstance(manifest.get("audit"), dict) else {}
+        if audit:
+            usage_rows.append({k: audit.get(k) for k in ("model", "input_tokens", "output_tokens", "tokens",
+                                                          "provider_cost_usd", "provider_request_id", "provider_name",
+                                                          "finish_reason", "structured_output_mode") if audit.get(k) is not None})
+    if manifest_rows:
+        plan = {**plan, "requests": requests,
+                "manifest_source": "ai-request-*.json",
+                "max_expected_cost_usd": round(sum(float((requests.get(key) or {}).get("one_attempt_usd") or 0)
+                                                     for key in ("discovery", "director")
+                                                     if (requests.get(key) or {}).get("status") == "AVAILABLE"), 8) or None,
+                "cost_estimate_status": "AVAILABLE" if all((requests.get(key) or {}).get("status") == "AVAILABLE"
+                                                             for key in ("discovery", "director")) else "PARTIAL_REQUESTS"}
     permission = "GRANTED" if options.get("director_budget_permission") and float(options.get("director_budget_usd") or 0) > 0 else "NOT_GRANTED"
     configured = round(float(options.get("director_budget_usd") or 0), 8)
     note = ("Cached source-bound response reused; no provider request was made." if status == "CACHED_RESPONSE_REUSED" else
@@ -7678,14 +7953,40 @@ def _director_budget_report(job: dict, options: dict, *, status: str, source: st
             "max_output_tokens": limit, "estimated_cost_usd": options.get("ai_request_estimated_cost_usd"),
             "configured_budget_usd": configured, "proposal_max_usd": 0.20,
             "max_expected_cost_usd": plan.get("max_expected_cost_usd"),
-            "cost_estimate_status": plan.get("status"), "requests": plan.get("requests", {}),
-            "retry_attempts_per_request": plan.get("retry_attempts_per_request"),
+            "cost_estimate_status": plan.get("cost_estimate_status") or plan.get("status"), "requests": requests,
+            "configured_retry_attempts": plan.get("configured_retry_attempts", int(options.get("director_retry_attempts") or 3)),
+            "initial_attempts_per_request": plan.get("initial_attempts_per_request", 1),
+            "retry_reservation": plan.get("retry_reservation", "separate_on_explicit_retry"),
             "pricing_source": "local OpenRouter price snapshot; live model availability/pricing recheck required before any paid request",
             "pricing": {model: ai_budget.model_pricing(model) for model in (discovery_model, director_model)},
-            "new_paid_ai_calls": 0, "new_paid_ai_calls_usd": 0.0,
+            "new_paid_ai_calls": paid_calls, "new_paid_ai_calls_usd": round(paid_cost, 8),
             "ledger_status": ledger_status, "ledger_remaining_usd": remaining,
             "permission": permission, "note": note,
-            "actual_usage_status": "NOT_RUN" if status != "LIVE_REQUESTED" else "PENDING"}
+            "ledger_spent_usd": (snapshot.get("spent_usd") if ledger_path.is_file() else None),
+            "ledger_reserved_usd": (snapshot.get("reserved_usd") if ledger_path.is_file() else None),
+            "provider_usage": usage_rows,
+            "actual_usage_status": ("PROVIDER_USAGE" if usage_rows and status not in {"REQUEST_FAILED", "RESPONSE_VALIDATION_FAILED"}
+                                    else "RESPONSE_VALIDATION_FAILED" if usage_rows and status == "RESPONSE_VALIDATION_FAILED"
+                                    else "FAILED" if status == "REQUEST_FAILED" and manifest_rows else
+                                    "NOT_RUN" if not manifest_rows else "PENDING")}
+
+
+def _director_budget_preflight(job: dict, options: dict, plan: dict) -> tuple[bool, str, float | None]:
+    """Check both bounded stages before Discovery reserves or spends anything."""
+    if plan.get("status") != "AVAILABLE" or plan.get("max_expected_cost_usd") is None:
+        return False, "AI budget preflight is unavailable for one or more real request payloads.", None
+    budget = options.get("ai_budget_usd")
+    if budget is None:
+        return True, "", None
+    ledger_path = Path(str(job.get("ai_budget_ledger_path") or (Path(job["dir"]) / "ai-budget-ledger.json")))
+    ledger = ai_budget.BudgetLedger(ledger_path, float(budget), int(options.get("ai_output_token_limit") or 2048))
+    snapshot = ledger.snapshot()
+    remaining = max(0.0, float(budget) - float(snapshot.get("spent_usd") or 0) - float(snapshot.get("reserved_usd") or 0))
+    expected = float(plan.get("max_expected_cost_usd") or 0)
+    if expected > remaining + 1e-9:
+        return False, (f"AI budget preflight blocked both stages: bounded initial requests require ${expected:.8f}, "
+                       f"but only ${remaining:.8f} remains."), remaining
+    return True, "", remaining
 
 
 def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis: dict | None = None,
@@ -7744,8 +8045,10 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                 "director_validation": validation, "director_response_status": "LIVE_SOURCE_BOUND",
                 "paid_ai_calls": 1, "new_paid_ai_calls": 1,
                 "new_paid_ai_calls_usd": None}
-    reference_shot_ids = options.get("_resolved_target_reference_shot_ids") or _resolve_target_reference_shot_ids(scenes, options)
-    cached_reference = options.get("_cached_target_subject_reference")
+    reference_shot_ids = ((options.get("_resolved_target_reference_shot_ids") or
+                           _resolve_target_reference_shot_ids(scenes, options))
+                          if _is_character_edit(options) else [])
+    cached_reference = options.get("_cached_target_subject_reference") if _is_character_edit(options) else None
     user_reference = cached_reference if isinstance(cached_reference, dict) else (
         cinematic_stage6c.build_target_subject_reference(
             events, reference_shot_ids, "", target_character, confirmed_by="user", allow_global=True) if reference_shot_ids else None)
@@ -7782,8 +8085,10 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                 "semantic": False}
     candidates = _event_candidates(events, 32 if _is_character_edit(options) else 8)
     if not candidates:
-        return {"status": "fallback_local", "model": primary_model, "calls": 0,
-                "estimated_cost_usd": None, "semantic": False, "error": "No grouped events for AI review."}
+        return {"status": "blocked", "model": primary_model, "calls": 0,
+                "estimated_cost_usd": None, "semantic": False,
+                "failure_kind": "LOCAL_INPUT_VALIDATION", "director_response_status": "INPUT_VALIDATION_FAILED",
+                "error": "No grouped events for AI review."}
     if cancel and cancel():
         raise Cancelled()
     rows, images, event_images = [], [], {}
@@ -7825,8 +8130,10 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                      "subject_tracks": event.get("subject_tracks") or [], "shots": shot_rows, "frame_labels": frame_labels,
                      "semantic_block": semantic_block})
     if any(not row["frame_labels"] for row in rows):
-        return {"status": "fallback_local", "model": primary_model, "calls": 0,
-                "estimated_cost_usd": None, "semantic": False, "error": "Grouped-event frames were not available for the bounded AI request."}
+        return {"status": "blocked", "model": primary_model, "calls": 0,
+                "estimated_cost_usd": None, "semantic": False,
+                "failure_kind": "LOCAL_INPUT_VALIDATION", "director_response_status": "INPUT_VALIDATION_FAILED",
+                "error": "Grouped-event frames were not available for the bounded AI request."}
     focus = options.get("edit_focus") or "auto"
     focus_text = options.get("edit_focus_text") or ""
     music_context = {"track": (music or {}).get("title", "Original Audio" if not music else "Selected music"),
@@ -7861,6 +8168,21 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
         discovery_rows.append({**row, "frame_labels": row["frame_labels"][:1]})
         discovery_images.extend(local[:1])
     prompt = prompt_base + "Discovery event batches:\n" + json.dumps(discovery_rows, ensure_ascii=False)
+    director_preview_prompt = (prompt_base + "Director candidate batches:\n" +
+                               json.dumps(discovery_rows, ensure_ascii=False) +
+                               "\nDiscovery review (not yet available): {}")
+    preflight = _director_budget_plan(
+        job, options,
+        request_previews={"discovery": {"model": primary_model, "prompt": prompt, "images": discovery_images},
+                          "director": {"model": director_model, "prompt": director_preview_prompt,
+                                       "images": discovery_images}})
+    job["_director_budget_preflight"] = preflight
+    allowed, reason, remaining = _director_budget_preflight(job, options, preflight)
+    if not allowed:
+        return {"status": "blocked", "model": primary_model, "director_model": director_model,
+                "calls": 0, "tokens": 0, "estimated_cost_usd": preflight.get("max_expected_cost_usd"),
+                "failure_kind": "BUDGET_PREFLIGHT", "director_response_status": "BUDGET_PREFLIGHT_FAILED",
+                "budget_preflight": {**preflight, "remaining_usd": remaining}, "error": reason}
     schema = {"type": "object", "properties": {"theme": {"type": "string"}, "concept": {"type": "string"}, "target_character": {"type": "string"},
                                                    "target_character_present": {"type": "boolean"}, "target_subject_id": {"type": "string"},
                                                    "emotional_direction": {"type": "string"}, "opening_hook": {"type": "string"},
@@ -7914,9 +8236,20 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                                               for row in discovery_rows]
                 recs = _validated_event_recommendations({"status": "available", "recommendations": answer["recommendations"]}, events)
             if not recs:
-                return {"status": "fallback_local", "model": model, "calls": len(attempts), "tokens": spent,
+                raw_recommendations = (answer or {}).get("recommendations") if isinstance(answer, dict) else None
+                provider_usage = {key: audit.get(key) for key in (
+                    "input_tokens", "output_tokens", "tokens", "provider_cost_usd", "provider_request_id",
+                    "provider_name", "finish_reason", "structured_output_mode") if audit.get(key) is not None}
+                return {"status": "blocked", "model": model, "calls": len(attempts), "tokens": spent,
                         "attempts": attempts, "discovery_candidate_event_ids": [x["event_id"] for x in discovery_rows],
-                        "estimated_cost_usd": None, "semantic": False, "error": "The AI response did not contain valid event IDs and scores."}
+                        "estimated_cost_usd": None, "semantic": False,
+                        "failure_kind": "RESPONSE_VALIDATION", "director_response_status": "RESPONSE_VALIDATION_FAILED",
+                        "provider": str(options.get("ai_provider") or "openrouter"),
+                        "provider_usage": provider_usage,
+                        "response_summary": {"top_level_keys": sorted((answer or {}).keys()) if isinstance(answer, dict) else [],
+                                             "recommendation_count": len(raw_recommendations) if isinstance(raw_recommendations, list) else 0,
+                                             "valid_recommendation_count": 0},
+                        "error": "The AI response did not contain valid event IDs and scores."}
         prices = getattr(brain, "VIEWER_TOKEN_PRICES", {})
         discovery_used_model = model
         def cost(audit_data, model_name):
@@ -7926,15 +8259,16 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
         concept = str((answer or {}).get("concept") or "").strip()[:300] if isinstance(answer, dict) else ""
         raw_discovery_shots = (answer or {}).get("approved_shot_ids", []) if isinstance(answer, dict) else []
         known_shots = {str(shot_id) for event in events for shot_id in (event.get("shot_ids") or [])}
-        discovery_approved = [str(value) for value in raw_discovery_shots if str(value) in known_shots]
+        discovery_approved = ([str(value) for value in raw_discovery_shots if str(value) in known_shots]
+                              if _is_character_edit(options) else [])
         reference_shot_ids = list(dict.fromkeys(reference_shot_ids + discovery_approved))
         target_reference = user_reference
-        if reference_shot_ids:
+        if _is_character_edit(options) and reference_shot_ids:
             target_reference = cinematic_stage6c.build_target_subject_reference(
                 events, reference_shot_ids, (answer or {}).get("target_subject_id", "") if isinstance(answer, dict) else "",
                 (answer or {}).get("target_character", target_character) if isinstance(answer, dict) else target_character,
                 confirmed_by="user+director" if user_reference else "director", allow_global=True)
-        if target_reference and not (options.get("semantic_director_only") and isinstance(options.get("_cached_global_discovery"), dict)
+        if _is_character_edit(options) and target_reference and not (options.get("semantic_director_only") and isinstance(options.get("_cached_global_discovery"), dict)
                                      and options.get("_cached_global_discovery", {}).get("status") in {"ready", "available"}):
             _update(job, stage="Global Character Discovery: matching all indexed events", progress=0.41)
             global_report = global_character_discovery(events, scenes, target_reference,
@@ -8062,8 +8396,9 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
         if _is_narrative_character_edit(options) and not target_shots:
             target_shots = list(approved_shots)
         context_shots = [str(x) for x in raw_context_shots if str(x) in allowed_director_shots and str(x) not in set(target_shots)]
-        all_reference_shots = list(dict.fromkeys(reference_shot_ids + (target_shots if _is_narrative_character_edit(options) else approved_shots)))
-        if all_reference_shots and not (options.get("semantic_director_only") and isinstance(options.get("_cached_global_discovery"), dict)
+        all_reference_shots = (list(dict.fromkeys(reference_shot_ids + (target_shots if _is_narrative_character_edit(options) else approved_shots)))
+                               if _is_character_edit(options) else [])
+        if _is_character_edit(options) and all_reference_shots and not (options.get("semantic_director_only") and isinstance(options.get("_cached_global_discovery"), dict)
                                        and options.get("_cached_global_discovery", {}).get("status") in {"ready", "available"}):
             target_reference = cinematic_stage6c.build_target_subject_reference(
                 events, all_reference_shots, (answer or {}).get("target_subject_id") if isinstance(answer, dict) else "",
@@ -8117,9 +8452,11 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
     except Cancelled:
         raise
     except Exception as e:  # noqa: BLE001
-        return {"status": "fallback_local", "model": primary_model, "calls": 1, "attempts": [{"stage": "discovery", "requested_model": primary_model,
-                                                                                                      "status": "failed", "error": str(e)[:240]}], "error": str(e)[:240],
-                "estimated_cost_usd": None, "semantic": False}
+        return {"status": "blocked", "model": primary_model, "calls": 1, "attempts": [{"stage": "discovery", "requested_model": primary_model,
+                                                                                              "status": "failed", "error": str(e)[:240]}],
+                "failure_kind": "PROVIDER_REQUEST_FAILED" if getattr(e, "status_code", None) else "AI_PIPELINE_ERROR",
+                "director_response_status": "REQUEST_FAILED", "http_status": getattr(e, "status_code", None),
+                "error": str(e)[:240], "estimated_cost_usd": None, "semantic": False}
 
 
 def _snapshot_music(root: Path, music: dict) -> dict:
@@ -8532,6 +8869,8 @@ def _run_job(job: dict):
     uid = job["user"]
     source = Path(job["source_path"])
     options = normalize_options(job.get("effective_options") or job.get("options"))
+    job.setdefault("stage_profile", [])
+    job["_stage_started_at"] = time.time()
     ai_mode = str(options.get("ai_mode") or "disabled").lower()
     if ai_mode == "enabled":
         # A missing checkbox is a hard no-call state.  Keeping a zero ledger
@@ -8616,6 +8955,20 @@ def _run_job(job: dict):
                 planning_progress={"phase": phase, "fraction": round(float(fraction), 4),
                                    "metrics": metrics})
 
+    analysis_started = time.monotonic()
+    def analysis_progress(fraction, phase, current, total, elapsed=0):
+        labels = {"scene_features": "Analyzing source frames", "scene_representatives": "Saving representative frames",
+                  "event_features": "Analyzing visual events", "event_grouping": "Grouping visual events",
+                  "dialogue_search": "Searching bounded dialogue windows"}
+        base = 0.24 if phase.startswith("scene") else 0.32 if phase.startswith("event") else 0.34
+        span = 0.08 if phase.startswith("scene") else 0.04
+        value = max(0.0, min(1.0, float(fraction or 0)))
+        _update(job, stage=labels.get(phase, "Analyzing source"),
+                progress=round(base + span * value, 4),
+                analysis_progress={"phase": phase, "current": int(current or 0), "total": int(total or 0),
+                                  "elapsed_seconds": round(float(time.monotonic() - analysis_started), 3),
+                                  "time_limit_seconds": float(config.CINEMATIC_ANALYSIS_TIMEOUT_SECONDS)})
+
     try:
         if cancelled():
             raise Cancelled()
@@ -8670,7 +9023,9 @@ def _run_job(job: dict):
             if _is_character_edit(options):
                 dialogue = _read_existing_dialogue(job)
                 dialogue = _preplan_dialogue_context(source, scenes, options, job, dialogue, cancel=cancelled)
-                events = analyze_events(scenes, Path(job["dir"]), dialogue=dialogue, cancel=cancelled)
+                if not (job.get("reuse_cached_event_analysis") and _cached_event_analysis_is_current(events_data, job)):
+                    events = analyze_events(scenes, Path(job["dir"]), dialogue=dialogue, cancel=cancelled,
+                                            progress=analysis_progress)
                 narrative_report = _prepare_stage6e_narrative_candidates(dialogue, scenes, events, options, Path(job["dir"]))
                 options["_resolved_target_reference_shot_ids"] = _resolve_target_reference_shot_ids(scenes, options)
                 saved_reference = ai_notes.get("target_subject_reference") if isinstance(ai_notes.get("target_subject_reference"), dict) else None
@@ -8770,7 +9125,11 @@ def _run_job(job: dict):
                 music = {**selected, "path": str(music_path), "analysis": None, "sha256": decoded["sha256"]}
             music_analysis = (music or {}).get("analysis")
             if music and not music_analysis:
-                music_analysis = analyze_audio(Path(music["path"]))
+                cached_music = _json_read(_job_file(job, "music-analysis.json"), {})
+                if isinstance(cached_music, dict) and cached_music.get("duration"):
+                    music_analysis = cached_music
+                else:
+                    music_analysis = analyze_audio(Path(music["path"]))
                 music["analysis"] = music_analysis
             if music_analysis:
                 _json_write(_job_file(job, "music-analysis.json"), {"track_id": music.get("track_id"), **music_analysis})
@@ -8787,20 +9146,24 @@ def _run_job(job: dict):
                 scenes = cached_scenes
                 _update(job, stage="Reusing cached bounded scene analysis", progress=0.28)
             else:
-                scenes = analyze_scenes(source, Path(job["dir"]), cancel=cancelled)
+                scenes = analyze_scenes(source, Path(job["dir"]), cancel=cancelled, progress=analysis_progress)
             dialogue = _read_existing_dialogue(job)
             dialogue = _preplan_dialogue_context(source, scenes, options, job, dialogue, cancel=cancelled)
             cached_events_data = _json_read(_job_file(job, "event-analysis.json"), {})
             cached_events = cached_events_data.get("events") if isinstance(cached_events_data, dict) else None
-            if job.get("reuse_cached_event_analysis") and _cached_event_analysis_is_current(cached_events_data):
+            if job.get("reuse_cached_event_analysis") and _cached_event_analysis_is_current(cached_events_data, job):
                 events = cached_events
                 _update(job, stage="Reusing cached YuNet/event analysis", progress=0.34)
             else:
-                events = analyze_events(scenes, Path(job["dir"]), dialogue=dialogue, cancel=cancelled)
+                events = analyze_events(scenes, Path(job["dir"]), dialogue=dialogue, cancel=cancelled,
+                                        progress=analysis_progress)
             if not dialogue and options.get("audio_mode") != "music_only" and source_info.get("has_audio"):
                 _update(job, stage="Finding complete dialogue", progress=0.34)
-                dialogue = _discover_dialogue(source, Path(job["dir"]), source_info, events, options, cancel=cancelled)
-                events = analyze_events(scenes, Path(job["dir"]), dialogue=dialogue, cancel=cancelled)
+                dialogue = _discover_dialogue(source, Path(job["dir"]), source_info, events, options, cancel=cancelled,
+                                              progress=analysis_progress)
+                events = analyze_events(scenes, Path(job["dir"]), dialogue=dialogue, cancel=cancelled,
+                                        progress=analysis_progress)
+            _write_analysis_provenance(job, scenes, events, dialogue)
             narrative_report = _prepare_stage6e_narrative_candidates(dialogue, scenes, events, options, Path(job["dir"]))
             options["_resolved_target_reference_shot_ids"] = _resolve_target_reference_shot_ids(scenes, options)
             if _is_character_edit(options) and options.get("_resolved_target_reference_shot_ids"):
@@ -8883,19 +9246,29 @@ def _run_job(job: dict):
                                            dialogue=dialogue, cancel=cancelled)
             if ai_mode == "enabled" and str(ai_notes.get("status") or "").lower() != "available":
                 error_text = str(ai_notes.get("error") or "AI Director did not return a usable source-bound plan.")[:300]
-                block_status = "BLOCKED_PENDING_PERMISSION" if not options.get("director_budget_permission") else (
-                    "BLOCKED_BUDGET_CAPACITY" if "budget" in error_text.lower() else "REQUEST_FAILED")
+                failure_kind = str(ai_notes.get("failure_kind") or "").upper()
+                response_status = str(ai_notes.get("director_response_status") or "").upper()
+                block_status = ("BLOCKED_PENDING_PERMISSION" if not options.get("director_budget_permission") else
+                                "BLOCKED_BUDGET_CAPACITY" if "budget" in error_text.lower() else
+                                "RESPONSE_VALIDATION_FAILED" if failure_kind == "RESPONSE_VALIDATION" or
+                                response_status == "RESPONSE_VALIDATION_FAILED" else "REQUEST_FAILED")
+                _json_write(_job_file(job, "ai-scene-selection.json"), ai_notes)
                 report = _director_budget_report(job, options, status=block_status, source="ai-scene-selection")
                 request_artifacts = [name for name in ("ai-request-discovery.json", "ai-request-director.json")
                                      if _job_file(job, name).is_file()]
                 report["request_artifacts"] = request_artifacts
-                report["new_paid_ai_calls"] = 0 if block_status != "REQUEST_FAILED" else None
-                report["actual_usage_status"] = "NOT_RUN" if block_status != "REQUEST_FAILED" else "FAILED"
+                report["failure_kind"] = failure_kind or ("PROVIDER_REQUEST_FAILED" if block_status == "REQUEST_FAILED" else "")
+                report["http_status"] = next(((_json_read(_job_file(job, name), {}) or {}).get("http_status")
+                                               for name in request_artifacts
+                                               if (_json_read(_job_file(job, name), {}) or {}).get("http_status") is not None), None)
+                report["response_validation"] = ai_notes.get("response_summary") or {}
                 _json_write(_job_file(job, "director-budget-report.json"), report)
                 message = f"AI Director blocked: {error_text}"
                 _json_write(_job_file(job, "error.json"), {"kind": "ai_director_blocked", "error": message,
-                                                             "director_budget": report})
-                _update(job, status="error", stage="AI Director blocked", progress=0.95,
+                                                             "failure_kind": report["failure_kind"],
+                                                             "http_status": report["http_status"],
+                                                             "ai_failure": ai_notes, "director_budget": report})
+                _update(job, status="error", stage="AI Director blocked", progress=None,
                         error=message, repeat=False, finished_at=_now())
                 return
             if isinstance(ai_notes, dict) and ai_notes.get("status") == "available":

@@ -312,10 +312,11 @@ def test() -> dict:
 class AIError(RuntimeError):
     """A failed AI call. `wait` is how many seconds the service asked us to wait before trying again, when it
     said so (a Retry-After header, or Gemini's retryDelay)."""
-    def __init__(self, message, wait=None, daily=False):
+    def __init__(self, message, wait=None, daily=False, status_code=None):
         super().__init__(message)
         self.wait = wait
         self.daily = daily        # the limit is for the whole day, so waiting a minute won't help
+        self.status_code = int(status_code) if status_code is not None else None
 
 
 class Unreadable(AIError):
@@ -386,7 +387,8 @@ def _fail(r, model):
     text = r.text[:300].replace(key() or "\0", "<key>")
     limited = r.status_code in (429, 503)
     raise AIError(f"HTTP {r.status_code} {text}", wait=asked_wait(r) if limited else None,
-                  daily=limited and bool(re.search(r"PerDay|per day|daily", r.text or "", re.I)))
+                  daily=limited and bool(re.search(r"PerDay|per day|daily", r.text or "", re.I)),
+                  status_code=r.status_code)
 
 
 # ---------------------------------------------------------------- the schema, said in words for chat models
@@ -725,13 +727,22 @@ def _openai(model, prompt, schema, timeout=None, temperature=0.4, images=None, m
     if provider() == "openrouter" and is_director_schema:
         extras.append({"temperature": temperature, "response_format": {
             "type": "json_schema", "json_schema": {
-                "name": "peakcut_director_response", "strict": False, "schema": schema}}})
+                "name": "peakcut_director_response", "strict": False, "schema": schema}},
+                       "provider": {"require_parameters": True}})
     # Most services accept these two extras; a few models refuse one of them,
     # so they are dropped on a refusal.
     extras.extend([{"temperature": temperature, "response_format": {"type": "json_object"}},
                    {"response_format": {"type": "json_object"}}, {}])
     r = None
+    structured_mode = "json_object"
     for extra in extras:
+        response_format = extra.get("response_format") if isinstance(extra, dict) else None
+        if isinstance(response_format, dict) and response_format.get("type") == "json_schema":
+            structured_mode = "json_schema"
+        elif isinstance(response_format, dict) and response_format.get("type") == "json_object":
+            structured_mode = "json_object"
+        else:
+            structured_mode = "prompt_json"
         r = httpx.post(f"{base_url()}/chat/completions", json={**body, **extra}, headers=headers, timeout=timeout or 180)
         if r.status_code not in (400, 422):
             break
@@ -755,8 +766,13 @@ def _openai(model, prompt, schema, timeout=None, temperature=0.4, images=None, m
         audio_tokens = int(audio_tokens or 0)
     except (TypeError, ValueError):
         audio_tokens = 0
+    choice = (data.get("choices") or [{}])[0] if isinstance(data, dict) else {}
     _set_last_usage(provider_cost_usd=provider_cost, image_tokens=image_tokens,
-                    audio_tokens=audio_tokens, raw_usage=u)
+                    audio_tokens=audio_tokens, raw_usage=u,
+                    provider_request_id=data.get("id") if isinstance(data, dict) else None,
+                    provider_name=data.get("provider") if isinstance(data, dict) else None,
+                    finish_reason=choice.get("finish_reason") if isinstance(choice, dict) else None,
+                    structured_output_mode=structured_mode)
     return _parse(data["choices"][0]["message"].get("content")), int(u.get("prompt_tokens") or 0), int(u.get("completion_tokens") or 0)
 
 

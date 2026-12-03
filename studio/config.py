@@ -159,6 +159,18 @@ STATIC_MIN_SECONDS = float(env("PEAKCUT_STATIC_MIN_SECONDS", "6"))
 # How long one AI answer may take on a live stream. It is short on purpose: while the AI thinks, the
 # recording carries on, so a slow answer costs a check, not the stream.
 LIVE_AI_TIMEOUT = float(env("PEAKCUT_LIVE_AI_TIMEOUT", "45"))
+# Stage 6D semantic planning is deliberately bounded. These defaults leave
+# headroom on a 32 GB Windows workstation while preserving the persisted r42
+# exact-duration fixture; deployments can tighten or raise them explicitly.
+CINEMATIC_SOLVER_TIMEOUT_SECONDS = max(1.0, float(env("PEAKCUT_CINEMATIC_SOLVER_TIMEOUT_SECONDS", "120")))
+CINEMATIC_SOLVER_MAX_STATES = max(128, int(env("PEAKCUT_CINEMATIC_SOLVER_MAX_STATES", "8192")))
+CINEMATIC_SOLVER_MAX_COMBINATIONS = max(1000, int(env("PEAKCUT_CINEMATIC_SOLVER_MAX_COMBINATIONS", "1000000")))
+CINEMATIC_SOLVER_MAX_MEMORY_BYTES = max(
+    64 * 1024 * 1024,
+    int(env("PEAKCUT_CINEMATIC_SOLVER_MAX_MEMORY_MB", "1024")) * 1024 * 1024,
+)
+CINEMATIC_SOLVER_MAX_BLOCK_OPTIONS = max(128, int(env("PEAKCUT_CINEMATIC_SOLVER_MAX_BLOCK_OPTIONS", "8192")))
+CINEMATIC_SOLVER_MAX_VARIANTS_PER_BLOCK = max(128, int(env("PEAKCUT_CINEMATIC_SOLVER_MAX_VARIANTS_PER_BLOCK", "8192")))
 # Enhanced Viewer Judge is bounded independently from discovery. These are spend guards, not a provider invoice.
 VIEWER_MAX_CALLS = max(1, min(20, int(env("PEAKCUT_VIEWER_MAX_CALLS", "20"))))
 VIEWER_TOKEN_BUDGET = max(100, int(env("PEAKCUT_VIEWER_TOKEN_BUDGET", "20000")))

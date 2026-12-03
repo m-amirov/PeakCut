@@ -2442,6 +2442,18 @@ const RU = {
   "cinematic.transition_disabled_warning": "Плавные переходы отключены: их перекрытия превысили доступную длительность одобренного материала.",
   "cinematic.duration_summary": "Длительность монтажа", "cinematic.requested": "запрошено", "cinematic.planned": "запланировано", "cinematic.actual": "фактически", "cinematic.not_available": "недоступно",
   "cinematic.reason_insufficient": "Недостаточно подходящих сцен для монтажа длительностью {duration} секунд. Доступно {available} секунд.",
+  "cinematic.reason_planning": "Длительность станет известна после завершения планирования.",
+  "cinematic.reason_search_limit": "Поиск остановлен по инженерному лимиту времени, состояний или памяти. Это не доказательство нехватки материала.",
+  "cinematic.reason_interrupted": "Процесс остановился до завершения монтажа. Запустите перестроение, когда будете готовы.",
+  "cinematic.reason_cancelled": "Монтаж отменён.",
+  "cinematic.connection_error": "Не удалось обновить список монтажей. Показано последнее корректное состояние.",
+  "cinematic.stage_variant_generation": "Генерация семантических вариантов",
+  "cinematic.stage_conflict_index": "Индексация конфликтов исходных интервалов",
+  "cinematic.stage_frontier": "Ограничение frontier вариантов",
+  "cinematic.stage_solver_search": "Ограниченный поиск semantic timeline",
+  "cinematic.stage_plan_validation": "Проверка монтажного плана",
+  "cinematic.stage_search_limit": "Поиск остановлен по лимиту",
+  "cinematic.stage_interrupted": "Прервано после остановки процесса",
   "cinematic.reason_render": "Готовый файл короче проверенного монтажного плана: {planned} с по плану, {actual} с в файле.",
   "cinematic.reason_quality": "Техническая проверка качества не пройдена. Перестройте монтаж или откройте диагностику.",
   "cinematic.beat_loss": "потеря из-за выравнивания по битам: {seconds} с", "cinematic.transition_loss": "потери на переходы: {seconds} с", "cinematic.short_shot_loss": "отброшено коротких кадров: {count}",
@@ -3899,7 +3911,7 @@ function drawCinematic(preserveForm = false) {
       <button type="button" class="btn sm" data-ce="import">${tr("cinematic.import", "Import and analyze")}</button>
       <div style="margin-top:12px">${tracks.length ? tracks.map(t => `<div class="cin-track"><div><b>${esc(t.title || t.file_name)}</b><br><small>${esc(t.artist || tr("cinematic.unknown_artist", "Unknown artist"))} · ${t.duration ? fmt(t.duration) : tr("cinematic.duration_unknown", "duration unknown")} · ${t.analysis?.bpm_estimate ? `${t.analysis.bpm_estimate} BPM` : tr("cinematic.bpm_fallback", "BPM fallback")}</small><br><small>${t.license?.status === "confirmed" ? tr("cinematic.permission_confirmed", "Permission confirmed by user") : tr("cinematic.license_unknown", "Licence unknown — excluded from Auto")}</small></div><div class="row"><button type="button" class="btn sm" data-ce="fav" data-id="${esc(t.id)}">${t.favorite ? tr("cinematic.unfavorite", "Unfavorite") : tr("cinematic.favorite", "Favorite")}</button><button type="button" class="btn sm ghost" data-ce="edit-track" data-id="${esc(t.id)}">${tr("cinematic.edit_tags", "Edit tags")}</button><button type="button" class="btn sm ghost" data-ce="reanalyze" data-id="${esc(t.id)}">${tr("cinematic.analyze", "Analyze")}</button><button type="button" class="btn sm danger" data-ce="delete-track" data-id="${esc(t.id)}">${tr("cinematic.delete", "Delete")}</button></div><audio controls preload="none" src="/media/music/${esc(t.id)}"></audio></div>`).join("") : `<p class="cin-note">${tr("cinematic.no_tracks", "No tracks yet. Import one permitted local composition to enable Auto selection.")}</p>`}</div>
     </section>
-  </div><section class="card" style="margin-top:18px"><h2>${tr("cinematic.jobs", "Your Cinematic Edits")}</h2><div class="cin-jobs" id="ce_jobs">${ce.jobs.length ? ce.jobs.map(ceJobHtml).join("") : `<p class="cin-note">${tr("cinematic.no_jobs", "No cinematic edits yet.")}</p>`}</div></section>`;
+  </div><section class="card" style="margin-top:18px"><h2>${tr("cinematic.jobs", "Your Cinematic Edits")}</h2><p id="ce_jobs_error" class="bad" hidden></p><div class="cin-jobs" id="ce_jobs">${ce.jobs.length ? ce.jobs.map(ceJobHtml).join("") : `<p class="cin-note">${tr("cinematic.no_jobs", "No cinematic edits yet.")}</p>`}</div></section>`;
   const ceLabel = (id, key, fallback) => { const control = $(id), label = control?.closest("label"); if (!label) return; const node = [...label.childNodes].find(x => x.nodeType === Node.TEXT_NODE && x.textContent.trim()); if (node) node.textContent = tr(key, fallback) + " "; };
   [["#ce_music_file", "cinematic.music_file", "Music file"], ["#ce_lib_query", "cinematic.search_library", "Search library"], ["#ce_lib_genre", "cinematic.genre_filter", "Genre filter"], ["#ce_lib_mood", "cinematic.mood_filter", "Mood filter"], ["#ce_lib_min_bpm", "cinematic.min_bpm", "Min BPM"], ["#ce_lib_max_bpm", "cinematic.max_bpm", "Max BPM"], ["#ce_lib_min_duration", "cinematic.min_seconds", "Min seconds"], ["#ce_lib_max_duration", "cinematic.max_seconds", "Max seconds"], ["#ce_lib_file", "cinematic.import_composition", "Import permitted composition"], ["#ce_lib_genres", "cinematic.genres", "Genres"], ["#ce_lib_moods", "cinematic.moods", "Moods"], ["#ce_lib_source", "cinematic.source_url", "Source URL"], ["#ce_lib_license", "cinematic.license_url", "License URL"], ["#ce_lib_type", "cinematic.license_type", "License type"], ["#ce_lib_attribution", "cinematic.attribution", "Attribution"], ["#ce_lib_platforms", "cinematic.allowed_platforms", "Allowed platforms"], ["#ce_lib_content_id", "cinematic.content_id", "Content ID"], ["#ce_lib_confirm", "cinematic.confirmed_permission", "I confirmed this track's permission for the intended use"]].forEach(([id, key, fallback]) => ceLabel(id, key, fallback));
   $$("[data-ce='search']").forEach(x => x.textContent = tr("cinematic.filter_library", "Filter library"));
@@ -3937,6 +3949,13 @@ function ceStageLabel(value) {
   if (/quality\s+gate\s+failed/i.test(raw)) return tr("cinematic.quality_failed", "Quality gate failed");
   if (/music required/i.test(raw)) return tr("cinematic.music_required_short", "Music required");
   if (/cancelled/i.test(raw)) return tr("cinematic.cancelled", "Cancelled");
+  if (/generating semantic variants/i.test(raw)) return tr("cinematic.stage_variant_generation", "Generating semantic variants");
+  if (/indexing source conflicts/i.test(raw)) return tr("cinematic.stage_conflict_index", "Indexing source conflicts");
+  if (/pruning bounded variant frontier/i.test(raw)) return tr("cinematic.stage_frontier", "Pruning bounded variant frontier");
+  if (/searching bounded semantic timeline/i.test(raw)) return tr("cinematic.stage_solver_search", "Searching bounded semantic timeline");
+  if (/validating semantic plan/i.test(raw)) return tr("cinematic.stage_plan_validation", "Validating semantic plan");
+  if (/search limit reached/i.test(raw)) return tr("cinematic.stage_search_limit", "Search limit reached");
+  if (/interrupted after restart/i.test(raw)) return tr("cinematic.stage_interrupted", "Interrupted after restart");
   return ceMessage(raw);
 }
 function ceEditModeLabel(value) {
@@ -3949,13 +3968,18 @@ function ceDurationSummary(j) {
   const actual = d.actual === null || d.actual === undefined ? tr("cinematic.not_available", "not available") : fmt(d.actual);
   let reason = "";
   if (d.reason_key === "insufficient_scenes") reason = tr("cinematic.reason_insufficient", "Not enough suitable scenes for a {duration}-second edit. Available: {available} seconds.", {duration: fmt(d.requested), available: fmt(d.available || d.planned)});
+  else if (d.reason_key === "planning") reason = tr("cinematic.reason_planning", "Duration will be determined after planning finishes.");
+  else if (d.reason_key === "search_limit_reached") reason = tr("cinematic.reason_search_limit", "Search stopped at an engineering time, state, or memory limit. This is not proof of insufficient material.");
+  else if (d.reason_key === "interrupted") reason = tr("cinematic.reason_interrupted", "The process stopped before the edit finished. Rebuild it when ready.");
+  else if (d.reason_key === "cancelled") reason = tr("cinematic.reason_cancelled", "The edit was cancelled.");
   else if (d.reason_key === "render_duration_mismatch") reason = tr("cinematic.reason_render", "The rendered file was shorter than the validated plan: {planned} planned, {actual} rendered.", {planned: fmt(d.planned), actual});
   else if (d.reason_key === "quality_gate") reason = tr("cinematic.reason_quality", "The technical quality checks did not pass. Rebuild the edit or open the diagnostics.");
   const losses = [];
   if (d.beat_alignment_loss) losses.push(tr("cinematic.beat_loss", "beat alignment loss: {seconds} s", {seconds: fmt(d.beat_alignment_loss)}));
   if (d.transition_loss) losses.push(tr("cinematic.transition_loss", "transition overlap: {seconds} s", {seconds: fmt(d.transition_loss)}));
   if (d.dropped_short_shots) losses.push(tr("cinematic.short_shot_loss", "short shots dropped: {count}", {count: d.dropped_short_shots}));
-  return `<div class="cin-note"><b>${tr("cinematic.duration_summary", "Timeline duration")}</b>: ${tr("cinematic.requested", "requested")} ${fmt(d.requested)} s · ${tr("cinematic.planned", "planned")} ${fmt(d.planned)} s · ${tr("cinematic.actual", "actual")} ${actual} s${reason ? `<br>${esc(reason)}` : ""}${losses.length ? `<br>${esc(losses.join(" · "))}` : ""}</div>`;
+  const planned = ["planning", "interrupted", "cancelled", "search_limit_reached"].includes(d.reason_key) && !d.planned ? tr("cinematic.not_available", "not available") : `${fmt(d.planned)} s`;
+  return `<div class="cin-note"><b>${tr("cinematic.duration_summary", "Timeline duration")}</b>: ${tr("cinematic.requested", "requested")} ${fmt(d.requested)} s · ${tr("cinematic.planned", "planned")} ${planned} · ${tr("cinematic.actual", "actual")} ${actual} s${reason ? `<br>${esc(reason)}` : ""}${losses.length ? `<br>${esc(losses.join(" · "))}` : ""}</div>`;
 }
 function ceJobHtml(j) {
   const done = j.status === "done", running = ["queued", "running"].includes(j.status), pct = Math.round((j.progress || 0) * 100);
@@ -3967,17 +3991,23 @@ function ceJobHtml(j) {
   const concept = j.edit_concept || j.target_character || j.edit_mode ? `<p class="cin-note"><b>${esc(ceEditModeLabel(j.edit_mode))}</b>${j.target_character ? ` · ${tr("cinematic.focus_short", "focus")}: ${esc(j.target_character)}` : ""}${j.edit_concept ? `<br>${esc(ceMessage(j.edit_concept))}` : ""}</p>` : "";
   const diagnosticLinks = Object.entries(files).some(([key, value]) => value && key !== "video") ? `<a class="btn sm" href="${esc(files.plan || "#")}" target="_blank" rel="noopener"${files.plan ? "" : " style=\"display:none\""}>${tr("cinematic.open_plan", "Open plan")}</a>${files.director_report ? `<a class="btn sm" href="${esc(files.director_report)}" target="_blank" rel="noopener">${tr("cinematic.director_report", "Director report")}</a>` : ""}${files.director_response ? `<a class="btn sm" href="${esc(files.director_response)}" target="_blank" rel="noopener">Director response</a>` : ""}${files.director_budget_report ? `<a class="btn sm" href="${esc(files.director_budget_report)}" target="_blank" rel="noopener">Director budget</a>` : ""}${files.narrative_candidates ? `<a class="btn sm" href="${esc(files.narrative_candidates)}" target="_blank" rel="noopener">Narrative candidates</a>` : ""}${files.semantic_timeline_report ? `<a class="btn sm" href="${esc(files.semantic_timeline_report)}" target="_blank" rel="noopener">Semantic timeline</a>` : ""}${files.global_discovery ? `<a class="btn sm" href="${esc(files.global_discovery)}" target="_blank" rel="noopener">Global discovery</a>` : ""}${files.quality_gate ? `<a class="btn sm" href="${esc(files.quality_gate)}" target="_blank" rel="noopener">${tr("cinematic.quality_gate", "Quality gate")}</a>` : ""}${files.metrics ? `<a class="btn sm" href="${esc(files.metrics)}" target="_blank" rel="noopener">${tr("cinematic.metrics", "Metrics")}</a>` : ""}${files.effects_report ? `<a class="btn sm" href="${esc(files.effects_report)}" target="_blank" rel="noopener">${tr("cinematic.effects_report", "Effects report")}</a>` : ""}${files.metadata_report ? `<a class="btn sm" href="${esc(files.metadata_report)}" target="_blank" rel="noopener">${tr("cinematic.metadata_report", "Metadata report")}</a>` : ""}${files.publication_metadata ? `<a class="btn sm" href="${esc(files.publication_metadata)}" target="_blank" rel="noopener">${tr("cinematic.publication_report", "Publication package")}</a>` : ""}${files.crop_diagnostics ? `<a class="btn sm" href="${esc(files.crop_diagnostics)}" target="_blank" rel="noopener">${tr("cinematic.crop_diagnostics", "Crop diagnostics")}</a>` : ""}${files.contact_sheet ? `<a class="btn sm" href="${esc(files.contact_sheet)}" target="_blank" rel="noopener">${tr("cinematic.contact_sheet", "Contact sheet")}</a>` : ""}${files.error ? `<a class="btn sm" href="${esc(files.error)}" target="_blank" rel="noopener">${tr("cinematic.diagnostics", "Diagnostics")}</a>` : ""}` : "";
   const audioPreview = files.final_mix || files.dialogue_component || files.music_component ? `<div class="cin-note">${tr("cinematic.audio_preview", "Mix preview and audio components")}${files.final_mix ? `<br>${tr("cinematic.mix_preview", "Final mix")}<br><audio controls preload="none" src="${esc(files.final_mix)}"></audio>` : ""}${files.dialogue_component ? `<br>${tr("cinematic.voice_volume", "Original audio")}<br><audio controls preload="none" src="${esc(files.dialogue_component)}"></audio>` : ""}${files.music_component ? `<br>${tr("cinematic.music_volume", "Background music")}<br><audio controls preload="none" src="${esc(files.music_component)}"></audio>` : ""}</div>` : "";
-  const rebuild = j.status === "error" && files.plan ? `<button type="button" class="btn sm primary" data-ce="rebuild" data-id="${esc(j.id)}">${tr("cinematic.rebuild", "Rebuild edit")}</button>` : "";
+  const rebuild = ["error", "failed", "interrupted"].includes(j.status) ? `<button type="button" class="btn sm primary" data-ce="rebuild" data-id="${esc(j.id)}">${tr("cinematic.rebuild", "Rebuild edit")}</button>` : "";
   const renderAgain = done && files.video ? `<button type="button" class="btn sm" data-ce="rerender" data-id="${esc(j.id)}">${tr("cinematic.render_again", "Render again")}</button>` : "";
   const remove = running ? "" : `<button type="button" class="btn sm danger" data-ce="delete" data-id="${esc(j.id)}">${tr("settings.remove", "Remove")}</button>`;
-  return `<article class="cin-job"><div>${done && files.video ? `<video controls preload="metadata" src="${esc(files.video)}"></video>` : `<div class="empty" style="min-height:220px;display:grid;place-items:center">${esc(stage)}</div>`}</div><div><h3>${esc(j.source?.name || tr("cinematic.edit_fallback", "Cinematic edit"))}</h3><p class="cin-note">${esc(stage)} · ${pct}%${j.selection_reason ? `<br>${esc(ceMessage(j.selection_reason))}` : ""}</p>${concept}${musicLine}${ceDurationSummary(j)}${audioPreview}${running ? `<div class="bar"><i style="width:${pct}%"></i></div><button type="button" class="btn sm danger" data-ce="cancel" data-id="${esc(j.id)}">${tr("common.cancel", "Cancel")}</button>` : ""}${j.status === "error" ? `<p class="bad">${esc(j.error || tr("status.stopped", "The edit stopped."))}</p>` : ""}${j.warnings?.length ? `<p class="cin-note">${j.warnings.map(x => esc(ceMessage(x))).join("<br>")}</p>` : ""}<div class="cin-actions">${done && files.video ? `<a class="btn sm primary" href="${esc(files.video)}?download=1">${tr("cinematic.download", "Download MP4")}</a>` : ""}${diagnosticLinks}${rebuild}${renderAgain}${remove}</div></div></article>`;
+  const failed = ["error", "failed", "interrupted"].includes(j.status);
+  return `<article class="cin-job"><div>${done && files.video ? `<video controls preload="metadata" src="${esc(files.video)}"></video>` : `<div class="empty" style="min-height:220px;display:grid;place-items:center">${esc(stage)}</div>`}</div><div><h3>${esc(j.source?.name || tr("cinematic.edit_fallback", "Cinematic edit"))}</h3><p class="cin-note">${esc(stage)} · ${pct}%${j.selection_reason ? `<br>${esc(ceMessage(j.selection_reason))}` : ""}</p>${concept}${musicLine}${ceDurationSummary(j)}${audioPreview}${running ? `<div class="bar"><i style="width:${pct}%"></i></div><button type="button" class="btn sm danger" data-ce="cancel" data-id="${esc(j.id)}">${tr("common.cancel", "Cancel")}</button>` : ""}${failed ? `<p class="bad">${esc(j.error || stage || tr("status.stopped", "The edit stopped."))}</p>` : ""}${j.warnings?.length ? `<p class="cin-note">${j.warnings.map(x => esc(ceMessage(x))).join("<br>")}</p>` : ""}<div class="cin-actions">${done && files.video ? `<a class="btn sm primary" href="${esc(files.video)}?download=1">${tr("cinematic.download", "Download MP4")}</a>` : ""}${diagnosticLinks}${rebuild}${renderAgain}${remove}</div></div></article>`;
+}
+function ceJobsConnectionError(message) {
+  const node = $("#ce_jobs_error"); if (!node) return;
+  node.hidden = !message;
+  node.textContent = message || "";
 }
 async function loadCinematic() {
   const v = id => $(id)?.value || "";
   S.ce.filters = {q:v("#ce_lib_query"), genre:v("#ce_lib_genre"), mood:v("#ce_lib_mood"), min_bpm:v("#ce_lib_min_bpm"), max_bpm:v("#ce_lib_max_bpm"), min_duration:v("#ce_lib_min_duration"), max_duration:v("#ce_lib_max_duration")};
   const p = new URLSearchParams(Object.entries(S.ce.filters).filter(([,x]) => x !== ""));
-  try { const [tracks, jobs] = await Promise.all([api("/api/music?" + p.toString()), api("/api/cinematic/jobs")]); S.ce.tracks = tracks.tracks || []; S.ce.categories = tracks.categories || []; S.ce.jobs = jobs || []; drawCinematic(Boolean($("#ce_edit_mode"))); await cePreviewMusic(); }
-  catch (e) { if (S.view === "cinematic") toast(e.message, "bad"); }
+  try { const [tracks, jobs] = await Promise.all([api("/api/music?" + p.toString()), api("/api/cinematic/jobs")]); S.ce.tracks = tracks.tracks || []; S.ce.categories = tracks.categories || []; S.ce.jobs = jobs || []; drawCinematic(Boolean($("#ce_edit_mode"))); ceJobsConnectionError(""); await cePreviewMusic(); }
+  catch (e) { if (S.view === "cinematic") { ceJobsConnectionError(tr("cinematic.connection_error", "Could not refresh cinematic edits. Showing the last valid state.")); toast(e.message, "bad"); } }
 }
 function ceFormOptions() {
   const val = id => $(id)?.value;
@@ -4081,8 +4111,8 @@ async function ceImport() {
 }
 async function refreshCinematicJobs() {
   if (S.view !== "cinematic" || !$("#ce_jobs")) return;
-  try { S.ce.jobs = await api("/api/cinematic/jobs"); $("#ce_jobs").innerHTML = S.ce.jobs.length ? S.ce.jobs.map(ceJobHtml).join("") : `<p class="cin-note">No cinematic edits yet.</p>`; }
-  catch {}
+  try { S.ce.jobs = await api("/api/cinematic/jobs"); $("#ce_jobs").innerHTML = S.ce.jobs.length ? S.ce.jobs.map(ceJobHtml).join("") : `<p class="cin-note">${tr("cinematic.no_jobs", "No cinematic edits yet.")}</p>`; ceJobsConnectionError(""); }
+  catch { ceJobsConnectionError(tr("cinematic.connection_error", "Could not refresh cinematic edits. Showing the last valid state.")); }
 }
 const ROUTES = {overview: "", library: "videos", cinematic: "cinematic", settings: "settings", usage: "ai", styles: "styles", discover: "live", campaigns: "campaigns", schedule: "schedule", updates: "updates"};
 function pathFor(v, tab) {

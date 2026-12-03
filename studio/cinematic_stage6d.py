@@ -8,12 +8,133 @@ Director's own scores.
 from __future__ import annotations
 
 import math
+import os
 import re
+import time
 
 
 SEMANTIC_VERSION = "cinematic-semantic-5"
 _PUNCTUATION = ".?!。！？…"
 _WORD_RE = re.compile(r"\S+")
+
+
+DEFAULT_SEARCH_LIMITS = {
+    "wall_clock_seconds": 120.0,
+    "max_states": 8192,
+    "max_combinations": 1000000,
+    "max_memory_bytes": 1024 * 1024 * 1024,
+    "max_block_options": 8192,
+    "max_variants_per_block": 8192,
+}
+
+
+class SearchCancelled(RuntimeError):
+    """The owner cancelled the bounded semantic search."""
+
+
+def _private_memory_bytes():
+    """Return this process' private bytes without adding a runtime dependency."""
+    try:
+        if os.name == "nt":
+            import ctypes
+            from ctypes import wintypes
+
+            class Counters(ctypes.Structure):
+                _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD),
+                            ("PeakWorkingSetSize", ctypes.c_size_t), ("WorkingSetSize", ctypes.c_size_t),
+                            ("QuotaPeakPagedPoolUsage", ctypes.c_size_t), ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                            ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t), ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                            ("PagefileUsage", ctypes.c_size_t), ("PeakPagefileUsage", ctypes.c_size_t),
+                            ("PrivateUsage", ctypes.c_size_t)]
+
+            value = Counters()
+            value.cb = ctypes.sizeof(Counters)
+            get_process_memory_info = ctypes.windll.psapi.GetProcessMemoryInfo
+            get_process_memory_info.restype = wintypes.BOOL
+            get_process_memory_info.argtypes = [wintypes.HANDLE, ctypes.POINTER(Counters), wintypes.DWORD]
+            if get_process_memory_info(
+                    ctypes.windll.kernel32.GetCurrentProcess(), ctypes.byref(value), value.cb):
+                return int(value.PrivateUsage)
+        else:
+            with open("/proc/self/statm", encoding="ascii") as handle:
+                resident_pages = int(handle.read().split()[1])
+            return resident_pages * int(os.sysconf("SC_PAGE_SIZE"))
+    except (AttributeError, OSError, ValueError, TypeError):
+        return None
+    return None
+
+
+class SearchBudget:
+    """Shared, measurable limits for variant generation and semantic search."""
+
+    def __init__(self, limits=None, cancel=None, progress=None):
+        values = {**DEFAULT_SEARCH_LIMITS, **(limits or {})}
+        self.started = time.monotonic()
+        self.deadline = self.started + max(0.1, float(values["wall_clock_seconds"]))
+        self.max_states = max(1, int(values["max_states"]))
+        self.max_combinations = max(1, int(values["max_combinations"]))
+        self.max_memory_bytes = max(0, int(values["max_memory_bytes"]))
+        self.max_block_options = max(1, int(values["max_block_options"]))
+        self.max_variants_per_block = max(1, int(values["max_variants_per_block"]))
+        self.cancel = cancel
+        self.progress = progress
+        self.combinations_checked = 0
+        self.states_generated = 0
+        self.states_pruned = 0
+        self.variants_generated = 0
+        self.peak_private_bytes = _private_memory_bytes()
+        self.baseline_private_bytes = self.peak_private_bytes
+        self.limit_reached = False
+        self.limit_reasons = []
+        self._last_progress = {}
+        self._memory_check_counter = 0
+
+    def _limit(self, reason):
+        self.limit_reached = True
+        if reason not in self.limit_reasons:
+            self.limit_reasons.append(reason)
+
+    def tick(self, count=1, phase="", fraction=None):
+        self.combinations_checked += max(0, int(count))
+        if self.combinations_checked > self.max_combinations:
+            self._limit("max_combinations")
+        if callable(self.cancel) and self.cancel():
+            raise SearchCancelled()
+        if time.monotonic() >= self.deadline:
+            self._limit("wall_clock_timeout")
+        self._memory_check_counter += 1
+        if self._memory_check_counter == 1 or self._memory_check_counter % 16 == 0:
+            current = _private_memory_bytes()
+            if current is not None:
+                self.peak_private_bytes = max(self.peak_private_bytes or current, current)
+                if (self.baseline_private_bytes is not None and
+                        current - self.baseline_private_bytes > self.max_memory_bytes):
+                    self._limit("max_memory_bytes")
+        if self.progress and phase:
+            value = max(0.0, min(1.0, float(fraction or 0.0)))
+            previous = self._last_progress.get(phase, -1.0)
+            if previous < 0 or value >= previous + 0.05 or value >= 1.0:
+                self._last_progress[phase] = value
+                self.progress(phase, value, self.report())
+        return not self.limit_reached
+
+    def report(self):
+        now = time.monotonic()
+        return {"wall_clock_seconds": round(now - self.started, 3),
+                "wall_clock_limit_seconds": round(self.deadline - self.started, 3),
+                "combinations_checked": int(self.combinations_checked),
+                "states_generated": int(self.states_generated),
+                "states_pruned": int(self.states_pruned),
+                "variants_generated": int(self.variants_generated),
+                "baseline_private_bytes": self.baseline_private_bytes,
+                "peak_private_bytes": self.peak_private_bytes,
+                "additional_peak_private_bytes": (
+                    max(0, int(self.peak_private_bytes - self.baseline_private_bytes))
+                    if self.peak_private_bytes is not None and self.baseline_private_bytes is not None else None),
+                "limits": {"max_states": self.max_states, "max_combinations": self.max_combinations,
+                           "max_memory_bytes": self.max_memory_bytes, "max_block_options": self.max_block_options,
+                           "max_variants_per_block": self.max_variants_per_block},
+                "limit_reached": bool(self.limit_reached), "limit_reasons": list(self.limit_reasons)}
 
 
 def _normalise_words(rows):
@@ -310,8 +431,10 @@ def _uncertain_speech_evidence(evidence):
             if isinstance(row, dict) and row.get("state") == "uncertain"]
 
 
-def block_capacity_variants(blocks, scenes, approved_intervals=None, fps=30):
+def block_capacity_variants(blocks, scenes, approved_intervals=None, fps=30,
+                            budget=None, limits=None, cancel=None, progress=None):
     """Build whole, source-backed semantic variants for the timeline solver."""
+    budget = budget or SearchBudget(limits=limits, cancel=cancel, progress=progress)
     approved = [row for row in (approved_intervals or []) if isinstance(row, dict)]
     by_source = {str(row.get("id")): row for row in scenes or [] if isinstance(row, dict)}
     out = []
@@ -385,8 +508,24 @@ def block_capacity_variants(blocks, scenes, approved_intervals=None, fps=30):
         units = {str(unit.get("id")): unit for unit in block.get("dialogue_units") or []}
         required = [str(unit.get("id")) for unit in block.get("dialogue_units") or [] if unit.get("complete")]
         variants = []
+        generation_stopped = False
+
+        def add_variant(candidate):
+            if len(variants) >= budget.max_variants_per_block:
+                budget._limit("max_variants_per_block")
+                return False
+            variants.append(candidate)
+            budget.variants_generated += 1
+            return True
+
         for left in range(len(rows)):
+            if not budget.tick(phase="variant_generation", fraction=left / max(1, len(rows))):
+                generation_stopped = True
+                break
             for right in range(left + 1, len(rows) + 1):
+                if not budget.tick(phase="variant_generation", fraction=left / max(1, len(rows))):
+                    generation_stopped = True
+                    break
                 group = rows[left:right]
                 if right - left > 1 and any(
                         group[index]["source_in"] > group[index - 1]["source_out"] + 0.08 or
@@ -472,7 +611,9 @@ def block_capacity_variants(blocks, scenes, approved_intervals=None, fps=30):
                     "full_dialogue_text": [str(unit.get("text") or "") for unit in (block.get("dialogue_units") or []) if str(unit.get("id")) in variant_required],
                     "eligible": bool(identity_ok and crop_ok and boundary_ok and (bool(variant_required) or visual_only)),
                 }
-                variants.append(variant)
+                if not add_variant(variant):
+                    generation_stopped = True
+                    break
                 if visual_only and variant["eligible"] and variant["duration_frames"] > 1:
                     # A silent visual interval may end on any frame inside its
                     # independently VAD-verified source range.  This is a
@@ -489,6 +630,9 @@ def block_capacity_variants(blocks, scenes, approved_intervals=None, fps=30):
                     final_full_frames = int(round(_interval_seconds(final_row) * float(fps)))
                     max_final_frames = min(final_full_frames, int(math.floor((safe_end - final_row["source_in"]) * float(fps) + 1e-6)))
                     for final_frames in range(1, max_final_frames + 1):
+                        if not budget.tick(phase="variant_generation", fraction=left / max(1, len(rows))):
+                            generation_stopped = True
+                            break
                         trim_frames = final_full_frames - final_frames
                         if trim_frames <= 0:
                             continue
@@ -509,7 +653,15 @@ def block_capacity_variants(blocks, scenes, approved_intervals=None, fps=30):
                             "status": "PASS", "type": "visual_vad_silent_frame_trim",
                             "trim_frames": trim_frames, "source_vad_proof": "dialogue_exclusion_evidence",
                         }
-                        variants.append(trimmed)
+                        if not add_variant(trimmed):
+                            generation_stopped = True
+                            break
+                    if generation_stopped:
+                        break
+                if generation_stopped:
+                    break
+            if generation_stopped:
+                break
         variants_before_pruning = len(variants)
         unique_variants = {}
         for variant in variants:
@@ -526,7 +678,8 @@ def block_capacity_variants(blocks, scenes, approved_intervals=None, fps=30):
                     "variants_before_pruning": variants_before_pruning,
                     "variants_after_pruning": len(variants),
                     "pruning": {"method": "exact_duration_and_source_interval_deduplication",
-                                "preserves_every_unique_duration_and_source_footprint": True}})
+                                "preserves_every_unique_duration_and_source_footprint": True},
+                    "search_budget": budget.report()})
     return out
 
 
@@ -576,18 +729,17 @@ def _variant_frame_accounting(variant, fps):
 
 
 def solve_semantic_timeline(block_variants, director_sequence, target_frames, fps=30, beam_width=8,
-                            max_context_frames=None):
-    """Choose whole verified block variants with deterministic frame DP.
+                            max_context_frames=None, budget=None, limits=None, cancel=None, progress=None):
+    """Choose whole verified block variants with deterministic, bounded frame DP.
 
-    ``max_context_frames`` is opt-in for the experimental Narrative profile;
-    the established Stage 6D callers retain the original unconstrained
-    behaviour. Context variants never receive target identity credit.
+    The solver keeps only compact conflict footprints.  Visual combinations are
+    generated incrementally and deduplicated before the next combination is
+    admitted, so the number of source-backed states never grows as an
+    unbounded power set. Context variants never receive target identity credit.
     """
     target_frames = max(1, int(target_frames))
     context_limit = (max(0, int(max_context_frames)) if max_context_frames is not None else None)
-
-    # Keep the unconstrained legacy solver's selection behavior unchanged.
-    # Narrative mode must enforce the context limit using interval-level counts.
+    budget = budget or SearchBudget(limits=limits, cancel=cancel, progress=progress)
     accounting_cache = {}
 
     def accounting(variant):
@@ -602,6 +754,11 @@ def solve_semantic_timeline(block_variants, director_sequence, target_frames, fp
         return sum(int(variant.get("duration_frames") or round(float(variant.get("duration") or 0) * float(fps)))
                    for variant in variants
                    if variant.get("identity_credited") is False or "context_face" in (variant.get("anchor_classes") or []))
+
+    def rank(item):
+        return (-item["score"], item["frames"],
+                [str(x.get("variant_id")) for x in item["variants"]])
+
     rows_by_block = {}
     for row in block_variants or []:
         if not isinstance(row, dict) or not row.get("block_id"):
@@ -621,135 +778,218 @@ def solve_semantic_timeline(block_variants, director_sequence, target_frames, fp
     sequence_ids = list(dict.fromkeys(sequence_ids))
     reasons = {str(row.get("block_id")): str(row.get("transition_reason") or "")
                for row in (director_sequence or {}).get("rows") or [] if isinstance(row, dict)}
-    # Most source intervals belong to one event and therefore cannot overlap
-    # intervals from another Director block.  In that common case the future
-    # reachability state needs only the frame count.  Keep a compact footprint
-    # only for exceptional cross-block overlaps; collapsing every state by
-    # duration would lose valid continuations, while retaining every full
-    # interval footprint makes the bounded search explode.
-    cross_block_conflicts = {}
-    variants_by_key = {}
-    for block_id in sequence_ids:
-        row = rows_by_block.get(block_id) or {}
-        for variant_index, variant in enumerate(row.get("variants") or []):
-            if not isinstance(variant, dict) or not variant.get("eligible", True):
-                continue
-            intervals = [_compact_interval(interval) for interval in variant.get("source_intervals") or []]
-            variants_by_key[(block_id, variant_index)] = (block_id, intervals)
-    variant_items = list(variants_by_key.items())
-    for index, (left_key, (left_block, left_intervals)) in enumerate(variant_items):
-        for right_key, (right_block, right_intervals) in variant_items[index + 1:]:
-            if left_block == right_block:
-                continue
-            for left_index, left_interval in enumerate(left_intervals):
-                if any(_source_intervals_overlap(left_interval, right_interval)
-                       for right_interval in right_intervals):
-                    cross_block_conflicts.setdefault((left_key, left_index), []).append(left_interval)
-            for right_index, right_interval in enumerate(right_intervals):
-                if any(_source_intervals_overlap(right_interval, left_interval)
-                       for left_interval in left_intervals):
-                    cross_block_conflicts.setdefault((right_key, right_index), []).append(right_interval)
-    states = {0: {"frames": 0, "context_frames": 0, "variants": [], "used": [], "score": 0.0}}
-    missing_required = []
-    search_limit_reached = False
-    source_overlap_error = False
-    max_reachable_frames = 0
-    capacity_upper_bound_frames = 0
+
+    sequence_rows = {}
+    filtered_variants = {}
     for block_id in sequence_ids:
         row = rows_by_block.get(block_id) or {}
         sequence_row = next((item for item in (director_sequence or {}).get("rows") or []
                              if isinstance(item, dict) and str(item.get("block_id")) == block_id), {})
+        sequence_rows[block_id] = sequence_row
         required = [str(value) for value in sequence_row.get("required_dialogue_unit_ids") or []]
         mandatory_block = bool(required or sequence_row.get("required"))
-        variants = [variant for variant in row.get("variants") or []
-                    if isinstance(variant, dict) and variant.get("eligible", True) and
-                    (not mandatory_block or set(required).issubset(
-                        {str(value) for value in variant.get("required_dialogue_unit_ids") or []}))]
+        filtered_variants[block_id] = [variant for variant in row.get("variants") or []
+                                       if isinstance(variant, dict) and variant.get("eligible", True) and
+                                       (not mandatory_block or set(required).issubset(
+                                           {str(value) for value in variant.get("required_dialogue_unit_ids") or []}))]
+
+    # Build one union footprint per block.  The old implementation compared
+    # every variant with every other variant and appended the same interval for
+    # each match.  A variant interval only needs a boolean "may conflict"
+    # marker, so block unions preserve the safety rule without duplicate
+    # conflict records or variant-index drift after filtering.
+    block_union = {}
+    for block_id, variants in filtered_variants.items():
+        intervals = [_compact_interval(interval)
+                     for variant in variants for interval in variant.get("source_intervals") or []]
+        intervals.sort(key=lambda item: (_interval_bounds(item) or (0, 0)))
+        merged = []
+        for interval in intervals:
+            bounds = _interval_bounds(interval)
+            if not bounds or bounds[1] <= bounds[0]:
+                continue
+            if merged and bounds[0] <= merged[-1]["source_out"] + 0.001:
+                merged[-1]["source_out"] = max(merged[-1]["source_out"], bounds[1])
+            else:
+                merged.append({"source_in": bounds[0], "source_out": bounds[1]})
+        block_union[block_id] = merged
+    cross_block_conflicts = {}
+    for block_id, variants in filtered_variants.items():
+        other_ranges = [interval for other_id, ranges in block_union.items() if other_id != block_id
+                        for interval in ranges]
+        for variant_index, variant in enumerate(variants):
+            if not budget.tick(phase="conflict_index", fraction=variant_index / max(1, len(variants))):
+                break
+            for interval_index, interval in enumerate(variant.get("source_intervals") or []):
+                compact = _compact_interval(interval)
+                if any(_source_intervals_overlap(compact, other) for other in other_ranges):
+                    if len(cross_block_conflicts) >= budget.max_combinations:
+                        budget._limit("max_conflict_records")
+                        break
+                    cross_block_conflicts[(block_id, variant_index, interval_index)] = compact
+    conflict_index_report = {
+        "records": len(cross_block_conflicts),
+        "merged_block_union_intervals": sum(len(value) for value in block_union.values()),
+        "method": "one-record-per-filtered-variant-interval; merged cross-block unions",
+    }
+
+    states = {0: {"frames": 0, "context_frames": 0, "variants": [], "used": [], "score": 0.0}}
+    missing_required = []
+    search_limit_reached = bool(budget.limit_reached)
+    source_overlap_error = False
+    max_reachable_frames = 0
+    capacity_upper_bound_frames = 0
+    for block_number, block_id in enumerate(sequence_ids):
+        if not budget.tick(phase="solver_search", fraction=block_number / max(1, len(sequence_ids))):
+            search_limit_reached = True
+            break
+        row = rows_by_block.get(block_id) or {}
+        sequence_row = sequence_rows.get(block_id) or {}
+        required = [str(value) for value in sequence_row.get("required_dialogue_unit_ids") or []]
+        mandatory_block = bool(required or sequence_row.get("required"))
+        variants = filtered_variants.get(block_id, [])
         candidates = []
         for variant_index, variant in sorted(enumerate(variants), key=lambda item: str(item[1].get("variant_id") or "")):
+            if not budget.tick(phase="solver_search", fraction=block_number / max(1, len(sequence_ids))):
+                search_limit_reached = True
+                break
             duration = int(variant.get("duration_frames") or round(float(variant.get("duration") or 0) * float(fps)))
+            if duration <= 0 or duration > target_frames:
+                continue
             if context_limit is not None:
                 partition = accounting(variant)
-                # Unknown or unallocated frames cannot satisfy either category.
                 if partition["unknown"] or partition["remainder"]:
+                    continue
+                if partition["context"] > context_limit:
                     continue
             intervals = [_compact_interval(interval) for interval in variant.get("source_intervals") or []]
             if any(_source_intervals_overlap(left, right)
                    for index, left in enumerate(intervals)
                    for right in intervals[index + 1:]):
                 continue
-            if duration > 0:
-                conflict_intervals = [interval for index, interval in enumerate(intervals)
-                                      if cross_block_conflicts.get(((block_id, variant_index), index))]
-                candidates.append((duration, intervals, conflict_intervals, variant))
+            conflict_intervals = [cross_block_conflicts[(block_id, variant_index, interval_index)]
+                                  for interval_index, _interval in enumerate(intervals)
+                                  if (block_id, variant_index, interval_index) in cross_block_conflicts]
+            if len(candidates) >= budget.max_variants_per_block:
+                budget._limit("max_variants_per_block")
+                search_limit_reached = True
+                break
+            candidates.append((duration, intervals, conflict_intervals, variant))
+        if search_limit_reached:
+            break
         repeatable_visuals = bool(candidates) and all(
             str(variant.get("variant_kind") or "") in {"visual_interlude", "visual_block"} and
             not variant.get("required_dialogue_unit_ids") for _duration, _keys, _conflict_keys, variant in candidates)
-        block_options = [{"frames": 0, "variants": [], "used": [], "conflict_used": [], "score": 0.0}]
+        block_options = [{"frames": 0, "context_frames": 0, "variants": [], "used": [], "conflict_used": [], "score": 0.0}]
         if repeatable_visuals:
-            for duration, keys, conflict_keys, variant in candidates:
+            # Incremental frontier: each candidate is combined only with the
+            # already bounded frontier.  Exact duration/context/source
+            # footprints are deduplicated before the next candidate arrives.
+            for candidate_index, (duration, keys, conflict_keys, variant) in enumerate(candidates):
+                if not budget.tick(phase="variant_frontier", fraction=candidate_index / max(1, len(candidates))):
+                    search_limit_reached = True
+                    break
+                by_key = {(option["frames"], option.get("context_frames", 0),
+                           _interval_signature(option.get("conflict_used") or [])): option
+                          for option in block_options}
                 for option in list(block_options):
+                    if not budget.tick(phase="variant_frontier", fraction=candidate_index / max(1, len(candidates))):
+                        search_limit_reached = True
+                        break
                     if _interval_sets_overlap(keys, option["used"]):
+                        continue
+                    new_frames = option["frames"] + duration
+                    new_context = option.get("context_frames", 0) + context_frames([variant])
+                    if new_frames > target_frames or (context_limit is not None and new_context > context_limit):
                         continue
                     used = list(option["used"]) + keys
                     conflict_used = list(option["conflict_used"]) + conflict_keys
-                    block_options.append({"frames": option["frames"] + duration,
-                                          "context_frames": option.get("context_frames", 0) + context_frames([variant]),
-                                          "variants": option["variants"] + [variant],
-                                          "used": used,
-                                          "conflict_used": conflict_used,
-                                          "score": option["score"] + float(variant.get("semantic_score") or 0.0) + duration / target_frames})
-            by_frames = {}
-            for option in block_options:
-                if option["frames"] > target_frames:
-                    continue
-                key = (option["frames"], option.get("context_frames", 0), _interval_signature(option.get("conflict_used") or []))
-                previous = by_frames.get(key)
-                if previous is None or option["score"] > previous["score"]:
-                    by_frames[key] = option
-            block_options = sorted(by_frames.values(), key=lambda item: (-item["score"], item["frames"],
-                                                                           [str(x.get("variant_id")) for x in item["variants"]]))
+                    candidate = {"frames": new_frames, "context_frames": new_context,
+                                 "variants": option["variants"] + [variant], "used": used,
+                                 "conflict_used": conflict_used,
+                                 "score": option["score"] + float(variant.get("semantic_score") or 0.0) + duration / target_frames}
+                    # The complete source footprint is retained on the option
+                    # for the final plan and for within-block overlap checks.
+                    # Only the cross-block conflict footprint affects future
+                    # compatibility; using the full footprint here needlessly
+                    # keeps equivalent states whose intervals can never meet a
+                    # later block.
+                    key = (new_frames, new_context, _interval_signature(conflict_used))
+                    previous = by_key.get(key)
+                    if previous is None or candidate["score"] > previous["score"]:
+                        by_key[key] = candidate
+                if search_limit_reached:
+                    break
+                if len(by_key) > budget.max_block_options:
+                    budget._limit("max_block_options")
+                    budget.states_pruned += len(by_key) - budget.max_block_options
+                    search_limit_reached = True
+                    break
+                block_options = sorted(by_key.values(), key=rank)
         else:
-            block_options = [{"frames": duration, "context_frames": context_frames([variant]), "variants": [variant], "used": keys,
-                              "conflict_used": conflict_keys,
-                              "score": float(variant.get("semantic_score") or 0.0) + duration / target_frames}
-                             for duration, keys, conflict_keys, variant in candidates]
+            for candidate_index, (duration, keys, conflict_keys, variant) in enumerate(candidates):
+                if not budget.tick(phase="variant_frontier", fraction=candidate_index / max(1, len(candidates))):
+                    search_limit_reached = True
+                    break
+                context = context_frames([variant])
+                if duration > target_frames or (context_limit is not None and context > context_limit):
+                    continue
+                block_options.append({"frames": duration, "context_frames": context, "variants": [variant], "used": keys,
+                                      "conflict_used": conflict_keys,
+                                      "score": float(variant.get("semantic_score") or 0.0) + duration / target_frames})
+                if len(block_options) > budget.max_block_options:
+                    budget._limit("max_block_options")
+                    search_limit_reached = True
+                    break
+            if search_limit_reached:
+                break
+            block_options = block_options[1:]
             if not mandatory_block:
-                block_options.insert(0, {"frames": 0, "context_frames": 0, "variants": [], "used": [], "conflict_used": [], "score": 0.0})
+                block_options.insert(0, {"frames": 0, "context_frames": 0, "variants": [], "used": [],
+                                         "conflict_used": [], "score": 0.0})
+        if search_limit_reached:
+            break
         if mandatory_block and not block_options:
             missing_required.append(block_id)
         capacity_upper_bound_frames += max((int(option.get("frames") or 0) for option in block_options), default=0)
         next_states = {}
+        state_limit_hit = False
         for state in states.values():
             for option in block_options:
+                if not budget.tick(phase="solver_search", fraction=(block_number + 0.5) / max(1, len(sequence_ids))):
+                    search_limit_reached = True
+                    break
                 new_frames = state["frames"] + option["frames"]
                 new_context_frames = state.get("context_frames", 0) + option.get("context_frames", 0)
                 if (new_frames > target_frames or
                         (context_limit is not None and new_context_frames > context_limit) or
                         _interval_sets_overlap(option.get("conflict_used") or [], state["used"])):
                     continue
-                # Non-conflicting intervals cannot overlap a later block by
-                # construction.  Keeping only cross-block conflict intervals
-                # makes the duration DP exact for the ordinary case while
-                # preserving the full interval-overlap guard where it matters.
                 used = list(state["used"]) + list(option.get("conflict_used") or [])
                 candidate = {"frames": new_frames, "context_frames": new_context_frames,
-                             "variants": state["variants"] + option["variants"],
-                             "used": used,
+                             "variants": state["variants"] + option["variants"], "used": used,
                              "score": state["score"] + option["score"]}
                 key = (new_frames, new_context_frames, _interval_signature(used))
                 previous = next_states.get(key)
                 if previous is None or candidate["score"] > previous["score"]:
                     next_states[key] = candidate
-        ordered = sorted(next_states.values(), key=lambda item: (-item["score"], item["frames"],
-                                                                  [str(x.get("variant_id")) for x in item["variants"]]))
+                    budget.states_generated += 1
+                    if len(next_states) > budget.max_states:
+                        budget._limit("max_states")
+                        budget.states_pruned += len(next_states) - budget.max_states
+                        state_limit_hit = True
+                        search_limit_reached = True
+                        break
+            if search_limit_reached:
+                break
+        if search_limit_reached:
+            break
+        ordered = sorted(next_states.values(), key=rank)
         max_reachable_frames = max(max_reachable_frames, max((state["frames"] for state in ordered), default=0))
         exact = [state for state in ordered if state["frames"] == target_frames]
         states = {(_state["frames"], _state.get("context_frames", 0), _interval_signature(_state["used"])): _state
                   for _state in exact}
         remaining = max(0, max(1, int(beam_width)) - len(states))
-        if len(ordered) > len(states) + remaining:
-            search_limit_reached = True
         for state in ordered:
             key = (state["frames"], state.get("context_frames", 0), _interval_signature(state["used"]))
             if key in states:
@@ -758,16 +998,24 @@ def solve_semantic_timeline(block_variants, director_sequence, target_frames, fp
                 break
             states[key] = state
             remaining -= 1
+    search_limit_reached = bool(search_limit_reached or budget.limit_reached)
     best = next((state for state in states.values() if state["frames"] == target_frames), None)
     if best is None:
         best = max(states.values(), key=lambda item: (item["frames"], item["score"])) if states else None
+    variant_counts = {"before_pruning": sum(int(row.get("variants_before_pruning") or 0)
+                                             for row in block_variants or [] if isinstance(row, dict)),
+                      "after_pruning": sum(int(row.get("variants_after_pruning") or len(row.get("variants") or []))
+                                            for row in block_variants or [] if isinstance(row, dict))}
     if best is None:
         return {"version": "stage6d-semantic-timeline-1", "status": "BLOCKED", "target_frames": target_frames,
-                "total_frames": 0, "errors": ["no_verified_block_variant"], "selected_block_ids": [],
-                "source_intervals": [], "full_dialogue_text": [], "required_dialogue_unit_ids": [],
-                "reachability_status": "INSUFFICIENT_VERIFIED_MATERIAL", "max_reachable_frames": 0,
-                "variant_counts": {"before_pruning": 0, "after_pruning": 0},
-                "context_limit_frames": context_limit}
+                "total_frames": 0, "errors": ["search_limit_reached" if search_limit_reached else "no_verified_block_variant"],
+                "selected_block_ids": [], "source_intervals": [], "full_dialogue_text": [],
+                "required_dialogue_unit_ids": [],
+                "reachability_status": "SEARCH_LIMIT_REACHED" if search_limit_reached else "INSUFFICIENT_VERIFIED_MATERIAL",
+                "max_reachable_frames": 0, "variant_counts": variant_counts,
+                "context_limit_frames": context_limit, "search_limit_reached": search_limit_reached,
+                "conflict_index": conflict_index_report,
+                "search_budget": budget.report()}
     selected_variants = best["variants"]
     intervals, seen = [], set()
     selected_blocks, dialogue_text, required_units, transition_reasons = [], [], [], []
@@ -794,20 +1042,19 @@ def solve_semantic_timeline(block_variants, director_sequence, target_frames, fp
     errors = ["missing_required_block_variant:" + block_id for block_id in missing_required]
     if source_overlap_error:
         errors.append("source_interval_overlap")
-    if best["frames"] != target_frames:
+    if search_limit_reached and "search_limit_reached" not in errors:
+        errors.append("search_limit_reached")
+    if best["frames"] != target_frames and not search_limit_reached:
         if capacity_upper_bound_frames < target_frames:
             errors.append("insufficient_verified_material")
         else:
-            errors.append("search_limit_reached" if search_limit_reached else "target_frame_count_unreachable")
+            errors.append("target_frame_count_unreachable")
     if ((director_sequence or {}).get("rows") or (director_sequence or {}).get("transition_reasons")) and any(not value for value in transition_reasons[1:]):
         errors.append("transition_reasoning_missing")
-    reachability_status = ("FEASIBLE" if best["frames"] == target_frames and not source_overlap_error else
+    reachability_status = ("SEARCH_LIMIT_REACHED" if search_limit_reached else
+                           "FEASIBLE" if best["frames"] == target_frames and not source_overlap_error else
                            "INSUFFICIENT_VERIFIED_MATERIAL" if missing_required or capacity_upper_bound_frames < target_frames else
-                           "SEARCH_LIMIT_REACHED" if search_limit_reached else "INFEASIBLE")
-    variant_counts = {"before_pruning": sum(int(row.get("variants_before_pruning") or 0)
-                                             for row in block_variants or [] if isinstance(row, dict)),
-                      "after_pruning": sum(int(row.get("variants_after_pruning") or len(row.get("variants") or []))
-                                            for row in block_variants or [] if isinstance(row, dict))}
+                           "INFEASIBLE")
     selected_context_frames = int(best.get("context_frames", 0))
     selected_target_frames = int(best["frames"] - selected_context_frames)
     accounting_report = {}
@@ -823,19 +1070,19 @@ def solve_semantic_timeline(block_variants, director_sequence, target_frames, fp
                              "unfilled_target_frames": max(0, target_frames - int(best["frames"]))}
     return {"version": "stage6d-semantic-timeline-1", "status": "PASS" if not errors else "BLOCKED",
             "target_frames": target_frames, "fps": fps, "total_frames": int(best["frames"]),
-            "target_identity_frames": selected_target_frames,
-            "context_frames": selected_context_frames, **accounting_report,
-            "context_limit_frames": context_limit,
+            "target_identity_frames": selected_target_frames, "context_frames": selected_context_frames,
+            **accounting_report, "context_limit_frames": context_limit,
             "max_reachable_frames": int(max(max_reachable_frames, best["frames"])),
             "total_seconds": round(best["frames"] / float(fps), 3), "selected_block_ids": selected_blocks,
             "selected_variant_ids": [str(row.get("variant_id")) for row in selected_variants],
             "source_intervals": intervals, "required_dialogue_unit_ids": list(dict.fromkeys(required_units)),
             "full_dialogue_text": dialogue_text, "transition_reasons": transition_reasons,
             "errors": errors, "reachability_status": reachability_status,
-            "search_limit_reached": bool(search_limit_reached),
-            "capacity_upper_bound_frames": int(capacity_upper_bound_frames),
-            "variant_counts": variant_counts,
-            "method": "bounded deterministic semantic block DP; interval-overlap aware states with source-footprint identity"}
+            "search_limit_reached": search_limit_reached,
+            "capacity_upper_bound_frames": int(capacity_upper_bound_frames), "variant_counts": variant_counts,
+            "conflict_index": conflict_index_report,
+            "search_budget": budget.report(),
+            "method": "bounded incremental semantic block DP; deduplicated interval-union conflict index"}
 
 
 def director_sequence(notes, blocks):

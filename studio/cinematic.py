@@ -46,6 +46,17 @@ ATMOSPHERE_TAGS = {
     "phonk": {"phonk", "action", "electronic"},
 }
 INTENSITY = {"light": 5.0, "medium": 3.5, "strong": 2.25}
+def _semantic_search_limits() -> dict:
+    return {
+        "wall_clock_seconds": config.CINEMATIC_SOLVER_TIMEOUT_SECONDS,
+        "max_states": config.CINEMATIC_SOLVER_MAX_STATES,
+        "max_combinations": config.CINEMATIC_SOLVER_MAX_COMBINATIONS,
+        "max_memory_bytes": config.CINEMATIC_SOLVER_MAX_MEMORY_BYTES,
+        "max_block_options": config.CINEMATIC_SOLVER_MAX_BLOCK_OPTIONS,
+        "max_variants_per_block": config.CINEMATIC_SOLVER_MAX_VARIANTS_PER_BLOCK,
+    }
+
+
 DEFAULT_OPTIONS = {
     "music_source": "auto",
     "music_track_id": "",
@@ -3041,8 +3052,11 @@ def _strict_vertical_preflight(source: Path, source_info: dict, scenes: list[dic
 
 def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], events: list[dict], options: dict,
                         music: dict | None, music_analysis: dict | None, reason: str, warnings: list[str],
-                        semantic_notes: dict | None, _planning_diagnostics: dict | None = None) -> dict:
+                        semantic_notes: dict | None, _planning_diagnostics: dict | None = None,
+                        cancel=None, progress=None, search_limits=None) -> dict:
     requested_duration = float(options["duration"])
+    search_budget = cinematic_stage6d.SearchBudget(
+        limits=search_limits or _semantic_search_limits(), cancel=cancel, progress=progress)
     if float(source_info["duration"]) + 2 / 30 < requested_duration:
         raise InsufficientSuitableFootage(
             f"Insufficient suitable footage for a {int(requested_duration)} second edit: the source is only "
@@ -3190,7 +3204,7 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
                 diagnostics=diagnostics)
         options = {**options, "_strict_vertical_candidate_ids": sorted(accepted_ids)}
         semantic_block_variants = cinematic_stage6d.block_capacity_variants(
-            semantic_blocks, scenes, accepted, fps=FPS)
+            semantic_blocks, scenes, accepted, fps=FPS, budget=search_budget)
         # Keep the saved Director order as the prefix, then admit only
         # source-backed visual blocks that the same Global Discovery reserve
         # and current crop/VAD checks verified.  These are explicit local
@@ -3265,7 +3279,7 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
                                   if _is_narrative_character_edit(options) else None)
         semantic_timeline = cinematic_stage6d.solve_semantic_timeline(
             semantic_block_variants, director_sequence, int(round(duration * FPS)), fps=FPS,
-            max_context_frames=semantic_context_limit)
+            max_context_frames=semantic_context_limit, budget=search_budget)
         if semantic_timeline.get("status") != "PASS":
             diagnostics = {"strict_vertical_preflight": strict_vertical_preflight,
                            "semantic_block_variants": semantic_block_variants,
@@ -3660,14 +3674,16 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
 
 
 def make_plan(source: Path, source_info: dict, scenes: list[dict], options: dict, music: dict | None, music_analysis: dict | None,
-              reason: str, warnings: list[str], ai_notes: dict | None = None, events: list[dict] | None = None) -> dict:
+              reason: str, warnings: list[str], ai_notes: dict | None = None, events: list[dict] | None = None,
+              cancel=None, progress=None, search_limits=None) -> dict:
     if float(source_info["duration"]) + 2 / 30 < float(options["duration"]):
         raise InsufficientSuitableFootage(
             f"Insufficient suitable footage for a {int(options['duration'])} second edit: the source is only "
             f"{float(source_info['duration']):.1f} seconds long. Choose a shorter edit or change the edit focus."
         )
     if events:
-        return _make_semantic_plan(source, source_info, scenes, events, options, music, music_analysis, reason, warnings, ai_notes)
+        return _make_semantic_plan(source, source_info, scenes, events, options, music, music_analysis, reason, warnings,
+                                   ai_notes, cancel=cancel, progress=progress, search_limits=search_limits)
     duration = float(options["duration"])
     usable = [dict(s) for s in scenes if not s.get("excluded") and float(s.get("duration") or 0) >= 0.65]
     if not usable:
@@ -4532,13 +4548,15 @@ def _incomplete_dialogue_speech_intervals(plan: dict) -> dict[str, list[dict]]:
 def _make_plan_with_dialogue_boundaries(source: Path, source_info: dict, scenes: list[dict], options: dict,
                                         music: dict | None, music_analysis: dict | None, reason: str,
                                         warnings: list[str], ai_notes: dict | None, events: list[dict],
-                                        job: dict, existing_words: list[dict], cancel=None) -> tuple[dict, dict]:
+                                        job: dict, existing_words: list[dict], cancel=None, progress=None,
+                                        search_limits=None) -> tuple[dict, dict]:
     """Build a plan, then reject and rebuild shots with unproven speech ends."""
     attempts = 1 if not options.get("semantic_director_v3") else 4
     last_bad = []
     for attempt in range(attempts):
         plan = make_plan(source, source_info, scenes, options, music, music_analysis, reason, warnings,
-                         ai_notes=ai_notes, events=events)
+                         ai_notes=ai_notes, events=events, cancel=cancel, progress=progress,
+                         search_limits=search_limits)
         caption_result = prepare_captions(job, source, plan, options, existing_words=existing_words, cancel=cancel)
         plan["captions"] = caption_result
         last_bad = _incomplete_dialogue_shot_ids(plan)
@@ -6450,7 +6468,53 @@ def _job_file(job: dict, name: str) -> Path:
     return Path(job["dir"]) / name
 
 
+_LAZY_JOB_IDS: set[str] = set()
+
+
+def _compact_loaded_job(data: dict) -> dict:
+    """Keep list/recovery metadata resident; load worker caches on demand.
+
+    Historical cinematic records can contain several megabytes of source-bound
+    Director and discovery caches.  Retaining every decoded cache for every
+    terminal job makes server startup scale with the archive rather than with
+    the active queue.  The complete record remains on disk and is hydrated
+    before a worker or a mutating operation needs it.
+    """
+    compact = {}
+    for key, value in data.items():
+        if key == "cached_director_notes" or str(key).startswith("_"):
+            continue
+        if key in {"options", "effective_options"} and isinstance(value, dict):
+            compact[key] = {subkey: subvalue for subkey, subvalue in value.items()
+                            if not str(subkey).startswith("_")}
+        else:
+            compact[key] = value
+    return compact
+
+
+def _hydrate_job(job: dict) -> dict:
+    """Restore one lazy job record from its atomic on-disk snapshot."""
+    jid = str(job.get("id") or "")
+    if not jid or jid not in _LAZY_JOB_IDS:
+        return job
+    path = _job_file(job, "job.json")
+    data = _json_read(path, None)
+    if not isinstance(data, dict):
+        data = _json_read(path.with_suffix(path.suffix + ".tmp"), None)
+    if not isinstance(data, dict):
+        raise ValueError(f"Saved cinematic job {jid} could not be loaded.")
+    user = job.get("user")
+    directory = job.get("dir") or str(path.parent)
+    job.clear()
+    job.update(data)
+    job["user"] = user or str(job.get("user") or "")
+    job["dir"] = directory
+    _LAZY_JOB_IDS.discard(jid)
+    return job
+
+
 def _save_job(job: dict):
+    _hydrate_job(job)
     _json_write(_job_file(job, "job.json"), {k: v for k, v in job.items() if k != "user"})
     ctx.bump(job.get("user"))
 
@@ -6470,7 +6534,18 @@ def _duration_summary(job: dict, plan: dict | None = None, gate: dict | None = N
     actual = float(actual_value) if actual_value is not None else None
     diagnostics = plan.get("timeline_diagnostics") or {}
     technical = set(str(x) for x in (gate.get("technical_errors") or []))
-    if "requested_vs_planned_duration" in technical or requested - planned > DURATION_TOLERANCE:
+    status = str(job.get("status") or "")
+    error_kind = str(job.get("resource_status") or "")
+    if status in {"queued", "running"} and not plan:
+        reason_key = "planning"
+        recommendation_key = ""
+    elif status in {"interrupted", "cancelled"}:
+        reason_key = "interrupted" if status == "interrupted" else "cancelled"
+        recommendation_key = "rebuild_timeline" if status == "interrupted" else ""
+    elif error_kind == "SEARCH_LIMIT_REACHED":
+        reason_key = "search_limit_reached"
+        recommendation_key = "rebuild_timeline"
+    elif "requested_vs_planned_duration" in technical or requested - planned > DURATION_TOLERANCE:
         reason_key = "insufficient_scenes"
         recommendation_key = "rebuild_timeline"
     elif "planned_actual_duration" in technical or "duration" in technical:
@@ -6485,9 +6560,12 @@ def _duration_summary(job: dict, plan: dict | None = None, gate: dict | None = N
     available = float(diagnostics.get("estimated_selection_capacity") or planned)
     available_provenance = "plan.timeline_diagnostics" if diagnostics.get("estimated_selection_capacity") is not None else (
         "plan.total_duration" if plan.get("total_duration") is not None else "NOT_MEASURED")
+    if reason_key in {"planning", "interrupted", "cancelled", "search_limit_reached"} and not plan:
+        available = None
+        available_provenance = "NOT_MEASURED"
     return {"requested": round(requested, 3), "planned": round(planned, 3),
             "actual": round(actual, 3) if actual is not None else None,
-            "available": round(available, 3),
+            "available": round(available, 3) if available is not None else None,
             "available_provenance": available_provenance,
             "candidate_shots": int(diagnostics.get("approved_candidate_shots") or 0),
             "selected_shots": int(diagnostics.get("selected_shots") or len(plan.get("segments") or [])),
@@ -6495,23 +6573,44 @@ def _duration_summary(job: dict, plan: dict | None = None, gate: dict | None = N
             "beat_alignment_loss": round(float(diagnostics.get("beat_alignment_loss") or 0), 3),
             "dropped_short_shots": len(diagnostics.get("dropped_short_shots") or []),
             "reason_key": reason_key, "recommendation_key": recommendation_key,
-            "technical_status": gate.get("technical_status") or "NOT_RUN"}
+            "technical_status": gate.get("technical_status") or "NOT_RUN",
+            "status": status or "unknown"}
 
 
 def _load_all():
     with _lock:
+        _LAZY_JOB_IDS.clear()
         for user_dir in config.USERS_DIR.iterdir():
             root = user_dir / "cinematic"
             for f in root.glob("*/job.json") if root.is_dir() else []:
-                data = _json_read(f, {})
+                data = _json_read(f, None)
+                if not isinstance(data, dict):
+                    # A process killed between the temporary write and the
+                    # replace must not hide an otherwise recoverable job.
+                    data = _json_read(f.with_suffix(f.suffix + ".tmp"), {})
                 if not isinstance(data, dict) or not data.get("id"):
                     continue
                 data["user"] = user_dir.name
                 data["dir"] = str(f.parent)
-                if data.get("status") in ("running", "queued"):
-                    data["status"], data["stage"] = "queued", "Waiting after restart"
+                if data.get("status") == "running":
+                    was_cancelling = bool(data.get("cancel_requested"))
+                    data["status"] = "cancelled" if was_cancelling else "interrupted"
+                    data["stage"] = "Cancelled after restart" if was_cancelling else "Interrupted after restart"
+                    data["resource_status"] = "CANCELLED" if was_cancelling else "INTERRUPTED"
+                    data["error"] = "Cancelled before restart." if was_cancelling else (
+                        "The process stopped before this edit finished. Review it and start it again explicitly.")
+                    data["recovery_required"] = not was_cancelling
                     data["cancel_requested"] = False
-                _jobs[data["id"]] = data
+                    _json_write(f, {k: v for k, v in data.items() if k != "user"})
+                elif data.get("status") == "queued" and data.get("cancel_requested"):
+                    data["status"], data["stage"] = "cancelled", "Cancelled"
+                    data["resource_status"] = "CANCELLED"
+                    data["error"] = "Cancelled before the edit started."
+                    data["cancel_requested"] = False
+                    _json_write(f, {k: v for k, v in data.items() if k != "user"})
+                jid = str(data["id"])
+                _jobs[jid] = _compact_loaded_job(data)
+                _LAZY_JOB_IDS.add(jid)
 
 
 def public_job(job: dict) -> dict:
@@ -6533,7 +6632,7 @@ def public_job(job: dict) -> dict:
     raw_effective = job.get("effective_options") or job.get("options") or {}
     out["effective_options"] = ({k: v for k, v in raw_effective.items() if not str(k).startswith("_")}
                                 if isinstance(raw_effective, dict) else {})
-    plan = _json_read(_job_file(job, "edit-plan.json"), {})
+    plan = {} if job.get("status") in {"queued", "running"} else _json_read(_job_file(job, "edit-plan.json"), {})
     gate = _json_read(_job_file(job, "quality-gate.json"), {})
     error_data = _json_read(_job_file(job, "error.json"), {})
     if not gate and isinstance(error_data, dict):
@@ -6543,7 +6642,9 @@ def public_job(job: dict) -> dict:
         out["edit_concept"] = plan.get("semantic_concept", "")
         out["target_character"] = plan.get("target_character", "")
         out["pacing_profile"] = plan.get("pacing_profile", {})
-    out["duration_summary"] = error_data.get("duration_summary") if isinstance(error_data, dict) and isinstance(error_data.get("duration_summary"), dict) else _duration_summary(job, plan, gate)
+    cached_summary = error_data.get("duration_summary") if isinstance(error_data, dict) and isinstance(error_data.get("duration_summary"), dict) else None
+    active_without_plan = job.get("status") in {"queued", "running", "interrupted", "cancelled"} and not plan
+    out["duration_summary"] = _duration_summary(job, plan, gate) if active_without_plan or not cached_summary else cached_summary
     if out.get("status") == "error":
         out["error"] = "Cinematic edit could not be prepared." if out["duration_summary"].get("reason_key") else "Cinematic edit stopped."
     out["music_status"] = "required" if job.get("status") == "music_required" else "selected" if selected.get("title") else "original_audio" if (job.get("options") or {}).get("music_source") == "original_audio" else "pending"
@@ -6590,7 +6691,9 @@ def get_job(uid: str, jid: str) -> dict | None:
     except ValueError:
         return None
     job = _jobs.get(jid)
-    return job if job and job.get("user") == uid else None
+    if not job or job.get("user") != uid:
+        return None
+    return _hydrate_job(job)
 
 
 def list_jobs(uid: str) -> list[dict]:
@@ -6649,7 +6752,12 @@ def cancel_job(uid: str, jid: str) -> dict:
     job = get_job(uid, jid)
     if not job:
         raise FileNotFoundError("Cinematic edit not found.")
-    if job.get("status") in ("done", "error", "cancelled", "music_required"):
+    if job.get("status") in ("done", "error", "failed", "interrupted", "cancelled", "music_required"):
+        return public_job(job)
+    if job.get("status") == "queued":
+        job["cancel_requested"] = False
+        _update(job, status="cancelled", stage="Cancelled", resource_status="CANCELLED",
+                error="Cancelled before the edit started.", repeat=False)
         return public_job(job)
     job["cancel_requested"] = True
     job["stage"] = "Cancelling"
@@ -8345,6 +8453,19 @@ def _run_job(job: dict):
     render_candidate = None
     def cancelled():
         return bool(job.get("cancel_requested"))
+
+    def planning_progress(phase, fraction, metrics):
+        labels = {
+            "variant_generation": "Generating semantic variants",
+            "conflict_index": "Indexing source conflicts",
+            "variant_frontier": "Pruning bounded variant frontier",
+            "solver_search": "Searching bounded semantic timeline",
+        }
+        _update(job, stage=labels.get(phase, "Planning semantic timeline"),
+                progress=round(0.48 + 0.14 * max(0.0, min(1.0, float(fraction))), 4),
+                planning_progress={"phase": phase, "fraction": round(float(fraction), 4),
+                                   "metrics": metrics})
+
     try:
         if cancelled():
             raise Cancelled()
@@ -8442,11 +8563,12 @@ def _run_job(job: dict):
                         if "selected event sequence ended" not in str(x).lower()]
             plan, caption_result = _make_plan_with_dialogue_boundaries(
                 source, source_info, scenes, options, music, music_analysis, reason, warnings,
-                ai_notes, events, job, dialogue, cancel=cancelled)
+                ai_notes, events, job, dialogue, cancel=cancelled, progress=planning_progress)
             if music:
                 selected_with_segment = dict(music)
                 selected_with_segment["segment"] = plan.get("music_segment")
                 _update(job, selected_music={k: v for k, v in selected_with_segment.items() if k != "analysis"})
+            _update(job, stage="Validating semantic plan", progress=0.63)
             _persist_plan_only_reports(job, plan, source_info["duration"])
             _ensure_renderable_plan(plan, source_info["duration"], music_path)
             _json_write(_job_file(job, "edit-plan.json"), plan)
@@ -8622,11 +8744,12 @@ def _run_job(job: dict):
             _update(job, stage="Building music-aligned edit plan", progress=0.48)
             plan, caption_result = _make_plan_with_dialogue_boundaries(
                 source, source_info, scenes, options, music, music_analysis, reason, warnings,
-                ai_notes, events, job, dialogue, cancel=cancelled)
+                ai_notes, events, job, dialogue, cancel=cancelled, progress=planning_progress)
             if music:
                 selected_with_segment = dict(music)
                 selected_with_segment["segment"] = plan.get("music_segment")
                 _update(job, selected_music={k: v for k, v in selected_with_segment.items() if k != "analysis"})
+            _update(job, stage="Validating semantic plan", progress=0.63)
             _persist_plan_only_reports(job, plan, source_info["duration"])
             _ensure_renderable_plan(plan, source_info["duration"], Path(music["path"]) if music else None)
             _json_write(_job_file(job, "edit-plan.json"), plan)
@@ -8657,6 +8780,12 @@ def _run_job(job: dict):
         render_candidate.replace(_job_file(job, "result.mp4"))
         render_candidate = None
         _update(job, status="done", stage="Ready", progress=1.0, error="", repeat=False, finished_at=_now())
+    except cinematic_stage6d.SearchCancelled:
+        if render_candidate:
+            render_candidate.unlink(missing_ok=True)
+        _update(job, status="cancelled", stage="Cancelled", resource_status="CANCELLED",
+                progress=job.get("progress", 0), error="Cancelled by you.", repeat=False,
+                finished_at=_now())
     except InsufficientSuitableFootage as e:
         if render_candidate:
             render_candidate.unlink(missing_ok=True)
@@ -8691,14 +8820,20 @@ def _run_job(job: dict):
                     "full_dialogue_text": semantic_report.get("full_dialogue_text") or [],
                     "note": "FFmpeg render was not started because the semantic timeline did not pass.",
                 })
+        semantic_report = diagnostics.get("semantic_timeline") if isinstance(diagnostics.get("semantic_timeline"), dict) else {}
+        search_limited = semantic_report.get("reachability_status") == "SEARCH_LIMIT_REACHED"
+        if search_limited:
+            job["resource_status"] = "SEARCH_LIMIT_REACHED"
         summary = _duration_summary(job, locals().get("plan") if isinstance(locals().get("plan"), dict) else {}, {})
-        summary["reason_key"] = "insufficient_scenes"
-        summary["recommendation_key"] = "rebuild_timeline"
-        _json_write(_job_file(job, "error.json"), {"kind": "insufficient_suitable_footage", "error": message,
+        if not search_limited:
+            summary["reason_key"] = "insufficient_scenes"
+            summary["recommendation_key"] = "rebuild_timeline"
+        _json_write(_job_file(job, "error.json"), {"kind": "search_limit_reached" if search_limited else "insufficient_suitable_footage", "error": message,
                                                      "requested_duration": options.get("duration"),
                                                      "duration_summary": summary,
+                                                     "resource_status": "SEARCH_LIMIT_REACHED" if search_limited else "NOT_APPLICABLE",
                                                      "suggestion": "Choose a shorter edit or change the edit focus."})
-        _update(job, status="error", stage="Insufficient suitable footage", progress=0.95, error=message,
+        _update(job, status="error", stage="Search limit reached" if search_limited else "Insufficient suitable footage", progress=0.95, error=message,
                 repeat=False, finished_at=_now())
     except MusicRequired as e:
         if render_candidate:
@@ -8720,11 +8855,18 @@ def _worker():
         jid = _queue.get()
         try:
             job = _jobs.get(jid)
-            if job:
+            if job and job.get("status") in {"queued", "running"}:
+                _hydrate_job(job)
                 with ctx.as_user(job["user"]):
                     _run_job(job)
-        except Exception:
-            pass
+        except Exception as exc:  # noqa: BLE001
+            if job:
+                try:
+                    message = str(exc)[:500]
+                    _json_write(_job_file(job, "error.json"), {"kind": "worker_failure", "error": message})
+                    _update(job, status="failed", stage="Failed", error=message, repeat=False, finished_at=_now())
+                except Exception:
+                    pass
         finally:
             _queue.task_done()
 

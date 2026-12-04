@@ -455,11 +455,13 @@ def _cinematic_schema_name(schema: dict | None) -> str | None:
     if not isinstance(schema, dict) or schema.get("type", "").lower() != "object":
         return None
     properties = schema.get("properties")
-    if not isinstance(properties, dict) or "recommendations" not in properties:
+    if not isinstance(properties, dict):
         return None
     if "sequence" in properties and "theme" in properties:
         return "peakcut_final_director_response"
-    return "peakcut_discovery_response"
+    if "recommendations" in properties:
+        return "peakcut_discovery_response"
+    return None
 
 
 def _schema_errors(schema, path="$", *, require_closed_objects=False):
@@ -523,6 +525,13 @@ def _wrapped(prompt, schema):
             "\"items\", whose value follows this JSON Schema:\n" + json.dumps(_json_schema(schema)))
 
 
+def _json_object_prompt(prompt, schema):
+    """Describe the local contract in the prompt without provider schema enforcement."""
+    return (prompt + "\n\nReturn one JSON object only, with no code fences or wrapper key. "
+            "The object must follow this local contract; all IDs are checked locally against the supplied source rows:\n" +
+            json.dumps(_json_schema(schema), ensure_ascii=False, separators=(",", ":")))
+
+
 def _json_chunks(text: str):
     """Every balanced {...} or [...] in the text, in the order they appear."""
     out, depth, start, in_str, esc = [], 0, None, False, False
@@ -584,7 +593,8 @@ def _parse(text):
 
 # ---------------------------------------------------------------- one call
 def call(model: str, prompt: str, schema: dict, timeout: float | None = None, temperature: float = 0.4,
-         images=None, thinking: str = "", max_output_tokens: int | None = None):
+         images=None, thinking: str = "", max_output_tokens: int | None = None,
+         structured_mode: str = "auto"):
     """Ask one model. Returns (the parsed JSON answer, tokens sent, tokens written back).
 
     `timeout` is how long one answer may take. A live stream passes a short one, because a slow
@@ -595,9 +605,12 @@ def call(model: str, prompt: str, schema: dict, timeout: float | None = None, te
     how = PROVIDERS[provider()][2]
     if how == "gemini":
         return _gemini(model, prompt, schema, timeout, temperature, images=images, thinking=thinking,
-                       max_output_tokens=max_output_tokens)
-    return {"openai": _openai, "anthropic": _anthropic}[how](model, prompt, schema, timeout, temperature,
-                                                               images=images, max_output_tokens=max_output_tokens)
+                       max_output_tokens=max_output_tokens, structured_mode=structured_mode)
+    if how == "openai":
+        return _openai(model, prompt, schema, timeout, temperature, images=images,
+                       max_output_tokens=max_output_tokens, structured_mode=structured_mode)
+    return _anthropic(model, prompt, schema, timeout, temperature,
+                      images=images, max_output_tokens=max_output_tokens)
 
 
 # ---------------------------------------------------------------- Gemini only: hearing sound
@@ -742,25 +755,32 @@ def _media_parts(images=None, audio=None) -> list:
 
 
 def _gemini(model, prompt, schema, timeout=None, temperature=0.4, images=None, audio=None, thinking="",
-            max_output_tokens=None):
+            max_output_tokens=None, structured_mode="auto"):
     url = f"{base_url()}/{_gem(model)}:generateContent"
     headers = {"x-goog-api-key": key()}
     media = _media_parts(images, audio)
+    structured_mode = str(structured_mode or "auto").lower()
+    if structured_mode not in {"auto", "json_schema", "json_object"}:
+        raise AIError(f"Unsupported structured output mode: {structured_mode}")
     cinematic_schema = bool(_cinematic_schema_name(schema))
-    gen = {"temperature": temperature, "responseMimeType": "application/json",
-           "responseSchema": _gemini_response_schema(schema) if cinematic_schema else schema}
+    if structured_mode == "json_object":
+        prompt = _json_object_prompt(prompt, schema)
+        gen = {"temperature": temperature, "responseMimeType": "application/json"}
+    else:
+        gen = {"temperature": temperature, "responseMimeType": "application/json",
+               "responseSchema": _gemini_response_schema(schema) if cinematic_schema else schema}
     if max_output_tokens:
         gen["maxOutputTokens"] = int(max_output_tokens)
     if thinking:                   # a number is a thinking budget (older models), a word a thinking level (newer ones)
         gen["thinkingConfig"] = {"thinkingBudget": int(thinking)} if str(thinking).isdigit() else {"thinkingLevel": str(thinking)}
     body = {"contents": [{"role": "user", "parts": media + [{"text": prompt}]}], "generationConfig": gen}
-    if cinematic_schema:
+    if cinematic_schema and structured_mode != "json_object":
         errors = _schema_errors(schema, require_closed_objects=True)
         if errors:
             raise AIError("Invalid cinematic response schema: " + ", ".join(errors[:4]))
     r = _post(url, json=body, headers=headers, timeout=timeout or 120)
     used_plain = False
-    if (r.status_code in (400, 422) and not cinematic_schema and
+    if (structured_mode == "auto" and r.status_code in (400, 422) and not cinematic_schema and
             "api key" not in r.text.lower() and "api_key" not in r.text.lower()):
         # Models like Gemma in the Gemini list support generateContent without responseSchema.
         plain = {"contents": [{"role": "user", "parts": media + [{"text": _wrapped(prompt, schema)}]}]}
@@ -781,7 +801,8 @@ def _gemini(model, prompt, schema, timeout=None, temperature=0.4, images=None, a
         provider_request_id=data.get("responseId") or data.get("response_id"),
         provider_name="gemini", finish_reason=candidate.get("finishReason") if isinstance(candidate, dict) else None,
         reasoning_tokens=int(thoughts) if thoughts is not None else None,
-        structured_output_mode="prompt_json" if used_plain else "json_schema",
+        structured_output_mode=("json_object" if structured_mode == "json_object" else
+                                "prompt_json" if used_plain else "json_schema"),
         raw_response_text=raw_text[:60000],
         raw_response_sha256=hashlib.sha256(raw_text.encode("utf-8")).hexdigest(),
     )
@@ -853,9 +874,17 @@ def _from_events(text: str) -> dict:
     return {"choices": [{"message": message}], "usage": usage}
 
 
-def _openai(model, prompt, schema, timeout=None, temperature=0.4, images=None, max_output_tokens=None):
+def _openai(model, prompt, schema, timeout=None, temperature=0.4, images=None, max_output_tokens=None,
+            structured_mode="auto"):
     headers = {"Authorization": f"Bearer {key()}"} if key() else {}
-    content = _wrapped(prompt, schema)
+    requested_mode = str(structured_mode or "auto").lower()
+    if requested_mode not in {"auto", "json_schema", "json_object"}:
+        raise AIError(f"Unsupported structured output mode: {requested_mode}")
+    if requested_mode == "json_object":
+        errors = _schema_errors(schema, require_closed_objects=True)
+        if errors:
+            raise AIError("Invalid cinematic response schema: " + ", ".join(errors[:4]))
+    content = _json_object_prompt(prompt, schema) if requested_mode == "json_object" else _wrapped(prompt, schema)
     if images:
         content = [{"type": "text", "text": content}] + [
             {"type": "image_url", "image_url": {"url": f"data:{typ};base64," + base64.b64encode(raw).decode()}} for raw, typ in images]
@@ -868,7 +897,9 @@ def _openai(model, prompt, schema, timeout=None, temperature=0.4, images=None, m
     extras = []
     structured_name = _cinematic_schema_name(schema)
     is_cinematic_schema = bool(structured_name)
-    if provider() == "openrouter" and is_cinematic_schema:
+    if requested_mode == "json_object":
+        extras.append({"temperature": temperature, "response_format": {"type": "json_object"}})
+    elif requested_mode == "json_schema" or (requested_mode == "auto" and provider() == "openrouter" and is_cinematic_schema):
         errors = _schema_errors(schema, require_closed_objects=True)
         if errors:
             raise AIError("Invalid cinematic response schema: " + ", ".join(errors[:4]))
@@ -877,21 +908,23 @@ def _openai(model, prompt, schema, timeout=None, temperature=0.4, images=None, m
                 "name": structured_name, "strict": True, "schema": schema}},
                        "provider": {"require_parameters": True}})
     # Most services accept these two extras; a few models refuse one of them,
-    # so they are dropped on a refusal.
-    extras.extend([{"temperature": temperature, "response_format": {"type": "json_object"}},
-                   {"response_format": {"type": "json_object"}}, {}])
+    # so they are dropped on a refusal. Explicit Director transport modes use
+    # exactly one request and never enter this compatibility fallback chain.
+    if requested_mode == "auto":
+        extras.extend([{"temperature": temperature, "response_format": {"type": "json_object"}},
+                       {"response_format": {"type": "json_object"}}, {}])
     r = None
-    structured_mode = "json_object"
+    used_structured_mode = "json_object"
     for extra in extras:
         response_format = extra.get("response_format") if isinstance(extra, dict) else None
         if isinstance(response_format, dict) and response_format.get("type") == "json_schema":
-            structured_mode = "json_schema"
+            used_structured_mode = "json_schema"
         elif isinstance(response_format, dict) and response_format.get("type") == "json_object":
-            structured_mode = "json_object"
+            used_structured_mode = "json_object"
         else:
-            structured_mode = "prompt_json"
+            used_structured_mode = "prompt_json"
         r = _post(f"{base_url()}/chat/completions", json={**body, **extra}, headers=headers, timeout=timeout or 180)
-        if is_cinematic_schema and r.status_code in (400, 422):
+        if requested_mode == "auto" and is_cinematic_schema and r.status_code in (400, 422):
             break
         if r.status_code not in (400, 422):
             break
@@ -925,7 +958,7 @@ def _openai(model, prompt, schema, timeout=None, temperature=0.4, images=None, m
                     provider_name=data.get("provider") if isinstance(data, dict) else None,
                     finish_reason=choice.get("finish_reason") if isinstance(choice, dict) else None,
                     reasoning_tokens=completion_details.get("reasoning_tokens"),
-                    structured_output_mode=structured_mode,
+                    structured_output_mode=used_structured_mode,
                     raw_response_text=str(response_text)[:60000],
                     raw_response_sha256=hashlib.sha256(str(response_text).encode("utf-8")).hexdigest())
     sent = int(u.get("prompt_tokens") or 0)

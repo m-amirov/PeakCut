@@ -94,9 +94,114 @@ class CinematicAIPayloadTests(unittest.TestCase):
     def test_cinematic_schemas_are_closed_and_required(self):
         self.assertEqual(ai._schema_errors(brain.CINEMATIC_DISCOVERY_SCHEMA, require_closed_objects=True), [])
         self.assertEqual(ai._schema_errors(brain.CINEMATIC_DIRECTOR_SCHEMA, require_closed_objects=True), [])
+        self.assertEqual(ai._schema_errors(brain.CINEMATIC_DIRECTOR_TRANSPORT_SCHEMA, require_closed_objects=True), [])
         self.assertIn("recommendations", brain.CINEMATIC_DISCOVERY_SCHEMA["required"])
         self.assertIn("event_id", brain.CINEMATIC_DISCOVERY_SCHEMA["properties"]["recommendations"]["items"]["required"])
         self.assertIn("score", brain.CINEMATIC_DIRECTOR_SCHEMA["properties"]["recommendations"]["items"]["required"])
+
+    def test_director_transport_schema_is_smaller_and_does_not_duplicate_local_indexes(self):
+        transport = brain.CINEMATIC_DIRECTOR_TRANSPORT_SCHEMA
+        self.assertIsNot(transport, brain.CINEMATIC_DIRECTOR_SCHEMA)
+        self.assertLess(
+            len(json.dumps(transport, sort_keys=True).encode("utf-8")),
+            len(json.dumps(brain.CINEMATIC_DIRECTOR_SCHEMA, sort_keys=True).encode("utf-8")),
+        )
+        self.assertNotIn("recommendations", transport["properties"])
+        self.assertNotIn("scene_order", transport["properties"])
+        self.assertNotIn("approved_shot_ids", transport["properties"])
+        self.assertNotIn("dialogue_text", transport["properties"]["sequence"]["items"]["properties"])
+        self.assertNotIn("enum", transport["properties"]["sequence"]["items"]["properties"]["phase"])
+        self.assertNotIn("maxItems", transport["properties"]["sequence"])
+
+    def test_transport_response_rebinds_indexes_and_rejects_bad_source_references(self):
+        rows = [{"event_id": "event-1", "source_shot_ids": ["scene-1"],
+                 "semantic_anchor": {"block_id": "block-1", "dialogue_unit_ids": ["unit-1"]}}]
+        blocks = [{"id": "block-1", "source_event_id": "event-1"}]
+        discovery = {"event-1": {"event_id": "event-1", "score": 90,
+                                  "story_score": 88, "visual_score": 92, "reason": "source-backed"}}
+        base = {"theme": "Theme", "concept": "Concept", "emotional_direction": "Tension",
+                "opening_hook": "Hook", "build_up": "Build", "climax": "Climax",
+                "resolution": "Resolution", "caption_intent": "Caption",
+                "sequence": [{"block_id": "block-1", "phase": "climax", "reason": "Payoff",
+                               "transition_reason": "First block", "required_dialogue_unit_ids": ["unit-1"]}]}
+        normalized, validation = cinematic._normalize_director_transport_response(
+            base, rows, blocks, discovery, cinematic.normalize_options({"edit_mode": "cinematic_story"}))
+        self.assertEqual(validation["status"], "PASS")
+        self.assertEqual(normalized["scene_order"], ["event-1"])
+        self.assertEqual(normalized["approved_shot_ids"], ["scene-1"])
+        self.assertEqual(normalized["recommendations"][0]["event_id"], "event-1")
+        for bad, marker in (
+            ({**base, "sequence": [{**base["sequence"][0], "block_id": "block-unknown"}]}, "unknown_sequence_block_id"),
+            ({**base, "sequence": [base["sequence"][0], dict(base["sequence"][0])]}, "duplicate_sequence_block_id"),
+            ({**base, "sequence": [{**base["sequence"][0], "required_dialogue_unit_ids": ["unit-unknown"]}]}, "unknown_sequence_dialogue_unit_id"),
+            ({**base, "concept": ""}, "concept_missing"),
+        ):
+            with self.subTest(marker=marker):
+                _normalized, failed = cinematic._normalize_director_transport_response(
+                    bad, rows, blocks, discovery, cinematic.normalize_options({"edit_mode": "cinematic_story"}))
+                self.assertEqual(failed["status"], "FAIL")
+                self.assertTrue(any(marker in error for error in failed["errors"]))
+
+    def test_openrouter_json_object_mode_is_explicit_and_has_no_schema_retry(self):
+        response = {"theme": "Theme", "concept": "Concept", "sequence": []}
+
+        class Reply:
+            status_code = 200
+            text = ""
+
+            def json(self):
+                return {"id": "req-json-object", "choices": [{"message": {"content": json.dumps(response)},
+                         "finish_reason": "stop"}], "usage": {"prompt_tokens": 10, "completion_tokens": 5}}
+
+        seen = []
+        with patch("studio.ai.provider", return_value="openrouter"), \
+             patch("studio.ai.base_url", return_value="https://openrouter.ai/api/v1"), \
+             patch("studio.ai.key", return_value="test-key"), \
+             patch("studio.ai.httpx.post", side_effect=lambda url, **kwargs: (seen.append(kwargs["json"]) or Reply())):
+            answer, _sent, _wrote = ai.call(
+                "google/gemini-3-flash-preview", "compact", brain.CINEMATIC_DIRECTOR_TRANSPORT_SCHEMA,
+                structured_mode="json_object")
+        self.assertEqual(answer, response)
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0]["response_format"], {"type": "json_object"})
+        self.assertNotIn("json_schema", seen[0]["response_format"])
+        self.assertEqual(ai.last_usage()["structured_output_mode"], "json_object")
+
+    def test_json_object_http_400_is_not_retried(self):
+        class Reply:
+            status_code = 400
+            text = '{"error":{"message":"schema mode is not accepted"}}'
+
+            def json(self):
+                return {"error": {"message": "schema mode is not accepted"}}
+
+        seen = []
+        with patch("studio.ai.provider", return_value="openrouter"), \
+             patch("studio.ai.base_url", return_value="https://openrouter.ai/api/v1"), \
+             patch("studio.ai.key", return_value="test-key"), \
+             patch("studio.ai.httpx.post", side_effect=lambda url, **kwargs: (seen.append(kwargs["json"]) or Reply())):
+            with self.assertRaises(ai.AIError) as raised:
+                ai.call("google/gemini-3-flash-preview", "compact",
+                        brain.CINEMATIC_DIRECTOR_TRANSPORT_SCHEMA, structured_mode="json_object")
+        self.assertIn("HTTP 400", str(raised.exception))
+        self.assertEqual(len(seen), 1)
+
+    def test_transport_malformed_json_is_rejected_locally(self):
+        class Reply:
+            status_code = 200
+            text = ""
+
+            def json(self):
+                return {"id": "req-malformed", "choices": [{"message": {"content": "{not-json"},
+                         "finish_reason": "stop"}], "usage": {"prompt_tokens": 10, "completion_tokens": 5}}
+
+        with patch("studio.ai.provider", return_value="openrouter"), \
+             patch("studio.ai.base_url", return_value="https://openrouter.ai/api/v1"), \
+             patch("studio.ai.key", return_value="test-key"), \
+             patch("studio.ai.httpx.post", return_value=Reply()):
+            with self.assertRaises(ai.Unreadable):
+                ai.call("google/gemini-3-flash-preview", "compact",
+                        brain.CINEMATIC_DIRECTOR_TRANSPORT_SCHEMA, structured_mode="json_object")
 
     def test_stage_budget_plan_uses_distinct_payload_limits_and_blocks_oversize_text(self):
         options = cinematic.normalize_options({"ai_mode": "enabled", "director_budget_usd": 0.2})

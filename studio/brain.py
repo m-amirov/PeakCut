@@ -118,6 +118,53 @@ CINEMATIC_DIRECTOR_SCHEMA = {
     },
 }
 
+# The local Director contract above is intentionally strict and contains the
+# complete persisted answer.  OpenRouter forwards native JSON Schema to the
+# selected upstream provider, where the old repeated ID arrays and bounded
+# nested arrays can exceed the provider's schema-state limit.  Keep the
+# provider contract small: local code restores deterministic indexes from the
+# source-bound candidate rows and validates the complete answer afterwards.
+CINEMATIC_DIRECTOR_TRANSPORT_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": [
+        "theme", "concept", "emotional_direction", "opening_hook", "build_up", "climax",
+        "resolution", "caption_intent", "sequence",
+    ],
+    "properties": {
+        "theme": {"type": "string"},
+        "concept": {"type": "string"},
+        "emotional_direction": {"type": "string"},
+        "opening_hook": {"type": "string"},
+        "build_up": {"type": "string"},
+        "climax": {"type": "string"},
+        "resolution": {"type": "string"},
+        "caption_intent": {"type": "string"},
+        "sequence": {
+            "type": "array",
+            "items": {
+                "type": "object", "additionalProperties": False,
+                "required": ["block_id", "phase", "reason", "transition_reason", "required_dialogue_unit_ids"],
+                "properties": {
+                    "block_id": {"type": "string"},
+                    "phase": {"type": "string"},
+                    "reason": {"type": "string"},
+                    "transition_reason": {"type": "string"},
+                    "required_dialogue_unit_ids": {"type": "array", "items": {"type": "string"}},
+                },
+            },
+        },
+        # These fields are only meaningful for Character Edit modes.  They
+        # remain optional at transport level so Story does not pay for empty
+        # technical arrays; the mode-specific local validator is authoritative.
+        "target_character": {"type": "string"},
+        "target_character_present": {"type": "boolean"},
+        "target_subject_id": {"type": "string"},
+        "target_shot_ids": {"type": "array", "items": {"type": "string"}},
+        "context_shot_ids": {"type": "array", "items": {"type": "string"}},
+    },
+}
+
 HEAD = """You are a clip scout for short-form gaming and streaming videos (YouTube Shorts, Reels, TikTok).
 Below is a timestamped transcript of part of a video. Each line starts with [seconds]. Lines marked (LOUD)
 are where the audio got much louder than usual: shouting, laughing, sudden action. Lines marked (CHAT)
@@ -426,7 +473,7 @@ def retry_wait(e, attempt, timeout=None, max_attempts=TRIES):
 
 
 def ask_ai(prompt, schema=None, purpose="AI call", timeout=None, audio=None, temperature=0.4, cheap=False, images=None, audit=None,
-           model_override=None, max_output_tokens=None, max_attempts=None):
+           model_override=None, max_output_tokens=None, max_attempts=None, structured_mode="auto"):
     """Try each model in order, with retries for rate limits and overloads (see retry_wait).
     Returns (the answer, the model that gave it, tokens used) and notes the tokens in the usage record.
 
@@ -454,7 +501,10 @@ def ask_ai(prompt, schema=None, purpose="AI call", timeout=None, audio=None, tem
                     call_options = {"images": images, "thinking": thinking}
                     if max_output_tokens is not None:
                         call_options["max_output_tokens"] = max_output_tokens
-                    out, sent, wrote = ai.call(model, prompt, schema or SCHEMA, timeout, temperature, **call_options)
+                    if structured_mode != "auto":
+                        call_options["structured_mode"] = structured_mode
+                    out, sent, wrote = ai.call(model, prompt, schema or SCHEMA, timeout, temperature,
+                                               **call_options)
             except ai.Unreadable as e:       # it answered (and the tokens count), but the answer can't be used
                 usage.record(e.sent, e.wrote, purpose)
                 if audit is not None:

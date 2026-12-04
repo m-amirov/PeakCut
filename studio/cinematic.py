@@ -3326,6 +3326,14 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
     duration = requested_duration
     target_character = str(options.get("target_character") or options.get("edit_focus_text") or "").strip()
     semantic_blocks = _semantic_blocks(semantic_notes, events, scenes)
+    def check_absolute_memory():
+        limit = int(getattr(search_budget, "absolute_memory_limit_bytes", 0) or 0)
+        current = cinematic_stage6d._private_memory_bytes()
+        if limit and current is not None and current > limit:
+            search_budget._limit("absolute_memory_bytes")
+            raise cinematic_stage6d.SearchCancelled()
+
+    check_absolute_memory()
     director_sequence = _director_block_sequence(semantic_notes, semantic_blocks)
     block_by_event = {str(block.get("source_event_id")): block for block in semantic_blocks}
     for block in semantic_blocks:
@@ -3347,7 +3355,9 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
     target_confirmed_shots = 0
     target_ids = set(_narrative_target_shot_ids(semantic_notes, scenes)) if _is_narrative_character_edit(options) else set()
     if isinstance(target_reference, dict):
-        for event in events:
+        for event_index, event in enumerate(events):
+            if event_index % 16 == 0:
+                check_absolute_memory()
             confirmed = 0
             for shot_id in event.get("shot_ids") or []:
                 shot = next((row for row in scenes if str(row.get("id")) == str(shot_id)), None)
@@ -3387,7 +3397,9 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
             f"The requested character could not be confirmed by the bounded visual director: {target_character or 'target character'}. "
             "Every selected shot needs a cross-event visual reference and a concrete temporal subject track; generic face detections are not accepted."
         )
+    check_absolute_memory()
     arc, concept, semantic_status = _select_event_arc(events, semantic_notes, duration, options)
+    check_absolute_memory()
     # Promote every source event touched by a required utterance into the
     # owning Director block. Event grouping may split one sentence between
     # adjacent events; the continuation must follow its owner, not become an
@@ -3580,11 +3592,13 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
             warnings.append("Unsafe letterbox/adaptive candidates were rejected during strict vertical preflight; only safe target crops remain eligible.")
     else:
         shots = _select_paced_shots(events, scenes, arc, semantic_notes, options, duration)
+        check_absolute_memory()
         if (_selection_capacity(shots, options) < duration - 2 / 30 and
                 isinstance(semantic_notes, dict) and semantic_notes.get("status") == "available" and
                 (_validated_director_shot_ids(semantic_notes, scenes) or semantic_notes.get("global_candidate_shot_ids"))):
             expanded_options = {**options, "_allow_director_pool_expansion": True}
             expanded_shots = _select_paced_shots(events, scenes, arc, semantic_notes, expanded_options, duration)
+            check_absolute_memory()
             if _selection_capacity(expanded_shots, expanded_options) > _selection_capacity(shots, options):
                 shots = expanded_shots
                 director_pool_expanded = True
@@ -3597,6 +3611,7 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
             expanded = []
             expansion_events = [] if _is_character_edit(options) and target_identity_available else _related_event_expansion(events, arc)
             for event in expansion_events:
+                check_absolute_memory()
                 arc.append(event)
                 expanded.append(str(event.get("id")))
                 shots = _select_paced_shots(events, scenes, arc, semantic_notes, options, duration)
@@ -5166,17 +5181,29 @@ def _make_plan_with_dialogue_boundaries(source: Path, source_info: dict, scenes:
     max_attempts = min(DIALOGUE_BOUNDARY_RECOVERY_MAX_ATTEMPTS,
                        max(1, int(options.get("_dialogue_boundary_max_attempts") or
                                    DIALOGUE_BOUNDARY_RECOVERY_MAX_ATTEMPTS)))
-    deadline = started + min(DIALOGUE_BOUNDARY_RECOVERY_MAX_SECONDS,
-                             max(0.1, float(options.get("_dialogue_boundary_max_seconds") or
-                                           DIALOGUE_BOUNDARY_RECOVERY_MAX_SECONDS)))
+    recovery_seconds = min(DIALOGUE_BOUNDARY_RECOVERY_MAX_SECONDS,
+                           max(0.1, float(options.get("_dialogue_boundary_max_seconds") or
+                                         DIALOGUE_BOUNDARY_RECOVERY_MAX_SECONDS)))
+    # The initial planner has its own bounded SearchBudget.  Do not spend the
+    # shorter dialogue-recovery budget while that first plan is still being
+    # built; otherwise a large, cached production input can time out before
+    # natural-boundary, sub-interval or replacement recovery gets a turn.
+    deadline = float("inf")
     limits = dict(search_limits or _semantic_search_limits())
+    if options.get("_enforce_absolute_memory_guard"):
+        # The local ASR runtime is resident during paid production planning.
+        # Keep bounded model headroom above the solver cap while stopping the
+        # multi-gigabyte growth seen in the F1 recovery run.
+        limits["absolute_memory_limit_bytes"] = config.CINEMATIC_SOLVER_MAX_MEMORY_BYTES + 512 * 1024 * 1024
+    else:
+        limits.pop("absolute_memory_limit_bytes", None)
     limits["wall_clock_seconds"] = min(float(limits.get("wall_clock_seconds") or DIALOGUE_BOUNDARY_RECOVERY_MAX_SECONDS),
                                         DIALOGUE_BOUNDARY_RECOVERY_MAX_SECONDS)
     limits["max_memory_bytes"] = min(int(limits.get("max_memory_bytes") or DIALOGUE_BOUNDARY_RECOVERY_MAX_MEMORY_BYTES),
                                       DIALOGUE_BOUNDARY_RECOVERY_MAX_MEMORY_BYTES)
     memory_start = cinematic_stage6d._private_memory_bytes()
     artifact = {"version": DIALOGUE_BOUNDARY_RECOVERY_VERSION, "status": "RUNNING",
-                "max_attempts": max_attempts, "max_seconds": round(deadline - started, 3),
+                "max_attempts": max_attempts, "max_seconds": round(recovery_seconds, 3),
                 "max_memory_bytes": limits["max_memory_bytes"], "plan_attempts": 0, "attempts": [],
                 "strategy_order": ["natural_boundary", "safe_subinterval", "replacement_scene", "rebuild_with_exclusions"],
                 "paid_ai_calls": 0, "note": "Local planning recovery only; no provider request is made."}
@@ -5241,20 +5268,24 @@ def _make_plan_with_dialogue_boundaries(source: Path, source_info: dict, scenes:
         artifact["attempts"].append(record)
         _persist_dialogue_boundary_recovery(job, artifact, record)
 
-    def call_planner(planning_scenes, planning_events):
+    def call_planner(planning_scenes, planning_events, recovery_phase=True):
         nonlocal last_error
-        check_resources()
+        planner_cancel = recovery_cancel if recovery_phase else user_cancelled
+        if recovery_phase:
+            check_resources()
+        elif user_cancelled():
+            raise Cancelled()
         artifact["plan_attempts"] += 1
         try:
             plan = make_plan(source, source_info, planning_scenes, options, music, music_analysis, reason, warnings,
-                             ai_notes=ai_notes, events=planning_events, cancel=recovery_cancel, progress=progress,
+                             ai_notes=ai_notes, events=planning_events, cancel=planner_cancel, progress=progress,
                              search_limits=limits)
             caption_result = prepare_captions(job, source, plan, options, existing_words=existing_words,
-                                              cancel=recovery_cancel)
+                                              cancel=planner_cancel)
         except (cinematic_stage6d.SearchCancelled, Cancelled) as exc:
             if user_cancelled():
                 raise Cancelled()
-            if timed_out():
+            if recovery_phase and timed_out():
                 artifact.update(status="BLOCKED_RESOURCE_LIMIT", resource_status="DIALOGUE_BOUNDARY_WALL_CLOCK")
                 _persist_dialogue_boundary_recovery(job, artifact)
                 raise InsufficientSuitableFootage(
@@ -5272,15 +5303,21 @@ def _make_plan_with_dialogue_boundaries(source: Path, source_info: dict, scenes:
         except InsufficientSuitableFootage as exc:
             last_error = exc
             raise
-        check_resources()
+        if recovery_phase:
+            check_resources()
+        elif user_cancelled():
+            raise Cancelled()
         plan["captions"] = caption_result
         return plan, caption_result
 
     # Initial plan is deliberately outside the recovery exception path.  A
     # normal capacity failure here must remain a capacity failure, not become a
     # dialogue-boundary diagnosis.
-    plan, caption_result = call_planner(scenes, events)
+    plan, caption_result = call_planner(scenes, events, recovery_phase=False)
     last_plan = plan
+    deadline = time.monotonic() + recovery_seconds
+    artifact["initial_plan_elapsed_seconds"] = round(time.monotonic() - started, 3)
+    artifact["recovery_started_elapsed_seconds"] = round(deadline - recovery_seconds - started, 3)
     last_bad = _incomplete_dialogue_shot_ids(plan)
     initial_completed = []
     if last_bad:
@@ -7738,8 +7775,12 @@ def rebuild(uid: str, jid: str) -> dict:
         raise ValueError("Saved analysis is incomplete; upload the source again to rebuild the edit.")
     snapshot = _preserve_recovery_snapshot(job)
     saved_ai = _json_read(_job_file(job, "ai-scene-selection.json"), {})
-    resume_ai = (str((job.get("effective_options") or job.get("options") or {}).get("ai_mode") or "").lower() == "enabled" and
-                 (not isinstance(saved_ai, dict) or str(saved_ai.get("status") or "").lower() != "available"))
+    effective_options = job.get("effective_options") or job.get("options") or {}
+    resume_ai = (str(effective_options.get("ai_mode") or "").lower() == "enabled" and
+                 not _final_director_response_is_valid(
+                     saved_ai,
+                     allow_cached=bool(job.get("reuse_cached_director_notes") or
+                                       _is_narrative_character_edit(effective_options))))
     job.update(status="queued", stage="Waiting to retry AI from saved analysis" if resume_ai else "Waiting to rebuild edit plan",
                progress=0.0, error="", cancel_requested=False, repeat=False,
                rebuild_plan=True,
@@ -9258,12 +9299,35 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
         return result
     except Cancelled:
         raise
+
     except Exception as e:  # noqa: BLE001
         return {"status": "blocked", "model": primary_model, "calls": 1, "attempts": [{"stage": "discovery", "requested_model": primary_model,
                                                                                               "status": "failed", "error": str(e)[:240]}],
                 "failure_kind": "PROVIDER_REQUEST_FAILED" if getattr(e, "status_code", None) else "AI_PIPELINE_ERROR",
                 "director_response_status": "REQUEST_FAILED", "http_status": getattr(e, "status_code", None),
                 "error": str(e)[:240], "estimated_cost_usd": None, "semantic": False}
+
+
+def _final_director_response_is_valid(ai_notes: dict | None, allow_cached=False) -> bool:
+    """Return true only when the requested Final Director actually answered."""
+    if not isinstance(ai_notes, dict) or str(ai_notes.get("status") or "").lower() != "available":
+        return False
+    if ai_notes.get("final_model_note"):
+        return False
+    response_status = str(ai_notes.get("director_response_status") or "").upper()
+    if allow_cached and response_status in {"LIVE_SOURCE_BOUND", "REUSED_SOURCE_BOUND"}:
+        validation = ai_notes.get("director_validation")
+        sequence = ai_notes.get("director_sequence")
+        return ((not isinstance(validation, dict) or validation.get("status") in {None, "PASS"}) and
+                (not isinstance(sequence, dict) or sequence.get("status") in {None, "PASS"}))
+    attempts = ai_notes.get("attempts")
+    if not isinstance(attempts, list):
+        return False
+    director_attempts = [row for row in attempts
+                         if isinstance(row, dict) and str(row.get("stage") or "").lower() == "director"]
+    return bool(director_attempts and
+                str(director_attempts[-1].get("status") or "").lower() == "success" and
+                str(ai_notes.get("director_model") or "").strip())
 
 
 def _snapshot_music(root: Path, music: dict) -> dict:
@@ -9679,6 +9743,7 @@ def _run_job(job: dict):
     job.setdefault("stage_profile", [])
     job["_stage_started_at"] = time.time()
     ai_mode = str(options.get("ai_mode") or "disabled").lower()
+    options["_enforce_absolute_memory_guard"] = ai_mode == "enabled"
     if ai_mode == "enabled":
         # A missing checkbox is a hard no-call state.  Keeping a zero ledger
         # here lets the worker prepare the exact request estimate and artifact
@@ -9792,7 +9857,11 @@ def _run_job(job: dict):
         options["keep_original_dialogue"] = (options["keep_original_dialogue"] or fallback_original) and source_info["has_audio"]
         saved_plan_path = _job_file(job, "edit-plan.json")
         saved_plan = _json_read(saved_plan_path, {}) if job.get("repeat") and saved_plan_path.is_file() else {}
-        rebuild_requested = bool(job.pop("rebuild_plan", False))
+        # A failed AI job is marked for a plan rebuild so the persisted source
+        # analysis can be reused.  When the saved AI response is missing or
+        # invalid, keep the normal AI branch: its reuse flags prevent a full
+        # scan while its budget gate performs the requested provider retry.
+        rebuild_requested = bool(job.pop("rebuild_plan", False)) and not bool(job.get("resume_from_ai_stage"))
         # A current planner may still produce a deliberately invalid plan in
         # tests or after an interrupted edit; let Quality Gate reject that
         # plan.  Only plans from an older planner need automatic rebuilding.
@@ -10051,6 +10120,17 @@ def _run_job(job: dict):
             else:
                 ai_notes = _ai_scene_notes(job, events, options, music_analysis=music_analysis, music=music,
                                            dialogue=dialogue, cancel=cancelled)
+            if ai_mode == "enabled" and str(ai_notes.get("status") or "").lower() == "available" and \
+                    not _final_director_response_is_valid(
+                        ai_notes, allow_cached=bool(job.get("reuse_cached_director_notes") or
+                                                   _is_narrative_character_edit(options))):
+                ai_notes = dict(ai_notes)
+                ai_notes.update({
+                    "status": "blocked",
+                    "failure_kind": "FINAL_DIRECTOR_REQUIRED",
+                    "director_response_status": "FINAL_DIRECTOR_REQUIRED",
+                    "error": "Final Director did not return a valid source-bound response; Discovery cannot replace it.",
+                })
             if ai_mode == "enabled" and str(ai_notes.get("status") or "").lower() != "available":
                 error_text = str(ai_notes.get("error") or "AI Director did not return a usable source-bound plan.")[:300]
                 failure_kind = str(ai_notes.get("failure_kind") or "").upper()
@@ -10058,7 +10138,8 @@ def _run_job(job: dict):
                 block_status = ("BLOCKED_PENDING_PERMISSION" if not options.get("director_budget_permission") else
                                 "BLOCKED_BUDGET_CAPACITY" if "budget" in error_text.lower() else
                                 "RESPONSE_VALIDATION_FAILED" if failure_kind == "RESPONSE_VALIDATION" or
-                                response_status == "RESPONSE_VALIDATION_FAILED" else "REQUEST_FAILED")
+                                response_status == "RESPONSE_VALIDATION_FAILED" else
+                                "FINAL_DIRECTOR_REQUIRED" if failure_kind == "FINAL_DIRECTOR_REQUIRED" else "REQUEST_FAILED")
                 _json_write(_job_file(job, "ai-scene-selection.json"), ai_notes)
                 report = _director_budget_report(job, options, status=block_status, source="ai-scene-selection")
                 request_artifacts = [name for name in ("ai-request-discovery.json", "ai-request-director.json")
@@ -10070,6 +10151,7 @@ def _run_job(job: dict):
                                                if (_json_read(_job_file(job, name), {}) or {}).get("http_status") is not None), None)
                 report["response_validation"] = ai_notes.get("response_summary") or {}
                 _json_write(_job_file(job, "director-budget-report.json"), report)
+                _json_write(_job_file(job, "director-report.json"), {"version": "cinematic-director-6d", **ai_notes})
                 message = f"AI Director blocked: {error_text}"
                 _json_write(_job_file(job, "error.json"), {"kind": "ai_director_blocked", "error": message,
                                                              "failure_kind": report["failure_kind"],

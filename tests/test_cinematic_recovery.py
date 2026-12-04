@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -101,6 +102,12 @@ class CinematicRecoveryTests(unittest.TestCase):
                                 ("director-budget-report.json", {"status": "REQUEST_FAILED"}),
                                 ("ai-request-discovery.json", {"status": "FAILED"})):
                 (root / name).write_text(json.dumps(value), encoding="utf-8")
+            (root / "ai-scene-selection.json").write_text(json.dumps({
+                "status": "available", "director_model": "google/gemini-3-flash-preview",
+                "attempts": [{"stage": "discovery", "status": "success"},
+                             {"stage": "director", "status": "failed"}],
+                "final_model_note": "Final Director did not answer",
+            }), encoding="utf-8")
             job = {"id": "cin-recovery-test", "user": "u_local", "dir": str(root), "source_path": str(source),
                    "source_sha256": "sha", "status": "error", "options": {"edit_mode": "cinematic_story", "ai_mode": "enabled"},
                    "effective_options": {"edit_mode": "cinematic_story", "ai_mode": "enabled"}, "progress": 0.95}
@@ -116,6 +123,108 @@ class CinematicRecoveryTests(unittest.TestCase):
                 self.assertEqual(json.loads(snapshots[0].read_text(encoding="utf-8"))["error"], "old provider failure")
             finally:
                 cinematic._jobs.pop(job["id"], None)
+
+    def test_ai_resume_rebuild_enters_live_ai_path(self):
+        with tempfile.TemporaryDirectory(prefix="peakcut-ai-resume-") as tmp:
+            root = Path(tmp)
+            source = root / "source.mkv"
+            music = root / "music.mp3"
+            source.write_bytes(b"source")
+            music.write_bytes(b"music")
+            (root / "scene-analysis.json").write_text(json.dumps({
+                "scenes": [{"id": "scene-1", "start": 0.0, "end": 15.0, "duration": 15.0,
+                             "excluded": False, "representative_frame": ""}]}), encoding="utf-8")
+            (root / "event-analysis.json").write_text(json.dumps({
+                "version": cinematic.SEMANTIC_VERSION,
+                "events": [{"id": "event-1", "start": 0.0, "end": 15.0, "duration": 15.0,
+                             "shot_ids": ["scene-1"], "representative_frames": [],
+                             "dialogue": "", "focus_mode": "saliency_or_center"}]}), encoding="utf-8")
+            (root / "music-analysis.json").write_text(json.dumps({"duration": 30.0}), encoding="utf-8")
+            options = cinematic.normalize_options({
+                "music_source": "library", "audio_mode": "music_only", "caption_mode": "off",
+                "duration": 15, "ai_mode": "enabled", "director_budget_usd": 0.20,
+                "director_budget_permission": True,
+            })
+            ai_notes = {"status": "available", "model": "google/gemini-3-flash-preview",
+                        "director_model": options["director_model"], "recommendations": [], "semantic_blocks": [],
+                        "attempts": [{"stage": "discovery", "status": "success"},
+                                     {"stage": "director", "status": "success"}]}
+            plan = {"planner_version": cinematic.PLANNER_VERSION, "total_duration": 15.0,
+                    "segments": [], "music_segment": {"start": 0.0, "end": 15.0}}
+            job = {
+                "id": "cin-ai-resume", "user": "u_local", "dir": str(root),
+                "source_path": str(source), "source": {"name": "source.mkv", "duration": 15.0},
+                "options": options, "effective_options": options, "selected_music": {
+                    "track_id": "track-1", "title": "Test music", "path": str(music),
+                }, "status": "queued", "progress": 0.0, "cancel_requested": False,
+                "repeat": False, "rebuild_plan": True, "resume_from_ai_stage": True,
+                "reuse_cached_scene_analysis": True, "reuse_cached_event_analysis": True,
+                "reuse_cached_dialogue": True,
+            }
+
+            def fake_render(_source, _music_path, _plan, _options, output, **_kwargs):
+                Path(output).write_bytes(b"mp4")
+                return {"duration": 15.0}
+
+            with patch.object(cinematic, "validate_video", return_value={
+                "duration": 15.0, "has_audio": False, "audio_streams": [],
+            }), patch.object(cinematic, "verify_music_decode", return_value={"sha256": "music-sha"}), \
+                 patch.object(cinematic, "_cached_event_analysis_is_current", return_value=True), \
+                 patch.object(cinematic, "_read_existing_dialogue", return_value=[]), \
+                 patch.object(cinematic, "_preplan_dialogue_context", return_value=[]), \
+                 patch.object(cinematic, "_write_analysis_provenance"), \
+                 patch.object(cinematic, "_ai_scene_notes", return_value=ai_notes) as ai_call, \
+                 patch.object(cinematic, "_make_plan_with_dialogue_boundaries", return_value=(plan, {})), \
+                 patch.object(cinematic, "_persist_plan_only_reports"), \
+                 patch.object(cinematic, "_ensure_renderable_plan"), \
+                 patch.object(cinematic, "render_plan", side_effect=fake_render), \
+                 patch.object(cinematic, "quality_gate", return_value={"technical_status": "PASS", "errors": []}):
+                cinematic._run_job(job)
+
+            self.assertEqual(job["status"], "done")
+            ai_call.assert_called_once()
+            self.assertEqual(json.loads((root / "ai-scene-selection.json").read_text(encoding="utf-8"))["status"], "available")
+
+    def test_failed_final_director_cannot_be_replaced_by_discovery(self):
+        failed = {
+            "status": "available", "model": "google/gemini-3.1-flash-lite",
+            "director_model": "google/gemini-3-flash-preview",
+            "attempts": [{"stage": "discovery", "status": "success"},
+                         {"stage": "director", "status": "failed"}],
+            "final_model_note": "Final semantic model unavailable: The AI did not answer.",
+        }
+        self.assertFalse(cinematic._final_director_response_is_valid(failed))
+        self.assertTrue(cinematic._final_director_response_is_valid({
+            **failed, "final_model_note": "",
+            "attempts": [{"stage": "discovery", "status": "success"},
+                         {"stage": "director", "status": "success"}],
+        }))
+
+    def test_initial_plan_does_not_consume_dialogue_recovery_budget(self):
+        with tempfile.TemporaryDirectory(prefix="peakcut-recovery-clock-") as tmp:
+            root = Path(tmp)
+            source = root / "source.mkv"
+            source.write_bytes(b"source")
+            options = cinematic.normalize_options({
+                "duration": 15, "ai_mode": "disabled", "audio_mode": "music_only",
+            })
+            options["_dialogue_boundary_max_seconds"] = 0.1
+            plan = {"total_duration": 15.0, "segments": [], "retained_dialogue_timeline": {"phrases": []}}
+
+            def slow_plan(*_args, **_kwargs):
+                time.sleep(0.15)
+                return dict(plan)
+
+            with patch.object(cinematic, "make_plan", side_effect=slow_plan), \
+                 patch.object(cinematic, "prepare_captions", return_value={}):
+                result, _captions = cinematic._make_plan_with_dialogue_boundaries(
+                    source, {"duration": 30.0}, [], options, None, None, "test", [], None, [],
+                    {"dir": str(root)}, [], search_limits={"wall_clock_seconds": 1.0})
+
+            self.assertEqual(result["total_duration"], 15.0)
+            recovery = json.loads((root / "dialogue-boundary-recovery.json").read_text(encoding="utf-8"))
+            self.assertEqual(recovery["status"], "NOT_NEEDED")
+            self.assertGreaterEqual(recovery["initial_plan_elapsed_seconds"], 0.1)
 
     def test_event_analysis_reuses_existing_face_features(self):
         with tempfile.TemporaryDirectory(prefix="peakcut-events-cache-") as tmp:

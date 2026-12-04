@@ -30,6 +30,12 @@ def _events():
 
 
 class Stage6DTests(unittest.TestCase):
+    def test_search_budget_enforces_absolute_memory_limit(self):
+        with patch.object(stage6d, "_private_memory_bytes", side_effect=[100, 201]):
+            budget = stage6d.SearchBudget({"absolute_memory_limit_bytes": 200})
+            self.assertFalse(budget.tick())
+        self.assertIn("absolute_memory_bytes", budget.report()["limit_reasons"])
+
     def _variant(self, block_id, source_id, start, end, *, text="", required=None,
                  parent_shot_id=None, semantic_relevance="source-backed character action"):
         return {

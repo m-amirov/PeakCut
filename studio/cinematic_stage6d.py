@@ -74,6 +74,7 @@ class SearchBudget:
         self.max_states = max(1, int(values["max_states"]))
         self.max_combinations = max(1, int(values["max_combinations"]))
         self.max_memory_bytes = max(0, int(values["max_memory_bytes"]))
+        self.absolute_memory_limit_bytes = max(0, int(values.get("absolute_memory_limit_bytes") or 0))
         self.max_block_options = max(1, int(values["max_block_options"]))
         self.max_variants_per_block = max(1, int(values["max_variants_per_block"]))
         self.cancel = cancel
@@ -110,6 +111,9 @@ class SearchBudget:
                 if (self.baseline_private_bytes is not None and
                         current - self.baseline_private_bytes > self.max_memory_bytes):
                     self._limit("max_memory_bytes")
+                if (self.absolute_memory_limit_bytes and
+                        current > self.absolute_memory_limit_bytes):
+                    self._limit("absolute_memory_bytes")
         if self.progress and phase:
             value = max(0.0, min(1.0, float(fraction or 0.0)))
             previous = self._last_progress.get(phase, -1.0)
@@ -132,7 +136,9 @@ class SearchBudget:
                     max(0, int(self.peak_private_bytes - self.baseline_private_bytes))
                     if self.peak_private_bytes is not None and self.baseline_private_bytes is not None else None),
                 "limits": {"max_states": self.max_states, "max_combinations": self.max_combinations,
-                           "max_memory_bytes": self.max_memory_bytes, "max_block_options": self.max_block_options,
+                           "max_memory_bytes": self.max_memory_bytes,
+                           "absolute_memory_limit_bytes": self.absolute_memory_limit_bytes,
+                           "max_block_options": self.max_block_options,
                            "max_variants_per_block": self.max_variants_per_block},
                 "limit_reached": bool(self.limit_reached), "limit_reasons": list(self.limit_reasons)}
 

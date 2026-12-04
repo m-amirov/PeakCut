@@ -222,6 +222,10 @@ class Stage6DTests(unittest.TestCase):
         self.assertEqual(cinematic._incomplete_dialogue_shot_ids(overlapping),
                          ["scene-1::sub-10.2-11.8"])
 
+        preserved_audio = copy.deepcopy(overlapping)
+        preserved_audio["retained_dialogue_timeline"]["all_source_audio"] = True
+        self.assertEqual(cinematic._incomplete_dialogue_shot_ids(preserved_audio), [])
+
     def test_caption_timeline_restores_selected_semantic_completion_proof(self):
         plan = {
             "segments": [{"source_id": "scene-1", "source_in": 10.0, "source_out": 10.4,

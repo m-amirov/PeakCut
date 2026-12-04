@@ -177,6 +177,42 @@ def _is_narrative_character_edit(value) -> bool:
     return str(mode or "") == "narrative_character_edit"
 
 
+def _target_identity_required(options: dict | None, semantic_notes: dict | None = None,
+                             target_character: str = "") -> bool:
+    """Keep detector-heavy identity evidence on the planning path only when it is needed."""
+    if _is_character_edit(options):
+        return True
+    if str(target_character or "").strip():
+        return True
+    if isinstance(semantic_notes, dict):
+        return bool(semantic_notes.get("target_subject_reference") or
+                    semantic_notes.get("global_discovery") or
+                    semantic_notes.get("target_character"))
+    return False
+
+
+def _prepare_planning_inputs(scenes: list[dict], events: list[dict], options: dict,
+                             semantic_notes: dict | None = None) -> tuple[list[dict], list[dict]]:
+    """Release detector payloads before ordinary story planning.
+
+    The complete source analysis remains persisted on disk.  Strict character
+    planning still receives the detector evidence it needs; ordinary story
+    planning does not need to retain hundreds of megabytes of face-track
+    observations while building a source-bound timeline.
+    """
+    target_character = str(options.get("target_character") or options.get("edit_focus_text") or "")
+    if _target_identity_required(options, semantic_notes, target_character):
+        return scenes, events
+    for row in events or []:
+        if isinstance(row, dict):
+            row.pop("subject_tracks", None)
+    for row in scenes or []:
+        if isinstance(row, dict):
+            row.pop("subject_detections", None)
+            row.pop("target_subject_evidence", None)
+    return scenes, events
+
+
 # Narrative Character Edit deliberately has a separate, proposed contract.  It
 # must never lower the established Strict Character Montage 80% threshold.
 NARRATIVE_PROPOSED_CONTRACT_VERSION = "narrative-character-edit-6f2-proposed"
@@ -3426,14 +3462,23 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
         block = block_by_event.get(str(event.get("id")))
         if block:
             event["semantic_block_id"] = block.get("id")
-    approved_director_shots = (_narrative_target_shot_ids(semantic_notes, scenes)
-                               if _is_narrative_character_edit(options)
-                               else _validated_director_shot_ids(semantic_notes, scenes))
-    target_reference = (semantic_notes or {}).get("target_subject_reference") if isinstance(semantic_notes, dict) else None
-    if not isinstance(target_reference, dict):
-        target_reference = cinematic_stage6c.build_target_subject_reference(
-            events, approved_director_shots, (semantic_notes or {}).get("target_subject_id", "") if isinstance(semantic_notes, dict) else "",
-            (semantic_notes or {}).get("target_character", target_character) if isinstance(semantic_notes, dict) else target_character)
+    target_identity_required = _target_identity_required(options, semantic_notes, target_character)
+    if target_identity_required:
+        approved_director_shots = (_narrative_target_shot_ids(semantic_notes, scenes)
+                                   if _is_narrative_character_edit(options)
+                                   else _validated_director_shot_ids(semantic_notes, scenes))
+        target_reference = (semantic_notes or {}).get("target_subject_reference") if isinstance(semantic_notes, dict) else None
+        if not isinstance(target_reference, dict):
+            target_reference = cinematic_stage6c.build_target_subject_reference(
+                events, approved_director_shots, (semantic_notes or {}).get("target_subject_id", "") if isinstance(semantic_notes, dict) else "",
+                (semantic_notes or {}).get("target_character", target_character) if isinstance(semantic_notes, dict) else target_character)
+    else:
+        # Ordinary story planning is source-bound by event/shot IDs and does
+        # not require detector-heavy identity matching.  Keeping this branch
+        # free of subject tracks prevents a cached analysis from exhausting
+        # the worker before the timeline can be built.
+        approved_director_shots = []
+        target_reference = None
     target_confirmed_shots = 0
     target_ids = set(_narrative_target_shot_ids(semantic_notes, scenes)) if _is_narrative_character_edit(options) else set()
     if isinstance(target_reference, dict):
@@ -4319,6 +4364,27 @@ def _extract_selected_words(source: Path, plan: dict, options: dict, job: dict, 
         return [], "disabled", warnings
     source_info = _probe(source)
     audio_track = _selected_audio_stream(source_info, options)
+    # A rebuild/resume with a source-bound speech index must not instantiate
+    # the ASR model again merely because the current job did not carry the
+    # in-memory reference from the original worker.  The persisted index is
+    # immutable source-time evidence; reusing it is local and does not change
+    # the AI budget or the ledger.
+    if options.get("reuse_cached_dialogue") or job.get("reuse_cached_dialogue"):
+        context = _speech_job_context(job, source=source, options=options, need_hash=True)
+        if context is not None:
+            _source_info, track, _language, metadata = context
+            found = speech_index.load_matching_index(Path(job.get("dir") or ""), metadata)
+            if found:
+                index_path, index_data = found
+                options["_speech_index_reference"] = {
+                    "path": str(index_path), "version": index_data.get("version"),
+                    "metadata": index_data.get("metadata") or metadata,
+                    "stats": index_data.get("stats") or {},
+                    "word_count": len(index_data.get("words") or []),
+                    "word_fingerprint": cinematic_stage6e.fingerprint(index_data.get("words") or []),
+                    "scene_index_version": "cinematic-scenes-6c",
+                }
+                return _canonical_words(index_data.get("words")), "cached_canonical_source_speech_index", warnings
     cache_path = _job_file(job, "caption-asr-cache.json")
     cache = _json_read(cache_path, {})
     cache = cache if isinstance(cache, dict) else {}
@@ -5170,6 +5236,12 @@ def _incomplete_dialogue_shot_ids(plan: dict) -> list[str]:
     source timestamps as well as the parent-shot identity.
     """
     timeline = plan.get("retained_dialogue_timeline") or {}
+    # ``dialogue_music`` retains the complete source audio for every selected
+    # interval.  An unproven ASR phrase may still affect caption grouping, but
+    # it cannot be cut by the audio policy, so it is not a timeline-recovery
+    # blocker.  The phrase remains persisted as incomplete evidence.
+    if timeline.get("all_source_audio"):
+        return []
     phrases = [phrase for phrase in timeline.get("phrases") or []
                if phrase.get("complete") is False]
     selected = list(plan.get("segments") or [])
@@ -5398,6 +5470,7 @@ def _make_plan_with_dialogue_boundaries(source: Path, source_info: dict, scenes:
             raise Cancelled()
         artifact["plan_attempts"] += 1
         try:
+            _prepare_planning_inputs(planning_scenes, planning_events, options, ai_notes)
             plan = make_plan(source, source_info, planning_scenes, options, music, music_analysis, reason, warnings,
                              ai_notes=ai_notes, events=planning_events, cancel=planner_cancel, progress=progress,
                              search_limits=recovery_limits if recovery_phase else initial_limits)
@@ -7013,7 +7086,11 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
             effect_row["micro_zoom"] = "BLOCKED_NO_COMPOSITION_RESERVE"
         effect_row.update({"segment_index": i, "source_id": seg.get("source_id"), "anchor_class": anchor_class or "target_character"})
         effects_rows.append(effect_row)
-        video_chain = f"[{i}:v]setpts=PTS/{speed:.5f},fps={FPS}"
+        # Every video input and every transition result must share the same
+        # frame clock.  Without an explicit timebase, concat can emit a
+        # microsecond clock while a later source remains at 1/FPS, which
+        # makes xfade fail before any frame is written.
+        video_chain = f"[{i}:v]setpts=PTS/{speed:.5f},fps={FPS},settb=1/{FPS},setpts=N"
         if safe_letterbox:
             # Keep the source aspect ratio but replace dominant black bars by
             # a blurred, dimmed version of the same frame.
@@ -7065,11 +7142,11 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
         trans = _transition_from_segment(segments[i], i)
         if trans:
             out = f"vx{i}"
-            filters.append(f"[{current}][{label}]xfade=transition=fade:duration={trans:.3f}:offset={accumulated - trans:.3f}[{out}]")
+            filters.append(f"[{current}][{label}]xfade=transition=fade:duration={trans:.3f}:offset={accumulated - trans:.3f},settb=1/{FPS},setpts=N[{out}]")
             current, accumulated = out, accumulated + length - trans
         else:
             out = f"vx{i}"
-            filters.append(f"[{current}][{label}]concat=n=2:v=1:a=0[{out}]")
+            filters.append(f"[{current}][{label}]concat=n=2:v=1:a=0,settb=1/{FPS},setpts=N[{out}]")
             current, accumulated = out, accumulated + length
     filters.append(f"[{current}]tpad=stop_mode=clone:stop_duration=1,trim=duration={planned_duration:.3f},setpts=PTS-STARTPTS,fade=t=in:st=0:d=0.25,fade=t=out:st={max(0.0, planned_duration - 0.25):.3f}:d=0.25[vout]")
     audio = None
@@ -7086,19 +7163,28 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
                 filters.append(f"[{audio}][{label}]concat=n=2:v=0:a=1[{out}]")
             audio = out
             audio_accumulated = audio_accumulated + length - trans
-        filters.append(f"[{audio}]asplit=2[original_audio_stem][audio_for_processing]")
-        original_audio_component_label = "original_audio_stem"
+        # The raw selected-audio component is rendered in a separate local
+        # ffmpeg pass below.  Keep only one connected branch in the primary
+        # graph; an unused asplit output makes ffmpeg reject the whole graph.
+        filters.append(f"[{audio}]anull[audio_for_processing]")
+        original_audio_component_label = "external_original_audio_component"
         audio = "audio_for_processing"
         if music_path:
             filters.append(_music_filter(plan, options, music_index, planned_duration))
-            filters.append("[music]asplit=2[music_for_mix][music_stem]")
+            # The music component is also rendered separately from the same
+            # source-bound plan.  Do not leave an unconnected stem in the
+            # primary graph.
+            filters.append("[music]anull[music_for_mix]")
             filters.append(f"[{audio}]volume={float(options.get('speech_volume_db', 0.0)):.2f}dB,"
                            "aresample=192000,aformat=sample_fmts=dbl:sample_rates=192000:channel_layouts=stereo,"
                            "loudnorm=I=-17:TP=-1.5:print_format=none," + cinematic_contract.canonical_audio() + "[voice_mixed]")
             filters.append("[voice_mixed]anull[voice_priority]")
-            filters.append("[voice_priority]asplit=2[voice_for_mix][voice_stem]")
-            voice_component_label = "voice_stem"
-            music_component_label = "music_stem"
+            # The dialogue component is rendered separately from the same
+            # source-bound plan.  Keep the primary graph single-branch so
+            # ffmpeg does not reject an unmapped diagnostic stem.
+            filters.append("[voice_priority]anull[voice_for_mix]")
+            voice_component_label = "external_dialogue_component"
+            music_component_label = "external_music_component"
             character_audio_normalizer = cinematic_contract.normalized_audio().replace(
                 "I=-14:TP=-1.0", "I=-17:TP=-4.0")
             final_audio_normalizer = (character_audio_normalizer
@@ -7124,10 +7210,12 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
                 if options.get("audio_mode") == "dialogue_intro_music" and intro_delay > 0:
                     filters.append(f"[music_for_mix]volume=0:enable='lt(t,{intro_delay:.3f})'[ducked_music_gated]")
                     music_mix = "ducked_music_gated"
-            filters.append(f"[{music_mix}]asplit=2[music_for_program][music_for_reference]")
-            filters.append(f"[music_for_reference]{final_audio_normalizer}[music_only_reference]")
+            # The music-only reference is rendered in a separate local pass;
+            # retaining a second branch here would leave it unmapped after
+            # the primary MP4-only invocation was simplified.
+            filters.append(f"[{music_mix}]anull[music_for_program]")
             filters.append(f"[music_for_program][voice_for_mix]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0,{final_audio_normalizer}[aout]")
-            music_only_reference_label = "music_only_reference"
+            music_only_reference_label = "external_music_only_reference"
             audio = "aout"
         else:
             filters.append(f"[{audio}]volume={float(options.get('speech_volume_db', 0.0)):.2f}dB,"
@@ -7136,9 +7224,10 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
                            cinematic_contract.canonical_audio() + "[voice_normalized]")
             # The final program and the auditable speech component must use
             # distinct consumers of the same graph output. Mapping [aout]
-            # twice makes FFmpeg reject the original-audio branch.
-            filters.append("[voice_normalized]asplit=2[aout][voice_stem]")
-            voice_component_label = "voice_stem"
+            # The dialogue component is rendered in a separate local pass;
+            # an unused asplit output makes the primary graph invalid.
+            filters.append("[voice_normalized]anull[aout]")
+            voice_component_label = "external_dialogue_component"
         audio = "aout"
     elif music_path:
         filters.append(_music_filter(plan, options, music_index, planned_duration).replace("[music]", "[aout]"))
@@ -7200,20 +7289,20 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
     cmd += cinematic_finishing.ffmpeg_metadata_args(options.get("export_metadata") or {},
                                                      audio_language=options.get("audio_language") or options.get("caption_language") or "")
     cmd += ["-movflags", "+faststart", str(render_output)]
-    if voice_component_label:
-        voice_label = "voice_stem" if voice_component_label == "voice_stem" else "aout"
-        cmd += ["-map", f"[{voice_label}]", "-t", f"{planned_duration:.3f}", "-c:a", "pcm_s16le", str(graph_speech_stem)]
-    if original_audio_component_label:
-        cmd += ["-map", f"[{original_audio_component_label}]", "-t", f"{planned_duration:.3f}",
-                "-c:a", "pcm_s16le", str(graph_original_audio)]
-    if music_path and music_component_label == "music_stem":
-        cmd += ["-map", "[music_stem]", "-t", f"{planned_duration:.3f}", "-c:a", "pcm_s16le", str(graph_music_stem)]
-    if music_only_reference_label:
-        cmd += ["-map", f"[{music_only_reference_label}]", "-t", f"{planned_duration:.3f}",
-                "-c:a", "pcm_s16le", str(graph_music_only_reference)]
+    # Keep the primary encode single-purpose.  Mapping the MP4 plus several
+    # PCM/WAV outputs in one FFmpeg invocation made Windows builds fail while
+    # opening one of the secondary audio encoders, leaving no primary output.
+    # The auditable stems are rendered locally below from the same source-bound
+    # plan, so this split does not change the selected media or any AI state.
     began = time.monotonic()
     try:
         _ffmpeg_cancel(cmd, cancel=cancel)
+        if original_audio_component_label and (not graph_original_audio.is_file() or graph_original_audio.stat().st_size <= 0):
+            _render_dialogue_component(source, plan, {**options, "audio_mode": "original_audio"},
+                                       graph_original_audio, cancel=cancel)
+        if music_only_reference_label and music_path and (
+                not graph_music_only_reference.is_file() or graph_music_only_reference.stat().st_size <= 0):
+            _render_music_component(music_path, plan, options, graph_music_only_reference, cancel=cancel)
         if render_output != candidate:
             ass_file = str(captions_ass.resolve()).replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
             fonts_dir = str(config.FONTS_DIR.resolve()).replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
@@ -7236,7 +7325,7 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
         if voice_component_label:
             stem_path = graph_speech_stem
             try:
-                if not stem_path.is_file():
+                if not stem_path.is_file() or stem_path.stat().st_size <= 0:
                     _render_dialogue_component(source, plan, options, stem_path, cancel=cancel)
                 audio_stems["speech_component"] = {"file": stem_path.name, "graph": "same-final-filter-graph", **_audio_metrics(stem_path)}
             except Exception as exc:  # noqa: BLE001
@@ -7244,7 +7333,7 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
         if music_component_label and music_path:
             stem_path = graph_music_stem
             try:
-                if not stem_path.is_file():
+                if not stem_path.is_file() or stem_path.stat().st_size <= 0:
                     _render_music_component(music_path, plan, options, stem_path, cancel=cancel)
                 audio_stems["music_component"] = {"file": stem_path.name, "graph": "same-final-filter-graph", **_audio_metrics(stem_path)}
             except Exception as exc:  # noqa: BLE001
@@ -9858,6 +9947,36 @@ def character_coverage_report(plan: dict, crop_rows: list[dict] | None) -> dict:
             "measurement": "decoded crop diagnostics and final-MP4 foreground pixels tied to multi-view reference; adaptive foreground is not full vertical composition and this is not a human identity judgement"}
 
 
+def _crop_trajectory_valid(rows: list[dict] | None) -> bool:
+    """Validate only geometry that the renderer actually uses as a crop.
+
+    ``letterbox_safe`` preserves the complete source frame, so detector boxes
+    that touch or slightly cross the source edge cannot make that composition
+    technically invalid.  ``adaptive_foreground`` has its own decoded-pixel
+    gate.  Moving crop modes still require every tracked box to be contained.
+    """
+    if not isinstance(rows, list) or not rows:
+        return False
+    for row in rows:
+        try:
+            center_ok = 0.0 <= float(row.get("center_x")) <= 1.0 and 0.0 <= float(row.get("center_y")) <= 1.0
+            if not center_ok:
+                return False
+            if str(row.get("mode") or "") in {"letterbox_safe", "adaptive_foreground"}:
+                continue
+            trajectory = row.get("trajectory") or []
+            for point in trajectory:
+                box = point["box"]
+                if not (0.0 <= float(box.get("x")) <= 1.0 and 0.0 <= float(box.get("y")) <= 1.0 and
+                        0.0 < float(box.get("w")) <= 1.0 and 0.0 < float(box.get("h")) <= 1.0 and
+                        float(box.get("x")) + float(box.get("w")) <= 1.001 and
+                        float(box.get("y")) + float(box.get("h")) <= 1.001):
+                    return False
+        except (TypeError, ValueError, KeyError):
+            return False
+    return True
+
+
 def quality_gate(plan: dict, output: Path, captions_timeline: Path | None = None, captions_ass: Path | None = None) -> dict:
     """Mechanical final checks; it deliberately does not claim artistic acceptance."""
     checks = {}
@@ -9909,19 +10028,7 @@ def quality_gate(plan: dict, output: Path, captions_timeline: Path | None = None
         isinstance(caption_data, dict) and caption_data.get("words") and cinematic_contract.ass_dialogue_count(captions_ass))
     render_contract = _json_read(output.parent / "render-contract.json", {}) if output else {}
     crop_rows = render_contract.get("crop_diagnostics") if isinstance(render_contract, dict) else None
-    crop_valid = isinstance(crop_rows, list) and bool(crop_rows)
-    if crop_valid:
-        for row in crop_rows:
-            try:
-                center_ok = 0.0 <= float(row.get("center_x")) <= 1.0 and 0.0 <= float(row.get("center_y")) <= 1.0
-                trajectory = row.get("trajectory") or []
-                boxes_ok = all(0.0 <= float(point["box"].get("x")) <= 1.0 and 0.0 <= float(point["box"].get("y")) <= 1.0 and
-                               0.0 < float(point["box"].get("w")) <= 1.0 and 0.0 < float(point["box"].get("h")) <= 1.0 and
-                               float(point["box"].get("x")) + float(point["box"].get("w")) <= 1.001 and
-                               float(point["box"].get("y")) + float(point["box"].get("h")) <= 1.001 for point in trajectory)
-                crop_valid = crop_valid and center_ok and boxes_ok
-            except (TypeError, ValueError, KeyError):
-                crop_valid = False
+    crop_valid = _crop_trajectory_valid(crop_rows)
     checks["crop_trajectory"] = crop_valid
     coverage = character_coverage_report(plan, crop_rows)
     character_edit = _is_character_edit(plan) and (bool(plan.get("target_subject_reference")) or

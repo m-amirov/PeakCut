@@ -385,6 +385,48 @@ class CinematicAIPayloadTests(unittest.TestCase):
             self.assertEqual(len(result["recommendations"]), 6)
             self.assertNotIn("event-6", result["director_candidate_event_ids"])
 
+    def test_story_planning_does_not_scan_identity_tracks_or_retain_detector_payloads(self):
+        story_options = {"edit_mode": "cinematic_story"}
+        self.assertFalse(cinematic._target_identity_required(story_options, {}, ""))
+        events = [{"id": "event-1", "start": 0, "end": 2, "shot_ids": ["scene-1"],
+                   "subject_tracks": [{"observations": [{"face_embedding": [0.1] * 256}]}]}]
+        scenes = [{"id": "scene-1", "start": 0, "end": 2, "duration": 2,
+                   "subject_detections": [{"face_embedding": [0.1] * 256}]}]
+        cinematic._prepare_planning_inputs(scenes, events, story_options)
+        self.assertNotIn("subject_tracks", events[0])
+        self.assertNotIn("subject_detections", scenes[0])
+
+    def test_character_planning_keeps_identity_evidence(self):
+        options = {"edit_mode": "character_edit"}
+        self.assertTrue(cinematic._target_identity_required(options, {}, ""))
+        events = [{"id": "event-1", "subject_tracks": [{"id": "track-1"}]}]
+        scenes = [{"id": "scene-1", "subject_detections": [{"track_id": "track-1"}]}]
+        cinematic._prepare_planning_inputs(scenes, events, options)
+        self.assertIn("subject_tracks", events[0])
+        self.assertIn("subject_detections", scenes[0])
+
+    def test_rebuild_reuses_canonical_speech_index_before_loading_asr(self):
+        with tempfile.TemporaryDirectory(prefix="peakcut-speech-replay-") as tmp:
+            source = Path(tmp) / "source.mkv"
+            source.write_bytes(b"source")
+            index_path = Path(tmp) / "speech-index-stage6e1-test.json"
+            index = {"version": "stage6e1-canonical-speech-index-1",
+                     "metadata": {"source_sha256": "source"},
+                     "stats": {"word_count": 1},
+                     "words": [{"w": "hello", "s": 1.0, "e": 1.4}]}
+            job = {"dir": tmp, "source_path": str(source), "reuse_cached_dialogue": True}
+            options = {"audio_mode": "dialogue_music", "caption_mode": "all_dialogue",
+                       "caption_language": "en"}
+            with patch.object(cinematic, "_probe", return_value={"duration": 2.0, "audio_streams": []}), \
+                 patch.object(cinematic, "_speech_job_context", return_value=(
+                     {"duration": 2.0}, {"audio_ordinal": 0}, "en", index["metadata"])), \
+                 patch.object(cinematic.speech_index, "load_matching_index", return_value=(index_path, index)), \
+                 patch("studio.transcribe.transcribe", side_effect=AssertionError("ASR must not load")):
+                words, source_kind, _warnings = cinematic._extract_selected_words(
+                    source, {"segments": [{"source_in": 1.0, "source_out": 1.4}]}, options, job, [])
+            self.assertEqual(source_kind, "cached_canonical_source_speech_index")
+            self.assertEqual(words[0]["w"], "hello")
+
     def test_local_recovery_replays_legacy_paid_response_without_reservation(self):
         with tempfile.TemporaryDirectory(prefix="peakcut-paid-replay-") as tmp:
             root = Path(tmp)

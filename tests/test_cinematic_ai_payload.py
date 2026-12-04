@@ -1,6 +1,7 @@
 """No-call compact cinematic AI payload and structured-response regressions."""
 from __future__ import annotations
 
+import hashlib
 import json
 import tempfile
 import unittest
@@ -9,7 +10,7 @@ from unittest.mock import patch
 
 import httpx
 
-from studio import ai, brain, cinematic, cinematic_stage6d
+from studio import ai, ai_budget, brain, cinematic, cinematic_stage6d
 
 
 def event(event_id="event-1", shot_id="scene-1", frame="frames/frame.jpg", start=1.0):
@@ -353,6 +354,91 @@ class CinematicAIPayloadTests(unittest.TestCase):
             self.assertEqual(result["status"], "available")
             self.assertEqual(result["director_sequence"]["status"], "PASS")
             self.assertEqual(result["recommendations"][0]["event_id"], "event-1")
+
+    def test_discovery_scores_are_not_revalidated_as_director_output(self):
+        with tempfile.TemporaryDirectory(prefix="peakcut-discovery-scope-") as tmp:
+            root = Path(tmp)
+            (root / "frames").mkdir()
+            (root / "frames" / "frame.jpg").write_bytes(b"frame")
+            events = [event(f"event-{i}", f"scene-{i}", start=1.0 + 10 * i)
+                      for i in range(1, 7)]
+            scenes = [{**scene(f"scene-{i}"), "start": 1.0 + 10 * i,
+                       "end": 6.0 + 10 * i} for i in range(1, 7)]
+            (root / "scene-analysis.json").write_text(json.dumps({"scenes": scenes}), encoding="utf-8")
+            options = cinematic.normalize_options({"ai_mode": "enabled", "director_budget_usd": 0.2})
+            blocks = cinematic_stage6d.build_semantic_blocks(events, scenes, [])
+            block_id = next(b["id"] for b in blocks if b["source_event_id"] == "event-1")
+            discovery = {"recommendations": [{"event_id": f"event-{i}", "score": 100 - i,
+                                              "reason": "source-backed event"} for i in range(1, 7)]}
+            director = {"theme": "Theme", "concept": "Concept", "emotional_direction": "Tension",
+                        "opening_hook": "Hook", "build_up": "Build", "climax": "Climax",
+                        "resolution": "Resolution", "caption_intent": "Caption",
+                        "sequence": [{"block_id": block_id, "phase": "climax", "reason": "Payoff",
+                                      "transition_reason": "First", "required_dialogue_unit_ids": []}]}
+            with patch.object(cinematic, "_ask_ai_with_budget",
+                              side_effect=[(discovery, "mock-discovery", 10),
+                                           (director, "mock-director", 12)]):
+                result = cinematic._ai_scene_notes({"dir": str(root), "id": "job-scope"},
+                                                   events, options, {}, {"title": "music"})
+            self.assertEqual(result["director_response_status"], "LIVE_SOURCE_BOUND", result)
+            self.assertEqual(result["director_sequence"]["status"], "PASS")
+            self.assertEqual(len(result["recommendations"]), 6)
+            self.assertNotIn("event-6", result["director_candidate_event_ids"])
+
+    def test_local_recovery_replays_legacy_paid_response_without_reservation(self):
+        with tempfile.TemporaryDirectory(prefix="peakcut-paid-replay-") as tmp:
+            root = Path(tmp)
+            job = {"dir": str(root), "source_sha256": "source", "recovery_local_only": True}
+            options = {"ai_budget_usd": 0.2}
+            purpose, model, prompt = "Cinematic final semantic plan", "test-model", "original prompt"
+            schema = brain.CINEMATIC_DIRECTOR_TRANSPORT_SCHEMA
+            images = [(b"original-image", "image/jpeg")]
+            provider_prompt = ai._json_object_prompt(prompt, schema)
+            raw = '{"sequence": []}'
+            response = json.loads(raw)
+            digest = ai_budget.response_hash(response)
+            key = ai_budget.BudgetLedger.request_key(provider_prompt, model, purpose, multimodal=True)
+            ledger_path = root / "ai-budget-ledger.json"
+            ledger = ai_budget.BudgetLedger(ledger_path, 0.2, 2048)
+            reservation = ledger.reserve(request_key=key, purpose=purpose, model=model,
+                                         estimated_cost_usd=0.01, multimodal=True, image_billing_available=True)
+            ledger.settle(reservation["reservation_id"], status="success", actual_cost_usd=0.005,
+                          response_hash=digest)
+            manifest_path = root / "ai-request-director.json"
+            manifest = {"status": "SUCCESS", "paid_call_made": True, "purpose": purpose,
+                        "model": model, "request_key": key, "reservation_id": reservation["reservation_id"],
+                        "response_hash": digest, "payload": cinematic._ai_payload_manifest(provider_prompt, images),
+                        "transport": {"mode": "json_object", "schema_sha256": hashlib.sha256(
+                            json.dumps(schema, ensure_ascii=False, sort_keys=True,
+                                       separators=(",", ":")).encode("utf-8")).hexdigest()},
+                        "audit": {"raw_response_text": raw, "raw_response_sha256": hashlib.sha256(raw.encode()).hexdigest()}}
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            ledger_before, manifest_before = ledger_path.read_bytes(), manifest_path.read_bytes()
+            audit = {}
+            with patch.object(brain, "ask_ai") as provider:
+                result = cinematic._ask_ai_with_budget(job, options, prompt, purpose=purpose, model=model,
+                                                      schema=schema, images=images, audit=audit,
+                                                      structured_mode="json_object")
+                self.assertEqual(result, (response, model, 0))
+                self.assertTrue(audit["replayed"])
+                for changed_prompt, changed_images in ((prompt + " changed", images),
+                                                       (prompt, [(b"changed", "image/jpeg")])):
+                    with self.assertRaises(ai_budget.BudgetBlocked):
+                        cinematic._ask_ai_with_budget(job, {}, changed_prompt, purpose=purpose, model=model,
+                                                     schema=schema, images=changed_images, structured_mode="json_object")
+                provider.assert_not_called()
+            self.assertEqual(ledger_path.read_bytes(), ledger_before)
+            self.assertEqual(manifest_path.read_bytes(), manifest_before)
+
+    def test_local_recovery_never_calls_provider_on_missing_checkpoint(self):
+        with tempfile.TemporaryDirectory(prefix="peakcut-local-recovery-") as tmp:
+            job = {"dir": tmp, "recovery_local_only": True}
+            with patch.object(brain, "ask_ai") as provider:
+                with self.assertRaises(ai_budget.BudgetBlocked):
+                    cinematic._ask_ai_with_budget(job, {}, "prompt", purpose="Cinematic semantic montage",
+                                                 model="test-model")
+                provider.assert_not_called()
+            self.assertFalse((Path(tmp) / "ai-budget-ledger.json").exists())
 
     def test_director_retry_reuses_validated_discovery_without_provider_call(self):
         with tempfile.TemporaryDirectory(prefix="peakcut-director-only-") as tmp:

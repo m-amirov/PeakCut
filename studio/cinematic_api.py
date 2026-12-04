@@ -1,0 +1,183 @@
+"""Cinematic and music HTTP routes.
+
+The router keeps upload, music-library and Cinematic job lifecycle endpoints
+together while preserving the public server URL and auth gate."""
+
+import json
+import os
+from pathlib import Path
+
+from fastapi import APIRouter, Body, File, Form, HTTPException, UploadFile
+
+from . import cinematic, config, ctx
+
+router = APIRouter()
+# ================================================================ cinematic edit and local music
+def _cinematic_upload(file: UploadFile, allowed: set[str]) -> Path:
+    ext = Path(file.filename or "").suffix.lower()
+    if ext not in allowed:
+        raise HTTPException(400, "That file type is not supported here.")
+    root = config.TMP_DIR / "cinematic-incoming"
+    root.mkdir(parents=True, exist_ok=True)
+    path = root / (os.urandom(10).hex() + ext)
+    try:
+        with path.open("wb") as out:
+            while chunk := file.file.read(4 * 1024 * 1024):
+                out.write(chunk)
+        return path
+    except OSError:
+        path.unlink(missing_ok=True)
+        raise HTTPException(507, "PeakCut could not save this file.")
+
+
+@router.get("/api/music")
+def music_library(q: str = "", genre: str = "", mood: str = "", favorite: int = 0, min_bpm: float | None = None,
+                  max_bpm: float | None = None, min_duration: float | None = None, max_duration: float | None = None):
+    try:
+        tracks = cinematic.list_music({"q": q[:120], "genre": genre[:40], "mood": mood[:40], "favorite": True if favorite else None,
+                                       "min_bpm": min_bpm, "max_bpm": max_bpm, "min_duration": min_duration, "max_duration": max_duration})
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return {"tracks": tracks,
+            "categories": sorted({x for t in cinematic.list_music() for x in (t.get("genres") or [])})}
+
+
+@router.post("/api/music/import")
+def music_import(file: UploadFile = File(...), title: str = Form(""), artist: str = Form(""), genres: str = Form(""), moods: str = Form(""),
+                 source_url: str = Form(""), license_type: str = Form(""), license_url: str = Form(""), license_text: str = Form(""),
+                 attribution: str = Form(""), allowed_platforms: str = Form(""), license_confirmed: str = Form("false"),
+                 content_id_status: str = Form("unknown")):
+    path = _cinematic_upload(file, cinematic.MUSIC_EXTS)
+    try:
+        return cinematic.import_music(path, {"title": title, "artist": artist, "genres": genres, "moods": moods,
+                                             "source_url": source_url, "license_type": license_type, "license_url": license_url,
+                                             "license_text": license_text, "attribution": attribution,
+                                             "allowed_platforms": allowed_platforms, "license_confirmed": license_confirmed.lower() == "true",
+                                             "content_id_status": content_id_status})
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    finally:
+        path.unlink(missing_ok=True)
+
+
+@router.post("/api/music/upload")
+def music_upload(file: UploadFile = File(...)):
+    path = _cinematic_upload(file, cinematic.MUSIC_EXTS)
+    try:
+        return cinematic.temp_music(path)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    finally:
+        path.unlink(missing_ok=True)
+
+
+@router.post("/api/cinematic/music-preview")
+def cinematic_music_preview(body: dict = Body(...)):
+    try:
+        options = cinematic.normalize_options(body if isinstance(body, dict) else {})
+        music, reason, warnings = cinematic.choose_music(options, options["duration"], record_usage=False)
+        if not music:
+            return {"status": "music_required" if options["music_source"] == "auto" else "original_audio",
+                    "title": "", "reason": reason, "warnings": warnings}
+        decoded = cinematic.verify_music_decode(Path(music["path"]))
+        return {"status": "selected", "title": music.get("title") or Path(music["path"]).stem,
+                "track_id": music.get("track_id", ""), "duration": decoded.get("duration", 0),
+                "segment": {"start": options["music_start_offset"], "end": options["music_start_offset"] + options["duration"]},
+                "reason": reason, "warnings": warnings}
+    except (FileNotFoundError, ValueError, RuntimeError) as e:
+        raise HTTPException(400, str(e))
+
+
+@router.put("/api/music/{tid}")
+def music_edit(tid: str, body: dict = Body(...)):
+    try:
+        return cinematic.update_music(tid, body)
+    except FileNotFoundError as e:
+        raise HTTPException(404, str(e))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@router.post("/api/music/{tid}/analyze")
+def music_analyze(tid: str):
+    try:
+        return cinematic.reanalyze_music(tid)
+    except FileNotFoundError as e:
+        raise HTTPException(404, str(e))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@router.delete("/api/music/{tid}")
+def music_drop(tid: str, body: dict = Body(...)):
+    try:
+        return cinematic.delete_music(tid, bool(body.get("confirm")))
+    except PermissionError as e:
+        raise HTTPException(409, str(e))
+    except FileNotFoundError as e:
+        raise HTTPException(404, str(e))
+
+
+@router.get("/api/cinematic/jobs")
+def cinematic_jobs():
+    return cinematic.list_jobs(ctx.uid())
+
+
+@router.post("/api/cinematic/upload")
+def cinematic_upload_video(video: UploadFile = File(...), options: str = Form("{}")):
+    path = _cinematic_upload(video, cinematic.VIDEO_EXTS)
+    try:
+        try:
+            raw = json.loads(options)
+        except ValueError:
+            raw = {}
+        return cinematic.create_job(ctx.uid(), path, video.filename or "source.mp4", raw if isinstance(raw, dict) else {})
+    except (ValueError, RuntimeError) as e:
+        raise HTTPException(400, str(e))
+    finally:
+        path.unlink(missing_ok=True)
+
+
+def cinematic_or_404(jid: str):
+    job = cinematic.get_job(ctx.uid(), jid)
+    if not job:
+        raise HTTPException(404, "No such cinematic edit.")
+    return job
+
+
+@router.post("/api/cinematic/jobs/{jid}/cancel")
+def cinematic_cancel(jid: str):
+    try:
+        return cinematic.cancel_job(ctx.uid(), jid)
+    except FileNotFoundError as e:
+        raise HTTPException(404, str(e))
+
+
+@router.delete("/api/cinematic/jobs/{jid}")
+def cinematic_delete(jid: str):
+    try:
+        return cinematic.delete_job(ctx.uid(), jid)
+    except FileNotFoundError as e:
+        raise HTTPException(404, str(e))
+    except ValueError as e:
+        raise HTTPException(409, str(e))
+
+
+@router.post("/api/cinematic/jobs/{jid}/rebuild")
+def cinematic_rebuild(jid: str):
+    try:
+        return cinematic.rebuild(ctx.uid(), jid)
+    except FileNotFoundError as e:
+        raise HTTPException(404, str(e))
+    except ValueError as e:
+        raise HTTPException(409, str(e))
+
+
+@router.post("/api/cinematic/jobs/{jid}/render")
+def cinematic_render_again(jid: str, body: dict = Body(default={})):
+    try:
+        return cinematic.rerender(ctx.uid(), jid, body if isinstance(body, dict) else {})
+    except FileNotFoundError as e:
+        raise HTTPException(404, str(e))
+    except ValueError as e:
+        raise HTTPException(409, str(e))

@@ -7931,26 +7931,25 @@ def rebuild(uid: str, jid: str) -> dict:
     snapshot = _preserve_recovery_snapshot(job)
     saved_ai = _json_read(_job_file(job, "ai-scene-selection.json"), {})
     effective_options = job.get("effective_options") or job.get("options") or {}
-    saved_events_data = _json_read(_job_file(job, "event-analysis.json"), {})
-    saved_events = saved_events_data.get("events") if isinstance(saved_events_data, dict) else []
     resume_ai = (str(effective_options.get("ai_mode") or "").lower() == "enabled" and
                  not _final_director_response_is_valid(
                      saved_ai,
                      allow_cached=bool(job.get("reuse_cached_director_notes") or
                                        _is_narrative_character_edit(effective_options))))
-    director_retry_only = bool(resume_ai and _cached_discovery_response_is_valid(
-        job, saved_ai, effective_options, saved_events if isinstance(saved_events, list) else []))
-    job.update(status="queued", stage="Waiting to retry AI from saved analysis" if resume_ai else "Waiting to rebuild edit plan",
+    # Rebuild is a local action, not approval of a new provider charge.
+    director_retry_only = False
+    job.update(status="queued", stage="Waiting to replay saved AI responses" if resume_ai else "Waiting to rebuild edit plan",
                progress=0.0, error="", cancel_requested=False, repeat=False,
                rebuild_plan=True,
                resume_from_ai_stage=bool(resume_ai), reuse_cached_scene_analysis=True,
                reuse_cached_event_analysis=True, reuse_cached_dialogue=True,
-               director_retry_only=director_retry_only, recovery_snapshot=snapshot)
-    if director_retry_only:
-        job["_cached_discovery_notes"] = dict(saved_ai)
+               director_retry_only=director_retry_only, recovery_snapshot=snapshot,
+               recovery_local_only=True)
+    job.pop("_cached_discovery_notes", None)
     _json_write(_job_file(job, "recovery-plan.json"), {
         "version": "peakcut-recovery-plan-1",
-        "status": "READY_TO_RETRY_FROM_SAVED_ANALYSIS" if resume_ai else "READY_TO_REBUILD_FROM_SAVED_ANALYSIS",
+        "status": "READY_TO_REPLAY_SAVED_RESPONSES" if resume_ai else "READY_TO_REBUILD_FROM_SAVED_ANALYSIS",
+        "paid_operations_allowed": False,
         "job_id": job.get("id"), "source_sha256": job.get("source_sha256"),
         "resume_from": "ai_scene_selection" if resume_ai else "saved_analysis",
         "director_retry_only": director_retry_only,
@@ -7959,7 +7958,7 @@ def rebuild(uid: str, jid: str) -> dict:
         "reusable_artifacts": ["scene-analysis.json", "event-analysis.json", "frames/",
                                 "dialogue-search.json", "music-analysis.json", "source-provenance.json"],
         "failed_diagnostics_preserved_at": snapshot,
-        "note": "The worker reuses compatible source-bound analysis and applies the budget preflight before any provider request."
+        "note": "Only verified settled responses may be replayed. Missing checkpoints require a separate paid operation."
     })
     _save_job(job)
     _queue.put(jid)
@@ -8054,6 +8053,78 @@ def _update(job: dict, **values):
     _save_job(job)
 
 
+def _replay_paid_ai_response(job: dict, prompt: str, *, purpose: str, model: str,
+                             schema=None, images=None, audio=None, audit=None,
+                             structured_mode: str = "auto"):
+    """Read an already settled response without a reservation or provider call."""
+    from . import ai as ai_layer
+
+    provider_prompt = str(prompt)
+    if str(structured_mode or "auto") == "json_object":
+        provider_prompt = ai_layer._json_object_prompt(provider_prompt, schema or {})
+    payload = _ai_payload_manifest(provider_prompt, images, audio)
+    schema_hash = hashlib.sha256(json.dumps(schema or {}, ensure_ascii=False,
+                                               sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+    ledger_path = Path(str(job.get("ai_budget_ledger_path") or (Path(job["dir"]) / "ai-budget-ledger.json")))
+    ledger = _json_read(ledger_path, {})
+    ledger_attempts = ledger.get("attempts", []) if isinstance(ledger, dict) else []
+    current = _ai_request_artifact_path(job, purpose)
+    history = current.parent / "recovery-history"
+    paths = [current, *sorted(history.glob("*/" + current.name), reverse=True)]
+    for path in paths:
+        manifest = _json_read(path, {})
+        if not isinstance(manifest, dict):
+            continue
+        if (manifest.get("status") != "SUCCESS" or manifest.get("paid_call_made") is not True
+                or manifest.get("purpose") != purpose or manifest.get("model") != model
+                or manifest.get("payload") != payload):
+            continue
+        if manifest.get("source_sha256") and manifest.get("source_sha256") != job.get("source_sha256"):
+            continue
+        transport = manifest.get("transport") or {}
+        if (not isinstance(transport, dict) or transport.get("mode") != str(structured_mode or "auto")
+                or transport.get("schema_sha256") != schema_hash):
+            continue
+        digest = manifest.get("response_hash")
+        request_key = ai_budget.BudgetLedger.request_key(
+            provider_prompt, model, manifest.get("ledger_purpose") or purpose, multimodal=bool(images or audio))
+        if not digest or manifest.get("request_key") != request_key or not manifest.get("reservation_id"):
+            continue
+        if not any(isinstance(row, dict) and row.get("status") == "success"
+                   and row.get("reservation_id") == manifest.get("reservation_id")
+                   and row.get("request_key") == request_key and row.get("model") == model
+                   and row.get("response_hash") == digest for row in ledger_attempts):
+            continue
+        response = manifest.get("response")
+        if "response" not in manifest:
+            saved_audit = manifest.get("audit") or {}
+            if not isinstance(saved_audit, dict):
+                continue
+            raw = saved_audit.get("raw_response_text")
+            if (not isinstance(raw, str) or not raw
+                    or hashlib.sha256(raw.encode("utf-8")).hexdigest() != saved_audit.get("raw_response_sha256")):
+                continue
+            try:
+                response = json.loads(raw)
+            except ValueError:
+                response = None
+            if ai_budget.response_hash(response) != digest:
+                try:
+                    response = ai_layer._parse(raw)
+                except (ValueError, ai_layer.AIError):
+                    continue
+        if ai_budget.response_hash(response) != digest:
+            continue
+        if audit is not None:
+            audit.update(replayed=True, input_tokens=0, output_tokens=0, tokens=0,
+                         response_hash=digest, provider_cost_usd=0.0,
+                         checkpoint=str(path.relative_to(current.parent)))
+        return response, model, 0
+    raise ai_budget.BudgetBlocked(
+        "Local recovery: no matching settled AI response checkpoint for " + purpose +
+        "; no provider request was made.")
+
+
 def _ask_ai_with_budget(job: dict, options: dict, prompt: str, *, purpose: str,
                         model: str, schema: dict | None = None, images=None,
                         audio=None, timeout=None, temperature=0.4, cheap=False,
@@ -8061,7 +8132,11 @@ def _ask_ai_with_budget(job: dict, options: dict, prompt: str, *, purpose: str,
                         attempts: int = 1, output_token_limit: int | None = None,
                         max_input_tokens: int | None = None,
                         structured_mode: str = "auto"):
-    """Call ``brain.ask_ai`` only after a persistent fail-closed reservation."""
+    """Replay local recovery, or call the provider after a persistent reservation."""
+    if job.get("recovery_local_only"):
+        return _replay_paid_ai_response(job, prompt, purpose=purpose, model=model, schema=schema,
+                                        images=images, audio=audio, audit=audit,
+                                        structured_mode=structured_mode)
     from . import brain
     budget = options.get("ai_budget_usd")
     if budget is None:
@@ -8161,6 +8236,8 @@ def _ask_ai_with_budget(job: dict, options: dict, prompt: str, *, purpose: str,
                   response_hash=ai_budget.response_hash(result[0] if isinstance(result, tuple) else result))
     artifact.update(status="SUCCESS", paid_call_made=True, audit=audit or {},
                     actual_cost_usd=actual, usage_status=usage_status,
+                    source_sha256=job.get("source_sha256"),
+                    response=result[0] if isinstance(result, tuple) else result,
                     response_hash=ai_budget.response_hash(result[0] if isinstance(result, tuple) else result))
     _write_ai_request_artifact(job, purpose, artifact)
     return result
@@ -8926,7 +9003,10 @@ def _director_budget_report(job: dict, options: dict, *, status: str, source: st
             "retry_reservation": plan.get("retry_reservation", "separate_on_explicit_retry"),
             "pricing_source": "local OpenRouter price snapshot; live model availability/pricing recheck required before any paid request",
             "pricing": {model: ai_budget.model_pricing(model) for model in (discovery_model, director_model)},
-            "new_paid_ai_calls": paid_calls, "new_paid_ai_calls_usd": round(paid_cost, 8),
+            "historical_manifest_paid_calls": paid_calls,
+            "historical_manifest_paid_cost_usd": round(paid_cost, 8),
+            "new_paid_ai_calls": 0 if job.get("recovery_local_only") else paid_calls,
+            "new_paid_ai_calls_usd": 0.0 if job.get("recovery_local_only") else round(paid_cost, 8),
             "ledger_status": ledger_status, "ledger_remaining_usd": remaining,
             "permission": permission, "note": note,
             "ledger_spent_usd": (snapshot.get("spent_usd") if ledger_path.is_file() else None),
@@ -9352,28 +9432,30 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
     from . import brain
     discovery_schema = brain.CINEMATIC_DISCOVERY_SCHEMA
     director_schema = brain.CINEMATIC_DIRECTOR_TRANSPORT_SCHEMA
-    preflight = _director_budget_plan(
-        job, options,
-        request_previews={"discovery": {"model": primary_model, "prompt": prompt, "images": discovery_images,
-                                        "output_token_limit": options.get("ai_discovery_output_token_limit"),
-                                        "max_input_tokens": AI_DISCOVERY_MAX_TEXT_TOKENS},
-                          "director": {"model": director_model, "prompt": director_preview_prompt,
-                                       "images": payloads["director_images"],
-                                       "output_token_limit": options.get("ai_director_output_token_limit"),
-                                       "max_input_tokens": AI_DIRECTOR_MAX_TEXT_TOKENS,
-                                       "structured_mode": "json_object", "schema": director_schema}})
-    job["_director_budget_preflight"] = preflight
-    allowed, reason, remaining = _director_budget_preflight(job, options, preflight)
-    if not allowed:
-        return {"status": "blocked", "model": primary_model, "director_model": director_model,
-                "calls": 0, "tokens": 0, "estimated_cost_usd": preflight.get("max_expected_cost_usd"),
-                "failure_kind": "BUDGET_PREFLIGHT", "director_response_status": "BUDGET_PREFLIGHT_FAILED",
-                "budget_preflight": {**preflight, "remaining_usd": remaining}, "error": reason}
+    local_replay = bool(job.get("recovery_local_only"))
+    if not local_replay:
+        preflight = _director_budget_plan(
+            job, options,
+            request_previews={"discovery": {"model": primary_model, "prompt": prompt, "images": discovery_images,
+                                            "output_token_limit": options.get("ai_discovery_output_token_limit"),
+                                            "max_input_tokens": AI_DISCOVERY_MAX_TEXT_TOKENS},
+                              "director": {"model": director_model, "prompt": director_preview_prompt,
+                                           "images": payloads["director_images"],
+                                           "output_token_limit": options.get("ai_director_output_token_limit"),
+                                           "max_input_tokens": AI_DIRECTOR_MAX_TEXT_TOKENS,
+                                           "structured_mode": "json_object", "schema": director_schema}})
+        job["_director_budget_preflight"] = preflight
+        allowed, reason, remaining = _director_budget_preflight(job, options, preflight)
+        if not allowed:
+            return {"status": "blocked", "model": primary_model, "director_model": director_model,
+                    "calls": 0, "tokens": 0, "estimated_cost_usd": preflight.get("max_expected_cost_usd"),
+                    "failure_kind": "BUDGET_PREFLIGHT", "director_response_status": "BUDGET_PREFLIGHT_FAILED",
+                    "budget_preflight": {**preflight, "remaining_usd": remaining}, "error": reason}
     try:
         audit = {}
         attempts = [{"stage": "discovery", "requested_model": primary_model, "input_event_ids": [x["event_id"] for x in discovery_rows],
                      "image_count": len(discovery_images), "status": "started"}]
-        if options.get("semantic_director_only") or options.get("_director_retry_only"):
+        if not local_replay and (options.get("semantic_director_only") or options.get("_director_retry_only")):
             # Reuse the existing Discovery/index result; this run may spend
             # its bounded AI allowance only on the new semantic Director.
             cached_notes = options.get("_cached_discovery_notes")
@@ -9392,7 +9474,8 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                                                     images=discovery_images, audit=audit, model=primary_model,
                                                     output_token_limit=int(options.get("ai_discovery_output_token_limit") or 1024),
                                                     max_input_tokens=AI_DISCOVERY_MAX_TEXT_TOKENS)
-                attempts[-1].update(status="success", used_model=model, input_tokens=audit.get("input_tokens", 0),
+                attempts[-1].update(status="reused" if local_replay else "success", used_model=model,
+                                    input_tokens=audit.get("input_tokens", 0),
                                     output_tokens=audit.get("output_tokens", 0))
             except Exception as exc:
                 attempts[-1].update(status="failed", error=str(exc)[:240])
@@ -9492,7 +9575,7 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                 final_prompt = payloads["director_prompt"] + \
                                "\nValidated Discovery review (use only as candidate scores, not as the final order):\n" + \
                                json.dumps(answer, ensure_ascii=False, separators=(",", ":"))
-                if options.get("_director_retry_only"):
+                if not local_replay and options.get("_director_retry_only"):
                     retry_preflight = _director_budget_plan(
                         job, options,
                         request_previews={"director": {
@@ -9516,20 +9599,24 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                     timeout=120, cheap=False, images=director_images, audit=final_audit, model=final_model,
                     output_token_limit=int(options.get("ai_director_output_token_limit") or 2048),
                     max_input_tokens=AI_DIRECTOR_MAX_TEXT_TOKENS, structured_mode="json_object")
-                attempts[-1].update(status="success", used_model=final_used, input_tokens=final_audit.get("input_tokens", 0),
+                attempts[-1].update(status="reused" if local_replay else "success", used_model=final_used,
+                                    input_tokens=final_audit.get("input_tokens", 0),
                                     output_tokens=final_audit.get("output_tokens", 0))
                 director_used_model = final_used
                 final_answer, transport_validation = _normalize_director_transport_response(
                     final_answer, director_rows, semantic_blocks, recs, options)
                 final_validation = _event_recommendation_validation(
                     {"status": "available", "recommendations": final_answer.get("recommendations")}, events,
-                    allowed_event_ids=director_ids, allow_legacy_source_id=False, require_reason=True)
+                    # Scores are restored from validated Discovery, not emitted
+                    # by the Final Director. Its sequence uses Director scope.
+                    allowed_event_ids=[row["event_id"] for row in discovery_rows],
+                    allow_legacy_source_id=False, require_reason=True)
                 final_recs = final_validation["recommendations"]
                 final_sequence = cinematic_stage6d.director_sequence(final_answer, semantic_blocks)
                 final_source_validation = transport_validation
                 if (final_validation["status"] == "PASS" and final_sequence.get("status") == "PASS" and
                         final_source_validation.get("status") == "PASS"):
-                    director_response_status = "LIVE_SOURCE_BOUND"
+                    director_response_status = "REUSED_SOURCE_BOUND" if local_replay else "LIVE_SOURCE_BOUND"
                     answer, recs, model, spent, concept = final_answer, final_recs, final_used, spent + final_spent, str(final_answer.get("concept") or concept)[:300]
                     estimated += cost(final_audit, final_used)
                 else:
@@ -9575,7 +9662,8 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
         sequence = cinematic_stage6d.director_sequence(answer if isinstance(answer, dict) else {}, semantic_blocks)
         result = {"status": "available", "model": director_used_model or discovery_used_model,
                   "discovery_model": discovery_used_model, "director_model": director_used_model or final_model,
-                  "calls": len(attempts), "tokens": spent,
+                  "calls": 0 if local_replay else len(attempts), "tokens": spent,
+                  "local_replay": local_replay,
                   "input_tokens": audit.get("input_tokens", 0) + (final_audit.get("input_tokens", 0) if 'final_audit' in locals() else 0),
                   "output_tokens": audit.get("output_tokens", 0) + (final_audit.get("output_tokens", 0) if 'final_audit' in locals() else 0),
                   "estimated_cost_usd": round(estimated, 8),
@@ -9623,7 +9711,7 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
         raise
 
     except Exception as e:  # noqa: BLE001
-        return {"status": "blocked", "model": primary_model, "calls": 1, "attempts": [{"stage": "discovery", "requested_model": primary_model,
+        return {"status": "blocked", "model": primary_model, "calls": 0 if local_replay else 1, "attempts": [{"stage": "discovery", "requested_model": primary_model,
                                                                                               "status": "failed", "error": str(e)[:240]}],
                 "failure_kind": "PROVIDER_REQUEST_FAILED" if getattr(e, "status_code", None) else "AI_PIPELINE_ERROR",
                 "director_response_status": "REQUEST_FAILED", "http_status": getattr(e, "status_code", None),
@@ -9637,6 +9725,9 @@ def _final_director_response_is_valid(ai_notes: dict | None, allow_cached=False)
     if ai_notes.get("final_model_note"):
         return False
     response_status = str(ai_notes.get("director_response_status") or "").upper()
+    if ai_notes.get("local_replay") and response_status == "REUSED_SOURCE_BOUND":
+        return all(isinstance(ai_notes.get(key), dict) and ai_notes[key].get("status") == "PASS"
+                   for key in ("director_validation", "director_transport_validation", "director_sequence"))
     if allow_cached and response_status in {"LIVE_SOURCE_BOUND", "REUSED_SOURCE_BOUND"}:
         validation = ai_notes.get("director_validation")
         sequence = ai_notes.get("director_sequence")
@@ -10184,7 +10275,7 @@ def _run_job(job: dict):
         # A failed AI job is marked for a plan rebuild so the persisted source
         # analysis can be reused.  When the saved AI response is missing or
         # invalid, keep the normal AI branch: its reuse flags prevent a full
-        # scan while its budget gate performs the requested provider retry.
+        # scan while the local replay gate verifies the original paid checkpoints.
         rebuild_requested = bool(job.pop("rebuild_plan", False)) and not bool(job.get("resume_from_ai_stage"))
         # A current planner may still produce a deliberately invalid plan in
         # tests or after an interrupted edit; let Quality Gate reject that

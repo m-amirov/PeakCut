@@ -74,6 +74,7 @@ def main() -> int:
                 ("cinematic AI Director activation and multimodal budget", ["tests/test_cinematic_ai_activation.py"]),
                 ("cinematic compact AI payloads and structured Director responses", ["tests/test_cinematic_ai_payload.py"]),
                 ("cinematic AI failure recovery, cache reuse and mode routing", ["tests/test_cinematic_recovery.py"]),
+                ("cinematic automatic dialogue-boundary recovery", ["tests/test_cinematic_dialogue_recovery.py"]),
                 ("cinematic source storage: dry-run, hard links and deletion", ["tests/test_storage_dedup.py"]),
                 ("cinematic Stage 6B.2: Russian locale and runtime UI provenance", ["tests/test_ui_i18n.py"]),
                 ("abuse and limits", ["tests/test_abuse.py", BASE, str(ROOT)]),

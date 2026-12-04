@@ -41,6 +41,14 @@ AI_DISCOVERY_MAX_TEXT_TOKENS = 12_000
 AI_DIRECTOR_MAX_TEXT_TOKENS = 20_000
 FPS = 30
 DURATION_TOLERANCE = 2 / FPS
+DIALOGUE_BOUNDARY_RECOVERY_VERSION = "cinematic-dialogue-boundary-recovery-1"
+DIALOGUE_BOUNDARY_RECOVERY_MAX_ATTEMPTS = 4
+DIALOGUE_BOUNDARY_RECOVERY_MAX_SECONDS = 45.0
+DIALOGUE_BOUNDARY_RECOVERY_MAX_MEMORY_BYTES = 256 * 1024 * 1024
+DIALOGUE_BOUNDARY_RECOVERY_MAX_CANDIDATES = 24
+DIALOGUE_BOUNDARY_RECOVERY_MAX_DIAGNOSTIC_SEGMENTS = 256
+DIALOGUE_BOUNDARY_RECOVERY_MAX_DIAGNOSTIC_PHRASES = 64
+DIALOGUE_BOUNDARY_RECOVERY_MAX_DIAGNOSTIC_INTERVALS = 256
 MUSIC_EXTS = {".mp3", ".wav", ".m4a", ".flac", ".ogg"}
 VIDEO_EXTS = {".mp4", ".mkv", ".mov"}
 ATMOSPHERE_TAGS = {
@@ -2973,6 +2981,8 @@ def _strict_vertical_preflight(source: Path, source_info: dict, scenes: list[dic
     # an approval or a bypass of the strict vertical gate.
     narrative_ids = {str(value) for value in (options or {}).get("_stage6e_narrative_candidate_ids", []) if value}
     approved_ids.update(narrative_ids)
+    recovery_ids = {str(value) for value in (options or {}).get("_dialogue_boundary_recovery_candidate_ids", []) if value}
+    approved_ids.update(recovery_ids)
     narrative_segments = {}
     for row in (options or {}).get("_stage6e_narrative_intervals") or []:
         if not isinstance(row, dict) or not row.get("source_id"):
@@ -4703,6 +4713,356 @@ def prepare_captions(job: dict, source: Path, plan: dict, options: dict, existin
             "srt_file": "captions.srt"}
 
 
+def _dialogue_boundary_parent_id(value) -> str:
+    """Return the immutable scene id for a recovery sub-interval id."""
+    return str(value or "").split("::", 1)[0]
+
+
+def _dialogue_boundary_phrase_bounds(phrase: dict):
+    starts, ends = [], []
+    for key in ("source_s", "source_start"):
+        if phrase.get(key) is not None:
+            try:
+                starts.append(float(phrase[key]))
+            except (TypeError, ValueError):
+                pass
+    for key in ("source_e", "source_end"):
+        if phrase.get(key) is not None:
+            try:
+                ends.append(float(phrase[key]))
+            except (TypeError, ValueError):
+                pass
+    if starts and ends and max(ends) > min(starts):
+        return min(starts), max(ends)
+    for word in phrase.get("words") or phrase.get("source_words") or []:
+        try:
+            starts.append(float(word.get("source_s", word.get("s"))))
+            ends.append(float(word.get("source_e", word.get("e"))))
+        except (AttributeError, TypeError, ValueError):
+            continue
+    if starts and ends and max(ends) > min(starts):
+        return min(starts), max(ends)
+    return None
+
+
+def _dialogue_boundary_phrase_records(plan: dict) -> list[dict]:
+    records = []
+    timeline = plan.get("retained_dialogue_timeline") or {}
+    for phrase in timeline.get("phrases") or []:
+        if phrase.get("complete") is not False:
+            continue
+        source_ids = [str(value) for value in (phrase.get("source_segments") or []) if value]
+        if not source_ids and phrase.get("source_segment"):
+            source_ids = [str(phrase.get("source_segment"))]
+        bounds = _dialogue_boundary_phrase_bounds(phrase)
+        if not source_ids or not bounds or bounds[1] <= bounds[0]:
+            continue
+        words = phrase.get("words") or phrase.get("source_words") or []
+        records.append({"phrase": phrase, "source_ids": source_ids,
+                        "start": round(float(bounds[0]), 3), "end": round(float(bounds[1]), 3),
+                        "words": words,
+                        "text": str(phrase.get("text") or "")[:600]})
+    return records
+
+
+def _dialogue_boundary_bounded_intervals(intervals: dict | None) -> dict:
+    """Keep recovery evidence bounded while retaining exact source timestamps."""
+    bounded = {}
+    count = 0
+    for source_id, rows in (intervals or {}).items():
+        if count >= DIALOGUE_BOUNDARY_RECOVERY_MAX_DIAGNOSTIC_INTERVALS:
+            break
+        kept = []
+        for row in rows or []:
+            if count >= DIALOGUE_BOUNDARY_RECOVERY_MAX_DIAGNOSTIC_INTERVALS:
+                break
+            if not isinstance(row, dict) or row.get("start") is None or row.get("end") is None:
+                continue
+            try:
+                start, end = float(row["start"]), float(row["end"])
+            except (TypeError, ValueError):
+                continue
+            if end <= start:
+                continue
+            kept.append({"start": round(start, 3), "end": round(end, 3)})
+            count += 1
+        if kept:
+            bounded[str(source_id)] = kept
+    return bounded
+
+
+def _dialogue_boundary_vad_proof(source: Path, source_info: dict, start: float, end: float,
+                                 options: dict, cancel=None) -> dict | None:
+    """Prove a local post-utterance pause without treating missing ASR as silence."""
+    if end - start < 0.15 or not source.is_file():
+        return None
+    if cancel and cancel():
+        raise Cancelled()
+    try:
+        safe, evidence = _safe_visual_intervals_from_vad(source, source_info, start, end, options=options)
+    except Exception:
+        return None
+    for left, right in safe or []:
+        if float(left) <= start + 0.08 and float(right) - start >= 0.15:
+            return {"method": "independent_source_audio_vad",
+                    "status": evidence.get("status", "MEASURED"),
+                    "safe_interval": {"start": round(float(left), 3), "end": round(float(right), 3)},
+                    "evidence": evidence}
+    return None
+
+
+def _dialogue_boundary_mark_vad_completed(plan: dict, source: Path, source_info: dict,
+                                          options: dict, bad: list[str], cancel=None) -> list[dict]:
+    """Accept only a phrase with an independently measured pause after its words."""
+    records = _dialogue_boundary_phrase_records(plan)
+    selected = list(plan.get("segments") or [])
+    completed = []
+    bad_parents = {_dialogue_boundary_parent_id(value) for value in bad}
+    for record in records:
+        if cancel and cancel():
+            raise Cancelled()
+        parents = {_dialogue_boundary_parent_id(value) for value in record["source_ids"]}
+        # A phrase spanning adjacent shots remains atomic.  It may be
+        # accepted only when the selected source intervals cover the complete
+        # phrase and the pause is measured after the last shot; a pause in one
+        # fragment must never certify the whole phrase.
+        if not parents.intersection(bad_parents):
+            continue
+        coverage = []
+        for segment in selected:
+            if _dialogue_boundary_parent_id(segment.get("source_id")) not in parents:
+                continue
+            try:
+                segment_start = float(segment["source_in"])
+                segment_end = float(segment["source_out"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if segment_end <= record["start"] + 0.001 or segment_start >= record["end"] - 0.001:
+                continue
+            coverage.append((max(record["start"], segment_start),
+                             min(record["end"], segment_end), segment))
+        coverage.sort(key=lambda row: (row[0], row[1]))
+        cursor = record["start"]
+        tail = None
+        for left, right, segment in coverage:
+            if left > cursor + 0.05:
+                break
+            if right > cursor:
+                cursor = right
+                tail = segment
+        if tail is None or cursor < record["end"] - 0.05:
+            continue
+        try:
+            approved_end = float(tail.get("approved_source_end") or tail["source_out"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        proof = _dialogue_boundary_vad_proof(source, source_info, record["end"],
+                                             min(approved_end, float(source_info.get("duration") or approved_end)),
+                                             options, cancel=cancel)
+        if not proof:
+            continue
+        phrase = record["phrase"]
+        phrase["complete"] = True
+        phrase["boundary_proof"] = "recovery_vad_pause_after"
+        phrase["recovery_boundary_evidence"] = proof
+        completed.append({"source_ids": list(record["source_ids"]), "start": record["start"],
+                          "end": record["end"], "proof": proof,
+                          "coverage_source_ids": [str(row[2].get("source_id") or "") for row in coverage]})
+    return completed
+
+
+def _dialogue_boundary_subtract_intervals(left: float, right: float, blocked: list[dict]) -> list[tuple[float, float]]:
+    pieces = [(float(left), float(right))]
+    for row in blocked or []:
+        try:
+            block_left, block_right = float(row["start"]), float(row["end"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        remaining = []
+        for piece_left, piece_right in pieces:
+            if block_right <= piece_left + 0.001 or block_left >= piece_right - 0.001:
+                remaining.append((piece_left, piece_right))
+                continue
+            if block_left - piece_left >= 0.001:
+                remaining.append((piece_left, min(piece_right, block_left)))
+            if piece_right - block_right >= 0.001:
+                remaining.append((max(piece_left, block_right), piece_right))
+        pieces = remaining
+    return [(round(a, 3), round(b, 3)) for a, b in pieces if b - a >= 0.65]
+
+
+def _dialogue_boundary_natural_candidates(source: Path, source_info: dict, plan: dict, options: dict,
+                                          bad: list[str], speech_intervals: dict, cancel=None) -> tuple[list[dict], list[str]]:
+    candidates, reasons = [], []
+    records = _dialogue_boundary_phrase_records(plan)
+    bad_parents = {_dialogue_boundary_parent_id(value) for value in bad}
+    for segment in plan.get("segments") or []:
+        if cancel and cancel():
+            raise Cancelled()
+        parent = _dialogue_boundary_parent_id(segment.get("source_id"))
+        if parent not in bad_parents:
+            continue
+        try:
+            current_start = float(segment["source_in"])
+            current_end = float(segment["source_out"])
+            approved_start = float(segment.get("approved_source_start") or current_start)
+            approved_end = float(segment.get("approved_source_end") or current_end)
+        except (KeyError, TypeError, ValueError):
+            reasons.append(f"{parent}: selected interval has no bounded source coordinates")
+            continue
+        for record in records:
+            if cancel and cancel():
+                raise Cancelled()
+            parents = {_dialogue_boundary_parent_id(value) for value in record["source_ids"]}
+            if parents != {parent} or record["end"] <= current_end + 0.05:
+                continue
+            if record["start"] < approved_start - 0.05 or record["end"] > approved_end + 0.05:
+                reasons.append(f"{parent}: natural boundary falls outside the approved source interval")
+                continue
+            proof = None
+            if any(bool(word.get("context_end_proven")) for word in record["words"] if isinstance(word, dict)):
+                proof = {"method": "persisted_asr_context_end", "status": "PROVEN"}
+            else:
+                proof = _dialogue_boundary_vad_proof(source, source_info, record["end"], approved_end,
+                                                     options, cancel=cancel)
+            if not proof:
+                reasons.append(f"{parent}: ASR context boundary remains unproven")
+                continue
+            new_start = max(approved_start, min(current_start, record["start"]))
+            new_end = min(approved_end, record["end"])
+            if new_end - new_start <= current_end - current_start + 0.05:
+                continue
+            candidate_id = f"{parent}::boundary-{new_start:.3f}-{new_end:.3f}"
+            candidates.append({"id": candidate_id, "parent_shot_id": parent,
+                               "source_in": round(new_start, 3), "source_out": round(new_end, 3),
+                               "reason": "extend_to_natural_dialogue_boundary", "proof": proof,
+                               "complete_intervals": [{"source_ids": [parent], "start": record["start"],
+                                                        "end": record["end"], "proof": proof}]})
+    return candidates[:DIALOGUE_BOUNDARY_RECOVERY_MAX_CANDIDATES], reasons
+
+
+def _dialogue_boundary_safe_candidates(source: Path, source_info: dict, plan: dict, options: dict,
+                                       bad: list[str], speech_intervals: dict, cancel=None) -> tuple[list[dict], list[str]]:
+    candidates, reasons = [], []
+    bad_parents = {_dialogue_boundary_parent_id(value) for value in bad}
+    for segment in plan.get("segments") or []:
+        if cancel and cancel():
+            raise Cancelled()
+        parent = _dialogue_boundary_parent_id(segment.get("source_id"))
+        if parent not in bad_parents:
+            continue
+        try:
+            left = float(segment.get("approved_source_start", segment["source_in"]))
+            right = float(segment.get("approved_source_end", segment["source_out"]))
+        except (KeyError, TypeError, ValueError):
+            reasons.append(f"{parent}: safe sub-interval has no bounded source coordinates")
+            continue
+        if not source.is_file():
+            reasons.append(f"{parent}: source audio is unavailable for an independent safe-interval check")
+            continue
+        try:
+            safe, evidence = _safe_visual_intervals_from_vad(source, source_info, left, right, options=options)
+        except Exception as exc:  # noqa: BLE001 - unavailable evidence stays fail-closed
+            reasons.append(f"{parent}: VAD check unavailable: {str(exc)[:120]}")
+            continue
+        blocked = list(speech_intervals.get(str(segment.get("source_id"))) or [])
+        blocked.extend(speech_intervals.get(parent) or [])
+        for safe_left, safe_right in _dialogue_boundary_subtract_intervals(left, right, blocked):
+            if cancel and cancel():
+                raise Cancelled()
+            candidate_id = f"{parent}::sub-{safe_left:.3f}-{safe_right:.3f}"
+            candidates.append({"id": candidate_id, "parent_shot_id": parent,
+                               "source_in": safe_left, "source_out": safe_right,
+                               "reason": "safe_vad_subinterval_outside_unproven_speech",
+                               "proof": {"method": "independent_source_audio_vad", "evidence": evidence}})
+    return candidates[:DIALOGUE_BOUNDARY_RECOVERY_MAX_CANDIDATES], reasons
+
+
+def _dialogue_boundary_planning_inputs(scenes: list[dict], events: list[dict], candidate_rows: list[dict]):
+    """Admit only bounded source clones; the original scene index stays immutable."""
+    if not candidate_rows:
+        return scenes, events, []
+    by_id = {str(row.get("id")): row for row in scenes if isinstance(row, dict)}
+    clones, additions, seen_ids = [], {}, set()
+    for row in candidate_rows[:DIALOGUE_BOUNDARY_RECOVERY_MAX_CANDIDATES]:
+        parent_id = str(row.get("parent_shot_id") or "")
+        parent = by_id.get(parent_id)
+        candidate_id = str(row.get("id") or "")
+        if not parent or not candidate_id or candidate_id in by_id or candidate_id in seen_ids:
+            continue
+        seen_ids.add(candidate_id)
+        clone = dict(parent)
+        clone["id"] = candidate_id
+        clone["start"] = float(row["source_in"])
+        clone["end"] = float(row["source_out"])
+        clone["duration"] = round(max(0.0, clone["end"] - clone["start"]), 3)
+        clone["excluded"] = False
+        clone["dialogue_boundary_recovery"] = {key: value for key, value in row.items() if key != "proof"}
+        clone["dialogue_boundary_recovery_proof"] = row.get("proof") or {}
+        clone["strict_vertical_subsegment"] = "::sub-" in clone["id"]
+        clones.append(clone)
+        additions.setdefault(parent_id, []).append(clone["id"])
+    if not clones:
+        return scenes, events, []
+    planning_scenes = list(scenes) + clones
+    planning_events = []
+    for event in events:
+        shot_ids = [str(value) for value in (event.get("shot_ids") or [])]
+        extra = [clone_id for parent_id, clone_ids in additions.items() if parent_id in shot_ids for clone_id in clone_ids]
+        if not extra:
+            planning_events.append(event)
+            continue
+        copied = dict(event)
+        copied["shot_ids"] = shot_ids + extra
+        planning_events.append(copied)
+    return planning_scenes, planning_events, [clone["id"] for clone in clones]
+
+
+def _dialogue_boundary_plan_diagnostic(plan: dict, bad: list[str], speech_intervals: dict) -> dict:
+    selected = []
+    for segment in (plan.get("segments") or [])[:DIALOGUE_BOUNDARY_RECOVERY_MAX_DIAGNOSTIC_SEGMENTS]:
+        row = {key: segment.get(key) for key in (
+            "source_id", "event_id", "semantic_block_id", "required_dialogue_unit_ids",
+            "source_in", "source_out", "approved_source_start", "approved_source_end",
+            "timeline_in", "timeline_out", "playback_speed", "transition") if key in segment}
+        crop = segment.get("crop")
+        if isinstance(crop, dict):
+            row["crop"] = {key: crop.get(key) for key in (
+                "mode", "smart_reframe", "center_x", "center_y", "face_box", "anchor_class", "identity_credited")
+                           if key in crop}
+        selected.append(row)
+    phrases = []
+    for record in _dialogue_boundary_phrase_records(plan)[:DIALOGUE_BOUNDARY_RECOVERY_MAX_DIAGNOSTIC_PHRASES]:
+        phrase = record["phrase"]
+        phrases.append({"source_segments": record["source_ids"], "source_start": record["start"],
+                        "source_end": record["end"], "text": record["text"],
+                        "complete": phrase.get("complete"), "boundary_proof": phrase.get("boundary_proof"),
+                        "word_intervals": [{"source_s": word.get("source_s"), "source_e": word.get("source_e")}
+                                           for word in record["words"][:32] if isinstance(word, dict)]})
+    requested = float(plan.get("requested_duration") or plan.get("total_duration") or 0)
+    timeline = _timeline_duration(plan.get("segments") or [])
+    return {"requested_duration": requested, "planned_duration": plan.get("total_duration"),
+            "timeline_duration": round(timeline, 3),
+            "exact_duration": abs(timeline - requested) <= DURATION_TOLERANCE,
+            "strict_vertical_required": bool(plan.get("strict_vertical_required")),
+            "source_intervals": selected, "incomplete_phrases": phrases,
+            "boundary_intervals": _dialogue_boundary_bounded_intervals(speech_intervals),
+            "rejected_source_ids": list(bad),
+            "source_interval_count": len(plan.get("segments") or [])}
+
+
+def _persist_dialogue_boundary_recovery(job: dict, artifact: dict, attempt: dict | None = None):
+    try:
+        _json_write(_job_file(job, "dialogue-boundary-recovery.json"), artifact)
+        if attempt:
+            number = int(attempt.get("attempt") or len(artifact.get("attempts") or []))
+            _json_write(_job_file(job, f"dialogue-boundary-attempt-{number:02d}.json"), attempt)
+    except (KeyError, OSError, TypeError, ValueError):
+        # Recovery diagnostics must not turn a bounded planning failure into a
+        # different failure, but the normal production job always has a dir.
+        return
+
+
 def _incomplete_dialogue_shot_ids(plan: dict) -> list[str]:
     """Return selected intervals that actually contain an unproven utterance.
 
@@ -4801,33 +5161,246 @@ def _make_plan_with_dialogue_boundaries(source: Path, source_info: dict, scenes:
                                         warnings: list[str], ai_notes: dict | None, events: list[dict],
                                         job: dict, existing_words: list[dict], cancel=None, progress=None,
                                         search_limits=None) -> tuple[dict, dict]:
-    """Build a plan, then reject and rebuild shots with unproven speech ends."""
-    attempts = 1 if not options.get("semantic_director_v3") else 4
+    """Build a plan and recover bounded dialogue boundaries before excluding material."""
+    started = time.monotonic()
+    max_attempts = min(DIALOGUE_BOUNDARY_RECOVERY_MAX_ATTEMPTS,
+                       max(1, int(options.get("_dialogue_boundary_max_attempts") or
+                                   DIALOGUE_BOUNDARY_RECOVERY_MAX_ATTEMPTS)))
+    deadline = started + min(DIALOGUE_BOUNDARY_RECOVERY_MAX_SECONDS,
+                             max(0.1, float(options.get("_dialogue_boundary_max_seconds") or
+                                           DIALOGUE_BOUNDARY_RECOVERY_MAX_SECONDS)))
+    limits = dict(search_limits or _semantic_search_limits())
+    limits["wall_clock_seconds"] = min(float(limits.get("wall_clock_seconds") or DIALOGUE_BOUNDARY_RECOVERY_MAX_SECONDS),
+                                        DIALOGUE_BOUNDARY_RECOVERY_MAX_SECONDS)
+    limits["max_memory_bytes"] = min(int(limits.get("max_memory_bytes") or DIALOGUE_BOUNDARY_RECOVERY_MAX_MEMORY_BYTES),
+                                      DIALOGUE_BOUNDARY_RECOVERY_MAX_MEMORY_BYTES)
+    memory_start = cinematic_stage6d._private_memory_bytes()
+    artifact = {"version": DIALOGUE_BOUNDARY_RECOVERY_VERSION, "status": "RUNNING",
+                "max_attempts": max_attempts, "max_seconds": round(deadline - started, 3),
+                "max_memory_bytes": limits["max_memory_bytes"], "plan_attempts": 0, "attempts": [],
+                "strategy_order": ["natural_boundary", "safe_subinterval", "replacement_scene", "rebuild_with_exclusions"],
+                "paid_ai_calls": 0, "note": "Local planning recovery only; no provider request is made."}
     last_bad = []
-    for attempt in range(attempts):
-        plan = make_plan(source, source_info, scenes, options, music, music_analysis, reason, warnings,
-                         ai_notes=ai_notes, events=events, cancel=cancel, progress=progress,
-                         search_limits=search_limits)
-        caption_result = prepare_captions(job, source, plan, options, existing_words=existing_words, cancel=cancel)
+    last_plan = None
+    last_error = None
+    seen_states = set()
+
+    def user_cancelled():
+        return bool(cancel and cancel())
+
+    def timed_out():
+        return time.monotonic() >= deadline
+
+    def recovery_cancel():
+        return user_cancelled() or timed_out()
+
+    def check_resources():
+        if user_cancelled():
+            raise Cancelled()
+        if timed_out():
+            artifact.update(status="BLOCKED_RESOURCE_LIMIT", resource_status="DIALOGUE_BOUNDARY_WALL_CLOCK")
+            _persist_dialogue_boundary_recovery(job, artifact)
+            raise InsufficientSuitableFootage(
+                "Dialogue boundary recovery stopped at its time limit before a safe plan was proven.",
+                diagnostics={"dialogue_boundary_recovery": artifact, "resource_status": artifact["resource_status"]})
+        current = cinematic_stage6d._private_memory_bytes()
+        if (current is not None and memory_start is not None and
+                current - memory_start > limits["max_memory_bytes"]):
+            artifact.update(status="BLOCKED_RESOURCE_LIMIT", resource_status="DIALOGUE_BOUNDARY_MEMORY")
+            artifact["peak_private_bytes"] = current
+            _persist_dialogue_boundary_recovery(job, artifact)
+            raise InsufficientSuitableFootage(
+                "Dialogue boundary recovery stopped at its memory limit before a safe plan was proven.",
+                diagnostics={"dialogue_boundary_recovery": artifact, "resource_status": artifact["resource_status"]})
+
+    def persist_recovered_captions(plan):
+        timeline_path = _job_file(job, "captions-timeline.json")
+        timeline = _json_read(timeline_path, {})
+        dialogue = plan.get("retained_dialogue_timeline")
+        if not isinstance(timeline, dict) or not isinstance(dialogue, dict):
+            return
+        timeline["phrases"] = dialogue.get("phrases") or []
+        timeline["retained_dialogue"] = dialogue
+        _json_write(timeline_path, timeline)
+
+    def record_attempt(strategy, status, plan=None, bad=None, speech_intervals=None, **extra):
+        candidate_rows = extra.pop("candidate_rows", None)
+        record = {"attempt": len(artifact["attempts"]) + 1, "strategy": strategy, "status": status,
+                  "elapsed_seconds": round(time.monotonic() - started, 3),
+                  "rejected_source_ids": list(bad or []),
+                  "boundary_intervals": speech_intervals or {}, **extra}
+        if isinstance(candidate_rows, list):
+            record["candidate_rows"] = []
+            for row in candidate_rows[:DIALOGUE_BOUNDARY_RECOVERY_MAX_CANDIDATES]:
+                proof = row.get("proof") if isinstance(row.get("proof"), dict) else {}
+                record["candidate_rows"].append({key: row.get(key) for key in (
+                    "id", "parent_shot_id", "source_in", "source_out", "reason") if key in row} |
+                    {"proof": {key: proof.get(key) for key in ("method", "status", "safe_interval") if key in proof}})
+        if isinstance(plan, dict):
+            record["plan"] = _dialogue_boundary_plan_diagnostic(plan, bad or [], speech_intervals or {})
+        artifact["attempts"].append(record)
+        _persist_dialogue_boundary_recovery(job, artifact, record)
+
+    def call_planner(planning_scenes, planning_events):
+        nonlocal last_error
+        check_resources()
+        artifact["plan_attempts"] += 1
+        try:
+            plan = make_plan(source, source_info, planning_scenes, options, music, music_analysis, reason, warnings,
+                             ai_notes=ai_notes, events=planning_events, cancel=recovery_cancel, progress=progress,
+                             search_limits=limits)
+            caption_result = prepare_captions(job, source, plan, options, existing_words=existing_words,
+                                              cancel=recovery_cancel)
+        except (cinematic_stage6d.SearchCancelled, Cancelled) as exc:
+            if user_cancelled():
+                raise Cancelled()
+            if timed_out():
+                artifact.update(status="BLOCKED_RESOURCE_LIMIT", resource_status="DIALOGUE_BOUNDARY_WALL_CLOCK")
+                _persist_dialogue_boundary_recovery(job, artifact)
+                raise InsufficientSuitableFootage(
+                    "Dialogue boundary recovery stopped at its time limit before a safe plan was proven.",
+                    diagnostics={"dialogue_boundary_recovery": artifact,
+                                 "resource_status": artifact["resource_status"]})
+            if isinstance(exc, cinematic_stage6d.SearchCancelled):
+                artifact.update(status="BLOCKED_RESOURCE_LIMIT", resource_status="DIALOGUE_BOUNDARY_SEARCH_LIMIT")
+                _persist_dialogue_boundary_recovery(job, artifact)
+                raise InsufficientSuitableFootage(
+                    "Dialogue boundary recovery stopped at the planner search limit before a safe plan was proven.",
+                    diagnostics={"dialogue_boundary_recovery": artifact,
+                                 "resource_status": artifact["resource_status"]})
+            raise
+        except InsufficientSuitableFootage as exc:
+            last_error = exc
+            raise
+        check_resources()
         plan["captions"] = caption_result
+        return plan, caption_result
+
+    # Initial plan is deliberately outside the recovery exception path.  A
+    # normal capacity failure here must remain a capacity failure, not become a
+    # dialogue-boundary diagnosis.
+    plan, caption_result = call_planner(scenes, events)
+    last_plan = plan
+    last_bad = _incomplete_dialogue_shot_ids(plan)
+    initial_completed = []
+    if last_bad:
+        initial_completed = _dialogue_boundary_mark_vad_completed(
+            plan, source, source_info, options, last_bad, cancel=recovery_cancel)
+        if initial_completed:
+            persist_recovered_captions(plan)
         last_bad = _incomplete_dialogue_shot_ids(plan)
-        if not last_bad:
-            if attempt:
-                job["dialogue_boundary_rebuilds"] = attempt
-            return plan, caption_result
+    if not last_bad:
+        artifact.update(status="RECOVERED" if initial_completed else "NOT_NEEDED",
+                        elapsed_seconds=round(time.monotonic() - started, 3),
+                        recovered_strategy="natural_boundary" if initial_completed else None,
+                        completed_intervals=initial_completed,
+                        peak_private_bytes=cinematic_stage6d._private_memory_bytes())
+        _persist_dialogue_boundary_recovery(job, artifact)
+        return plan, caption_result
+
+    speech_intervals = _dialogue_boundary_bounded_intervals(
+        options.get("_dialogue_boundary_speech_intervals") or {})
+    for source_id, rows in _incomplete_dialogue_speech_intervals(plan).items():
+        speech_intervals.setdefault(source_id, []).extend(rows)
+    speech_intervals = _dialogue_boundary_bounded_intervals(speech_intervals)
+    options["_dialogue_boundary_speech_intervals"] = speech_intervals
+    record_attempt("initial_plan", "REJECTED", plan, last_bad, speech_intervals,
+                   next_action="natural_boundary")
+    warnings.append("Dialogue boundary proof rejected source shots " + ", ".join(last_bad) +
+                    "; bounded local recovery will try a natural boundary, safe sub-interval, replacement scene and exclusions.")
+
+    for strategy in ("natural_boundary", "safe_subinterval", "replacement_scene"):
+        check_resources()
+        if artifact["plan_attempts"] >= max_attempts:
+            break
+        if strategy == "natural_boundary":
+            candidate_rows, reasons = _dialogue_boundary_natural_candidates(
+                source, source_info, last_plan, options, last_bad, speech_intervals, cancel=recovery_cancel)
+        elif strategy == "safe_subinterval":
+            candidate_rows, reasons = _dialogue_boundary_safe_candidates(
+                source, source_info, last_plan, options, last_bad, speech_intervals, cancel=recovery_cancel)
+        else:
+            candidate_rows, reasons = [], []
+        if not candidate_rows and strategy != "replacement_scene":
+            # A missing candidate is a diagnostic result, not a reason to run
+            # the same plan again.  Continue to the next distinct strategy.
+            record_attempt(strategy, "NOT_AVAILABLE", last_plan, last_bad, speech_intervals,
+                           reasons=reasons, next_action="next_strategy", candidate_rows=candidate_rows)
+            continue
+
         excluded = set(str(value) for value in (options.get("_dialogue_boundary_excluded_shot_ids") or []))
-        excluded.update(last_bad)
+        excluded.update(str(value) for value in last_bad)
+        excluded.update(_dialogue_boundary_parent_id(value) for value in last_bad)
+        excluded.update(str(row.get("parent_shot_id")) for row in candidate_rows if row.get("parent_shot_id"))
         options["_dialogue_boundary_excluded_shot_ids"] = sorted(excluded)
-        speech_intervals = dict(options.get("_dialogue_boundary_speech_intervals") or {})
-        for source_id, rows in _incomplete_dialogue_speech_intervals(plan).items():
+        options["_dialogue_boundary_recovery_candidate_ids"] = [str(row["id"]) for row in candidate_rows]
+        planning_scenes, planning_events, admitted_ids = _dialogue_boundary_planning_inputs(
+            scenes, events, candidate_rows)
+        options["_dialogue_boundary_recovery_candidate_ids"] = admitted_ids
+        if strategy == "replacement_scene":
+            options.pop("_dialogue_boundary_recovery_candidate_ids", None)
+        state = (tuple(sorted(excluded)), tuple(sorted(admitted_ids)), tuple(sorted(last_bad)))
+        if state in seen_states:
+            record_attempt(strategy, "STOPPED_NO_PROGRESS", last_plan, last_bad, speech_intervals,
+                           reasons=["the recovery state and rejected intervals did not change"])
+            break
+        seen_states.add(state)
+        try:
+            next_plan, next_caption_result = call_planner(planning_scenes, planning_events)
+        except InsufficientSuitableFootage as exc:
+            if str(artifact.get("resource_status") or "").startswith("DIALOGUE_BOUNDARY_"):
+                raise
+            record_attempt(strategy, "PLANNER_BLOCKED", last_plan, last_bad, speech_intervals,
+                           reasons=reasons + [str(exc)[:240]], admitted_candidate_ids=admitted_ids,
+                           next_action="next_strategy", candidate_rows=candidate_rows)
+            continue
+        next_bad = _incomplete_dialogue_shot_ids(next_plan)
+        completed = []
+        if next_bad:
+            completed = _dialogue_boundary_mark_vad_completed(
+                next_plan, source, source_info, options, next_bad, cancel=recovery_cancel)
+            if completed:
+                persist_recovered_captions(next_plan)
+            next_bad = _incomplete_dialogue_shot_ids(next_plan)
+        last_plan, last_bad, caption_result = next_plan, next_bad, next_caption_result
+        if not next_bad:
+            job["dialogue_boundary_rebuilds"] = len(artifact["attempts"])
+            artifact.update(status="RECOVERED", elapsed_seconds=round(time.monotonic() - started, 3),
+                            peak_private_bytes=cinematic_stage6d._private_memory_bytes(),
+                            recovered_strategy=strategy, recovered_source_ids=admitted_ids,
+                            completed_intervals=completed)
+            _persist_dialogue_boundary_recovery(job, artifact)
+            return next_plan, next_caption_result
+        for source_id, rows in _incomplete_dialogue_speech_intervals(next_plan).items():
             speech_intervals.setdefault(source_id, []).extend(rows)
+        speech_intervals = _dialogue_boundary_bounded_intervals(speech_intervals)
         options["_dialogue_boundary_speech_intervals"] = speech_intervals
-        warnings.append("Dialogue boundary proof rejected source shots " + ", ".join(last_bad) +
-                        "; the semantic plan was rebuilt without those incomplete utterance boundaries.")
-    raise InsufficientSuitableFootage(
-        "Dialogue boundary integrity could not be proven for the remaining approved character material: " +
-        ", ".join(last_bad) + ". Choose another focus or provide more source material."
-    )
+        record_attempt(strategy, "REJECTED", next_plan, next_bad, speech_intervals,
+                       reasons=reasons, admitted_candidate_ids=admitted_ids,
+                       next_action="next_strategy", candidate_rows=candidate_rows)
+        next_state = (tuple(sorted(options.get("_dialogue_boundary_excluded_shot_ids") or [])),
+                      tuple(sorted(options.get("_dialogue_boundary_recovery_candidate_ids") or [])),
+                      tuple(sorted(next_bad)))
+        if next_state == state:
+            record_attempt(strategy, "STOPPED_NO_PROGRESS", next_plan, next_bad, speech_intervals,
+                           reasons=["the replanned result retained the same rejected intervals"])
+            break
+
+    artifact.update(status="BLOCKED", elapsed_seconds=round(time.monotonic() - started, 3),
+                    peak_private_bytes=cinematic_stage6d._private_memory_bytes(),
+                    final_rejected_source_ids=last_bad)
+    _persist_dialogue_boundary_recovery(job, artifact)
+    focus = "approved character material" if _is_character_edit(options) else "selected source material"
+    message = ("Dialogue boundary integrity could not be proven for the remaining " + focus + ": " +
+               ", ".join(last_bad or ["the selected intervals"]) +
+               ". Automatic recovery exhausted its bounded local strategies; this is a speech-boundary blocker, "
+               "not proof that the source lacks enough material.")
+    if last_error and not last_bad:
+        message = str(last_error)
+    raise InsufficientSuitableFootage(message, diagnostics={
+        "dialogue_boundary_recovery": artifact,
+        "resource_status": "DIALOGUE_BOUNDARY_RECOVERY_BLOCKED",
+    })
 
 
 def _ensure_stage6e2_activity_map(source: Path, source_info: dict, track: dict, asr_metadata: dict,
@@ -9598,17 +10171,26 @@ def _run_job(job: dict):
                 })
         semantic_report = diagnostics.get("semantic_timeline") if isinstance(diagnostics.get("semantic_timeline"), dict) else {}
         search_limited = semantic_report.get("reachability_status") == "SEARCH_LIMIT_REACHED"
-        if search_limited:
-            job["resource_status"] = "SEARCH_LIMIT_REACHED"
+        recovery_report = diagnostics.get("dialogue_boundary_recovery") if isinstance(
+            diagnostics.get("dialogue_boundary_recovery"), dict) else {}
+        recovery_status = str(diagnostics.get("resource_status") or recovery_report.get("resource_status") or "")
+        resource_status = "SEARCH_LIMIT_REACHED" if search_limited else recovery_status or "NOT_APPLICABLE"
+        if resource_status != "NOT_APPLICABLE":
+            job["resource_status"] = resource_status
         summary = _duration_summary(job, locals().get("plan") if isinstance(locals().get("plan"), dict) else {}, {})
         if not search_limited:
             summary["reason_key"] = "insufficient_scenes"
             summary["recommendation_key"] = "rebuild_timeline"
-        _json_write(_job_file(job, "error.json"), {"kind": "search_limit_reached" if search_limited else "insufficient_suitable_footage", "error": message,
+        error_payload = {"kind": ("search_limit_reached" if search_limited else
+                                   "dialogue_boundary_recovery_blocked" if recovery_report else
+                                   "insufficient_suitable_footage"), "error": message,
                                                      "requested_duration": options.get("duration"),
                                                      "duration_summary": summary,
-                                                     "resource_status": "SEARCH_LIMIT_REACHED" if search_limited else "NOT_APPLICABLE",
-                                                     "suggestion": "Choose a shorter edit or change the edit focus."})
+                                                     "resource_status": resource_status,
+                                                     "suggestion": "Choose a shorter edit or change the edit focus."}
+        if recovery_report:
+            error_payload["dialogue_boundary_recovery"] = recovery_report
+        _json_write(_job_file(job, "error.json"), error_payload)
         _update(job, status="error", stage="Search limit reached" if search_limited else "Insufficient suitable footage", progress=0.95, error=message,
                 repeat=False, finished_at=_now())
     except MusicRequired as e:

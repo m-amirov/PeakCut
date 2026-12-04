@@ -41,6 +41,13 @@ blocked_filter, blocked_row = cinematic_finishing.effect_filter(opts, crop_verif
 check("microzoom is blocked without composition proof", blocked_filter == filter_a and blocked_row["micro_zoom"] == "BLOCKED_NO_COMPOSITION_RESERVE")
 check("microzoom is not reported as applied without an executed zoom filter", "micro_zoom_guarded_by_crop" not in row_a["applied"])
 check("beat sync is not claimed as musical accent alignment", row_a["music_accents"] == "NOT_PROVEN_BEAT_SYNC_ONLY")
+edge_box = {"x": 0.98, "y": 0.82, "w": 0.12, "h": 0.24}
+check("letterbox-safe composition does not fail on detector edge overflow",
+      cinematic._crop_trajectory_valid([{"mode": "letterbox_safe", "center_x": 0.5, "center_y": 0.5,
+                                          "trajectory": [{"box": edge_box}]}]))
+check("dynamic crop still rejects detector edge overflow",
+      not cinematic._crop_trajectory_valid([{"mode": "crop_dynamic", "center_x": 0.5, "center_y": 0.5,
+                                             "trajectory": [{"box": edge_box}]}]))
 metadata_args = cinematic_finishing.ffmpeg_metadata_args({"title": "Stage 6F", "channel": "Channel", "language": "ru"})
 check("metadata export clears inherited tracks and chapters", "-map_metadata" in metadata_args and "-1" in metadata_args and "-dn" in metadata_args and "artist=Channel" in metadata_args)
 check("metadata export uses ISO 639-2 MP4 language", "language=rus" in metadata_args)

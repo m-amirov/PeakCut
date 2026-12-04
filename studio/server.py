@@ -1490,16 +1490,16 @@ def music_media(tid: str):
 
 @app.get("/media/cinematic/{jid}/{name}")
 def cinematic_media(jid: str, name: str):
-    if not re.fullmatch(r"(?:result\.mp4|edit-plan\.json|music-analysis\.json|scene-analysis\.json|event-analysis\.json|ai-scene-selection\.json|license\.json|metrics\.json|render-metrics\.json|captions-timeline\.json|captions-timeline-report\.json|captions\.ass|captions\.srt|quality-gate\.json|render-contract\.json|director-report\.json|director-shot-report\.json|selection-audit\.json|target-material-blocker\.json|crop-diagnostics\.json|crop-trajectory\.json|character-coverage\.json|audio-metrics\.json|speech-music-balance\.json|contact-sheet\.jpg|global-discovery\.json|dialogue-component\.wav|music-component\.wav|artifact-hash\.json|final-decode\.json|stage6c-comparison\.json|director-response\.json|director-budget-report\.json|ai-request-discovery\.json|ai-request-director\.json|director-input-package\.json|cache-reuse\.json|recovery-plan\.json|analysis-profile\.json|error\.json)", name):
+    if not re.fullmatch(r"(?:result\.mp4|result\.draft\.mp4|draft-status\.json|edit-plan\.json|music-analysis\.json|scene-analysis\.json|event-analysis\.json|ai-scene-selection\.json|license\.json|metrics\.json|render-metrics\.json|captions-timeline\.json|captions-timeline-report\.json|captions\.ass|captions\.srt|quality-gate\.json|render-contract\.json|director-report\.json|director-shot-report\.json|selection-audit\.json|target-material-blocker\.json|crop-diagnostics\.json|crop-trajectory\.json|character-coverage\.json|audio-metrics\.json|speech-music-balance\.json|contact-sheet\.jpg|global-discovery\.json|dialogue-component\.wav|music-component\.wav|artifact-hash\.json|final-decode\.json|stage6c-comparison\.json|director-response\.json|director-budget-report\.json|ai-request-discovery\.json|ai-request-director\.json|director-input-package\.json|cache-reuse\.json|recovery-plan\.json|analysis-profile\.json|error\.json)", name):
         raise HTTPException(404)
     job = _cinematic_or_404(jid)
     path = Path(job["dir"]) / name
     if not path.is_file():
         raise HTTPException(404)
-    media_type = ("video/mp4" if name == "result.mp4" else "audio/wav" if name.endswith(".wav") else
+    media_type = ("video/mp4" if name.endswith(".mp4") else "audio/wav" if name.endswith(".wav") else
                   "image/jpeg" if name.endswith(".jpg") else "application/json" if name.endswith(".json") else
                   "text/plain; charset=utf-8")
-    return FileResponse(path, filename=name if name == "result.mp4" else None,
+    return FileResponse(path, filename=name if name.endswith(".mp4") else None,
                         media_type=media_type,
                         headers={"Cache-Control": "private, max-age=300"})
 

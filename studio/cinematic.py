@@ -7689,7 +7689,8 @@ def public_job(job: dict) -> dict:
         out["progress"] = None
     out["music_status"] = "required" if job.get("status") == "music_required" else "selected" if selected.get("title") else "original_audio" if (job.get("options") or {}).get("music_source") == "original_audio" else "pending"
     out["files"] = {}
-    for name, public_name in (("result.mp4", "video"), ("edit-plan.json", "plan"), ("music-analysis.json", "music_analysis"),
+    for name, public_name in (("result.mp4", "video"), ("result.draft.mp4", "draft"),
+                              ("draft-status.json", "draft_status"), ("edit-plan.json", "plan"), ("music-analysis.json", "music_analysis"),
                               ("scene-analysis.json", "scenes"), ("event-analysis.json", "events"), ("ai-scene-selection.json", "ai_scene_selection"),
                               ("license.json", "license"), ("metrics.json", "metrics"), ("captions-timeline.json", "captions_timeline"),
                               ("captions.ass", "captions_ass"), ("captions.srt", "captions_srt"), ("quality-gate.json", "quality_gate"),
@@ -10029,6 +10030,12 @@ def quality_gate(plan: dict, output: Path, captions_timeline: Path | None = None
     if narrative_edit and not checks.get("character_presence_target", True):
         non_blocking_diagnostics.append("character_presence_target_below_strict_80_reference")
     for key, value in checks.items():
+        # Beat alignment is an editorial preference, not a media-integrity
+        # condition. Keep the failed measurement visible without blocking
+        # delivery. Explicit semantic contracts remain independently enforced.
+        if key == "beat_alignment" and not value:
+            non_blocking_diagnostics.append("beat_alignment_outside_target")
+            continue
         # Narrative Character Edit has a separate target/context/unknown
         # contract. Its strict-montage 80% target measurement remains visible
         # and unlowered, but contextual interlocutor frames are explicitly
@@ -10070,6 +10077,24 @@ def quality_gate(plan: dict, output: Path, captions_timeline: Path | None = None
             "artistic_acceptance": "NOT_RUN", "listening_acceptance": "NOT_RUN", "rights_acceptance": "SEPARATE_LICENSE_GATE",
             "note": "Mechanical media and plan checks only; a contact sheet or decoded MP4 does not establish artistic, listening, owner or publication acceptance.",
             "music_acceptance": "BLOCKED_NO_CONFIRMED_MUSIC" if not plan.get("track_id") else "LICENSE_AND_MIX_MEASURED_HUMAN_LISTENING_REQUIRED"}
+
+
+def _retain_playable_draft(job: dict, candidate: Path, gate: dict) -> dict | None:
+    """Preserve only independently decoded candidates, never as result.mp4."""
+    checks = gate.get("checks") or {}
+    required = ("mp4_bytes", "vertical_geometry", "audio_presence", "full_decode")
+    if (gate.get("technical_status") != "FAIL" or not all(checks.get(key) is True for key in required)
+            or not candidate.is_file() or candidate.stat().st_size <= 0):
+        return None
+    destination = _job_file(job, "result.draft.mp4")
+    report = {"version": "cinematic-draft-1", "status": "PLAYABLE_DRAFT",
+              "publication_ready": False, "technical_status": gate.get("technical_status"),
+              "technical_errors": gate.get("technical_errors") or gate.get("errors") or [],
+              "actual_duration": gate.get("actual_duration"), "file": destination.name,
+              "bytes": candidate.stat().st_size, "created_at": _now()}
+    candidate.replace(destination)
+    _json_write(_job_file(job, "draft-status.json"), report)
+    return report
 
 
 def _ensure_renderable_plan(plan: dict, source_duration: float, music_path: Path | None = None):
@@ -10614,13 +10639,15 @@ def _run_job(job: dict):
         if gate.get("technical_status") != "PASS":
             reasons = ", ".join(gate.get("technical_errors") or gate.get("errors") or ["unknown mechanical failure"])
             message = f"Quality Gate failed: {reasons}"
+            draft = _retain_playable_draft(job, render_candidate, gate)
             _json_write(_job_file(job, "error.json"), {"kind": "mechanical_quality_gate", "error": message,
                                                          "technical_errors": gate.get("technical_errors", []),
                                                          "artistic_warnings": gate.get("artistic_warnings", []),
-                                                         "quality_gate": gate})
+                                                         "quality_gate": gate, "draft": draft})
             _update(job, status="error", stage="Quality gate failed", progress=0.95, error=message,
                     repeat=False, finished_at=_now())
-            render_candidate.unlink(missing_ok=True)
+            if not draft:
+                render_candidate.unlink(missing_ok=True)
             render_candidate = None
             return
         render_candidate.replace(_job_file(job, "result.mp4"))

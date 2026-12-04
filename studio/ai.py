@@ -401,6 +401,74 @@ def _json_schema(s):
     return s
 
 
+def _cinematic_schema_name(schema: dict | None) -> str | None:
+    """Return the native structured-output name for the two cinematic contracts."""
+    if not isinstance(schema, dict) or schema.get("type", "").lower() != "object":
+        return None
+    properties = schema.get("properties")
+    if not isinstance(properties, dict) or "recommendations" not in properties:
+        return None
+    if "sequence" in properties and "theme" in properties:
+        return "peakcut_final_director_response"
+    return "peakcut_discovery_response"
+
+
+def _schema_errors(schema, path="$", *, require_closed_objects=False):
+    """Validate the subset used by Gemini and OpenRouter before a request."""
+    if not isinstance(schema, dict):
+        return [f"{path}:schema_not_object"]
+    errors = []
+    schema_type = str(schema.get("type") or "").lower()
+    if schema_type not in {"object", "array", "string", "number", "integer", "boolean", "null"}:
+        errors.append(f"{path}:unsupported_type")
+    if schema_type == "object":
+        properties = schema.get("properties")
+        if not isinstance(properties, dict):
+            errors.append(f"{path}:properties_required")
+            properties = {}
+        required = schema.get("required")
+        if not isinstance(required, list) or any(value not in properties for value in required):
+            errors.append(f"{path}:required_must_reference_properties")
+        if require_closed_objects and schema.get("additionalProperties") is not False:
+            errors.append(f"{path}:additional_properties_must_be_false")
+        for key, child in properties.items():
+            errors.extend(_schema_errors(child, f"{path}.{key}", require_closed_objects=require_closed_objects))
+    elif schema_type == "array":
+        errors.extend(_schema_errors(schema.get("items"), f"{path}.items", require_closed_objects=require_closed_objects))
+    if "minimum" in schema and not isinstance(schema["minimum"], (int, float)):
+        errors.append(f"{path}:minimum_not_number")
+    if "maximum" in schema and not isinstance(schema["maximum"], (int, float)):
+        errors.append(f"{path}:maximum_not_number")
+    return errors
+
+
+def _gemini_response_schema(schema):
+    """Adapt JSON Schema casing/fields to Gemini REST responseSchema.
+
+    Gemini's REST surface uses enum-style type names and supports a narrower
+    JSON Schema subset than OpenRouter.  Range checks remain local in
+    cinematic.py; unsupported numeric minimum/maximum keywords must not make
+    the provider request invalid.
+    """
+    if not isinstance(schema, dict):
+        return schema
+    out = {}
+    for key, value in schema.items():
+        if key in {"minimum", "maximum"}:
+            continue
+        if key == "type":
+            out[key] = str(value).upper()
+        elif key == "properties" and isinstance(value, dict):
+            out[key] = {str(name): _gemini_response_schema(child) for name, child in value.items()}
+        elif key == "items":
+            out[key] = _gemini_response_schema(value)
+        elif key == "anyOf" and isinstance(value, list):
+            out[key] = [_gemini_response_schema(child) for child in value]
+        else:
+            out[key] = value
+    return out
+
+
 def _wrapped(prompt, schema):
     return (prompt + "\n\nAnswer with JSON only, no other text and no code fences: one object with a single key "
             "\"items\", whose value follows this JSON Schema:\n" + json.dumps(_json_schema(schema)))
@@ -629,15 +697,22 @@ def _gemini(model, prompt, schema, timeout=None, temperature=0.4, images=None, a
     url = f"{base_url()}/{_gem(model)}:generateContent"
     headers = {"x-goog-api-key": key()}
     media = _media_parts(images, audio)
-    gen = {"temperature": temperature, "responseMimeType": "application/json", "responseSchema": schema}
+    cinematic_schema = bool(_cinematic_schema_name(schema))
+    gen = {"temperature": temperature, "responseMimeType": "application/json",
+           "responseSchema": _gemini_response_schema(schema) if cinematic_schema else schema}
     if max_output_tokens:
         gen["maxOutputTokens"] = int(max_output_tokens)
     if thinking:                   # a number is a thinking budget (older models), a word a thinking level (newer ones)
         gen["thinkingConfig"] = {"thinkingBudget": int(thinking)} if str(thinking).isdigit() else {"thinkingLevel": str(thinking)}
     body = {"contents": [{"role": "user", "parts": media + [{"text": prompt}]}], "generationConfig": gen}
+    if cinematic_schema:
+        errors = _schema_errors(schema, require_closed_objects=True)
+        if errors:
+            raise AIError("Invalid cinematic response schema: " + ", ".join(errors[:4]))
     r = httpx.post(url, json=body, headers=headers, timeout=timeout or 120)
     used_plain = False
-    if r.status_code in (400, 422) and "api key" not in r.text.lower() and "api_key" not in r.text.lower():
+    if (r.status_code in (400, 422) and not cinematic_schema and
+            "api key" not in r.text.lower() and "api_key" not in r.text.lower()):
         # Models like Gemma in the Gemini list support generateContent without responseSchema.
         plain = {"contents": [{"role": "user", "parts": media + [{"text": _wrapped(prompt, schema)}]}]}
         r = httpx.post(url, json=plain, headers=headers, timeout=timeout or 120)
@@ -648,10 +723,23 @@ def _gemini(model, prompt, schema, timeout=None, temperature=0.4, images=None, a
     u = data.get("usageMetadata", {})
     sent = int(u.get("promptTokenCount") or 0)
     wrote = max(0, int(u.get("totalTokenCount") or 0) - sent)    # the answer, and any thinking counted with it
-    _set_last_usage(provider_cost_usd=None, image_tokens=0, audio_tokens=0, raw_usage=u)
+    candidate = data.get("candidates", [{}])[0] if isinstance(data, dict) else {}
+    parts = ((candidate.get("content") or {}).get("parts") or []) if isinstance(candidate, dict) else []
+    raw_text = "".join(str(part.get("text") or "") for part in parts if isinstance(part, dict))
+    thoughts = u.get("thoughtsTokenCount")
+    _set_last_usage(
+        provider_cost_usd=None, image_tokens=0, audio_tokens=0, raw_usage=u,
+        provider_request_id=data.get("responseId") or data.get("response_id"),
+        provider_name="gemini", finish_reason=candidate.get("finishReason") if isinstance(candidate, dict) else None,
+        reasoning_tokens=int(thoughts) if thoughts is not None else None,
+        structured_output_mode="prompt_json" if used_plain else "json_schema",
+        raw_response_text=raw_text[:60000],
+        raw_response_sha256=hashlib.sha256(raw_text.encode("utf-8")).hexdigest(),
+    )
     try:
-        text = "".join(p.get("text", "") for p in data["candidates"][0]["content"]["parts"])
-        parsed = _parse(text) if used_plain else json.loads(text)
+        if not raw_text:
+            raise ValueError("empty response")
+        parsed = _parse(raw_text) if used_plain else json.loads(raw_text)
     except (KeyError, IndexError, TypeError, ValueError, AIError) as e:
         raise Unreadable("The AI's answer could not be read.", sent, wrote) from e
     return parsed, sent, wrote
@@ -721,13 +809,15 @@ def _openai(model, prompt, schema, timeout=None, temperature=0.4, images=None, m
     # the existing JSON-object fallback because provider/model capabilities can
     # differ even when the catalog advertises structured output.
     extras = []
-    is_director_schema = (isinstance(schema, dict) and
-                          isinstance(schema.get("properties"), dict) and
-                          ("theme" in schema["properties"] or "sequence" in schema["properties"]))
-    if provider() == "openrouter" and is_director_schema:
+    structured_name = _cinematic_schema_name(schema)
+    is_cinematic_schema = bool(structured_name)
+    if provider() == "openrouter" and is_cinematic_schema:
+        errors = _schema_errors(schema, require_closed_objects=True)
+        if errors:
+            raise AIError("Invalid cinematic response schema: " + ", ".join(errors[:4]))
         extras.append({"temperature": temperature, "response_format": {
             "type": "json_schema", "json_schema": {
-                "name": "peakcut_director_response", "strict": False, "schema": schema}},
+                "name": structured_name, "strict": True, "schema": schema}},
                        "provider": {"require_parameters": True}})
     # Most services accept these two extras; a few models refuse one of them,
     # so they are dropped on a refusal.
@@ -744,6 +834,8 @@ def _openai(model, prompt, schema, timeout=None, temperature=0.4, images=None, m
         else:
             structured_mode = "prompt_json"
         r = httpx.post(f"{base_url()}/chat/completions", json={**body, **extra}, headers=headers, timeout=timeout or 180)
+        if is_cinematic_schema and r.status_code in (400, 422):
+            break
         if r.status_code not in (400, 422):
             break
     if r.status_code != 200:
@@ -767,13 +859,25 @@ def _openai(model, prompt, schema, timeout=None, temperature=0.4, images=None, m
     except (TypeError, ValueError):
         audio_tokens = 0
     choice = (data.get("choices") or [{}])[0] if isinstance(data, dict) else {}
+    message = choice.get("message") if isinstance(choice, dict) else {}
+    response_text = (message or {}).get("content") or ""
+    completion_details = u.get("completion_tokens_details") if isinstance(u.get("completion_tokens_details"), dict) else {}
     _set_last_usage(provider_cost_usd=provider_cost, image_tokens=image_tokens,
                     audio_tokens=audio_tokens, raw_usage=u,
                     provider_request_id=data.get("id") if isinstance(data, dict) else None,
                     provider_name=data.get("provider") if isinstance(data, dict) else None,
                     finish_reason=choice.get("finish_reason") if isinstance(choice, dict) else None,
-                    structured_output_mode=structured_mode)
-    return _parse(data["choices"][0]["message"].get("content")), int(u.get("prompt_tokens") or 0), int(u.get("completion_tokens") or 0)
+                    reasoning_tokens=completion_details.get("reasoning_tokens"),
+                    structured_output_mode=structured_mode,
+                    raw_response_text=str(response_text)[:60000],
+                    raw_response_sha256=hashlib.sha256(str(response_text).encode("utf-8")).hexdigest())
+    sent = int(u.get("prompt_tokens") or 0)
+    wrote = int(u.get("completion_tokens") or 0)
+    try:
+        parsed = _parse(data["choices"][0]["message"].get("content"))
+    except (KeyError, TypeError, AIError, ValueError) as exc:
+        raise Unreadable("The AI's answer could not be read.", sent, wrote) from exc
+    return parsed, sent, wrote
 
 
 def _anthropic(model, prompt, schema, timeout=None, temperature=0.4, images=None, max_output_tokens=None):

@@ -33,7 +33,12 @@ ANALYZER_VERSION = "cinematic-audio-1"
 PLANNER_VERSION = "cinematic-planner-6d"
 SEMANTIC_VERSION = cinematic_stage6d.SEMANTIC_VERSION
 TIMELINE_VERSION = "cinematic-timeline-1"
-AI_DIRECTOR_PROMPT_VERSION = "cinematic-director-openrouter-1"
+AI_DIRECTOR_PROMPT_VERSION = "cinematic-director-compact-2"
+AI_DISCOVERY_MAX_EVENTS = 48
+AI_DISCOVERY_MAX_IMAGES = 12
+AI_DIRECTOR_MAX_IMAGES = 4
+AI_DISCOVERY_MAX_TEXT_TOKENS = 12_000
+AI_DIRECTOR_MAX_TEXT_TOKENS = 20_000
 FPS = 30
 DURATION_TOLERANCE = 2 / FPS
 MUSIC_EXTS = {".mp3", ".wav", ".m4a", ".flac", ".ogg"}
@@ -106,6 +111,8 @@ DEFAULT_OPTIONS = {
     "director_budget_permission": False,
     "director_retry_attempts": 3,
     "ai_output_token_limit": 2048,
+    "ai_discovery_output_token_limit": 1024,
+    "ai_director_output_token_limit": 2048,
     "caption_mode": "off",
     "caption_style": "cinematic",
     "caption_language": "en",
@@ -655,7 +662,14 @@ def normalize_options(options: dict | None) -> dict:
     out["director_budget_permission"] = bool(out.get("director_budget_permission"))
     try:
         out["director_retry_attempts"] = max(1, min(3, int(out.get("director_retry_attempts") or 3)))
-        out["ai_output_token_limit"] = max(256, min(4096, int(out.get("ai_output_token_limit") or 2048)))
+        legacy_limit = max(256, min(4096, int(out.get("ai_output_token_limit") or 2048)))
+        out["ai_director_output_token_limit"] = max(
+            512, min(4096, int(out.get("ai_director_output_token_limit") or legacy_limit)))
+        out["ai_discovery_output_token_limit"] = max(
+            512, min(2048, int(out.get("ai_discovery_output_token_limit") or min(1024, legacy_limit))))
+        # Keep the historical key as the Director fallback for saved jobs and
+        # reports that predate the stage-specific limits.
+        out["ai_output_token_limit"] = out["ai_director_output_token_limit"]
     except (TypeError, ValueError):
         raise ValueError("Director budget limits must be whole numbers.")
     if out["ai_model"] != DEFAULT_OPTIONS["ai_model"] and "discovery_model" not in raw:
@@ -1710,7 +1724,7 @@ def _event_candidates(events: list[dict], limit: int = 32) -> list[dict]:
     # Coverage is intentional: the AI sees the whole film's possible themes,
     # not only the sharpest or fastest frames.  The local index still scans
     # every event; this is only the bounded multimodal request payload.
-    coverage_slots = min(12, int(limit))
+    coverage_slots = min(32, int(limit))
     for n in range(coverage_slots):
         index = min(len(events) - 1, round((len(events) - 1) * n / max(1, coverage_slots - 1)))
         event = events[int(index)]
@@ -1727,31 +1741,156 @@ def _event_candidates(events: list[dict], limit: int = 32) -> list[dict]:
     return sorted(selected, key=lambda x: float(x["start"]))
 
 
-def _validated_event_recommendations(notes: dict | None, events: list[dict]) -> dict[str, dict]:
+def _event_recommendation_validation(notes: dict | None, events: list[dict], *,
+                                     allowed_event_ids=None, max_items: int = 16,
+                                     allow_legacy_source_id: bool = True,
+                                     require_reason: bool = False) -> dict:
+    """Validate the complete recommendation list, failing closed on one bad row."""
     if not isinstance(notes, dict) or notes.get("status") != "available":
-        return {}
-    known = {str(x.get("id")) for x in events}
+        return {"status": "FAIL", "errors": ["response_not_available"], "recommendations": [],
+                "recommendation_count": 0, "valid_recommendation_count": 0}
+    known = {str(x.get("id")) for x in events if isinstance(x, dict) and x.get("id")}
+    allowed = known if allowed_event_ids is None else {str(value) for value in allowed_event_ids}
     rows = notes.get("recommendations")
+    errors = []
     if not isinstance(rows, list):
-        return {}
+        errors.append("recommendations_missing_or_not_array")
+        rows = []
+    if not rows:
+        errors.append("recommendations_empty")
+    if len(rows) > max_items:
+        errors.append("recommendations_count_exceeded")
     out, seen = {}, set()
     for rank, item in enumerate(rows):
         if not isinstance(item, dict):
+            errors.append(f"recommendation_{rank}:not_object")
             continue
-        event_id = str(item.get("event_id") or item.get("source_id") or "")
-        if event_id not in known or event_id in seen:
+        event_value = item.get("event_id")
+        if not event_value and allow_legacy_source_id:
+            event_value = item.get("source_id")
+        event_id = str(event_value or "")
+        if not event_id:
+            errors.append(f"recommendation_{rank}:event_id_required")
+            continue
+        if event_id not in known:
+            errors.append(f"recommendation_{rank}:unknown_event_id:{event_id}")
+            continue
+        if event_id not in allowed:
+            errors.append(f"recommendation_{rank}:event_id_not_in_request:{event_id}")
+            continue
+        if event_id in seen:
+            errors.append(f"recommendation_{rank}:duplicate_event_id:{event_id}")
+            continue
+        score_value = item.get("score")
+        if isinstance(score_value, bool):
+            errors.append(f"recommendation_{rank}:score_not_number")
             continue
         try:
-            score = float(item.get("score"))
+            score = float(score_value)
         except (TypeError, ValueError):
+            errors.append(f"recommendation_{rank}:score_not_number")
             continue
-        if not 0 <= score <= 100:
+        if not math.isfinite(score) or not 0 <= score <= 100:
+            errors.append(f"recommendation_{rank}:score_out_of_range")
             continue
-        phase = str(item.get("phase") or "")[:40]
-        out[event_id] = {"score": score, "rank": rank, "phase": phase,
-                         "reason": str(item.get("reason") or "AI event recommendation")[:240]}
+        reason = str(item.get("reason") or "").strip()
+        if require_reason and not reason:
+            errors.append(f"recommendation_{rank}:reason_required")
+            continue
+        row = {"score": score, "rank": rank, "phase": str(item.get("phase") or "")[:40],
+               "reason": reason[:240]}
+        for key in ("story_score", "visual_score"):
+            if key in item:
+                value = item.get(key)
+                if isinstance(value, bool):
+                    errors.append(f"recommendation_{rank}:{key}_not_number")
+                    continue
+                try:
+                    value = float(value)
+                except (TypeError, ValueError):
+                    errors.append(f"recommendation_{rank}:{key}_not_number")
+                    continue
+                if not math.isfinite(value) or not 0 <= value <= 100:
+                    errors.append(f"recommendation_{rank}:{key}_out_of_range")
+                    continue
+                row[key] = value
+        out[event_id] = row
         seen.add(event_id)
-    return out
+    if errors:
+        return {"status": "FAIL", "errors": errors[:40], "recommendations": [],
+                "recommendation_count": len(rows), "valid_recommendation_count": len(out)}
+    return {"status": "PASS", "errors": [], "recommendations": out,
+            "recommendation_count": len(rows), "valid_recommendation_count": len(out)}
+
+
+def _validated_event_recommendations(notes: dict | None, events: list[dict], *,
+                                     allowed_event_ids=None, strict_event_id: bool = False) -> dict[str, dict]:
+    validation = _event_recommendation_validation(
+        notes, events, allowed_event_ids=allowed_event_ids,
+        allow_legacy_source_id=not strict_event_id, require_reason=strict_event_id)
+    return validation["recommendations"] if validation["status"] == "PASS" else {}
+
+
+def _compact_director_response_validation(notes: dict | None, director_rows: list[dict]) -> dict:
+    """Fail closed when a Final Director references anything outside its payload."""
+    if not isinstance(notes, dict):
+        return {"status": "FAIL", "errors": ["director_response_not_object"]}
+    allowed_events = {str(row.get("event_id")) for row in director_rows if row.get("event_id")}
+    allowed_blocks = {str((row.get("semantic_anchor") or {}).get("block_id"))
+                     for row in director_rows if (row.get("semantic_anchor") or {}).get("block_id")}
+    allowed_units = {str(unit_id) for row in director_rows
+                     for unit_id in ((row.get("semantic_anchor") or {}).get("dialogue_unit_ids") or [])}
+    allowed_shots = {str(shot_id) for row in director_rows for shot_id in (row.get("source_shot_ids") or [])}
+    errors, seen = [], set()
+
+    scene_order = notes.get("scene_order")
+    if not isinstance(scene_order, list):
+        errors.append("scene_order_missing_or_not_array")
+    else:
+        for value in scene_order:
+            value = str(value or "")
+            if value not in allowed_events:
+                errors.append(f"unknown_scene_order_event_id:{value}")
+            elif value in seen:
+                errors.append(f"duplicate_scene_order_event_id:{value}")
+            seen.add(value)
+
+    sequence = notes.get("sequence")
+    if not isinstance(sequence, list):
+        errors.append("sequence_missing_or_not_array")
+    else:
+        sequence_seen = set()
+        for index, item in enumerate(sequence):
+            if not isinstance(item, dict):
+                errors.append(f"sequence_{index}:not_object")
+                continue
+            block_id = str(item.get("block_id") or "")
+            if block_id not in allowed_blocks:
+                errors.append(f"unknown_sequence_block_id:{block_id}")
+            elif block_id in sequence_seen:
+                errors.append(f"duplicate_sequence_block_id:{block_id}")
+            sequence_seen.add(block_id)
+            for unit_id in item.get("required_dialogue_unit_ids") or []:
+                if str(unit_id) not in allowed_units:
+                    errors.append(f"unknown_sequence_dialogue_unit_id:{unit_id}")
+
+    for key in ("approved_shot_ids", "target_shot_ids", "context_shot_ids"):
+        values = notes.get(key)
+        if not isinstance(values, list):
+            errors.append(f"{key}_missing_or_not_array")
+            continue
+        values_seen = set()
+        for value in values:
+            value = str(value or "")
+            if value not in allowed_shots:
+                errors.append(f"unknown_{key}:{value}")
+            elif value in values_seen:
+                errors.append(f"duplicate_{key}:{value}")
+            values_seen.add(value)
+    errors = list(dict.fromkeys(errors))
+    return {"status": "PASS" if not errors else "FAIL", "errors": errors,
+            "allowed_event_count": len(allowed_events), "allowed_block_count": len(allowed_blocks),
+            "allowed_shot_count": len(allowed_shots)}
 
 
 def _validated_director_shot_ids(notes: dict | None, scenes: list[dict]) -> list[str]:
@@ -7142,7 +7281,8 @@ def _ask_ai_with_budget(job: dict, options: dict, prompt: str, *, purpose: str,
                         model: str, schema: dict | None = None, images=None,
                         audio=None, timeout=None, temperature=0.4, cheap=False,
                         audit=None, estimated_cost_usd: float | None = None,
-                        attempts: int = 1):
+                        attempts: int = 1, output_token_limit: int | None = None,
+                        max_input_tokens: int | None = None):
     """Call ``brain.ask_ai`` only after a persistent fail-closed reservation."""
     from . import brain
     budget = options.get("ai_budget_usd")
@@ -7150,7 +7290,7 @@ def _ask_ai_with_budget(job: dict, options: dict, prompt: str, *, purpose: str,
         return brain.ask_ai(prompt, schema, purpose=purpose, timeout=timeout, audio=audio,
                             temperature=temperature, cheap=cheap, images=images, audit=audit,
                             model_override=model)
-    limit = int(options.get("ai_output_token_limit") or 2048)
+    limit = int(output_token_limit or options.get("ai_output_token_limit") or 2048)
     multimodal = bool(images or audio)
     ledger_purpose = purpose
     if job.get("resume_from_ai_stage"):
@@ -7163,7 +7303,8 @@ def _ask_ai_with_budget(job: dict, options: dict, prompt: str, *, purpose: str,
                                           image_count=len(images or []),
                                           audio_count=1 if audio else 0,
                                           retry_attempts=max(1, int(attempts or 1)),
-                                          image_tokens_per_image=image_bound)
+                                          image_tokens_per_image=image_bound,
+                                          max_input_tokens=max_input_tokens)
     if estimated_cost_usd is not None:
         estimate["max_expected_usd"] = float(estimated_cost_usd)
     artifact = {"version": "peakcut-ai-request-1", "purpose": purpose, "ledger_purpose": ledger_purpose,
@@ -7408,12 +7549,17 @@ def _director_budget_plan(job: dict, options: dict, package: dict | None = None,
     call.  Persisted manifests are the authoritative post-call evidence and
     are read by ``_director_budget_report``.
     """
-    output_limit = int(options.get("ai_output_token_limit") or 2048)
     configured_retries = max(1, min(3, int(options.get("director_retry_attempts") or 3)))
     requests = {}
     previews = request_previews if isinstance(request_previews, dict) else {}
+    stage_defaults = {
+        "discovery": ("ai_discovery_output_token_limit", AI_DISCOVERY_MAX_TEXT_TOKENS),
+        "director": ("ai_director_output_token_limit", AI_DIRECTOR_MAX_TEXT_TOKENS),
+    }
     for key, model_key, purpose in (("discovery", "discovery_model", "Cinematic semantic montage"),
                                     ("director", "director_model", "Cinematic final semantic plan")):
+        stage_limit_key, stage_input_limit = stage_defaults[key]
+        output_limit = int(options.get(stage_limit_key) or options.get("ai_output_token_limit") or 2048)
         preview = previews.get(key) if isinstance(previews.get(key), dict) else None
         if preview:
             images = preview.get("images") or []
@@ -7422,7 +7568,8 @@ def _director_budget_plan(job: dict, options: dict, package: dict | None = None,
                 str(preview.get("prompt") or ""), output_limit,
                 image_count=len(images), audio_count=1 if preview.get("audio") else 0,
                 retry_attempts=1,
-                image_tokens_per_image=ai_budget.IMAGE_TOKENS_PER_IMAGE if images else None)
+                image_tokens_per_image=ai_budget.IMAGE_TOKENS_PER_IMAGE if images else None,
+                max_input_tokens=int(preview.get("max_input_tokens") or stage_input_limit))
             estimate["attempt_policy"] = "one_initial_attempt; retry reserved separately"
             requests[key] = estimate
             continue
@@ -7435,14 +7582,17 @@ def _director_budget_plan(job: dict, options: dict, package: dict | None = None,
         model = options.get(model_key) or DEFAULT_OPTIONS[model_key]
         text = package_text if key == "discovery" else package_text + package_text[:len(package_text) // 4]
         requests[key] = ai_budget.estimate_request(model, text, output_limit, image_count=0, audio_count=0,
-                                                   retry_attempts=1)
+                                                   retry_attempts=1, max_input_tokens=stage_input_limit)
         requests[key]["attempt_policy"] = "one_initial_attempt; retry reserved separately"
     estimates = [x for x in requests.values() if x.get("status") == "AVAILABLE"]
     total = sum(float(x.get("max_expected_usd") or 0) for x in estimates) if len(estimates) == 2 else None
     return {"status": "AVAILABLE" if len(estimates) == 2 else "NOT_AVAILABLE",
             "requests": requests, "configured_retry_attempts": configured_retries,
             "initial_attempts_per_request": 1, "retry_reservation": "separate_on_explicit_retry",
-            "output_token_limit": output_limit,
+            "output_token_limits": {key: int((requests.get(key) or {}).get("output_tokens") or
+                                               int(options.get(stage_defaults[key][0]) or options.get("ai_output_token_limit") or 2048))
+                                     for key in ("discovery", "director")},
+            "text_input_limits": {"discovery": AI_DISCOVERY_MAX_TEXT_TOKENS, "director": AI_DIRECTOR_MAX_TEXT_TOKENS},
             "max_expected_cost_usd": round(total, 8) if total is not None else None,
             "proposal_max_usd": 0.20,
             "multimodal_cost_policy": "every attached image uses the verified local token bound; unknown multimodal cost blocks",
@@ -7989,6 +8139,210 @@ def _director_budget_preflight(job: dict, options: dict, plan: dict) -> tuple[bo
     return True, "", remaining
 
 
+def _ai_safe_source_text(value, limit=320) -> str:
+    from . import brain
+    return brain._safe(value, limit)
+
+
+def _compact_ai_event(event: dict, scene_by_id: dict[str, dict], semantic_by_event: dict[str, dict], *,
+                      image_labels=None, include_shot_ids=False) -> dict:
+    event_id = str(event.get("id") or "")
+    shots = [scene_by_id.get(str(shot_id)) for shot_id in (event.get("shot_ids") or [])]
+    shots = [shot for shot in shots if isinstance(shot, dict)]
+    numeric = {}
+    for key in ("brightness", "motion_intensity", "sharpness"):
+        values = [float(shot[key]) for shot in shots if isinstance(shot.get(key), (int, float))]
+        if values:
+            numeric[key] = round(sum(values) / len(values), 3)
+    block = semantic_by_event.get(event_id) or {}
+    context_parts = []
+    for key in ("content", "dialogue_context", "action_or_emotion"):
+        value = _ai_safe_source_text(block.get(key), 180)
+        if value and value not in context_parts:
+            context_parts.append(value)
+    tags = [_ai_safe_source_text(value, 40) for value in (block.get("theme_tags") or [])[:5]]
+    tags = [value for value in tags if value]
+    if tags:
+        context_parts.append("themes=" + ", ".join(tags))
+    characteristics = {
+        "focus_mode": _ai_safe_source_text(event.get("focus_mode"), 60),
+        "visual_group": _ai_safe_source_text(event.get("dominant_visual_group"), 60),
+        "shot_count": int(event.get("shot_count") or len(shots)),
+        "face_shot_count": int(event.get("face_shot_count") or 0),
+        "local_score": round(float(event.get("local_discovery_score") or 0), 4),
+        **numeric,
+    }
+    row = {
+        "event_id": event_id,
+        "source_timestamps": {"start": round(float(event.get("start") or 0), 3),
+                               "end": round(float(event.get("end") or 0), 3)},
+        "duration": round(float(event.get("duration") or 0), 3),
+        "local_characteristics": characteristics,
+        "dialogue": _ai_safe_source_text(event.get("dialogue"), 480),
+        "context": _ai_safe_source_text(" | ".join(context_parts), 360),
+        "image_labels": [str(value) for value in (image_labels or [])],
+    }
+    if include_shot_ids:
+        row["source_shot_ids"] = [str(value) for value in (event.get("shot_ids") or [])[:32]]
+        if block.get("id"):
+            row["semantic_anchor"] = {
+                "block_id": str(block.get("id")),
+                "dialogue_unit_ids": [str(value) for value in (block.get("dialogue_unit_ids") or [])[:32]],
+            }
+    return row
+
+
+def _ai_mode_context(options: dict, music_analysis: dict | None, music: dict | None) -> dict:
+    analysis = music_analysis or {}
+    return {
+        "edit_mode": str(options.get("edit_mode") or "cinematic_story"),
+        "edit_focus": str(options.get("edit_focus") or "auto"),
+        "edit_focus_text": _ai_safe_source_text(options.get("edit_focus_text"), 160),
+        "atmosphere": str(options.get("atmosphere") or "dramatic"),
+        "target_duration_seconds": round(float(options.get("duration") or 0), 3),
+        "audio_mode": str(options.get("audio_mode") or "music_only"),
+        "caption_language": str(options.get("caption_language") or "en"),
+        "music": {
+            "title": _ai_safe_source_text((music or {}).get("title") or "Original Audio", 120),
+            "bpm": analysis.get("bpm_estimate"),
+            "rhythm_confidence": analysis.get("rhythm_confidence"),
+            "high_energy_sections": (analysis.get("high_energy_sections") or [])[:8],
+            "build_up_sections": (analysis.get("build_up_sections") or [])[:8],
+        },
+    }
+
+
+def _ai_frame_candidates(job_dir: Path, event: dict, *, max_frames=2) -> list[tuple[bytes, str, str]]:
+    found = []
+    for index, rel_value in enumerate(event.get("representative_frames") or []):
+        frame = (job_dir / Path(str(rel_value))).resolve()
+        if (job_dir not in frame.parents or not frame.is_file() or
+                frame.suffix.lower() not in (".jpg", ".jpeg", ".png", ".webp")):
+            continue
+        try:
+            raw = frame.read_bytes()
+        except OSError:
+            continue
+        if 0 < len(raw) <= 512 * 1024:
+            mime = "image/jpeg" if frame.suffix.lower() in (".jpg", ".jpeg") else "image/png"
+            found.append((raw, mime, f"{event.get('id')}:frame-{index + 1}"))
+        if len(found) >= max_frames:
+            break
+    return found
+
+
+def _build_compact_ai_payloads(job: dict, events: list[dict], options: dict,
+                               music_analysis: dict | None = None, music: dict | None = None,
+                               semantic_blocks: list[dict] | None = None,
+                               candidate_limit: int = AI_DISCOVERY_MAX_EVENTS,
+                               selected_event_ids=None) -> dict:
+    """Build the exact small text/image payload shape used by both AI stages."""
+    job_dir = Path(job["dir"]).resolve()
+    scene_data = _json_read(job_dir / "scene-analysis.json", {})
+    scenes = scene_data.get("scenes") if isinstance(scene_data, dict) else []
+    scene_by_id = {str(row.get("id")): row for row in scenes or [] if isinstance(row, dict) and row.get("id")}
+    blocks = semantic_blocks if isinstance(semantic_blocks, list) else cinematic_stage6d.build_semantic_blocks(events, scenes, [])
+    semantic_by_event = {str(row.get("source_event_id")): row for row in blocks if isinstance(row, dict)}
+    candidates = _event_candidates(events, candidate_limit)
+    event_frames = {str(event.get("id")): _ai_frame_candidates(job_dir, event) for event in candidates}
+    # Timeline anchors plus local-scoring coverage keep the source diverse;
+    # image count is bounded independently of event count.
+    image_event_ids = []
+    if candidates:
+        for index in range(min(AI_DISCOVERY_MAX_IMAGES, len(candidates))):
+            position = min(len(candidates) - 1, round((len(candidates) - 1) * index /
+                                                       max(1, min(AI_DISCOVERY_MAX_IMAGES, len(candidates)) - 1)))
+            event_id = str(candidates[int(position)].get("id"))
+            if event_id not in image_event_ids and event_frames.get(event_id):
+                image_event_ids.append(event_id)
+        for event in sorted(candidates, key=lambda row: float(row.get("local_discovery_score") or 0), reverse=True):
+            event_id = str(event.get("id"))
+            if len(image_event_ids) >= AI_DISCOVERY_MAX_IMAGES:
+                break
+            if event_id not in image_event_ids and event_frames.get(event_id):
+                image_event_ids.append(event_id)
+    discovery_images, discovery_labels = [], {}
+    for event_id in image_event_ids[:AI_DISCOVERY_MAX_IMAGES]:
+        frame = event_frames[event_id][0]
+        discovery_images.append((frame[0], frame[1]))
+        discovery_labels[event_id] = [frame[2]]
+    discovery_rows = [
+        _compact_ai_event(event, scene_by_id, semantic_by_event,
+                          image_labels=discovery_labels.get(str(event.get("id")), []))
+        for event in candidates
+    ]
+    mode_context = _ai_mode_context(options, music_analysis, music)
+    discovery_prompt = (
+        "You are Discovery AI for a source-backed cinematic edit. Evaluate the supplied events only. "
+        "Return candidate event_id, score 0-100, story_score, visual_score and one short reason. "
+        "Do not build an edit plan, order scenes, invent dialogue, or return IDs not in this request. "
+        "The event_id and source_timestamps are canonical source-space references.\n"
+        "Edit mode and constraints:\n" + json.dumps(mode_context, ensure_ascii=False, separators=(",", ":")) +
+        "\nDiscovery candidates:\n" + json.dumps(discovery_rows, ensure_ascii=False, separators=(",", ":")))
+
+    requested_ids = [str(value) for value in (selected_event_ids or [])]
+    if not requested_ids:
+        ranked = sorted(candidates, key=lambda row: float(row.get("local_discovery_score") or 0), reverse=True)
+        requested_ids = [str(row.get("id")) for row in ranked[:4]]
+    requested_ids = list(dict.fromkeys(requested_ids))[:8]
+    by_id = {str(event.get("id")): event for event in candidates}
+    # A Director preview can be requested before Discovery has answered.  The
+    # real path replaces this list with Discovery-approved IDs before calling.
+    for event in events:
+        if str(event.get("id")) in requested_ids:
+            by_id.setdefault(str(event.get("id")), event)
+            event_frames.setdefault(str(event.get("id")), _ai_frame_candidates(job_dir, event))
+    director_images, director_labels = [], {}
+    for event_id in requested_ids:
+        frames = event_frames.get(event_id) or []
+        if not frames:
+            continue
+        frame = frames[1] if len(frames) > 1 else frames[0]
+        if len(director_images) >= AI_DIRECTOR_MAX_IMAGES:
+            break
+        director_images.append((frame[0], frame[1]))
+        director_labels[event_id] = [frame[2]]
+    director_rows = [
+        _compact_ai_event(by_id[event_id], scene_by_id, semantic_by_event,
+                          image_labels=director_labels.get(event_id, []), include_shot_ids=True)
+        for event_id in requested_ids if event_id in by_id
+    ]
+    director_prompt = (
+        "You are Final Director for a source-backed cinematic edit. Use only the selected event rows and "
+        "their source-backed semantic anchors. Decide the theme, hook, build-up, climax, resolution and ordered "
+        "sequence. Preserve complete supplied dialogue lines; do not invent events, dialogue, shots or IDs. "
+        "Return source-backed recommendations and a sequence with transition_reason for every adjacent pair. "
+        "Use only event_id, block_id, dialogue_unit_ids and source_shot_ids present in this request.\n"
+        "Edit mode and constraints:\n" + json.dumps(mode_context, ensure_ascii=False, separators=(",", ":")) +
+        "\nSelected events:\n" + json.dumps(director_rows, ensure_ascii=False, separators=(",", ":")) +
+        "\nDiscovery review is a preview placeholder; the live path replaces it with the validated Discovery response.")
+    return {
+        "candidates": candidates, "scene_by_id": scene_by_id, "semantic_blocks": blocks,
+        "event_frames": event_frames, "discovery_rows": discovery_rows, "discovery_images": discovery_images,
+        "discovery_prompt": discovery_prompt, "director_rows": director_rows,
+        "director_images": director_images, "director_prompt": director_prompt,
+        "director_event_ids": requested_ids, "mode_context": mode_context,
+    }
+
+
+def build_cinematic_ai_previews(job: dict, events: list[dict], options: dict,
+                                music_analysis: dict | None = None, music: dict | None = None,
+                                semantic_blocks: list[dict] | None = None) -> dict:
+    """Return real no-call Discovery/Director payload previews for diagnostics."""
+    payloads = _build_compact_ai_payloads(job, events, options, music_analysis, music,
+                                          semantic_blocks=semantic_blocks)
+    return {
+        "version": "peakcut-cinematic-ai-preview-2",
+        "discovery": {"model": options.get("discovery_model") or DEFAULT_OPTIONS["discovery_model"],
+                      "purpose": "Cinematic semantic montage", "prompt": payloads["discovery_prompt"],
+                      "images": payloads["discovery_images"], "candidate_event_ids": [
+                          row["event_id"] for row in payloads["discovery_rows"]]},
+        "director": {"model": options.get("director_model") or DEFAULT_OPTIONS["director_model"],
+                     "purpose": "Cinematic final semantic plan", "prompt": payloads["director_prompt"],
+                     "images": payloads["director_images"], "candidate_event_ids": payloads["director_event_ids"]},
+    }
+
+
 def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis: dict | None = None,
                     music: dict | None = None, dialogue: list[dict] | None = None, cancel=None) -> dict:
     primary_model = options.get("discovery_model") or options.get("ai_model") or "google/gemini-3.1-flash-lite"
@@ -8083,7 +8437,10 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
         return {"status": "not_requested", "model": "", "discovery_model": primary_model, "director_model": director_model,
                 "calls": 0, "estimated_cost_usd": None,
                 "semantic": False}
-    candidates = _event_candidates(events, 32 if _is_character_edit(options) else 8)
+    payloads = _build_compact_ai_payloads(job, events, options, music_analysis, music,
+                                          semantic_blocks=semantic_blocks,
+                                          candidate_limit=AI_DISCOVERY_MAX_EVENTS)
+    candidates = payloads["candidates"]
     if not candidates:
         return {"status": "blocked", "model": primary_model, "calls": 0,
                 "estimated_cost_usd": None, "semantic": False,
@@ -8091,91 +8448,25 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                 "error": "No grouped events for AI review."}
     if cancel and cancel():
         raise Cancelled()
-    rows, images, event_images = [], [], {}
-    scene_by_id = {str(x.get("id")): x for x in scenes}
-    for event in candidates:
-        frame_labels = []
-        local_images = []
-        for index, rel_value in enumerate(event.get("representative_frames") or []):
-            rel = Path(str(rel_value))
-            frame = (job_dir / rel).resolve()
-            if job_dir not in frame.parents or not frame.is_file() or frame.suffix.lower() not in (".jpg", ".jpeg", ".png", ".webp"):
-                continue
-            try:
-                raw = frame.read_bytes()
-            except OSError:
-                continue
-            if 0 < len(raw) <= 512 * 1024:
-                frame_labels.append(f"{event['id']}:frame-{index + 1}")
-                local_images.append((raw, "image/jpeg" if frame.suffix.lower() in (".jpg", ".jpeg") else "image/png"))
-        images.extend(local_images)
-        event_images[str(event["id"])] = local_images
-        shot_rows = []
-        for shot_id in event.get("shot_ids") or []:
-            shot = scene_by_id.get(str(shot_id))
-            if not shot:
-                continue
-            detection_summary = [{key: value for key, value in detection.items()
-                                  if key in {"x", "y", "w", "h", "confidence", "color_cues", "descriptor_version"}}
-                                 for detection in (shot.get("subject_detections") or [])]
-            shot_rows.append({"shot_id": str(shot_id), "start": shot.get("start"), "end": shot.get("end"),
-                              "duration": shot.get("duration"), "face_detected": bool(shot.get("face_detected")),
-                              "focus_mode": shot.get("focus_mode"), "visual_group_id": shot.get("visual_group_id"),
-                              "subject_detections": detection_summary,
-                              "subject_track_ids": shot.get("subject_track_ids") or []})
-        semantic_block = next((block for block in semantic_blocks if str(block.get("source_event_id")) == str(event.get("id"))), {})
-        rows.append({"event_id": event["id"], "start": event["start"], "end": event["end"], "duration": event["duration"],
-                     "shot_count": event["shot_count"], "dialogue": event.get("dialogue", ""),
-                     "focus_mode": event.get("focus_mode"), "subject_track_count": event.get("subject_track_count", 0),
-                     "subject_tracks": event.get("subject_tracks") or [], "shots": shot_rows, "frame_labels": frame_labels,
-                     "semantic_block": semantic_block})
-    if any(not row["frame_labels"] for row in rows):
+    discovery_rows = payloads["discovery_rows"]
+    discovery_images = payloads["discovery_images"]
+    if not discovery_images:
         return {"status": "blocked", "model": primary_model, "calls": 0,
                 "estimated_cost_usd": None, "semantic": False,
                 "failure_kind": "LOCAL_INPUT_VALIDATION", "director_response_status": "INPUT_VALIDATION_FAILED",
-                "error": "Grouped-event frames were not available for the bounded AI request."}
-    focus = options.get("edit_focus") or "auto"
-    focus_text = options.get("edit_focus_text") or ""
-    music_context = {"track": (music or {}).get("title", "Original Audio" if not music else "Selected music"),
-                     "bpm": (music_analysis or {}).get("bpm_estimate"),
-                     "rhythmic_confidence": (music_analysis or {}).get("rhythm_confidence", 0),
-                     "beat_timestamps": (music_analysis or {}).get("beat_timestamps", [])[:80],
-                     "strong_accents": (music_analysis or {}).get("strong_accents", [])[:40],
-                     "phrase_timestamps": (music_analysis or {}).get("phrase_timestamps", [])[:40],
-                     "build_up_sections": (music_analysis or {}).get("build_up_sections", [])[:12],
-                     "high_energy_sections": (music_analysis or {}).get("high_energy_sections", [])[:12],
-                     "music_start_offset": options.get("music_start_offset", 0),
-                     "target_duration": options.get("duration", 30)}
-    prompt_base = ("Create a bounded Semantic Director V3 plan from the source-backed semantic blocks below. Music was selected and analyzed before this request. Do not invent events, dialogue, characters, or traits. "
-              "Use only block_id/event_id values supplied in the candidate rows and treat their full_original_dialogue as immutable source text. "
-              "Return one central theme, concept, emotional_direction, hook, build_up, climax, outro/resolution, and a sequence of semantic blocks. "
-              "Each sequence item must contain block_id, phase, reason, transition_reason, required_dialogue_unit_ids, and allowed_visual_interludes. "
-              "A transition_reason is mandatory for every adjacent pair. Do not join unrelated phrases from different source conversations merely because the same character speaks. "
-              "Keep a complete utterance atomic; it may span several sequential source shots. Music accents may guide cuts only at allowed boundaries and may not cut a required utterance. "
-              "Also return target_character (only a neutral visual description unless the frames/dialogue prove a name), target_character_present (boolean), target_subject_id (subject-XXX only when temporal observations support it), "
-              "recommendations (event_id, score 0-100, phase hook/build_up/climax/resolution, reason), scene_order, approved_shot_ids, target_shot_ids, context_shot_ids, structure and caption_intent. "
-              "For Narrative Character Edit, target_shot_ids and context_shot_ids must be disjoint source shot IDs; context is allowed only as source-backed dialogue context and never counts as target identity. "
-              "Prefer character/event continuity over motion or sharpness. Character Edit may select related events across the whole source, not only one event arc. "
-              "The attached images are in the frame_labels order in each row. Atmosphere=" + options["atmosphere"] + "; Edit Mode=" + options.get("edit_mode", "cinematic_story") +
-              "; Edit Focus=" + focus + (f" ({focus_text})" if focus_text else "") + ". Music context:\n" + json.dumps(music_context, ensure_ascii=False) +
-              "\n")
-    # Discovery sees a bounded coarse view: one representative frame per
-    # event.  The director receives only the events validated by discovery and
-    # their richer frame set, so a second pass is genuinely hierarchical.
-    discovery_rows, discovery_images = [], []
-    for row in rows:
-        local = event_images.get(str(row["event_id"])) or []
-        discovery_rows.append({**row, "frame_labels": row["frame_labels"][:1]})
-        discovery_images.extend(local[:1])
-    prompt = prompt_base + "Discovery event batches:\n" + json.dumps(discovery_rows, ensure_ascii=False)
-    director_preview_prompt = (prompt_base + "Director candidate batches:\n" +
-                               json.dumps(discovery_rows, ensure_ascii=False) +
-                               "\nDiscovery review (not yet available): {}")
+                "error": "No representative image was available for the bounded AI request."}
+    prompt = payloads["discovery_prompt"]
+    director_preview_prompt = payloads["director_prompt"]
+    from . import brain
     preflight = _director_budget_plan(
         job, options,
-        request_previews={"discovery": {"model": primary_model, "prompt": prompt, "images": discovery_images},
+        request_previews={"discovery": {"model": primary_model, "prompt": prompt, "images": discovery_images,
+                                        "output_token_limit": options.get("ai_discovery_output_token_limit"),
+                                        "max_input_tokens": AI_DISCOVERY_MAX_TEXT_TOKENS},
                           "director": {"model": director_model, "prompt": director_preview_prompt,
-                                       "images": discovery_images}})
+                                       "images": payloads["director_images"],
+                                       "output_token_limit": options.get("ai_director_output_token_limit"),
+                                       "max_input_tokens": AI_DIRECTOR_MAX_TEXT_TOKENS}})
     job["_director_budget_preflight"] = preflight
     allowed, reason, remaining = _director_budget_preflight(job, options, preflight)
     if not allowed:
@@ -8183,25 +8474,9 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                 "calls": 0, "tokens": 0, "estimated_cost_usd": preflight.get("max_expected_cost_usd"),
                 "failure_kind": "BUDGET_PREFLIGHT", "director_response_status": "BUDGET_PREFLIGHT_FAILED",
                 "budget_preflight": {**preflight, "remaining_usd": remaining}, "error": reason}
-    schema = {"type": "object", "properties": {"theme": {"type": "string"}, "concept": {"type": "string"}, "target_character": {"type": "string"},
-                                                   "target_character_present": {"type": "boolean"}, "target_subject_id": {"type": "string"},
-                                                   "emotional_direction": {"type": "string"}, "opening_hook": {"type": "string"},
-                                                   "hook": {"type": "string"}, "build_up": {"type": "string"}, "climax": {"type": "string"},
-                                                   "outro": {"type": "string"}, "resolution": {"type": "string"},
-                                                   "recommendations": {"type": "array", "items": {"type": "object", "properties": {
-                                                       "event_id": {"type": "string"}, "score": {"type": "number"},
-                                                       "phase": {"type": "string"}, "reason": {"type": "string"}}}},
-                                                   "sequence": {"type": "array", "items": {"type": "object", "properties": {
-                                                       "block_id": {"type": "string"}, "phase": {"type": "string"},
-                                                       "reason": {"type": "string"}, "transition_reason": {"type": "string"},
-                                                       "required_dialogue_unit_ids": {"type": "array", "items": {"type": "string"}},
-                                                       "allowed_visual_interludes": {"type": "array", "items": {"type": "string"}}}}},
-                                                   "scene_order": {"type": "array"}, "approved_shot_ids": {"type": "array", "items": {"type": "string"}},
-                                                   "target_shot_ids": {"type": "array", "items": {"type": "string"}},
-                                                   "context_shot_ids": {"type": "array", "items": {"type": "string"}},
-                                                   "structure": {"type": "array"}, "caption_intent": {"type": "string"}}}
+    discovery_schema = brain.CINEMATIC_DISCOVERY_SCHEMA
+    director_schema = brain.CINEMATIC_DIRECTOR_SCHEMA
     try:
-        from . import brain
         audit = {}
         attempts = [{"stage": "discovery", "requested_model": primary_model, "input_event_ids": [x["event_id"] for x in discovery_rows],
                      "image_count": len(discovery_images), "status": "started"}]
@@ -8210,14 +8485,15 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
             # its bounded AI allowance only on the new semantic Director.
             cached_notes = options.get("_cached_discovery_notes")
             answer = dict(cached_notes) if isinstance(cached_notes, dict) else {}
-            answer.setdefault("recommendations", [])
             model, spent = "reused-global-discovery", 0
             attempts[-1].update(status="reused", used_model=model, input_tokens=0, output_tokens=0)
         else:
             try:
-                answer, model, spent = _ask_ai_with_budget(job, options, prompt, schema=schema,
+                answer, model, spent = _ask_ai_with_budget(job, options, prompt, schema=discovery_schema,
                                                     purpose="Cinematic semantic montage", timeout=45, cheap=True,
-                                                    images=discovery_images, audit=audit, model=primary_model)
+                                                    images=discovery_images, audit=audit, model=primary_model,
+                                                    output_token_limit=int(options.get("ai_discovery_output_token_limit") or 1024),
+                                                    max_input_tokens=AI_DISCOVERY_MAX_TEXT_TOKENS)
                 attempts[-1].update(status="success", used_model=model, input_tokens=audit.get("input_tokens", 0),
                                     output_tokens=audit.get("output_tokens", 0))
             except Exception as exc:
@@ -8225,21 +8501,18 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                 raise
         if isinstance(answer, list):
             answer = {"concept": "", "recommendations": answer, "structure": []}
-        recs = _validated_event_recommendations({"status": "available", "recommendations": (answer or {}).get("recommendations") if isinstance(answer, dict) else []}, events)
-        if not recs:
-            if options.get("semantic_director_only"):
-                # Cached candidate IDs bound the Director input; they do not
-                # become an editorial decision until the new Director orders
-                # them and supplies transition reasoning.
-                answer["recommendations"] = [{"event_id": row["event_id"], "score": 50,
-                                               "phase": "build_up", "reason": "Source-backed cached Discovery candidate."}
-                                              for row in discovery_rows]
-                recs = _validated_event_recommendations({"status": "available", "recommendations": answer["recommendations"]}, events)
-            if not recs:
+        discovery_validation = _event_recommendation_validation(
+            {"status": "available", "recommendations": (answer or {}).get("recommendations")
+             if isinstance(answer, dict) else []}, events,
+            allowed_event_ids=[row["event_id"] for row in discovery_rows],
+            allow_legacy_source_id=False, require_reason=True)
+        recs = discovery_validation["recommendations"]
+        if discovery_validation["status"] != "PASS":
                 raw_recommendations = (answer or {}).get("recommendations") if isinstance(answer, dict) else None
                 provider_usage = {key: audit.get(key) for key in (
                     "input_tokens", "output_tokens", "tokens", "provider_cost_usd", "provider_request_id",
-                    "provider_name", "finish_reason", "structured_output_mode") if audit.get(key) is not None}
+                    "provider_name", "finish_reason", "reasoning_tokens", "structured_output_mode",
+                    "raw_response_sha256") if audit.get(key) is not None}
                 return {"status": "blocked", "model": model, "calls": len(attempts), "tokens": spent,
                         "attempts": attempts, "discovery_candidate_event_ids": [x["event_id"] for x in discovery_rows],
                         "estimated_cost_usd": None, "semantic": False,
@@ -8248,7 +8521,8 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                         "provider_usage": provider_usage,
                         "response_summary": {"top_level_keys": sorted((answer or {}).keys()) if isinstance(answer, dict) else [],
                                              "recommendation_count": len(raw_recommendations) if isinstance(raw_recommendations, list) else 0,
-                                             "valid_recommendation_count": 0},
+                                             "valid_recommendation_count": discovery_validation["valid_recommendation_count"],
+                                             "validation_errors": discovery_validation["errors"]},
                         "error": "The AI response did not contain valid event IDs and scores."}
         prices = getattr(brain, "VIEWER_TOKEN_PRICES", {})
         discovery_used_model = model
@@ -8291,73 +8565,20 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
         director_ids = list(dict.fromkeys(candidate_priority + [str(x["event_id"]) for x in discovery_rows]))[:director_limit]
         if not director_ids:
             director_ids = [str(x["event_id"]) for x in discovery_rows[:4]]
-        rows_by_id = {str(row["event_id"]): row for row in rows}
-        # Global retrieval may surface events outside the coarse multimodal
-        # sample.  Add those event batches to the Director pool without
-        # re-running discovery or inventing an identity decision.
-        for event in events:
-            event_id = str(event.get("id") or "")
-            if event_id not in director_ids or event_id in rows_by_id:
-                continue
-            local_images, frame_labels = [], []
-            for index, rel_value in enumerate(event.get("representative_frames") or []):
-                frame = (job_dir / Path(str(rel_value))).resolve()
-                if job_dir not in frame.parents or not frame.is_file() or frame.suffix.lower() not in (".jpg", ".jpeg", ".png", ".webp"):
-                    continue
-                raw = frame.read_bytes()
-                if 0 < len(raw) <= 512 * 1024:
-                    frame_labels.append(f"{event_id}:frame-{index + 1}")
-                    local_images.append((raw, "image/jpeg" if frame.suffix.lower() in (".jpg", ".jpeg") else "image/png"))
-            event_images[event_id] = local_images
-            rows_by_id[event_id] = {"event_id": event_id, "start": event.get("start"), "end": event.get("end"),
-                                    "duration": event.get("duration"), "shot_count": event.get("shot_count"),
-                                    "dialogue": event.get("dialogue", ""), "focus_mode": event.get("focus_mode"),
-                                    "subject_track_count": event.get("subject_track_count", 0),
-                                    "subject_tracks": event.get("subject_tracks") or [], "shots": [], "frame_labels": frame_labels}
-            for shot_id in event.get("shot_ids") or []:
-                shot = scene_by_id.get(str(shot_id))
-                if not shot:
-                    continue
-                rows_by_id[event_id]["shots"].append({"shot_id": str(shot_id), "start": shot.get("start"), "end": shot.get("end"),
-                                                       "duration": shot.get("duration"), "face_detected": bool(shot.get("face_detected")),
-                                                       "focus_mode": shot.get("focus_mode"), "visual_group_id": shot.get("visual_group_id"),
-                                                       "subject_detections": [], "subject_track_ids": shot.get("subject_track_ids") or []})
-        director_rows = []
-        director_images = []
-        for event_id in director_ids:
-            if event_id not in rows_by_id:
-                continue
-            # Keep candidate breadth (up to 12 events) while bounding the
-            # multimodal payload to one source-backed frame per event. The
-            # textual rows still carry the full source-backed scene context.
-            row = dict(rows_by_id[event_id])
-            local_images = (event_images.get(str(event_id), []) or [])[:1]
-            row["frame_labels"] = (row.get("frame_labels") or [])[:len(local_images)]
-            block = row.get("semantic_block") if isinstance(row.get("semantic_block"), dict) else {}
-            row["semantic_block"] = {key: block.get(key) for key in (
-                "id", "source_event_id", "source_intervals", "source_start", "source_end", "duration", "block_type",
-                "content", "characters", "character_role", "full_original_dialogue", "dialogue_context",
-                "action_or_emotion", "theme_tags", "allowed_edit_boundaries", "vertical_crop_suitability")
-                if key in block}
-            row["shots"] = [{key: shot.get(key) for key in (
-                "shot_id", "start", "end", "duration", "face_detected", "focus_mode", "visual_group_id",
-                "subject_track_ids") if key in shot} for shot in (row.get("shots") or [])]
-            director_rows.append(row)
-            director_images.extend(local_images)
-        if options.get("semantic_director_only"):
-            # Global Discovery already supplied visual identity evidence. Keep
-            # two visual anchors for the new Director while keeping this
-            # bounded paid call well below the Stage 6D allowance; all other
-            # candidates remain fully represented by text/source intervals.
-            director_images = director_images[:2]
-            for index, row in enumerate(director_rows):
-                if index >= 2:
-                    row["frame_labels"] = []
+        director_payloads = _build_compact_ai_payloads(
+            job, events, options, music_analysis, music, semantic_blocks=semantic_blocks,
+            candidate_limit=AI_DISCOVERY_MAX_EVENTS, selected_event_ids=director_ids)
+        director_rows = director_payloads["director_rows"]
+        director_images = director_payloads["director_images"]
+        payloads["director_rows"] = director_rows
+        payloads["director_images"] = director_images
+        payloads["director_prompt"] = director_payloads["director_prompt"]
+        payloads["scene_by_id"] = director_payloads["scene_by_id"]
         configured_budget = options.get("ai_budget_usd")
         budget_guard = {"budget_usd": round(float(configured_budget), 8) if configured_budget is not None else None,
                         "estimated_before_director_usd": round(estimated, 8),
-                        "director_call_allowed": bool(final_model and final_model != model and
-                                                       len(director_images) <= 36),
+                        "director_call_allowed": bool(final_model and director_rows and
+                                                       len(director_images) <= AI_DIRECTOR_MAX_IMAGES),
                         "image_billing_available": bool(director_images and
                                                          ai_budget.model_pricing(final_model or ""))}
         if budget_guard["director_call_allowed"]:
@@ -8367,27 +8588,39 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
             attempts.append({"stage": "director", "requested_model": final_model, "input_event_ids": director_ids,
                              "image_count": len(director_images), "status": "started"})
             try:
-                final_prompt = prompt_base + "Director candidate batches (selected from discovery; re-check only these attached frames):\n" + json.dumps(director_rows, ensure_ascii=False) + \
-                               "\nDiscovery review (use only as a hint):\n" + json.dumps(answer, ensure_ascii=False)
+                final_prompt = payloads["director_prompt"] + \
+                               "\nValidated Discovery review (use only as candidate scores, not as the final order):\n" + \
+                               json.dumps(answer, ensure_ascii=False, separators=(",", ":"))
                 final_answer, final_used, final_spent = _ask_ai_with_budget(
-                    job, options, final_prompt, schema=schema, purpose="Cinematic final semantic plan",
-                    timeout=120, cheap=False, images=director_images, audit=final_audit, model=final_model)
+                    job, options, final_prompt, schema=director_schema, purpose="Cinematic final semantic plan",
+                    timeout=120, cheap=False, images=director_images, audit=final_audit, model=final_model,
+                    output_token_limit=int(options.get("ai_director_output_token_limit") or 2048),
+                    max_input_tokens=AI_DIRECTOR_MAX_TEXT_TOKENS)
                 attempts[-1].update(status="success", used_model=final_used, input_tokens=final_audit.get("input_tokens", 0),
                                     output_tokens=final_audit.get("output_tokens", 0))
                 director_used_model = final_used
                 final_answer = final_answer if isinstance(final_answer, dict) else {"recommendations": final_answer}
-                final_recs = _validated_event_recommendations({"status": "available", "recommendations": final_answer.get("recommendations")}, events)
+                final_validation = _event_recommendation_validation(
+                    {"status": "available", "recommendations": final_answer.get("recommendations")}, events,
+                    allowed_event_ids=director_ids, allow_legacy_source_id=False, require_reason=True)
+                final_recs = final_validation["recommendations"]
                 final_sequence = cinematic_stage6d.director_sequence(final_answer, semantic_blocks)
-                if final_recs or final_sequence.get("status") == "PASS":
+                final_source_validation = _compact_director_response_validation(final_answer, director_rows)
+                if (final_validation["status"] == "PASS" and final_sequence.get("status") == "PASS" and
+                        final_source_validation.get("status") == "PASS"):
                     answer, recs, model, spent, concept = final_answer, final_recs, final_used, spent + final_spent, str(final_answer.get("concept") or concept)[:300]
                     estimated += cost(final_audit, final_used)
                 else:
-                    final_error = "Final semantic model returned no valid event IDs; primary review was retained."
+                    final_error = "Final semantic model returned an invalid source-bound response; primary review was retained."
+                    payloads["final_validation"] = {"recommendation": final_validation,
+                                                     "sequence": final_sequence,
+                                                     "source_bound": final_source_validation}
             except Exception as e:  # noqa: BLE001 - primary review remains usable
                 attempts[-1].update(status="failed", error=str(e)[:240])
                 final_error = f"Final semantic model unavailable: {str(e)[:180]}"
         budget_guard["estimated_total_usd"] = round(estimated, 8)
-        allowed_director_shots = {str(shot.get("shot_id")) for row in director_rows for shot in (row.get("shots") or [])}
+        allowed_director_shots = {str(shot_id) for row in director_rows
+                                  for shot_id in (row.get("source_shot_ids") or [])}
         raw_approved_shots = (answer or {}).get("approved_shot_ids", []) if isinstance(answer, dict) else []
         approved_shots = [str(x) for x in raw_approved_shots if str(x) in allowed_director_shots]
         raw_target_shots = (answer or {}).get("target_shot_ids", []) if isinstance(answer, dict) else []
@@ -8408,8 +8641,9 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                 global_report = global_character_discovery(events, scenes, target_reference,
                                                            float(job.get("source", {}).get("duration") or 0),
                                                            output_dir=job_dir, cancel=cancel)
-        approved_rows = [shot for row in director_rows for shot in (row.get("shots") or [])
-                         if str(shot.get("shot_id")) in set(approved_shots)]
+        full_scene_by_id = payloads.get("scene_by_id") or {}
+        approved_rows = [full_scene_by_id[shot_id] for shot_id in approved_shots
+                         if shot_id in full_scene_by_id]
         identity_track_evidence = bool(target_reference and approved_rows and
                                        all(shot.get("subject_track_ids") or shot.get("subject_detections") for shot in approved_rows))
         sequence = cinematic_stage6d.director_sequence(answer if isinstance(answer, dict) else {}, semantic_blocks)
@@ -8445,7 +8679,7 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                   "climax": str((answer or {}).get("climax") or "")[:240],
                   "resolution": str((answer or {}).get("outro") or (answer or {}).get("resolution") or "")[:240],
                   "caption_intent": str((answer or {}).get("caption_intent") or "")[:240],
-                  "music_context": music_context, "concept": concept, "semantic": True}
+                  "music_context": payloads.get("mode_context") or {}, "concept": concept, "semantic": True}
         if final_error:
             result["final_model_note"] = final_error
         return result

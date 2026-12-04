@@ -33,6 +33,91 @@ SCHEMA = {
     },
 }
 
+# Cinematic AI deliberately uses smaller, stage-specific contracts.  These
+# are ordinary JSON Schema documents: ``studio.ai`` adapts them only where a
+# provider's native structured-output envelope requires it.  The source
+# event index is kept out of the schema; candidate membership is checked
+# against the exact payload sent for that request in cinematic.py.
+CINEMATIC_DISCOVERY_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["recommendations"],
+    "properties": {
+        "recommendations": {
+            "type": "array", "minItems": 1, "maxItems": 16,
+            "items": {
+                "type": "object", "additionalProperties": False,
+                "required": ["event_id", "score", "story_score", "visual_score", "reason"],
+                "properties": {
+                    "event_id": {"type": "string"},
+                    "score": {"type": "number", "minimum": 0, "maximum": 100},
+                    "story_score": {"type": "number", "minimum": 0, "maximum": 100},
+                    "visual_score": {"type": "number", "minimum": 0, "maximum": 100},
+                    "reason": {"type": "string"},
+                },
+            },
+        },
+    },
+}
+
+CINEMATIC_DIRECTOR_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": [
+        "theme", "concept", "emotional_direction", "opening_hook", "build_up", "climax", "resolution",
+        "recommendations", "sequence", "scene_order", "caption_intent",
+        "approved_shot_ids", "target_shot_ids", "context_shot_ids",
+    ],
+    "properties": {
+        "theme": {"type": "string"},
+        "concept": {"type": "string"},
+        "emotional_direction": {"type": "string"},
+        "opening_hook": {"type": "string"},
+        "build_up": {"type": "string"},
+        "climax": {"type": "string"},
+        "resolution": {"type": "string"},
+        "caption_intent": {"type": "string"},
+        "recommendations": {
+            "type": "array", "minItems": 1, "maxItems": 16,
+            "items": {
+                "type": "object", "additionalProperties": False,
+                "required": ["event_id", "score", "phase", "reason"],
+                "properties": {
+                    "event_id": {"type": "string"},
+                    "score": {"type": "number", "minimum": 0, "maximum": 100},
+                    "phase": {"type": "string", "enum": ["hook", "build_up", "climax", "resolution"]},
+                    "reason": {"type": "string"},
+                },
+            },
+        },
+        "sequence": {
+            "type": "array", "minItems": 1, "maxItems": 16,
+            "items": {
+                "type": "object", "additionalProperties": False,
+                "required": [
+                    "block_id", "phase", "reason", "transition_reason",
+                    "required_dialogue_unit_ids", "dialogue_text",
+                ],
+                "properties": {
+                    "block_id": {"type": "string"},
+                    "phase": {"type": "string", "enum": ["hook", "build_up", "climax", "resolution"]},
+                    "reason": {"type": "string"},
+                    "transition_reason": {"type": "string"},
+                    "required_dialogue_unit_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 32},
+                    "dialogue_text": {"type": "string"},
+                },
+            },
+        },
+        "scene_order": {"type": "array", "items": {"type": "string"}, "maxItems": 16},
+        "approved_shot_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 64},
+        "target_shot_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 64},
+        "context_shot_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 64},
+        "target_character": {"type": "string"},
+        "target_character_present": {"type": "boolean"},
+        "target_subject_id": {"type": "string"},
+    },
+}
+
 HEAD = """You are a clip scout for short-form gaming and streaming videos (YouTube Shorts, Reels, TikTok).
 Below is a timestamped transcript of part of a video. Each line starts with [seconds]. Lines marked (LOUD)
 are where the audio got much louder than usual: shouting, laughing, sudden action. Lines marked (CHAT)
@@ -372,6 +457,13 @@ def ask_ai(prompt, schema=None, purpose="AI call", timeout=None, audio=None, tem
                     out, sent, wrote = ai.call(model, prompt, schema or SCHEMA, timeout, temperature, **call_options)
             except ai.Unreadable as e:       # it answered (and the tokens count), but the answer can't be used
                 usage.record(e.sent, e.wrote, purpose)
+                if audit is not None:
+                    audit.update(model=model, input_tokens=e.sent, output_tokens=e.wrote,
+                                 tokens=e.sent + e.wrote)
+                    try:
+                        audit.update(ai.last_usage())
+                    except AttributeError:
+                        pass
                 last = e
                 continue
             except Exception as e:  # noqa: BLE001

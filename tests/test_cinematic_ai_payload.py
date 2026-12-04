@@ -1,0 +1,237 @@
+"""No-call compact cinematic AI payload and structured-response regressions."""
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from studio import ai, brain, cinematic, cinematic_stage6d
+
+
+def event(event_id="event-1", shot_id="scene-1", frame="frames/frame.jpg", start=1.0):
+    return {
+        "id": event_id, "start": start, "end": start + 5.0, "duration": 5.0,
+        "shot_ids": [shot_id], "representative_frames": [frame],
+        "dialogue": "A complete source-backed line.", "focus_mode": "face",
+        "dominant_visual_group": "group-1", "local_discovery_score": 0.75,
+        "face_shot_count": 1, "shot_count": 1, "subject_tracks": [{"internal": "must stay local"}],
+    }
+
+
+def scene(scene_id="scene-1"):
+    return {"id": scene_id, "start": 1.0, "end": 6.0, "duration": 5.0,
+            "motion_intensity": 0.4, "sharpness": 12.0, "brightness": 0.5,
+            "face_detected": True, "subject_detections": [{"embedding": [1, 2]}],
+            "subject_track_ids": ["track-1"]}
+
+
+class CinematicAIPayloadTests(unittest.TestCase):
+    def test_compact_preview_keeps_source_anchors_without_technical_arrays(self):
+        with tempfile.TemporaryDirectory(prefix="peakcut-compact-ai-") as tmp:
+            root = Path(tmp)
+            (root / "frames").mkdir()
+            (root / "frames" / "frame.jpg").write_bytes(b"not decoded; preview only")
+            events = [event(), event("event-2", "scene-2", "frames/frame.jpg", 10.0)]
+            scenes = [scene(), scene("scene-2")]
+            (root / "scene-analysis.json").write_text(json.dumps({"scenes": scenes}), encoding="utf-8")
+            blocks = [{"id": "block-1", "source_event_id": "event-1", "content": "A visual beat",
+                       "dialogue_context": "The line is the setup", "action_or_emotion": "tension",
+                       "theme_tags": ["story"], "dialogue_unit_ids": ["unit-1"]}]
+            options = cinematic.normalize_options({"ai_mode": "enabled", "director_budget_usd": 0.2})
+            preview = cinematic.build_cinematic_ai_previews(
+                {"dir": str(root)}, events, options, {}, {"title": "Test music"}, blocks)
+            discovery = preview["discovery"]
+            director = preview["director"]
+            self.assertLessEqual(len(discovery["prompt"].encode("utf-8")), 12_000 * 3)
+            self.assertLessEqual(len(director["prompt"].encode("utf-8")), 20_000 * 3)
+            self.assertIn('"event_id"', discovery["prompt"])
+            self.assertIn('"source_timestamps"', discovery["prompt"])
+            self.assertIn('"source_shot_ids"', director["prompt"])
+            self.assertIn('"semantic_anchor"', director["prompt"])
+            self.assertNotIn('"subject_tracks"', discovery["prompt"])
+            self.assertNotIn('"subject_detections"', discovery["prompt"])
+            self.assertNotIn('"embedding"', director["prompt"])
+            self.assertEqual(discovery["candidate_event_ids"], ["event-1", "event-2"])
+            self.assertEqual(len(discovery["images"]), 2)
+            self.assertEqual(len(director["images"]), 2)
+
+    def test_recommendations_fail_closed_for_all_invalid_shapes(self):
+        events = [{"id": "event-1"}, {"id": "event-2"}]
+        base = {"status": "available"}
+        cases = [
+            ({}, "recommendations_missing_or_not_array"),
+            ({"recommendations": []}, "recommendations_empty"),
+            ({"recommendations": [{"event_id": "event-3", "score": 50, "reason": "x"}]}, "unknown_event_id"),
+            ({"recommendations": [{"event_id": "event-1", "score": 101, "reason": "x"}]}, "score_out_of_range"),
+            ({"recommendations": [{"event_id": "event-1", "score": 50, "reason": "x"},
+                                  {"event_id": "event-1", "score": 40, "reason": "y"}]}, "duplicate_event_id"),
+            ({"recommendations": [{"event_id": "event-2", "score": 50, "reason": "x"}]}, "event_id_not_in_request"),
+        ]
+        for recommendations, error in cases:
+            with self.subTest(error=error):
+                value = dict(base)
+                value.update(recommendations)
+                result = cinematic._event_recommendation_validation(
+                    value, events, allowed_event_ids=["event-1"])
+                self.assertEqual(result["status"], "FAIL")
+                self.assertTrue(any(error in item for item in result["errors"]))
+
+    def test_valid_response_requires_exact_sent_ids_and_passes_downstream(self):
+        result = cinematic._event_recommendation_validation(
+            {"status": "available", "recommendations": [
+                {"event_id": "event-1", "score": 90, "story_score": 88,
+                 "visual_score": 92, "reason": "source-backed"}]},
+            [{"id": "event-1"}, {"id": "event-2"}], allowed_event_ids=["event-1"])
+        self.assertEqual(result["status"], "PASS")
+        self.assertEqual(list(result["recommendations"]), ["event-1"])
+        with self.assertRaises(ai.AIError):
+            ai._parse('{"recommendations": [')
+
+    def test_cinematic_schemas_are_closed_and_required(self):
+        self.assertEqual(ai._schema_errors(brain.CINEMATIC_DISCOVERY_SCHEMA, require_closed_objects=True), [])
+        self.assertEqual(ai._schema_errors(brain.CINEMATIC_DIRECTOR_SCHEMA, require_closed_objects=True), [])
+        self.assertIn("recommendations", brain.CINEMATIC_DISCOVERY_SCHEMA["required"])
+        self.assertIn("event_id", brain.CINEMATIC_DISCOVERY_SCHEMA["properties"]["recommendations"]["items"]["required"])
+        self.assertIn("score", brain.CINEMATIC_DIRECTOR_SCHEMA["properties"]["recommendations"]["items"]["required"])
+
+    def test_stage_budget_plan_uses_distinct_payload_limits_and_blocks_oversize_text(self):
+        options = cinematic.normalize_options({"ai_mode": "enabled", "director_budget_usd": 0.2})
+        plan = cinematic._director_budget_plan(
+            {"dir": tempfile.gettempdir()}, options,
+            request_previews={
+                "discovery": {"model": options["discovery_model"], "prompt": "discovery", "images": [b"x"],
+                              "output_token_limit": 1024, "max_input_tokens": 12_000},
+                "director": {"model": options["director_model"], "prompt": "director", "images": [],
+                             "output_token_limit": 2048, "max_input_tokens": 20_000},
+            })
+        self.assertEqual(plan["status"], "AVAILABLE")
+        self.assertEqual(plan["requests"]["discovery"]["output_tokens"], 1024)
+        self.assertEqual(plan["requests"]["director"]["output_tokens"], 2048)
+        self.assertEqual(plan["output_token_limits"], {"discovery": 1024, "director": 2048})
+        blocked = cinematic.ai_budget.estimate_request(
+            options["discovery_model"], "x" * 36_001, 1024, max_input_tokens=12_000)
+        self.assertEqual(blocked["status"], "NOT_AVAILABLE")
+        self.assertEqual(blocked["reason"], "text_input_limit_exceeded")
+
+    def test_provider_contracts_use_native_structured_output_without_fallback(self):
+        discovery = {"recommendations": [{"event_id": "event-1", "score": 80,
+                                           "story_score": 80, "visual_score": 80, "reason": "x"}]}
+
+        class Reply:
+            status_code = 200
+            text = ""
+
+            def json(self):
+                return {"id": "req-1", "provider": "mock-provider",
+                        "choices": [{"message": {"content": json.dumps(discovery)},
+                                     "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 12, "completion_tokens": 8,
+                                  "completion_tokens_details": {"reasoning_tokens": 3}}}
+
+        seen = []
+        with patch("studio.ai.provider", return_value="openrouter"), \
+             patch("studio.ai.base_url", return_value="https://openrouter.ai/api/v1"), \
+             patch("studio.ai.key", return_value="test-key"), \
+             patch("studio.ai.httpx.post", side_effect=lambda url, **kwargs: (seen.append(kwargs["json"]) or Reply())):
+            answer, sent, wrote = ai.call("google/gemini-test", "compact", brain.CINEMATIC_DISCOVERY_SCHEMA)
+        request = seen[0]
+        response_format = request["response_format"]
+        self.assertEqual(response_format["type"], "json_schema")
+        self.assertTrue(response_format["json_schema"]["strict"])
+        self.assertEqual(response_format["json_schema"]["name"], "peakcut_discovery_response")
+        self.assertTrue(request["provider"]["require_parameters"])
+        self.assertEqual(answer, discovery)
+        self.assertEqual((sent, wrote), (12, 8))
+        self.assertEqual(ai.last_usage()["finish_reason"], "stop")
+        self.assertEqual(ai.last_usage()["provider_request_id"], "req-1")
+        self.assertEqual(ai.last_usage()["reasoning_tokens"], 3)
+
+    def test_gemini_gets_its_supported_schema_shape_and_no_json_fallback(self):
+        response = {"recommendations": [{"event_id": "event-1", "score": 80,
+                                           "story_score": 80, "visual_score": 80, "reason": "x"}]}
+
+        class Reply:
+            status_code = 200
+            text = ""
+
+            def json(self):
+                return {"responseId": "gem-1", "candidates": [{"content": {"parts": [
+                    {"text": json.dumps(response)}]}, "finishReason": "STOP"}],
+                        "usageMetadata": {"promptTokenCount": 10, "totalTokenCount": 20}}
+
+        seen = []
+        with patch("studio.ai.provider", return_value="gemini"), \
+             patch("studio.ai.base_url", return_value="https://generativelanguage.googleapis.com/v1beta/models"), \
+             patch("studio.ai.key", return_value="test-key"), \
+             patch("studio.ai.httpx.post", side_effect=lambda url, **kwargs: (seen.append(kwargs["json"]) or Reply())):
+            answer, _sent, _wrote = ai.call("gemini-test", "compact", brain.CINEMATIC_DISCOVERY_SCHEMA)
+        schema = seen[0]["generationConfig"]["responseSchema"]
+        item = schema["properties"]["recommendations"]["items"]
+        self.assertEqual(schema["type"], "OBJECT")
+        self.assertEqual(schema["properties"]["recommendations"]["type"], "ARRAY")
+        self.assertEqual(item["type"], "OBJECT")
+        self.assertNotIn("minimum", item["properties"]["score"])
+        self.assertFalse(any(item.get("additionalProperties") is not False for item in (schema, item)))
+        self.assertEqual(answer, response)
+
+    def test_cinematic_gemini_schema_error_does_not_fallback_to_prompt_json(self):
+        class Reply:
+            status_code = 400
+            text = '{"error":"unsupported schema"}'
+
+            def json(self):
+                return {"error": {"message": "unsupported schema"}}
+
+        with patch("studio.ai.provider", return_value="gemini"), \
+             patch("studio.ai.base_url", return_value="https://generativelanguage.googleapis.com/v1beta/models"), \
+             patch("studio.ai.key", return_value="test-key"), \
+             patch("studio.ai.httpx.post", return_value=Reply()) as post:
+            with self.assertRaises(ai.AIError):
+                ai.call("gemini-test", "compact", brain.CINEMATIC_DISCOVERY_SCHEMA)
+        post.assert_called_once()
+
+    def test_mocked_two_stage_response_passes_downstream_pipeline(self):
+        with tempfile.TemporaryDirectory(prefix="peakcut-mock-director-") as tmp:
+            root = Path(tmp)
+            (root / "frames").mkdir()
+            (root / "frames" / "frame.jpg").write_bytes(b"frame")
+            events = [event()]
+            scenes = [scene()]
+            (root / "scene-analysis.json").write_text(json.dumps({"scenes": scenes}), encoding="utf-8")
+            options = cinematic.normalize_options({"ai_mode": "enabled", "director_budget_usd": 0.2})
+            blocks = cinematic_stage6d.build_semantic_blocks(events, scenes, [])
+            block_id = blocks[0]["id"]
+            discovery_answer = {"recommendations": [{"event_id": "event-1", "score": 90,
+                                                       "story_score": 90, "visual_score": 90,
+                                                       "reason": "strong source event"}]}
+            director_answer = {
+                "theme": "A decisive moment", "concept": "Source-backed progression",
+                "emotional_direction": "tension to release", "opening_hook": "The moment starts now",
+                "build_up": "Pressure rises", "climax": "The decision lands", "resolution": "The line ends",
+                "caption_intent": "Preserve the spoken line",
+                "recommendations": [{"event_id": "event-1", "score": 91, "phase": "climax", "reason": "payoff"}],
+                "sequence": [{"block_id": block_id, "phase": "climax", "reason": "payoff",
+                               "transition_reason": "First source block", "required_dialogue_unit_ids": [],
+                               "dialogue_text": ""}],
+                "scene_order": ["event-1"], "approved_shot_ids": ["scene-1"],
+                "target_shot_ids": [], "context_shot_ids": [],
+            }
+            calls = []
+
+            def mocked_call(_job, _options, _prompt, *, purpose, **_kwargs):
+                calls.append(purpose)
+                return (discovery_answer, "mock-discovery", 10) if "semantic montage" in purpose else (director_answer, "mock-director", 12)
+
+            with patch("studio.cinematic._ask_ai_with_budget", side_effect=mocked_call):
+                result = cinematic._ai_scene_notes(
+                    {"dir": str(root), "id": "job-1"}, events, options, {}, {"title": "music"})
+            self.assertEqual(calls, ["Cinematic semantic montage", "Cinematic final semantic plan"])
+            self.assertEqual(result["status"], "available")
+            self.assertEqual(result["director_sequence"]["status"], "PASS")
+            self.assertEqual(result["recommendations"][0]["event_id"], "event-1")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -76,11 +76,20 @@ def estimate_text_tokens(value: str) -> int:
 def estimate_request(model: str, prompt: str, output_tokens: int, *, image_count: int = 0,
                      audio_count: int = 0, retry_attempts: int = 1,
                      image_tokens_per_image: int | None = None,
-                     audio_tokens_per_attachment: int | None = None) -> dict:
+                     audio_tokens_per_attachment: int | None = None,
+                     max_input_tokens: int | None = None) -> dict:
     pricing = model_pricing(model)
     if not pricing:
         return {"status": "NOT_AVAILABLE", "reason": "unknown_model_pricing", "model": str(model)}
-    input_tokens = estimate_text_tokens(prompt)
+    prompt_text = str(prompt or "")
+    input_bytes = len(prompt_text.encode("utf-8"))
+    input_tokens = estimate_text_tokens(prompt_text)
+    if max_input_tokens is not None and input_tokens > int(max_input_tokens):
+        return {"status": "NOT_AVAILABLE", "reason": "text_input_limit_exceeded", "model": str(model),
+                "input_tokens": input_tokens, "input_bytes": input_bytes,
+                "max_input_tokens": int(max_input_tokens), "output_tokens": int(output_tokens or 0),
+                "image_count": max(0, int(image_count or 0)), "audio_count": max(0, int(audio_count or 0)),
+                "pricing": pricing}
     # Gemini multimodal billing is token based. The provider does not expose a
     # guaranteed maximum per image/audio attachment before the request, so a
     # caller must supply a separately verified bound. Never turn an unknown
@@ -89,11 +98,13 @@ def estimate_request(model: str, prompt: str, output_tokens: int, *, image_count
     audio_count = max(0, int(audio_count or 0))
     if image_count and image_tokens_per_image is None:
         return {"status": "NOT_AVAILABLE", "reason": "image_token_bound_unverified",
-                "model": str(model), "input_tokens": input_tokens, "output_tokens": int(output_tokens or 0),
+                "model": str(model), "input_tokens": input_tokens, "input_bytes": input_bytes,
+                "output_tokens": int(output_tokens or 0),
                 "image_count": image_count, "audio_count": audio_count, "pricing": pricing}
     if audio_count and audio_tokens_per_attachment is None:
         return {"status": "NOT_AVAILABLE", "reason": "audio_token_bound_unverified",
-                "model": str(model), "input_tokens": input_tokens, "output_tokens": int(output_tokens or 0),
+                "model": str(model), "input_tokens": input_tokens, "input_bytes": input_bytes,
+                "output_tokens": int(output_tokens or 0),
                 "image_count": image_count, "audio_count": audio_count, "pricing": pricing}
     image_tokens = image_count * max(0, int(image_tokens_per_image or 0))
     audio_tokens = audio_count * max(0, int(audio_tokens_per_attachment or 0))
@@ -102,6 +113,7 @@ def estimate_request(model: str, prompt: str, output_tokens: int, *, image_count
            int(output_tokens or 0) * pricing["completion"] +
            image_tokens * pricing["image"] + audio_tokens * pricing["audio"])
     return {"status": "AVAILABLE", "model": str(model), "input_tokens": input_tokens,
+            "input_bytes": input_bytes, "max_input_tokens": int(max_input_tokens) if max_input_tokens is not None else None,
             "output_tokens": int(output_tokens or 0), "image_tokens": image_tokens,
             "audio_tokens": audio_tokens, "retry_attempts": attempts,
             "one_attempt_usd": round(one, 8),

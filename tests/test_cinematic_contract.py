@@ -55,6 +55,18 @@ class ContractTests(unittest.TestCase):
         self.assertIsNone(c.safe_face_center([boxes[0], {**boxes[0], "x": .8}], 1920, 1080))
         self.assertIsNone(c.safe_face_center([], 1920, 1080))
 
+    def test_multi_subject_composition_union_is_conservative(self):
+        points = c.merge_tracking_boxes([
+            {"time": 1.0, "box": {"x": .30, "y": .20, "w": .08, "h": .20}, "confidence": .9},
+            {"time": 1.0, "box": {"x": .40, "y": .22, "w": .08, "h": .18}, "confidence": .8},
+            {"time": 2.0, "box": {"x": .30, "y": .20, "w": .08, "h": .20}, "confidence": .85},
+        ])
+        self.assertEqual(len(points), 2)
+        self.assertEqual(points[0]["track_count"], 2)
+        self.assertAlmostEqual(points[0]["box"]["x"], .30)
+        self.assertAlmostEqual(points[0]["box"]["w"], .18)
+        self.assertTrue(c.trajectory_crop_safe(points, 1920, 1080))
+
     def test_duration_and_missing_tail(self):
         self.assertTrue(c.duration_matches(c.stream_duration({"duration": "30.000"}), 30, 2/30))
         self.assertFalse(c.duration_matches(c.stream_duration({"duration": "27.100"}), 30, 2/30))
@@ -142,7 +154,7 @@ class ContractTests(unittest.TestCase):
     def test_final_audio_policy_keeps_true_peak_headroom(self):
         graph = c.normalized_audio()
         self.assertIn("loudnorm=I=-14:TP=-1.0", graph)
-        self.assertIn("alimiter=limit=-1dB", graph)
+        self.assertIn("alimiter=level=false:limit=-1dB", graph)
 
 
 if __name__ == "__main__":

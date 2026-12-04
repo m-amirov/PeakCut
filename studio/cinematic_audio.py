@@ -112,8 +112,21 @@ def true_peak_metrics(path: Path) -> dict:
         match = re.search(r"True peak:\s*Peak:\s*(-?\d+(?:\.\d+)?)\s*dBFS", proc.stderr)
         if not match:
             return {"status": "NOT_AVAILABLE", "error": "FFmpeg did not report true peak"}
-        return {"status": "MEASURED", "dbtp": round(float(match.group(1)), 3),
-                "unit": "dBTP", "method": "ffmpeg ebur128 peak=true"}
+        peak_proc = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-nostats", "-i", str(path), "-af",
+             "astats=metadata=1:reset=0,ametadata=print:key=lavfi.astats.Overall.Peak_level",
+             "-f", "null", "-"], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, encoding="utf-8", errors="replace", timeout=180, creationflags=_NO_WINDOW)
+        sample_matches = re.findall(r"lavfi\.astats\.Overall\.Peak_level=(-?\d+(?:\.\d+)?)", peak_proc.stderr)
+        sample_peak = round(float(sample_matches[-1]), 3) if sample_matches else None
+        result = {"status": "MEASURED", "dbtp": round(float(match.group(1)), 3),
+                  "unit": "dBTP", "method": "ffmpeg ebur128 peak=true"}
+        result["sample_peak_dbfs"] = sample_peak
+        result["sample_clipping"] = bool(sample_peak is not None and sample_peak >= 0.0)
+        result["sample_peak_method"] = "ffmpeg astats Overall.Peak_level"
+        if peak_proc.returncode:
+            result["sample_peak_status"] = "NOT_AVAILABLE"
+        return result
     except Exception as exc:  # noqa: BLE001
         return {"status": "NOT_AVAILABLE", "error": str(exc)[:180]}
 

@@ -78,6 +78,49 @@ def safe_face_center(boxes, width, height, output_width=1080, output_height=1920
     return (x + visible_w/2, y + visible_h/2)
 
 
+def merge_tracking_boxes(observations, time_precision=3):
+    """Build a conservative composition track from simultaneous detections.
+
+    This is deliberately identity-agnostic: when two or more tracks are
+    visible at the same sampled instant, their union is the subject box for
+    that instant.  The caller may promote it to a crop only after the normal
+    containment checks pass; otherwise the existing safe fallback remains.
+    """
+    grouped = {}
+    for row in observations or []:
+        if not isinstance(row, dict) or not isinstance(row.get("box"), dict):
+            continue
+        try:
+            time_value = round(float(row["time"]), time_precision)
+            x = float(row["box"]["x"])
+            y = float(row["box"]["y"])
+            width = float(row["box"]["w"])
+            height = float(row["box"]["h"])
+            confidence = float(row.get("confidence") or 0.0)
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not all(math.isfinite(value) for value in (time_value, x, y, width, height, confidence)):
+            continue
+        if min(x, y, width, height) < 0 or x + width > 1.001 or y + height > 1.001:
+            continue
+        grouped.setdefault(time_value, []).append((x, y, width, height, confidence))
+    merged = []
+    for time_value in sorted(grouped):
+        rows = grouped[time_value]
+        left = min(row[0] for row in rows)
+        top = min(row[1] for row in rows)
+        right = max(row[0] + row[2] for row in rows)
+        bottom = max(row[1] + row[3] for row in rows)
+        merged.append({"time": time_value,
+                       "box": {"x": round(left, 6), "y": round(top, 6),
+                               "w": round(right - left, 6), "h": round(bottom - top, 6)},
+                       "center_x": round((left + right) / 2, 6),
+                       "center_y": round((top + bottom) / 2, 6),
+                       "confidence": round(min(row[4] for row in rows), 6),
+                       "track_count": len(rows)})
+    return merged
+
+
 def crop_filter(center_x, center_y, width=1080, height=1920):
     """FFmpeg normalized source centre -> clamped crop origin."""
     return (f"crop={width}:{height}:x='clip(in_w*{center_x:.8f}-out_w/2,0,in_w-out_w)'"
@@ -167,10 +210,12 @@ def normalized_audio():
     # input sample rate and clock after concat/amix/acrossfade: implicit
     # negotiation can otherwise consume samples at the wrong rate.  The
     # limiter is part of the production graph, not a separate quality gate:
-    # AAC encoding must retain roughly 1 dBTP of true-peak headroom.
+    # Keep the limiter's automatic makeup gain disabled.  With the default
+    # level=true FFmpeg can restore peaks to 0 dBFS after limiting, so a
+    # nominal -1 dB limit does not survive into the decoded AAC file.
     return ("aresample=192000,aformat=sample_fmts=dbl:sample_rates=192000:channel_layouts=stereo,"
             "asettb=1/192000,asetpts=N,loudnorm=I=-14:TP=-1.0:print_format=none,"
-            "alimiter=limit=-1dB,"
+            "alimiter=level=false:limit=-1dB,"
             + canonical_audio() + ",asettb=1/48000,asetpts=N")
 
 

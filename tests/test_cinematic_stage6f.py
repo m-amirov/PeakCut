@@ -110,6 +110,8 @@ with tempfile.TemporaryDirectory(prefix="stage6f-aac-") as tmp:
                     "-af", "volume=-12dB", "-c:a", "aac", "-b:a", "192k", "-ac", "2", str(output)], check=True)
     metrics = cinematic._true_peak_metrics(output)
     check("true peak regression measures decoded AAC", metrics.get("status") == "MEASURED" and metrics.get("method") == "ffmpeg ebur128 peak=true")
+    check("decoded AAC clipping is reported separately", metrics.get("sample_peak_dbfs") is not None and
+          metrics.get("sample_clipping") is False)
 
 if not fails:
     print("ALL PASSED")

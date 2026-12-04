@@ -6702,6 +6702,21 @@ def _sample_segment_crop(source: Path, segment: dict, info: dict, cancel=None, t
                                  "confidence": observation["confidence"]}
                                 for track in tracks for observation in track.get("observations", [])]
             details.update(matched_count=len(all_observations), coverage=round(len(all_observations) / max(1, len(frames)), 4))
+            if source_bars:
+                return None, "source cinematic bars detected; preserve content-safe composition", all_observations, details
+            composition = cinematic_contract.merge_tracking_boxes(all_observations)
+            if composition:
+                centers = [point["box"] for point in composition]
+                center = cinematic_contract.safe_face_center(centers, info["width"], info["height"])
+                if center is None and cinematic_contract.trajectory_crop_safe(composition, info["width"], info["height"]):
+                    center = (round(float(np.median([x["center_x"] for x in composition])), 6),
+                              round(float(np.median([x["center_y"] for x in composition])), 6))
+                if center is not None:
+                    details.update({"composition_mode": "all_visible_subjects",
+                                    "composition_track_count": max(point["track_count"] for point in composition),
+                                    "trajectory_points": len(composition),
+                                    "smoothing": "union-of-simultaneous-yunet-tracks"})
+                    return center, "YuNet multi-subject composition trajectory applied", composition, details
             return None, "multiple subject tracks without identity confirmation", all_observations, details
         chosen_observations = tracks[0].get("observations") or []
     details["matched_count"] = len(chosen_observations)

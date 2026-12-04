@@ -12,6 +12,31 @@ from studio import ai_budget, cinematic
 
 
 class CinematicRecoveryTests(unittest.TestCase):
+    def test_failed_decodable_render_is_saved_as_draft_without_replacing_final(self):
+        with tempfile.TemporaryDirectory(prefix="peakcut-draft-") as tmp:
+            root = Path(tmp)
+            job = {"dir": str(root)}
+            candidate = root / "result.candidate.mp4"
+            candidate.write_bytes(b"candidate")
+            final = root / "result.mp4"
+            final.write_bytes(b"accepted final")
+            gate = {"technical_status": "FAIL", "actual_duration": 15,
+                    "technical_errors": ["caption_artifacts"],
+                    "checks": {"mp4_bytes": True, "vertical_geometry": True,
+                               "audio_presence": True, "full_decode": True}}
+            result = cinematic._retain_playable_draft(job, candidate, gate)
+            self.assertFalse(result["publication_ready"])
+            self.assertEqual((root / "result.draft.mp4").read_bytes(), b"candidate")
+            self.assertEqual(final.read_bytes(), b"accepted final")
+            self.assertFalse(candidate.exists())
+            self.assertEqual(json.loads((root / "draft-status.json").read_text(encoding="utf-8")), result)
+
+            candidate.write_bytes(b"not decoded")
+            gate["checks"]["full_decode"] = False
+            self.assertIsNone(cinematic._retain_playable_draft(job, candidate, gate))
+            self.assertEqual((root / "result.draft.mp4").read_bytes(), b"candidate")
+            self.assertEqual(final.read_bytes(), b"accepted final")
+
     def test_story_reference_is_ignored_but_character_reference_is_kept(self):
         story = cinematic.normalize_options({"edit_mode": "cinematic_story", "target_reference_times": [5929.775],
                                              "target_reference_shot_ids": ["scene-2320"]})

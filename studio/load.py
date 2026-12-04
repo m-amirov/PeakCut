@@ -8,6 +8,7 @@ import shutil
 import sys
 import threading
 import time
+from contextlib import contextmanager
 
 from . import config
 
@@ -20,6 +21,7 @@ _force = None            # tests only: pretend the server is busy (True) or free
 _started = False
 _lock = threading.Lock()
 _mach = None             # macOS: libSystem and this machine's Mach host port, looked up once
+_resource_slots = threading.BoundedSemaphore(max(1, int(config.JOB_WORKERS)))
 
 
 def _mach_numbers(flavor: int, words: int, call: str):
@@ -140,3 +142,31 @@ def state() -> dict:
     start()
     return {"cpu": round(_state["cpu"]), "ram_free_gb": round(_state["ram_free"], 1), "disk_free_gb": round(_state["disk_free"], 1),
             "busy": busy(), "busy_cpu": BUSY_CPU}
+
+
+@contextmanager
+def resource_scope(cancel=None, poll_seconds: float = 1.0):
+    """Reserve one shared heavy-work slot after the machine has room.
+
+    The ordinary video queue and Cinematic used to make independent admission
+    decisions.  This scope is the single reservation point for both workers;
+    ``load.busy`` remains the telemetry policy and ASR keeps its model-local
+    pool.  A cancelled queued item leaves without loading a model or starting
+    FFmpeg.
+    """
+    acquired = False
+    try:
+        while busy():
+            if cancel and cancel():
+                yield False
+                return
+            time.sleep(max(0.05, float(poll_seconds)))
+        while not _resource_slots.acquire(timeout=max(0.05, float(poll_seconds))):
+            if cancel and cancel():
+                yield False
+                return
+        acquired = True
+        yield True
+    finally:
+        if acquired:
+            _resource_slots.release()

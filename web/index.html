@@ -2274,6 +2274,7 @@ textarea.cpg-in{height:auto;padding:8px 12px;resize:vertical}.cpg-in:focus{borde
 <div class="pop menu" id="acctpop" role="menu" hidden></div>
 
 <script src="/assets/gradient-ascii.js"></script>
+<script src="/assets/cinematic-ui.js"></script>
 <script>
 /* ============================================================ helpers */
 const $ = (s, r = document) => r.querySelector(s);
@@ -3817,21 +3818,11 @@ document.addEventListener("change", async e => {
 
 function ceTrackLabel(t) { return `${t.title || t.file_name || "Untitled"}${t.artist ? ` · ${t.artist}` : ""}${t.license?.status !== "confirmed" ? ` · ${tr("cinematic.license_unknown", "Licence unknown — excluded from Auto")}` : ""}`; }
 function ceFormSnapshot() {
-  const state = {};
-  $("#cinematic")?.querySelectorAll("input[id], select[id], textarea[id]").forEach(el => {
-    state[el.id] = {node: el.type === "file" ? el : null, type: el.type, value: el.value, checked: el.checked};
-  });
-  return state;
+  return CinematicUI.captureForm($("#cinematic"));
 }
 function ceRestoreFormSnapshot(state) {
   if (!state) return;
-  for (const [id, saved] of Object.entries(state)) {
-    const current = $("#" + id);
-    if (!current) continue;
-    if (saved.node && current.type === "file") { current.replaceWith(saved.node); continue; }
-    if (saved.type === "checkbox" || saved.type === "radio") current.checked = !!saved.checked;
-    else if (saved.value !== undefined) current.value = saved.value;
-  }
+  CinematicUI.restoreForm($("#cinematic"), state);
   const source = $("#ce_video")?.files?.[0];
   if (source) cePreviewVideo(source);
   const musicSource = $("#ce_music_source")?.value || "auto";

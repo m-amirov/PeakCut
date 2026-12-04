@@ -1610,6 +1610,13 @@ def _worker(quick_only=False):
                 _q.done(a)
             continue
         token = ctx._uid.set(job["user"])  # everything this job does runs as its owner
+        resource_scope = load.resource_scope(cancel=lambda: bool(job.get("cancel_asked") or job.get("cancelled")))
+        if not resource_scope.__enter__():
+            resource_scope.__exit__(None, None, None)
+            ctx._uid.reset(token)
+            if kind == "job":
+                _q.done(a)
+            continue
         try:
             if kind == "job":
                 _run_job(job)
@@ -1647,6 +1654,7 @@ def _worker(quick_only=False):
                 _set(job, status="error", error=safe.friendly(e), stage="Stopped")
                 creators.log(job["creator"], f"Video failed: {safe.friendly(e)[:200]}")
         finally:
+            resource_scope.__exit__(None, None, None)
             ctx._uid.reset(token)
             if kind == "job":
                 _q.done(a)

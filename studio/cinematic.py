@@ -24,9 +24,9 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 
-from . import ai_budget, config, ctx, media
+from . import ai_budget, config, ctx, load, media
 from . import (cinematic_contract, cinematic_stage6c, cinematic_stage6d, cinematic_stage6e,
-               cinematic_stage6f, cinematic_finishing,
+               cinematic_ai, cinematic_audio, cinematic_recovery, cinematic_stage6f, cinematic_finishing,
                speech_activity, speech_index, speech_vad)
 
 
@@ -5919,74 +5919,9 @@ def _ffmpeg_cancel(cmd: list[str], cancel=None):
         raise RuntimeError(f"FFmpeg render failed: {stderr[-1200:]}")
 
 
-def _audio_samples(path: Path, start: float = 0.0, duration: float | None = None,
-                   audio_ordinal: int | None = None) -> np.ndarray:
-    cmd = ["ffmpeg", "-v", "error", "-ss", f"{max(0.0, start):.3f}", "-i", str(path)]
-    if duration is not None:
-        cmd += ["-t", f"{max(0.0, duration):.3f}"]
-    if audio_ordinal is not None:
-        cmd += ["-map", f"0:a:{int(audio_ordinal)}"]
-    cmd += ["-vn", "-ac", "1", "-ar", "8000", "-f", "f32le", "pipe:1"]
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=_NO_WINDOW)
-    raw, err = proc.communicate(timeout=180)
-    if proc.returncode:
-        raise RuntimeError(f"Audio verification failed: {err.decode('utf-8', 'replace')[-800:]}")
-    return np.frombuffer(raw, dtype=np.float32)
-
-
-def _audio_stereo_samples(path: Path, start: float = 0.0, duration: float | None = None) -> np.ndarray:
-    """Decode the final/stem signal without mono downmix cancellation."""
-    cmd = ["ffmpeg", "-v", "error", "-ss", f"{max(0.0, start):.3f}", "-i", str(path)]
-    if duration is not None:
-        cmd += ["-t", f"{max(0.0, duration):.3f}"]
-    cmd += ["-vn", "-ac", "2", "-ar", "8000", "-f", "f32le", "pipe:1"]
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=_NO_WINDOW)
-    raw, err = proc.communicate(timeout=180)
-    if proc.returncode:
-        raise RuntimeError(f"Stereo audio verification failed: {err.decode('utf-8', 'replace')[-800:]}")
-    values = np.frombuffer(raw, dtype=np.float32)
-    return values[:len(values) - (len(values) % 2)].reshape(-1, 2)
-
-
-def _energy_vad_windows(samples: np.ndarray, sample_rate: int = 8000,
-                        origin: float = 0.0, frame_seconds: float = 0.02) -> list[dict]:
-    """Find bounded active source-audio runs for dialogue retention.
-
-    This is intentionally an audio-boundary detector, not an intelligibility
-    gate: ASR supplies words while this signal analysis prevents one ASR word
-    from being the only definition of the audible source interval.
-    """
-    if samples is None or len(samples) < int(sample_rate * frame_seconds):
-        return []
-    frame = max(80, int(round(sample_rate * frame_seconds)))
-    count = len(samples) // frame
-    rms = np.sqrt(np.mean(samples[:count * frame].reshape(count, frame) ** 2, axis=1) + 1e-12)
-    floor = float(np.percentile(rms, 20))
-    threshold = max(10 ** (-48 / 20), floor * 2.0)
-    active = rms >= threshold
-    # Close short gaps caused by consonants and AAC frame boundaries.
-    gap_frames = max(1, int(round(0.12 / frame_seconds)))
-    run = 0
-    for index, value in enumerate(active):
-        if value:
-            run = 0
-            continue
-        run += 1
-        if run <= gap_frames:
-            active[index] = True
-    windows = []
-    start = None
-    for index, value in enumerate(np.r_[active, False]):
-        if value and start is None:
-            start = index
-        elif not value and start is not None:
-            end = index
-            if end - start >= max(4, int(round(0.08 / frame_seconds))):
-                windows.append({"start": round(origin + start * frame_seconds, 3),
-                                "end": round(origin + min(len(samples) / sample_rate, end * frame_seconds), 3),
-                                "rms_dbfs": round(20 * math.log10(max(float(np.sqrt(np.mean(rms[start:end] ** 2))), 1e-6)), 3)})
-            start = None
-    return windows
+_audio_samples = cinematic_audio.samples
+_audio_stereo_samples = cinematic_audio.stereo_samples
+_energy_vad_windows = cinematic_audio.energy_vad_windows
 
 
 def _source_vad_window(source: Path, audio_ordinal: int, source_start: float, source_end: float,
@@ -6009,142 +5944,12 @@ def _source_vad_window(source: Path, audio_ordinal: int, source_start: float, so
             "candidate_count": len(candidates), "selected_count": 0}
 
 
-def _audio_metrics(path: Path) -> dict:
-    """Measure a component without treating loudness/RMS as intelligibility."""
-    if not path or not path.is_file():
-        return {"status": "NOT_AVAILABLE"}
-    try:
-        samples = _audio_samples(path)
-        rms = float(np.sqrt(np.mean(samples * samples) + 1e-12)) if len(samples) else 0.0
-        dbfs = round(20 * math.log10(max(rms, 1e-6)), 3)
-    except Exception as exc:  # noqa: BLE001
-        return {"status": "NOT_AVAILABLE", "error": str(exc)[:180]}
-    return {"status": "MEASURED", "duration": round(len(samples) / 8000, 3), "rms_dbfs": dbfs,
-            "note": "RMS and loudness are component diagnostics; they do not prove speech intelligibility."}
-
-
-def _true_peak_metrics(path: Path) -> dict:
-    """Measure decoded true peak with FFmpeg's ebur128 filter."""
-    if not path or not path.is_file():
-        return {"status": "NOT_AVAILABLE"}
-    try:
-        proc = subprocess.run(["ffmpeg", "-hide_banner", "-nostats", "-i", str(path),
-                               "-af", "ebur128=peak=true", "-f", "null", "-"],
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                              encoding="utf-8", errors="replace", timeout=180,
-                              creationflags=_NO_WINDOW)
-        if proc.returncode:
-            return {"status": "NOT_AVAILABLE", "error": proc.stderr[-180:]}
-        match = re.search(r"True peak:\s*Peak:\s*(-?\d+(?:\.\d+)?)\s*dBFS", proc.stderr)
-        if not match:
-            return {"status": "NOT_AVAILABLE", "error": "FFmpeg did not report true peak"}
-        value = round(float(match.group(1)), 3)
-        return {"status": "MEASURED", "dbtp": value, "unit": "dBTP", "method": "ffmpeg ebur128 peak=true"}
-    except Exception as exc:  # noqa: BLE001
-        return {"status": "NOT_AVAILABLE", "error": str(exc)[:180]}
-
-
-def _loudness_metrics(path: Path) -> dict:
-    """Measure integrated and short-term loudness on the decoded final mix."""
-    if not path or not path.is_file():
-        return {"status": "NOT_AVAILABLE"}
-    try:
-        proc = subprocess.run(["ffmpeg", "-v", "verbose", "-i", str(path),
-                               "-af", "ebur128=peak=true:framelog=verbose", "-f", "null", "-"],
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                              encoding="utf-8", errors="replace", timeout=180, creationflags=_NO_WINDOW)
-        if proc.returncode:
-            return {"status": "NOT_AVAILABLE", "error": proc.stderr[-180:]}
-        text = proc.stderr
-        integrated = re.search(r"^\s*I:\s*(-?\d+(?:\.\d+)?)\s*LUFS", text, re.MULTILINE)
-        lra = re.search(r"^\s*LRA:\s*(-?\d+(?:\.\d+)?)\s*LU", text, re.MULTILINE)
-        short_terms = [float(value) for value in re.findall(r"\bS:\s*(-?\d+(?:\.\d+)?)", text)
-                       if float(value) > -99.0]
-        if not integrated:
-            return {"status": "NOT_AVAILABLE", "error": "FFmpeg did not report integrated loudness"}
-        result = {"status": "MEASURED", "integrated_lufs": round(float(integrated.group(1)), 3),
-                  "target_integrated_lufs": [-16, -14], "method": "ffmpeg ebur128"}
-        if lra:
-            result["loudness_range_lu"] = round(float(lra.group(1)), 3)
-        if short_terms:
-            result["short_term_lufs"] = {"min": round(min(short_terms), 3), "max": round(max(short_terms), 3),
-                                          "median": round(float(np.median(short_terms)), 3), "samples": len(short_terms)}
-        else:
-            result["short_term_lufs"] = {"status": "NOT_AVAILABLE", "reason": "FFmpeg emitted no short-term frames"}
-        return result
-    except Exception as exc:  # noqa: BLE001
-        return {"status": "NOT_AVAILABLE", "error": str(exc)[:180]}
-
-
-def _audio_window_metrics(path: Path, windows: list[dict]) -> dict:
-    try:
-        samples = _audio_samples(path)
-        if not len(samples):
-            return {"status": "NOT_AVAILABLE"}
-        inside, outside = [], []
-        mask = np.zeros(len(samples), dtype=bool)
-        for window in windows or []:
-            a = max(0, int(float(window.get("start") or 0) * 8000))
-            b = min(len(samples), int(float(window.get("end") or 0) * 8000))
-            if b > a:
-                mask[a:b] = True
-        inside = samples[mask]
-        outside = samples[~mask]
-        def dbfs(values):
-            if len(values) == 0:
-                return None
-            return round(20 * math.log10(max(float(np.sqrt(np.mean(values * values) + 1e-12)), 1e-6)), 3)
-        return {"status": "MEASURED", "speech_window_rms_dbfs": dbfs(inside), "pause_rms_dbfs": dbfs(outside),
-                "windows": len(windows or [])}
-    except Exception as exc:  # noqa: BLE001
-        return {"status": "NOT_AVAILABLE", "error": str(exc)[:180]}
-
-
-def _signal_correlation(source_samples: np.ndarray, processed_samples: np.ndarray) -> float:
-    count = min(len(source_samples), len(processed_samples))
-    if count < 2:
-        return 0.0
-    x = source_samples[:count].astype(np.float64)
-    y = processed_samples[:count].astype(np.float64)
-    x -= float(np.mean(x))
-    y -= float(np.mean(y))
-    denom = float(np.linalg.norm(x) * np.linalg.norm(y))
-    return float(np.dot(x, y) / denom) if denom > 1e-9 else 0.0
-
-
-def _bounded_signal_alignment(source_samples: np.ndarray, processed_samples: np.ndarray,
-                              sample_rate: int = 8000, max_shift_seconds: float = 0.12,
-                              sync_tolerance_seconds: float = 0.02) -> dict:
-    """Find a bounded signal offset without converting A/V sync errors to PASS."""
-    source_samples = np.asarray(source_samples, dtype=np.float32)
-    processed_samples = np.asarray(processed_samples, dtype=np.float32)
-    direct = _signal_correlation(source_samples, processed_samples)
-    maximum = min(int(round(max_shift_seconds * sample_rate)), max(len(source_samples), len(processed_samples)))
-    best = {"correlation": direct, "lag_samples": 0, "overlap_samples": min(len(source_samples), len(processed_samples))}
-    for lag in range(-maximum, maximum + 1):
-        if lag >= 0:
-            source_start, processed_start = 0, lag
-        else:
-            source_start, processed_start = -lag, 0
-        overlap = min(len(source_samples) - source_start, len(processed_samples) - processed_start)
-        if overlap < max(160, int(round(sample_rate * 0.08))):
-            continue
-        correlation = _signal_correlation(source_samples[source_start:source_start + overlap],
-                                           processed_samples[processed_start:processed_start + overlap])
-        if correlation > best["correlation"]:
-            best = {"correlation": correlation, "lag_samples": lag, "overlap_samples": overlap}
-    denominator = max(len(source_samples), len(processed_samples), 1)
-    lag = int(best["lag_samples"])
-    return {"direct_correlation": round(direct, 4),
-            "aligned_correlation": round(float(best["correlation"]), 4),
-            "alignment_lag_samples": lag,
-            "alignment_lag_ms": round(1000.0 * lag / sample_rate, 3),
-            "alignment_applied": lag != 0,
-            "overlap_samples": int(best["overlap_samples"]),
-            "overlap_fraction": round(float(best["overlap_samples"]) / denominator, 4),
-            "sync_status": "PASS" if abs(lag) <= int(round(sync_tolerance_seconds * sample_rate)) else "FAIL",
-            "sync_tolerance_ms": round(sync_tolerance_seconds * 1000.0, 3),
-            "max_search_ms": round(max_shift_seconds * 1000.0, 3)}
+_audio_metrics = cinematic_audio.metrics
+_true_peak_metrics = cinematic_audio.true_peak_metrics
+_loudness_metrics = cinematic_audio.loudness_metrics
+_audio_window_metrics = cinematic_audio.window_metrics
+_signal_correlation = cinematic_audio.signal_correlation
+_bounded_signal_alignment = cinematic_audio.bounded_signal_alignment
 
 
 def _verify_source_audio_preservation(source: Path, dialogue_component: Path, plan: dict,
@@ -6799,8 +6604,7 @@ def _render_dialogue_component(source: Path, plan: dict, options: dict, output: 
             filters.append(f"[{current}][{labels[i][0]}]concat=n=2:v=0:a=1[{out}]")
         current = out
     filters.append(f"[{current}]volume={float(options.get('speech_volume_db', 0.0)):.2f}dB,"
-                   "aresample=192000,aformat=sample_fmts=dbl:sample_rates=192000:channel_layouts=stereo,"
-                   "loudnorm=I=-17:TP=-1.5:print_format=none,alimiter=limit=-1dB," + cinematic_contract.canonical_audio() + "[stem_out]")
+                   + cinematic_contract.speech_audio() + "[stem_out]")
     cmd += ["-filter_complex", ";".join(filters), "-map", "[stem_out]", "-t", f"{float(plan.get('total_duration') or 0):.3f}",
             "-c:a", "pcm_s16le", str(output)]
     _ffmpeg_cancel(cmd, cancel=cancel)
@@ -7176,8 +6980,7 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
             # primary graph.
             filters.append("[music]anull[music_for_mix]")
             filters.append(f"[{audio}]volume={float(options.get('speech_volume_db', 0.0)):.2f}dB,"
-                           "aresample=192000,aformat=sample_fmts=dbl:sample_rates=192000:channel_layouts=stereo,"
-                           "loudnorm=I=-17:TP=-1.5:print_format=none," + cinematic_contract.canonical_audio() + "[voice_mixed]")
+                           + cinematic_contract.speech_audio() + "[voice_mixed]")
             filters.append("[voice_mixed]anull[voice_priority]")
             # The dialogue component is rendered separately from the same
             # source-bound plan.  Keep the primary graph single-branch so
@@ -7185,18 +6988,11 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
             filters.append("[voice_priority]anull[voice_for_mix]")
             voice_component_label = "external_dialogue_component"
             music_component_label = "external_music_component"
-            character_audio_normalizer = cinematic_contract.normalized_audio().replace(
-                "I=-14:TP=-1.0", "I=-17:TP=-4.0")
-            final_audio_normalizer = (character_audio_normalizer
-                                      # The decoded AAC measurement is the
-                                      # acceptance signal.  Keep explicit
-                                      # post-normalization headroom for the
-                                      # final mix instead of assuming the
-                                      # single-pass loudnorm target survives
-                                      # amix and codec quantisation unchanged.
-                                      + ",volume=-2.4dB,alimiter=limit=-4dB"
-                                      if _is_character_edit(options) else
-                                      "alimiter=limit=-1dB," + cinematic_contract.canonical_audio())
+            # One final mix policy owns loudness and true-peak headroom for
+            # every edit mode.  The old Character branch used a second target
+            # and a -4 dB limiter, which made the result quieter while still
+            # leaving historical AAC results close to 0 dBTP.
+            final_audio_normalizer = cinematic_contract.normalized_audio()
             music_mix = "music_for_mix"
             if options.get("audio_mode") == "dialogue_intro_music":
                 pass
@@ -7219,9 +7015,7 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
             audio = "aout"
         else:
             filters.append(f"[{audio}]volume={float(options.get('speech_volume_db', 0.0)):.2f}dB,"
-                           "aresample=192000,aformat=sample_fmts=dbl:sample_rates=192000:channel_layouts=stereo,"
-                           "loudnorm=I=-17:TP=-1.5:print_format=none,alimiter=limit=-1dB," +
-                           cinematic_contract.canonical_audio() + "[voice_normalized]")
+                           + cinematic_contract.speech_audio() + "[voice_normalized]")
             # The final program and the auditable speech component must use
             # distinct consumers of the same graph output. Mapping [aout]
             # The dialogue component is rendered in a separate local pass;
@@ -7921,6 +7715,14 @@ def delete_job(uid: str, jid: str) -> dict:
     return {"ok": True}
 
 
+def _enqueue_saved_edit(job: dict, stage: str, *, repeat: bool, **flags):
+    """Use one queue/checkpoint transition for rerender and rebuild paths."""
+    job.update(status="queued", stage=stage, progress=0.0, error="", cancel_requested=False,
+               repeat=repeat, **flags)
+    _save_job(job)
+    _queue.put(job["id"])
+
+
 def rerender(uid: str, jid: str, changes: dict | None = None) -> dict:
     job = get_job(uid, jid)
     if not job:
@@ -7978,31 +7780,12 @@ def rerender(uid: str, jid: str, changes: dict | None = None) -> dict:
                                                          "language": timeline["language"], "audio_mode": timeline["audio_mode"],
                                                          "word_count": len(timeline_words)})
                 _json_write(_job_file(job, "edit-plan.json"), plan)
-    job.update(status="queued", stage="Waiting to render saved plan", progress=0.0, error="", cancel_requested=False, repeat=True)
-    _save_job(job)
-    _queue.put(jid)
+    _enqueue_saved_edit(job, "Waiting to render saved plan", repeat=True)
     return public_job(job)
 
 
 def _preserve_recovery_snapshot(job: dict) -> str:
-    """Keep the failed job's diagnostics before a same-source recovery mutates them."""
-    root = Path(str(job.get("dir") or ""))
-    stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime()) + "-" + uuid.uuid4().hex[:6]
-    target = root / "recovery-history" / stamp
-    target.mkdir(parents=True, exist_ok=True)
-    names = ("job.json", "error.json", "director-budget-report.json", "ai-scene-selection.json",
-             "ai-request-discovery.json", "ai-request-director.json", "global-discovery.json")
-    copied = []
-    for name in names:
-        source = root / name
-        if source.is_file():
-            shutil.copy2(source, target / name)
-            copied.append(name)
-    _json_write(target / "snapshot.json", {"version": "peakcut-recovery-snapshot-1",
-                                           "source_sha256": job.get("source_sha256"),
-                                           "job_id": job.get("id"), "files": copied,
-                                           "created_at": _now()})
-    return str(target.relative_to(root)).replace("\\", "/")
+    return cinematic_recovery.preserve_snapshot(job, _json_write, _now)
 
 
 def rebuild(uid: str, jid: str) -> dict:
@@ -8028,30 +7811,15 @@ def rebuild(uid: str, jid: str) -> dict:
                                        _is_narrative_character_edit(effective_options))))
     # Rebuild is a local action, not approval of a new provider charge.
     director_retry_only = False
-    job.update(status="queued", stage="Waiting to replay saved AI responses" if resume_ai else "Waiting to rebuild edit plan",
-               progress=0.0, error="", cancel_requested=False, repeat=False,
-               rebuild_plan=True,
-               resume_from_ai_stage=bool(resume_ai), reuse_cached_scene_analysis=True,
-               reuse_cached_event_analysis=True, reuse_cached_dialogue=True,
-               director_retry_only=director_retry_only, recovery_snapshot=snapshot,
-               recovery_local_only=True)
+    _enqueue_saved_edit(job, "Waiting to replay saved AI responses" if resume_ai else "Waiting to rebuild edit plan",
+                        repeat=False, rebuild_plan=True, resume_from_ai_stage=bool(resume_ai),
+                        reuse_cached_scene_analysis=True, reuse_cached_event_analysis=True,
+                        reuse_cached_dialogue=True, director_retry_only=director_retry_only,
+                        recovery_snapshot=snapshot, recovery_local_only=True)
     job.pop("_cached_discovery_notes", None)
-    _json_write(_job_file(job, "recovery-plan.json"), {
-        "version": "peakcut-recovery-plan-1",
-        "status": "READY_TO_REPLAY_SAVED_RESPONSES" if resume_ai else "READY_TO_REBUILD_FROM_SAVED_ANALYSIS",
-        "paid_operations_allowed": False,
-        "job_id": job.get("id"), "source_sha256": job.get("source_sha256"),
-        "resume_from": "ai_scene_selection" if resume_ai else "saved_analysis",
-        "director_retry_only": director_retry_only,
-        "discovery_reused": director_retry_only,
-        "new_paid_ai_call_made": False,
-        "reusable_artifacts": ["scene-analysis.json", "event-analysis.json", "frames/",
-                                "dialogue-search.json", "music-analysis.json", "source-provenance.json"],
-        "failed_diagnostics_preserved_at": snapshot,
-        "note": "Only verified settled responses may be replayed. Missing checkpoints require a separate paid operation."
-    })
-    _save_job(job)
-    _queue.put(jid)
+    _json_write(_job_file(job, "recovery-plan.json"),
+                cinematic_recovery.recovery_plan(job, snapshot, resume_ai=resume_ai,
+                                                 director_retry_only=director_retry_only))
     return public_job(job)
 
 
@@ -8084,47 +7852,10 @@ def global_character_discovery(events: list[dict], scenes: list[dict], reference
     return report
 
 
-def _ai_request_artifact_path(job: dict, purpose: str) -> Path:
-    label = str(purpose or "request").lower()
-    if "discovery" in label or "semantic montage" in label:
-        name = "ai-request-discovery.json"
-    elif "director" in label or "semantic plan" in label:
-        name = "ai-request-director.json"
-    else:
-        name = "ai-request.json"
-    return _job_file(job, name)
-
-
-def _ai_payload_manifest(prompt: str, images=None, audio=None) -> dict:
-    image_rows = []
-    for index, item in enumerate(images or []):
-        try:
-            raw, mime = item
-            data = bytes(raw)
-        except (TypeError, ValueError):
-            continue
-        image_rows.append({"index": index, "sha256": hashlib.sha256(data).hexdigest(),
-                           "bytes": len(data), "mime_type": str(mime or "")})
-    audio_row = None
-    if audio:
-        try:
-            raw, mime = audio
-            data = bytes(raw)
-            audio_row = {"sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data),
-                         "mime_type": str(mime or "")}
-        except (TypeError, ValueError):
-            audio_row = {"status": "UNREADABLE"}
-    return {"prompt_sha256": hashlib.sha256(str(prompt).encode("utf-8")).hexdigest(),
-            "prompt_bytes": len(str(prompt).encode("utf-8")), "image_count": len(image_rows),
-            "images": image_rows, "audio": audio_row}
-
-
-def _write_ai_request_artifact(job: dict, purpose: str, payload: dict):
-    try:
-        _json_write(_ai_request_artifact_path(job, purpose), payload)
-    except OSError:
-        # Diagnostics must not turn a bounded request into an unaccounted call.
-        pass
+_ai_payload_manifest = cinematic_ai.payload_manifest
+_write_ai_request_artifact = cinematic_ai.write_request_artifact
+_replay_paid_ai_response = cinematic_ai.replay_paid_response
+_ask_ai_with_budget = cinematic_ai.ask_with_budget
 
 
 def _update(job: dict, **values):
@@ -8141,196 +7872,6 @@ def _update(job: dict, **values):
             values["_stage_started_at"] = now
         job.update(values)
     _save_job(job)
-
-
-def _replay_paid_ai_response(job: dict, prompt: str, *, purpose: str, model: str,
-                             schema=None, images=None, audio=None, audit=None,
-                             structured_mode: str = "auto"):
-    """Read an already settled response without a reservation or provider call."""
-    from . import ai as ai_layer
-
-    provider_prompt = str(prompt)
-    if str(structured_mode or "auto") == "json_object":
-        provider_prompt = ai_layer._json_object_prompt(provider_prompt, schema or {})
-    payload = _ai_payload_manifest(provider_prompt, images, audio)
-    schema_hash = hashlib.sha256(json.dumps(schema or {}, ensure_ascii=False,
-                                               sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
-    ledger_path = Path(str(job.get("ai_budget_ledger_path") or (Path(job["dir"]) / "ai-budget-ledger.json")))
-    ledger = _json_read(ledger_path, {})
-    ledger_attempts = ledger.get("attempts", []) if isinstance(ledger, dict) else []
-    current = _ai_request_artifact_path(job, purpose)
-    history = current.parent / "recovery-history"
-    paths = [current, *sorted(history.glob("*/" + current.name), reverse=True)]
-    for path in paths:
-        manifest = _json_read(path, {})
-        if not isinstance(manifest, dict):
-            continue
-        if (manifest.get("status") != "SUCCESS" or manifest.get("paid_call_made") is not True
-                or manifest.get("purpose") != purpose or manifest.get("model") != model
-                or manifest.get("payload") != payload):
-            continue
-        if manifest.get("source_sha256") and manifest.get("source_sha256") != job.get("source_sha256"):
-            continue
-        transport = manifest.get("transport") or {}
-        if (not isinstance(transport, dict) or transport.get("mode") != str(structured_mode or "auto")
-                or transport.get("schema_sha256") != schema_hash):
-            continue
-        digest = manifest.get("response_hash")
-        request_key = ai_budget.BudgetLedger.request_key(
-            provider_prompt, model, manifest.get("ledger_purpose") or purpose, multimodal=bool(images or audio))
-        if not digest or manifest.get("request_key") != request_key or not manifest.get("reservation_id"):
-            continue
-        if not any(isinstance(row, dict) and row.get("status") == "success"
-                   and row.get("reservation_id") == manifest.get("reservation_id")
-                   and row.get("request_key") == request_key and row.get("model") == model
-                   and row.get("response_hash") == digest for row in ledger_attempts):
-            continue
-        response = manifest.get("response")
-        if "response" not in manifest:
-            saved_audit = manifest.get("audit") or {}
-            if not isinstance(saved_audit, dict):
-                continue
-            raw = saved_audit.get("raw_response_text")
-            if (not isinstance(raw, str) or not raw
-                    or hashlib.sha256(raw.encode("utf-8")).hexdigest() != saved_audit.get("raw_response_sha256")):
-                continue
-            try:
-                response = json.loads(raw)
-            except ValueError:
-                response = None
-            if ai_budget.response_hash(response) != digest:
-                try:
-                    response = ai_layer._parse(raw)
-                except (ValueError, ai_layer.AIError):
-                    continue
-        if ai_budget.response_hash(response) != digest:
-            continue
-        if audit is not None:
-            audit.update(replayed=True, input_tokens=0, output_tokens=0, tokens=0,
-                         response_hash=digest, provider_cost_usd=0.0,
-                         checkpoint=str(path.relative_to(current.parent)))
-        return response, model, 0
-    raise ai_budget.BudgetBlocked(
-        "Local recovery: no matching settled AI response checkpoint for " + purpose +
-        "; no provider request was made.")
-
-
-def _ask_ai_with_budget(job: dict, options: dict, prompt: str, *, purpose: str,
-                        model: str, schema: dict | None = None, images=None,
-                        audio=None, timeout=None, temperature=0.4, cheap=False,
-                        audit=None, estimated_cost_usd: float | None = None,
-                        attempts: int = 1, output_token_limit: int | None = None,
-                        max_input_tokens: int | None = None,
-                        structured_mode: str = "auto"):
-    """Replay local recovery, or call the provider after a persistent reservation."""
-    if job.get("recovery_local_only"):
-        return _replay_paid_ai_response(job, prompt, purpose=purpose, model=model, schema=schema,
-                                        images=images, audio=audio, audit=audit,
-                                        structured_mode=structured_mode)
-    from . import brain
-    budget = options.get("ai_budget_usd")
-    if budget is None:
-        return brain.ask_ai(prompt, schema, purpose=purpose, timeout=timeout, audio=audio,
-                            temperature=temperature, cheap=cheap, images=images, audit=audit,
-                            model_override=model, structured_mode=structured_mode)
-    limit = int(output_token_limit or options.get("ai_output_token_limit") or 2048)
-    multimodal = bool(images or audio)
-    ledger_purpose = purpose
-    if job.get("resume_from_ai_stage"):
-        ledger_purpose = f"{purpose} retry-{int(job.get('recovery_attempt') or 1)}"
-    from . import ai as ai_layer
-    provider_prompt = str(prompt)
-    if str(structured_mode or "auto") == "json_object":
-        provider_prompt = ai_layer._json_object_prompt(provider_prompt, schema or {})
-    key = ai_budget.BudgetLedger.request_key(provider_prompt, model, ledger_purpose, multimodal=multimodal)
-    ledger_path = Path(str(job.get("ai_budget_ledger_path") or (Path(job["dir"]) / "ai-budget-ledger.json")))
-    ledger = ai_budget.BudgetLedger(ledger_path, float(budget), limit)
-    image_bound = ai_budget.IMAGE_TOKENS_PER_IMAGE if images else None
-    estimate = ai_budget.estimate_request(model, provider_prompt, limit,
-                                          image_count=len(images or []),
-                                          audio_count=1 if audio else 0,
-                                          retry_attempts=max(1, int(attempts or 1)),
-                                          image_tokens_per_image=image_bound,
-                                          max_input_tokens=max_input_tokens)
-    if estimated_cost_usd is not None:
-        estimate["max_expected_usd"] = float(estimated_cost_usd)
-    transport = {"mode": str(structured_mode or "auto"),
-                 "schema_bytes": len(json.dumps(schema or {}, ensure_ascii=False, sort_keys=True).encode("utf-8")),
-                 "schema_sha256": hashlib.sha256(json.dumps(schema or {}, ensure_ascii=False,
-                                                             sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()}
-    try:
-        transport.update({"provider": ai_layer.provider(), "base_url": ai_layer.base_url()})
-    except Exception:  # provider diagnostics must not block a request manifest
-        transport.update({"provider": "UNKNOWN", "base_url": "UNKNOWN"})
-    artifact = {"version": "peakcut-ai-request-1", "purpose": purpose, "ledger_purpose": ledger_purpose,
-                "attempt_kind": "explicit_retry" if job.get("resume_from_ai_stage") else "initial",
-                "model": model,
-                "budget_usd": round(float(budget), 8), "output_token_limit": limit,
-                "payload": _ai_payload_manifest(provider_prompt, images, audio),
-                "transport": transport,
-                "estimate": estimate, "status": "PENDING_RESERVATION", "paid_call_made": False}
-    _write_ai_request_artifact(job, purpose, artifact)
-    if estimate.get("status") != "AVAILABLE":
-        artifact.update(status="BLOCKED", block_reason=estimate.get("reason", "cost_estimate_unavailable"))
-        _write_ai_request_artifact(job, purpose, artifact)
-        ledger.reserve(request_key=key, purpose=ledger_purpose, model=model,
-                       estimated_cost_usd=None, input_tokens=estimate.get("input_tokens"),
-                       output_tokens=limit, multimodal=multimodal,
-                       image_billing_available=False)
-    try:
-        reservation = ledger.reserve(request_key=key, purpose=ledger_purpose, model=model,
-                                     estimated_cost_usd=estimate.get("max_expected_usd"),
-                                     input_tokens=estimate.get("input_tokens"), output_tokens=limit,
-                                     multimodal=multimodal,
-                                     image_billing_available=bool(not multimodal or estimate.get("status") == "AVAILABLE"))
-    except Exception as exc:
-        artifact.update(status="BLOCKED", block_reason=str(exc)[:240])
-        _write_ai_request_artifact(job, purpose, artifact)
-        raise
-    if reservation.get("status") == "cached":
-        artifact.update(status="CACHED", paid_call_made=False)
-        _write_ai_request_artifact(job, purpose, artifact)
-        raise ai_budget.BudgetBlocked("AI request is already accounted for in the persistent ledger")
-    artifact.update(status="RESERVED", reservation_id=reservation.get("reservation_id"),
-                    request_key=key, paid_call_made=True)
-    _write_ai_request_artifact(job, purpose, artifact)
-    try:
-                result = brain.ask_ai(prompt, schema, purpose=purpose, timeout=timeout, audio=audio,
-                              temperature=temperature, cheap=cheap, images=images, audit=audit,
-                              model_override=model, max_output_tokens=limit,
-                              max_attempts=max(1, int(attempts or 1)), structured_mode=structured_mode)
-    except Exception as exc:
-        provider_metadata = dict((audit or {}))
-        try:
-            from . import ai as ai_layer
-            provider_metadata.update(ai_layer.last_usage())
-        except AttributeError:
-            pass
-        failure_kind = (getattr(exc, "error_kind", None) or provider_metadata.get("error_kind") or
-                        ("PROVIDER_ERROR" if getattr(exc, "status_code", None) else "REQUEST_ERROR"))
-        ledger.settle(reservation["reservation_id"], status="failed", error=str(exc),
-                      usage_status="PROVIDER_ERROR" if getattr(exc, "status_code", None) else "REQUEST_ERROR")
-        artifact.update(status="FAILED", error=str(exc)[:240], paid_call_made=True,
-                        failure_kind=failure_kind, http_status=getattr(exc, "status_code", None),
-                        audit=provider_metadata, provider_metadata=provider_metadata)
-        _write_ai_request_artifact(job, purpose, artifact)
-        raise
-    usage_status = "PROVIDER_USAGE" if isinstance(audit, dict) and audit.get("input_tokens") is not None and audit.get("output_tokens") is not None else "ESTIMATE_USED"
-    provider_cost = (audit or {}).get("provider_cost_usd")
-    actual = (float(provider_cost) if provider_cost is not None else
-              ai_budget.actual_cost(model, (audit or {}).get("input_tokens"), (audit or {}).get("output_tokens"),
-                                    image_tokens=int((audit or {}).get("image_tokens") or 0),
-                                    audio_tokens=int((audit or {}).get("audio_tokens") or 0)))
-    ledger.settle(reservation["reservation_id"], status="success", actual_cost_usd=actual,
-                  usage_status=usage_status,
-                  response_hash=ai_budget.response_hash(result[0] if isinstance(result, tuple) else result))
-    artifact.update(status="SUCCESS", paid_call_made=True, audit=audit or {},
-                    actual_cost_usd=actual, usage_status=usage_status,
-                    source_sha256=job.get("source_sha256"),
-                    response=result[0] if isinstance(result, tuple) else result,
-                    response_hash=ai_budget.response_hash(result[0] if isinstance(result, tuple) else result))
-    _write_ai_request_artifact(job, purpose, artifact)
-    return result
 
 
 def _source_bound_cache_job(job: dict) -> tuple[dict | None, str]:
@@ -10842,12 +10383,18 @@ def _run_job(job: dict):
 def _worker():
     while True:
         jid = _queue.get()
+        job = None
         try:
             job = _jobs.get(jid)
             if job and job.get("status") in {"queued", "running"}:
-                _hydrate_job(job)
-                with ctx.as_user(job["user"]):
-                    _run_job(job)
+                with load.resource_scope(cancel=lambda: bool(job.get("cancel_requested"))) as admitted:
+                    if admitted:
+                        _hydrate_job(job)
+                        with ctx.as_user(job["user"]):
+                            _run_job(job)
+                    elif job.get("status") == "queued":
+                        _update(job, status="cancelled", stage="Cancelled", resource_status="CANCELLED",
+                                error="Cancelled before the edit started.", repeat=False)
         except Exception as exc:  # noqa: BLE001
             if job:
                 try:

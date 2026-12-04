@@ -165,7 +165,17 @@ def fit_audio_segment(duration):
 def normalized_audio():
     # loudnorm's dynamic mode works at 192 kHz. Explicitly establish its
     # input sample rate and clock after concat/amix/acrossfade: implicit
-    # negotiation can otherwise consume samples at the wrong rate.
+    # negotiation can otherwise consume samples at the wrong rate.  The
+    # limiter is part of the production graph, not a separate quality gate:
+    # AAC encoding must retain roughly 1 dBTP of true-peak headroom.
     return ("aresample=192000,aformat=sample_fmts=dbl:sample_rates=192000:channel_layouts=stereo,"
             "asettb=1/192000,asetpts=N,loudnorm=I=-14:TP=-1.0:print_format=none,"
+            "alimiter=limit=-1dB,"
             + canonical_audio() + ",asettb=1/48000,asetpts=N")
+
+
+def speech_audio():
+    """Normalize an auditable dialogue stem before it enters the final mix."""
+    return ("aresample=192000,aformat=sample_fmts=dbl:sample_rates=192000:channel_layouts=stereo,"
+            "asettb=1/192000,asetpts=N,loudnorm=I=-17:TP=-1.5:print_format=none,"
+            "alimiter=limit=-1dB," + canonical_audio())

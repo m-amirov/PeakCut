@@ -139,6 +139,11 @@ class ContractTests(unittest.TestCase):
             self.assertGreaterEqual(len(samples), 6280)
             self.assertGreater(sum(x*x for x in samples)/len(samples), 0.0001)
 
+    def test_final_audio_policy_keeps_true_peak_headroom(self):
+        graph = c.normalized_audio()
+        self.assertIn("loudnorm=I=-14:TP=-1.0", graph)
+        self.assertIn("alimiter=limit=-1dB", graph)
+
 
 if __name__ == "__main__":
     unittest.main()

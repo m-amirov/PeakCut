@@ -216,7 +216,8 @@ class CinematicRecoveryTests(unittest.TestCase):
                 return dict(plan)
 
             with patch.object(cinematic, "make_plan", side_effect=slow_plan), \
-                 patch.object(cinematic, "prepare_captions", return_value={}):
+                 patch.object(cinematic, "prepare_captions", return_value={}), \
+                 patch.object(cinematic.cinematic_stage6d, "_private_memory_bytes", return_value=1000):
                 result, _captions = cinematic._make_plan_with_dialogue_boundaries(
                     source, {"duration": 30.0}, [], options, None, None, "test", [], None, [],
                     {"dir": str(root)}, [], search_limits={"wall_clock_seconds": 1.0})
@@ -225,6 +226,12 @@ class CinematicRecoveryTests(unittest.TestCase):
             recovery = json.loads((root / "dialogue-boundary-recovery.json").read_text(encoding="utf-8"))
             self.assertEqual(recovery["status"], "NOT_NEEDED")
             self.assertGreaterEqual(recovery["initial_plan_elapsed_seconds"], 0.1)
+            accounting = recovery["resource_accounting"]
+            self.assertEqual(accounting["worker"]["baseline_private_bytes"], 1000)
+            self.assertEqual(accounting["initial_planning"]["baseline_private_bytes"], 1000)
+            self.assertEqual(accounting["recovery"]["baseline_private_bytes"], 1000)
+            self.assertEqual(accounting["recovery"]["delta_private_bytes"], 0)
+            self.assertIn("asr_vad", accounting)
 
     def test_event_analysis_reuses_existing_face_features(self):
         with tempfile.TemporaryDirectory(prefix="peakcut-events-cache-") as tmp:

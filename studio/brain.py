@@ -467,6 +467,12 @@ def ask_ai(prompt, schema=None, purpose="AI call", timeout=None, audio=None, tem
                 last = e
                 continue
             except Exception as e:  # noqa: BLE001
+                if audit is not None:
+                    audit.update(model=model, error_type=type(e).__name__, error_message=str(e)[:2000])
+                    try:
+                        audit.update(ai.last_usage())
+                    except AttributeError:
+                        pass
                 last = e
                 wait = retry_wait(e, attempt, timeout, attempt_limit)
                 if wait is None or ("HTTP 5" in str(e) and model != names[-1]):
@@ -484,7 +490,19 @@ def ask_ai(prompt, schema=None, purpose="AI call", timeout=None, audio=None, tem
             return out, model, sent + wrote
     ai.note_problem(last)
     _provider_trouble(last)
-    raise RuntimeError(f"The AI did not answer. {ai.explain(last) or 'Check the AI page, then try again.'}")
+    metadata = ai.last_usage()
+    detail = str(metadata.get("error_message") or "").strip() or str(last or "").strip()
+    friendly = ai.explain(last) if last is not None else ""
+    if metadata.get("error_kind") == "timeout":
+        detail = f"Provider request timeout after {metadata.get('error_elapsed_seconds', 'an unknown interval')} seconds."
+    elif metadata.get("error_kind") == "http_error" and metadata.get("http_status"):
+        detail = f"Provider returned HTTP {metadata['http_status']}."
+    message = detail or friendly or "Check the AI page, then try again."
+    raise ai.AIError(f"The AI did not answer. {message}", status_code=metadata.get("http_status"),
+                     error_kind=metadata.get("error_kind") or "provider_request_failed",
+                     error_type=(metadata.get("error_type") or
+                                 (type(last).__name__ if last is not None else "provider_request_failed")),
+                     provider_metadata=metadata)
 
 
 def _provider_trouble(e):

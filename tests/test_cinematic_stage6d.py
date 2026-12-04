@@ -36,6 +36,12 @@ class Stage6DTests(unittest.TestCase):
             self.assertFalse(budget.tick())
         self.assertIn("absolute_memory_bytes", budget.report()["limit_reasons"])
 
+    def test_search_budget_accepts_stage_memory_baseline(self):
+        with patch.object(stage6d, "_private_memory_bytes", return_value=500):
+            budget = stage6d.SearchBudget({"memory_baseline_bytes": 200, "max_memory_bytes": 250})
+            self.assertEqual(budget.report()["baseline_private_bytes"], 200)
+            self.assertEqual(budget.report()["memory_baseline_source"], "provided")
+
     def _variant(self, block_id, source_id, start, end, *, text="", required=None,
                  parent_shot_id=None, semantic_relevance="source-backed character action"):
         return {

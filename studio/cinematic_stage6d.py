@@ -84,7 +84,10 @@ class SearchBudget:
         self.states_pruned = 0
         self.variants_generated = 0
         self.peak_private_bytes = _private_memory_bytes()
-        self.baseline_private_bytes = self.peak_private_bytes
+        configured_baseline = values.get("memory_baseline_bytes")
+        self.baseline_private_bytes = (
+            int(configured_baseline) if configured_baseline is not None else self.peak_private_bytes)
+        self.memory_baseline_source = "provided" if configured_baseline is not None else "sampled"
         self.limit_reached = False
         self.limit_reasons = []
         self._last_progress = {}
@@ -131,6 +134,7 @@ class SearchBudget:
                 "states_pruned": int(self.states_pruned),
                 "variants_generated": int(self.variants_generated),
                 "baseline_private_bytes": self.baseline_private_bytes,
+                "memory_baseline_source": self.memory_baseline_source,
                 "peak_private_bytes": self.peak_private_bytes,
                 "additional_peak_private_bytes": (
                     max(0, int(self.peak_private_bytes - self.baseline_private_bytes))

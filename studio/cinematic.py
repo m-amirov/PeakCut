@@ -7,6 +7,7 @@ scene-selector.  Music is local-only: there is no catalogue downloader and unkno
 from __future__ import annotations
 
 import hashlib
+import gc
 import json
 import math
 import os
@@ -5189,24 +5190,46 @@ def _make_plan_with_dialogue_boundaries(source: Path, source_info: dict, scenes:
     # built; otherwise a large, cached production input can time out before
     # natural-boundary, sub-interval or replacement recovery gets a turn.
     deadline = float("inf")
-    limits = dict(search_limits or _semantic_search_limits())
+    base_limits = dict(search_limits or _semantic_search_limits())
     if options.get("_enforce_absolute_memory_guard"):
         # The local ASR runtime is resident during paid production planning.
         # Keep bounded model headroom above the solver cap while stopping the
         # multi-gigabyte growth seen in the F1 recovery run.
-        limits["absolute_memory_limit_bytes"] = config.CINEMATIC_SOLVER_MAX_MEMORY_BYTES + 512 * 1024 * 1024
+        base_limits["absolute_memory_limit_bytes"] = config.CINEMATIC_SOLVER_MAX_MEMORY_BYTES + 512 * 1024 * 1024
     else:
-        limits.pop("absolute_memory_limit_bytes", None)
-    limits["wall_clock_seconds"] = min(float(limits.get("wall_clock_seconds") or DIALOGUE_BOUNDARY_RECOVERY_MAX_SECONDS),
-                                        DIALOGUE_BOUNDARY_RECOVERY_MAX_SECONDS)
-    limits["max_memory_bytes"] = min(int(limits.get("max_memory_bytes") or DIALOGUE_BOUNDARY_RECOVERY_MAX_MEMORY_BYTES),
-                                      DIALOGUE_BOUNDARY_RECOVERY_MAX_MEMORY_BYTES)
-    memory_start = cinematic_stage6d._private_memory_bytes()
+        base_limits.pop("absolute_memory_limit_bytes", None)
+    worker_memory_baseline = cinematic_stage6d._private_memory_bytes()
+    initial_memory_baseline = cinematic_stage6d._private_memory_bytes()
+    initial_limits = dict(base_limits)
+    initial_limits["memory_baseline_bytes"] = initial_memory_baseline
+    recovery_limits = dict(base_limits)
+    recovery_limits["wall_clock_seconds"] = recovery_seconds
+    recovery_limits["max_memory_bytes"] = min(
+        int(recovery_limits.get("max_memory_bytes") or DIALOGUE_BOUNDARY_RECOVERY_MAX_MEMORY_BYTES),
+        DIALOGUE_BOUNDARY_RECOVERY_MAX_MEMORY_BYTES)
+    recovery_limits["memory_baseline_bytes"] = None
+    recovery_memory_baseline = None
+    resource_accounting = {
+        "worker": {"baseline_private_bytes": worker_memory_baseline,
+                   "peak_private_bytes": worker_memory_baseline, "delta_private_bytes": 0},
+        "asr_vad": {
+            "asr_cache_reused": bool(options.get("reuse_cached_dialogue") or options.get("_speech_index_reference")),
+            "vad_cache_reused": bool(options.get("_speech_activity_map_reference")),
+            "memory_bytes": None,
+            "accounting": "resident ASR/VAD allocations are included in the process baseline; component bytes are not isolated",
+        },
+        "initial_planning": {"baseline_private_bytes": initial_memory_baseline},
+        "recovery": {"baseline_private_bytes": None},
+        "absolute_process_limit_bytes": base_limits.get("absolute_memory_limit_bytes"),
+    }
     artifact = {"version": DIALOGUE_BOUNDARY_RECOVERY_VERSION, "status": "RUNNING",
                 "max_attempts": max_attempts, "max_seconds": round(recovery_seconds, 3),
-                "max_memory_bytes": limits["max_memory_bytes"], "plan_attempts": 0, "attempts": [],
+                "max_memory_bytes": recovery_limits["max_memory_bytes"], "plan_attempts": 0, "attempts": [],
                 "strategy_order": ["natural_boundary", "safe_subinterval", "replacement_scene", "rebuild_with_exclusions"],
-                "paid_ai_calls": 0, "note": "Local planning recovery only; no provider request is made."}
+                "paid_ai_calls": 0, "note": "Local planning recovery only; no provider request is made.",
+                "initial_planning_limits": initial_limits,
+                "recovery_limits": recovery_limits,
+                "resource_accounting": resource_accounting}
     last_bad = []
     last_plan = None
     last_error = None
@@ -5231,8 +5254,25 @@ def _make_plan_with_dialogue_boundaries(source: Path, source_info: dict, scenes:
                 "Dialogue boundary recovery stopped at its time limit before a safe plan was proven.",
                 diagnostics={"dialogue_boundary_recovery": artifact, "resource_status": artifact["resource_status"]})
         current = cinematic_stage6d._private_memory_bytes()
-        if (current is not None and memory_start is not None and
-                current - memory_start > limits["max_memory_bytes"]):
+        worker = resource_accounting["worker"]
+        if current is not None:
+            worker["peak_private_bytes"] = max(worker.get("peak_private_bytes") or current, current)
+            worker["delta_private_bytes"] = (max(0, current - worker["baseline_private_bytes"])
+                                              if worker.get("baseline_private_bytes") is not None else None)
+        recovery = resource_accounting["recovery"]
+        if current is not None and recovery.get("baseline_private_bytes") is not None:
+            recovery["peak_private_bytes"] = max(recovery.get("peak_private_bytes") or current, current)
+            recovery["delta_private_bytes"] = max(0, current - recovery["baseline_private_bytes"])
+        absolute_limit = recovery_limits.get("absolute_memory_limit_bytes")
+        if current is not None and absolute_limit and current > absolute_limit:
+            artifact.update(status="BLOCKED_RESOURCE_LIMIT", resource_status="DIALOGUE_BOUNDARY_ABSOLUTE_MEMORY",
+                            peak_private_bytes=current)
+            _persist_dialogue_boundary_recovery(job, artifact)
+            raise InsufficientSuitableFootage(
+                "Dialogue boundary recovery stopped at the absolute process memory limit before a safe plan was proven.",
+                diagnostics={"dialogue_boundary_recovery": artifact, "resource_status": artifact["resource_status"]})
+        if (current is not None and recovery_memory_baseline is not None and
+                current - recovery_memory_baseline > recovery_limits["max_memory_bytes"]):
             artifact.update(status="BLOCKED_RESOURCE_LIMIT", resource_status="DIALOGUE_BOUNDARY_MEMORY")
             artifact["peak_private_bytes"] = current
             _persist_dialogue_boundary_recovery(job, artifact)
@@ -5279,7 +5319,7 @@ def _make_plan_with_dialogue_boundaries(source: Path, source_info: dict, scenes:
         try:
             plan = make_plan(source, source_info, planning_scenes, options, music, music_analysis, reason, warnings,
                              ai_notes=ai_notes, events=planning_events, cancel=planner_cancel, progress=progress,
-                             search_limits=limits)
+                             search_limits=recovery_limits if recovery_phase else initial_limits)
             caption_result = prepare_captions(job, source, plan, options, existing_words=existing_words,
                                               cancel=planner_cancel)
         except (cinematic_stage6d.SearchCancelled, Cancelled) as exc:
@@ -5313,8 +5353,42 @@ def _make_plan_with_dialogue_boundaries(source: Path, source_info: dict, scenes:
     # Initial plan is deliberately outside the recovery exception path.  A
     # normal capacity failure here must remain a capacity failure, not become a
     # dialogue-boundary diagnosis.
+    initial_started = time.monotonic()
     plan, caption_result = call_planner(scenes, events, recovery_phase=False)
     last_plan = plan
+    initial_finished = time.monotonic()
+    initial_memory_end = cinematic_stage6d._private_memory_bytes()
+    initial_resource = resource_accounting["initial_planning"]
+    initial_resource.update({
+        "peak_private_bytes": max(initial_memory_baseline or 0, initial_memory_end or 0) if
+        initial_memory_baseline is not None or initial_memory_end is not None else None,
+        "end_private_bytes": initial_memory_end,
+        "delta_private_bytes": (max(0, initial_memory_end - initial_memory_baseline)
+                                if initial_memory_end is not None and initial_memory_baseline is not None else None),
+        "elapsed_seconds": round(initial_finished - initial_started, 3),
+    })
+    worker = resource_accounting["worker"]
+    for value in (initial_memory_baseline, initial_memory_end):
+        if value is not None:
+            worker["peak_private_bytes"] = max(worker.get("peak_private_bytes") or value, value)
+    worker["delta_private_bytes"] = (max(0, worker["peak_private_bytes"] - worker["baseline_private_bytes"])
+                                      if worker.get("peak_private_bytes") is not None and
+                                      worker.get("baseline_private_bytes") is not None else None)
+    gc_collected = gc.collect()
+    recovery_memory_baseline = cinematic_stage6d._private_memory_bytes()
+    recovery_limits["memory_baseline_bytes"] = recovery_memory_baseline
+    resource_accounting["recovery"].update({
+        "baseline_private_bytes": recovery_memory_baseline,
+        "gc_collected_objects": gc_collected,
+        "started_at_elapsed_seconds": round(time.monotonic() - started, 3),
+        "peak_private_bytes": recovery_memory_baseline,
+        "delta_private_bytes": 0,
+    })
+    artifact["resource_accounting"] = resource_accounting
+    artifact["recovery_memory_baseline_bytes"] = recovery_memory_baseline
+    artifact["initial_plan_memory_baseline_bytes"] = initial_memory_baseline
+    artifact["initial_plan_peak_private_bytes"] = initial_resource.get("peak_private_bytes")
+    artifact["worker_memory_baseline_bytes"] = worker_memory_baseline
     deadline = time.monotonic() + recovery_seconds
     artifact["initial_plan_elapsed_seconds"] = round(time.monotonic() - started, 3)
     artifact["recovery_started_elapsed_seconds"] = round(deadline - recovery_seconds - started, 3)
@@ -7776,22 +7850,30 @@ def rebuild(uid: str, jid: str) -> dict:
     snapshot = _preserve_recovery_snapshot(job)
     saved_ai = _json_read(_job_file(job, "ai-scene-selection.json"), {})
     effective_options = job.get("effective_options") or job.get("options") or {}
+    saved_events_data = _json_read(_job_file(job, "event-analysis.json"), {})
+    saved_events = saved_events_data.get("events") if isinstance(saved_events_data, dict) else []
     resume_ai = (str(effective_options.get("ai_mode") or "").lower() == "enabled" and
                  not _final_director_response_is_valid(
                      saved_ai,
                      allow_cached=bool(job.get("reuse_cached_director_notes") or
                                        _is_narrative_character_edit(effective_options))))
+    director_retry_only = bool(resume_ai and _cached_discovery_response_is_valid(
+        job, saved_ai, effective_options, saved_events if isinstance(saved_events, list) else []))
     job.update(status="queued", stage="Waiting to retry AI from saved analysis" if resume_ai else "Waiting to rebuild edit plan",
                progress=0.0, error="", cancel_requested=False, repeat=False,
                rebuild_plan=True,
                resume_from_ai_stage=bool(resume_ai), reuse_cached_scene_analysis=True,
                reuse_cached_event_analysis=True, reuse_cached_dialogue=True,
-               recovery_snapshot=snapshot)
+               director_retry_only=director_retry_only, recovery_snapshot=snapshot)
+    if director_retry_only:
+        job["_cached_discovery_notes"] = dict(saved_ai)
     _json_write(_job_file(job, "recovery-plan.json"), {
         "version": "peakcut-recovery-plan-1",
         "status": "READY_TO_RETRY_FROM_SAVED_ANALYSIS" if resume_ai else "READY_TO_REBUILD_FROM_SAVED_ANALYSIS",
         "job_id": job.get("id"), "source_sha256": job.get("source_sha256"),
         "resume_from": "ai_scene_selection" if resume_ai else "saved_analysis",
+        "director_retry_only": director_retry_only,
+        "discovery_reused": director_retry_only,
         "new_paid_ai_call_made": False,
         "reusable_artifacts": ["scene-analysis.json", "event-analysis.json", "frames/",
                                 "dialogue-search.json", "music-analysis.json", "source-provenance.json"],
@@ -7958,11 +8040,19 @@ def _ask_ai_with_budget(job: dict, options: dict, prompt: str, *, purpose: str,
                               model_override=model, max_output_tokens=limit,
                               max_attempts=max(1, int(attempts or 1)))
     except Exception as exc:
+        provider_metadata = dict((audit or {}))
+        try:
+            from . import ai as ai_layer
+            provider_metadata.update(ai_layer.last_usage())
+        except AttributeError:
+            pass
+        failure_kind = (getattr(exc, "error_kind", None) or provider_metadata.get("error_kind") or
+                        ("PROVIDER_ERROR" if getattr(exc, "status_code", None) else "REQUEST_ERROR"))
         ledger.settle(reservation["reservation_id"], status="failed", error=str(exc),
                       usage_status="PROVIDER_ERROR" if getattr(exc, "status_code", None) else "REQUEST_ERROR")
         artifact.update(status="FAILED", error=str(exc)[:240], paid_call_made=True,
-                        failure_kind="PROVIDER_REQUEST_FAILED",
-                        http_status=getattr(exc, "status_code", None))
+                        failure_kind=failure_kind, http_status=getattr(exc, "status_code", None),
+                        audit=provider_metadata, provider_metadata=provider_metadata)
         _write_ai_request_artifact(job, purpose, artifact)
         raise
     usage_status = "PROVIDER_USAGE" if isinstance(audit, dict) and audit.get("input_tokens") is not None and audit.get("output_tokens") is not None else "ESTIMATE_USED"
@@ -8170,10 +8260,16 @@ def _director_budget_plan(job: dict, options: dict, package: dict | None = None,
         "discovery": ("ai_discovery_output_token_limit", AI_DISCOVERY_MAX_TEXT_TOKENS),
         "director": ("ai_director_output_token_limit", AI_DIRECTOR_MAX_TEXT_TOKENS),
     }
+    reuse_discovery = bool(options.get("_director_retry_only"))
     for key, model_key, purpose in (("discovery", "discovery_model", "Cinematic semantic montage"),
                                     ("director", "director_model", "Cinematic final semantic plan")):
         stage_limit_key, stage_input_limit = stage_defaults[key]
         output_limit = int(options.get(stage_limit_key) or options.get("ai_output_token_limit") or 2048)
+        if key == "discovery" and reuse_discovery:
+            requests[key] = {"status": "REUSED", "model": options.get(model_key) or DEFAULT_OPTIONS[model_key],
+                             "output_tokens": output_limit, "retry_attempts": 0, "max_expected_usd": 0.0,
+                             "attempt_policy": "source-bound Discovery already validated; no provider request"}
+            continue
         preview = previews.get(key) if isinstance(previews.get(key), dict) else None
         if preview:
             images = preview.get("images") or []
@@ -8198,11 +8294,13 @@ def _director_budget_plan(job: dict, options: dict, package: dict | None = None,
         requests[key] = ai_budget.estimate_request(model, text, output_limit, image_count=0, audio_count=0,
                                                    retry_attempts=1, max_input_tokens=stage_input_limit)
         requests[key]["attempt_policy"] = "one_initial_attempt; retry reserved separately"
-    estimates = [x for x in requests.values() if x.get("status") == "AVAILABLE"]
-    total = sum(float(x.get("max_expected_usd") or 0) for x in estimates) if len(estimates) == 2 else None
-    return {"status": "AVAILABLE" if len(estimates) == 2 else "NOT_AVAILABLE",
+    required = [key for key in ("discovery", "director") if requests.get(key, {}).get("status") != "REUSED"]
+    total = sum(float(requests[key].get("max_expected_usd") or 0) for key in required) if all(
+        requests.get(key, {}).get("status") == "AVAILABLE" for key in required) else None
+    return {"status": "AVAILABLE" if total is not None else "NOT_AVAILABLE",
             "requests": requests, "configured_retry_attempts": configured_retries,
             "initial_attempts_per_request": 1, "retry_reservation": "separate_on_explicit_retry",
+            "reused_stages": [key for key in ("discovery", "director") if requests.get(key, {}).get("status") == "REUSED"],
             "output_token_limits": {key: int((requests.get(key) or {}).get("output_tokens") or
                                                int(options.get(stage_defaults[key][0]) or options.get("ai_output_token_limit") or 2048))
                                      for key in ("discovery", "director")},
@@ -8957,6 +9055,66 @@ def build_cinematic_ai_previews(job: dict, events: list[dict], options: dict,
     }
 
 
+def _compact_cached_discovery_answer(notes: dict) -> dict:
+    """Keep the source-bound Discovery signal, not the persisted report internals, in the Director prompt."""
+    if not isinstance(notes, dict):
+        return {}
+    compact = {}
+    for key in ("concept", "theme", "emotional_direction", "opening_hook", "build_up", "climax",
+                "resolution", "caption_intent", "target_character", "target_subject_id"):
+        value = notes.get(key)
+        if isinstance(value, str) and value.strip():
+            compact[key] = value[:300]
+    for key in ("recommendations", "structure", "scene_order", "approved_shot_ids",
+                "target_shot_ids", "context_shot_ids"):
+        value = notes.get(key)
+        if not isinstance(value, list):
+            continue
+        if key == "recommendations":
+            rows = []
+            for row in value[:AI_DISCOVERY_MAX_EVENTS]:
+                if not isinstance(row, dict):
+                    continue
+                rows.append({field: row.get(field) for field in (
+                    "event_id", "source_id", "score", "story_score", "visual_score", "reason", "rank")
+                             if row.get(field) is not None})
+            compact[key] = rows
+        else:
+            compact[key] = [item for item in value[:AI_DISCOVERY_MAX_EVENTS]
+                            if isinstance(item, (str, int, float, bool))]
+    return compact
+
+
+def _cached_discovery_response_is_valid(job: dict, notes: dict | None, options: dict,
+                                        events: list[dict]) -> bool:
+    """Validate the persisted Discovery before a Director-only retry can reuse it."""
+    if not isinstance(notes, dict) or str(notes.get("status") or "").lower() != "available":
+        return False
+    if str(notes.get("ai_cache_key") or "") != _ai_cache_key(options):
+        return False
+    attempts = notes.get("attempts")
+    discovery_attempts = [row for row in attempts or []
+                          if isinstance(row, dict) and str(row.get("stage") or "").lower() == "discovery"]
+    if not discovery_attempts or str(discovery_attempts[-1].get("status") or "").lower() != "success":
+        return False
+    manifest = _json_read(_job_file(job, "ai-request-discovery.json"), {})
+    if not isinstance(manifest, dict) or str(manifest.get("status") or "").upper() != "SUCCESS":
+        return False
+    if str(manifest.get("model") or "") != str(options.get("discovery_model") or ""):
+        return False
+    if manifest.get("paid_call_made") is not True or not manifest.get("response_hash"):
+        return False
+    provenance = _json_read(_job_file(job, "analysis-provenance.json"), {})
+    source_sha = str((provenance or {}).get("source_sha256") or "") if isinstance(provenance, dict) else ""
+    if source_sha and source_sha != str(job.get("source_sha256") or ""):
+        return False
+    allowed = notes.get("discovery_candidate_event_ids")
+    validation = _event_recommendation_validation(
+        notes, events, allowed_event_ids=allowed if isinstance(allowed, list) else None,
+        allow_legacy_source_id=False, require_reason=True)
+    return validation.get("status") == "PASS"
+
+
 def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis: dict | None = None,
                     music: dict | None = None, dialogue: list[dict] | None = None, cancel=None) -> dict:
     primary_model = options.get("discovery_model") or options.get("ai_model") or "google/gemini-3.1-flash-lite"
@@ -9094,12 +9252,17 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
         audit = {}
         attempts = [{"stage": "discovery", "requested_model": primary_model, "input_event_ids": [x["event_id"] for x in discovery_rows],
                      "image_count": len(discovery_images), "status": "started"}]
-        if options.get("semantic_director_only"):
+        if options.get("semantic_director_only") or options.get("_director_retry_only"):
             # Reuse the existing Discovery/index result; this run may spend
             # its bounded AI allowance only on the new semantic Director.
             cached_notes = options.get("_cached_discovery_notes")
-            answer = dict(cached_notes) if isinstance(cached_notes, dict) else {}
-            model, spent = "reused-global-discovery", 0
+            if not _cached_discovery_response_is_valid(job, cached_notes, options, events):
+                return {"status": "blocked", "model": primary_model, "director_model": director_model,
+                        "calls": 0, "tokens": 0, "estimated_cost_usd": None, "semantic": True,
+                        "failure_kind": "DISCOVERY_PROVENANCE", "director_response_status": "DISCOVERY_REUSE_BLOCKED",
+                        "error": "Saved Discovery is not valid for this source, analysis, or request options."}
+            answer = _compact_cached_discovery_answer(cached_notes)
+            model, spent = str(cached_notes.get("discovery_model") or primary_model), 0
             attempts[-1].update(status="reused", used_model=model, input_tokens=0, output_tokens=0)
         else:
             try:
@@ -9167,6 +9330,8 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
         final_model = str(director_model or "").strip()
         director_used_model = ""
         final_error = ""
+        director_response_status = "NOT_REQUESTED"
+        final_validation = None
         # Discovery and Director reservations are made independently by the
         # persistent ledger. This guard only bounds the second request; it
         # must never turn an unavailable estimate into a free call.
@@ -9205,6 +9370,25 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                 final_prompt = payloads["director_prompt"] + \
                                "\nValidated Discovery review (use only as candidate scores, not as the final order):\n" + \
                                json.dumps(answer, ensure_ascii=False, separators=(",", ":"))
+                if options.get("_director_retry_only"):
+                    retry_preflight = _director_budget_plan(
+                        job, options,
+                        request_previews={"director": {
+                            "model": final_model, "prompt": final_prompt, "images": director_images,
+                            "output_token_limit": options.get("ai_director_output_token_limit"),
+                            "max_input_tokens": AI_DIRECTOR_MAX_TEXT_TOKENS}})
+                    job["_director_budget_preflight"] = retry_preflight
+                    retry_allowed, retry_reason, retry_remaining = _director_budget_preflight(
+                        job, options, retry_preflight)
+                    budget_guard["director_preflight"] = {
+                        "status": retry_preflight.get("status"),
+                        "max_expected_cost_usd": retry_preflight.get("max_expected_cost_usd"),
+                        "remaining_usd": retry_remaining,
+                        "prompt_bytes": len(final_prompt.encode("utf-8")),
+                        "image_count": len(director_images),
+                    }
+                    if not retry_allowed:
+                        raise ai_budget.BudgetBlocked(retry_reason)
                 final_answer, final_used, final_spent = _ask_ai_with_budget(
                     job, options, final_prompt, schema=director_schema, purpose="Cinematic final semantic plan",
                     timeout=120, cheap=False, images=director_images, audit=final_audit, model=final_model,
@@ -9222,14 +9406,17 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                 final_source_validation = _compact_director_response_validation(final_answer, director_rows)
                 if (final_validation["status"] == "PASS" and final_sequence.get("status") == "PASS" and
                         final_source_validation.get("status") == "PASS"):
+                    director_response_status = "LIVE_SOURCE_BOUND"
                     answer, recs, model, spent, concept = final_answer, final_recs, final_used, spent + final_spent, str(final_answer.get("concept") or concept)[:300]
                     estimated += cost(final_audit, final_used)
                 else:
+                    director_response_status = "RESPONSE_VALIDATION_FAILED"
                     final_error = "Final semantic model returned an invalid source-bound response; primary review was retained."
                     payloads["final_validation"] = {"recommendation": final_validation,
                                                      "sequence": final_sequence,
                                                      "source_bound": final_source_validation}
             except Exception as e:  # noqa: BLE001 - primary review remains usable
+                director_response_status = "REQUEST_FAILED"
                 attempts[-1].update(status="failed", error=str(e)[:240])
                 final_error = f"Final semantic model unavailable: {str(e)[:180]}"
         budget_guard["estimated_total_usd"] = round(estimated, 8)
@@ -9281,6 +9468,8 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                   "global_candidate_shot_ids": (global_report or {}).get("candidate_shot_ids", []),
                   "global_candidate_event_ids": (global_report or {}).get("confirmed_event_ids", []),
                   "global_discovery": global_report,
+                  "director_response_status": director_response_status,
+                  "director_validation": final_validation,
                    "target_character_present": (answer or {}).get("target_character_present") is True,
                    "target_subject_id": str((answer or {}).get("target_subject_id") or "")[:80],
                    "identity_track_evidence": bool(identity_track_evidence),
@@ -9789,6 +9978,8 @@ def _run_job(job: dict):
             options[key] = job[key]
         elif job.get(key) is True:
             options[key] = True
+    if job.get("director_retry_only") is True:
+        options["_director_retry_only"] = True
     if (_is_narrative_character_edit(options) and job.get("director_response_pending") and
             not source.is_file()):
         report = _director_budget_report(job, options, status="BLOCKED_PENDING_PERMISSION")

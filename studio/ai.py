@@ -25,6 +25,7 @@ import json
 import os
 import re
 import threading
+import time
 
 import httpx
 
@@ -312,11 +313,15 @@ def test() -> dict:
 class AIError(RuntimeError):
     """A failed AI call. `wait` is how many seconds the service asked us to wait before trying again, when it
     said so (a Retry-After header, or Gemini's retryDelay)."""
-    def __init__(self, message, wait=None, daily=False, status_code=None):
+    def __init__(self, message, wait=None, daily=False, status_code=None, error_kind=None,
+                 error_type=None, provider_metadata=None):
         super().__init__(message)
         self.wait = wait
         self.daily = daily        # the limit is for the whole day, so waiting a minute won't help
         self.status_code = int(status_code) if status_code is not None else None
+        self.error_kind = str(error_kind or "")
+        self.error_type = str(error_type or "")
+        self.provider_metadata = dict(provider_metadata or {})
 
 
 class Unreadable(AIError):
@@ -384,11 +389,55 @@ def asked_wait(r) -> float | None:
 
 
 def _fail(r, model):
-    text = r.text[:300].replace(key() or "\0", "<key>")
+    text = _redact_provider_text(getattr(r, "text", ""))
+    headers = getattr(r, "headers", {}) or {}
+    request_id = headers.get("x-request-id") or headers.get("request-id")
+    _set_last_usage(error_kind="http_error", error_type="HTTPStatusError", http_status=int(r.status_code),
+                    provider_request_id=request_id, raw_response_text=text[:60000],
+                    raw_response_sha256=hashlib.sha256(text.encode("utf-8")).hexdigest(),
+                    error_message=text[:2000])
     limited = r.status_code in (429, 503)
-    raise AIError(f"HTTP {r.status_code} {text}", wait=asked_wait(r) if limited else None,
+    metadata = last_usage()
+    raise AIError(f"HTTP {r.status_code} {text[:300]}", wait=asked_wait(r) if limited else None,
                   daily=limited and bool(re.search(r"PerDay|per day|daily", r.text or "", re.I)),
-                  status_code=r.status_code)
+                  status_code=r.status_code, error_kind="http_error", error_type="HTTPStatusError",
+                  provider_metadata=metadata)
+
+
+def _redact_provider_text(value) -> str:
+    """Keep provider diagnostics useful without persisting the configured API key."""
+    text = str(value or "")
+    secret = key() or "\0"
+    return text.replace(secret, "<key>")
+
+
+def _transport_error_kind(exc) -> str:
+    if isinstance(exc, httpx.TimeoutException):
+        return "timeout"
+    if isinstance(exc, httpx.ConnectError):
+        return "connection"
+    if isinstance(exc, httpx.RemoteProtocolError):
+        return "remote_protocol"
+    if isinstance(exc, httpx.HTTPError):
+        return "transport"
+    return "request_error"
+
+
+def _post(url: str, **kwargs):
+    """Call httpx while retaining the failure class that the UI wrapper used to erase."""
+    started = time.monotonic()
+    try:
+        return httpx.post(url, **kwargs)
+    except Exception as exc:  # noqa: BLE001 - provider transports expose several httpx subclasses
+        kind = _transport_error_kind(exc)
+        message = _redact_provider_text(str(exc)) or kind
+        metadata = {
+            "error_kind": kind, "error_type": type(exc).__name__, "error_message": message,
+            "request_url": str(url), "error_elapsed_seconds": round(max(0.0, time.monotonic() - started), 3),
+        }
+        _set_last_usage(**metadata)
+        raise AIError(f"Provider request {kind}: {message}", error_kind=kind,
+                      error_type=type(exc).__name__, provider_metadata=metadata) from exc
 
 
 # ---------------------------------------------------------------- the schema, said in words for chat models
@@ -615,7 +664,7 @@ def word_times(audio: tuple, lang: str = "", timeout: float = 180):
     body = {"model": "models/" + _gem(model), "generation_config": {"transcription_config": tc},
             "input": [{"type": "audio", "data": base64.b64encode(audio[0]).decode(), "mime_type": audio[1]}]}
     url = os.environ.get("PEAKCUT_AI_INTERACTIONS", "").strip() or base_url().rsplit("/models", 1)[0] + "/interactions"
-    r = httpx.post(url, json=body, headers={"x-goog-api-key": key()}, timeout=timeout)
+    r = _post(url, json=body, headers={"x-goog-api-key": key()}, timeout=timeout)
     if r.status_code != 200:
         _fail(r, model)
     data = r.json()
@@ -645,8 +694,8 @@ def see(prompt: str, image: bytes, timeout: float | None = None) -> tuple[str, i
         body = {"contents": [{"role": "user", "parts": [
             {"text": prompt},
             {"inline_data": {"mimeType": "image/jpeg", "data": b64}}]}]}
-        r = httpx.post(f"{base_url()}/{_gem(model)}:generateContent", json=body,
-                       headers={"x-goog-api-key": key()}, timeout=timeout or 120)
+        r = _post(f"{base_url()}/{_gem(model)}:generateContent", json=body,
+                  headers={"x-goog-api-key": key()}, timeout=timeout or 120)
         if r.status_code != 200:
             _fail(r, model)
         data = r.json()
@@ -658,8 +707,8 @@ def see(prompt: str, image: bytes, timeout: float | None = None) -> tuple[str, i
         body = {"model": model, "max_tokens": 300, "messages": [{"role": "user", "content": [
             {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": b64}},
             {"type": "text", "text": prompt}]}]}
-        r = httpx.post(f"{base_url()}/messages", json=body, timeout=timeout or 120,
-                       headers={"x-api-key": key(), "anthropic-version": "2023-06-01"})
+        r = _post(f"{base_url()}/messages", json=body, timeout=timeout or 120,
+                  headers={"x-api-key": key(), "anthropic-version": "2023-06-01"})
         if r.status_code != 200:
             _fail(r, model)
         data = r.json()
@@ -670,7 +719,7 @@ def see(prompt: str, image: bytes, timeout: float | None = None) -> tuple[str, i
     body = {"model": model, "stream": False, "messages": [{"role": "user", "content": [
         {"type": "text", "text": prompt},
         {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + b64}}]}]}
-    r = httpx.post(f"{base_url()}/chat/completions", json=body, headers=headers, timeout=timeout or 120)
+    r = _post(f"{base_url()}/chat/completions", json=body, headers=headers, timeout=timeout or 120)
     if r.status_code != 200:
         _fail(r, model)
     data = _openai_body(r)
@@ -709,13 +758,13 @@ def _gemini(model, prompt, schema, timeout=None, temperature=0.4, images=None, a
         errors = _schema_errors(schema, require_closed_objects=True)
         if errors:
             raise AIError("Invalid cinematic response schema: " + ", ".join(errors[:4]))
-    r = httpx.post(url, json=body, headers=headers, timeout=timeout or 120)
+    r = _post(url, json=body, headers=headers, timeout=timeout or 120)
     used_plain = False
     if (r.status_code in (400, 422) and not cinematic_schema and
             "api key" not in r.text.lower() and "api_key" not in r.text.lower()):
         # Models like Gemma in the Gemini list support generateContent without responseSchema.
         plain = {"contents": [{"role": "user", "parts": media + [{"text": _wrapped(prompt, schema)}]}]}
-        r = httpx.post(url, json=plain, headers=headers, timeout=timeout or 120)
+        r = _post(url, json=plain, headers=headers, timeout=timeout or 120)
         used_plain = True
     if r.status_code != 200:
         _fail(r, model)
@@ -741,6 +790,14 @@ def _gemini(model, prompt, schema, timeout=None, temperature=0.4, images=None, a
             raise ValueError("empty response")
         parsed = _parse(raw_text) if used_plain else json.loads(raw_text)
     except (KeyError, IndexError, TypeError, ValueError, AIError) as e:
+        previous = last_usage()
+        if not raw_text:
+            kind = "empty_content"
+        elif str(previous.get("finish_reason") or "").lower() in {"length", "max_tokens"}:
+            kind = "reasoning_token_exhaustion" if previous.get("reasoning_tokens") else "output_truncated"
+        else:
+            kind = "schema_or_parsing"
+        _set_last_usage(**previous, error_kind=kind, error_type=type(e).__name__, error_message=str(e)[:2000])
         raise Unreadable("The AI's answer could not be read.", sent, wrote) from e
     return parsed, sent, wrote
 
@@ -833,7 +890,7 @@ def _openai(model, prompt, schema, timeout=None, temperature=0.4, images=None, m
             structured_mode = "json_object"
         else:
             structured_mode = "prompt_json"
-        r = httpx.post(f"{base_url()}/chat/completions", json={**body, **extra}, headers=headers, timeout=timeout or 180)
+        r = _post(f"{base_url()}/chat/completions", json={**body, **extra}, headers=headers, timeout=timeout or 180)
         if is_cinematic_schema and r.status_code in (400, 422):
             break
         if r.status_code not in (400, 422):
@@ -876,6 +933,16 @@ def _openai(model, prompt, schema, timeout=None, temperature=0.4, images=None, m
     try:
         parsed = _parse(data["choices"][0]["message"].get("content"))
     except (KeyError, TypeError, AIError, ValueError) as exc:
+        previous = last_usage()
+        content = str((previous.get("raw_response_text") or "")).strip()
+        finish_reason = str(previous.get("finish_reason") or "").lower()
+        if not content:
+            kind = "empty_content"
+        elif finish_reason in {"length", "max_tokens"}:
+            kind = "reasoning_token_exhaustion" if previous.get("reasoning_tokens") else "output_truncated"
+        else:
+            kind = "schema_or_parsing"
+        _set_last_usage(**previous, error_kind=kind, error_type=type(exc).__name__, error_message=str(exc)[:2000])
         raise Unreadable("The AI's answer could not be read.", sent, wrote) from exc
     return parsed, sent, wrote
 
@@ -885,8 +952,8 @@ def _anthropic(model, prompt, schema, timeout=None, temperature=0.4, images=None
                for raw, typ in (images or [])] + [{"type": "text", "text": _wrapped(prompt, schema)}]
     body = {"model": model, "max_tokens": int(max_output_tokens or 8192), "temperature": temperature,
             "messages": [{"role": "user", "content": content}]}
-    r = httpx.post(f"{base_url()}/messages", json=body, timeout=timeout or 180,
-                   headers={"x-api-key": key(), "anthropic-version": "2023-06-01"})
+    r = _post(f"{base_url()}/messages", json=body, timeout=timeout or 180,
+              headers={"x-api-key": key(), "anthropic-version": "2023-06-01"})
     if r.status_code != 200:
         _fail(r, model)
     data = r.json()

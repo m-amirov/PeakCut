@@ -7,6 +7,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import httpx
+
 from studio import ai, brain, cinematic, cinematic_stage6d
 
 
@@ -192,6 +194,21 @@ class CinematicAIPayloadTests(unittest.TestCase):
                 ai.call("gemini-test", "compact", brain.CINEMATIC_DISCOVERY_SCHEMA)
         post.assert_called_once()
 
+    def test_provider_transport_failure_keeps_specific_diagnostics(self):
+        audit = {}
+        with patch("studio.brain.config.ai_ready", return_value=True), \
+             patch("studio.ai.provider", return_value="openrouter"), \
+             patch("studio.ai.base_url", return_value="https://openrouter.ai/api/v1"), \
+             patch("studio.ai.key", return_value="test-key"), \
+             patch("studio.ai.httpx.post", side_effect=httpx.ReadTimeout("upstream timeout")):
+            with self.assertRaises(RuntimeError) as raised:
+                brain.ask_ai("compact", brain.CINEMATIC_DISCOVERY_SCHEMA, purpose="Director", audit=audit,
+                             model_override="google/gemini-3-flash-preview", max_attempts=1)
+        self.assertIn("timeout", str(raised.exception).lower())
+        self.assertEqual(audit.get("error_kind"), "timeout")
+        self.assertEqual(audit.get("error_type"), "ReadTimeout")
+        self.assertEqual(ai.last_usage().get("error_kind"), "timeout")
+
     def test_mocked_two_stage_response_passes_downstream_pipeline(self):
         with tempfile.TemporaryDirectory(prefix="peakcut-mock-director-") as tmp:
             root = Path(tmp)
@@ -231,6 +248,62 @@ class CinematicAIPayloadTests(unittest.TestCase):
             self.assertEqual(result["status"], "available")
             self.assertEqual(result["director_sequence"]["status"], "PASS")
             self.assertEqual(result["recommendations"][0]["event_id"], "event-1")
+
+    def test_director_retry_reuses_validated_discovery_without_provider_call(self):
+        with tempfile.TemporaryDirectory(prefix="peakcut-director-only-") as tmp:
+            root = Path(tmp)
+            (root / "frames").mkdir()
+            (root / "frames" / "frame.jpg").write_bytes(b"frame")
+            events = [event()]
+            scenes = [scene()]
+            (root / "scene-analysis.json").write_text(json.dumps({"scenes": scenes}), encoding="utf-8")
+            blocks = cinematic_stage6d.build_semantic_blocks(events, scenes, [])
+            block_id = blocks[0]["id"]
+            discovery_answer = {"status": "available", "recommendations": [{
+                "event_id": "event-1", "score": 90, "story_score": 90, "visual_score": 90,
+                "reason": "source-backed discovery"
+            }]}
+            director_answer = {
+                "theme": "A decisive moment", "concept": "Source-backed progression",
+                "emotional_direction": "tension to release", "opening_hook": "The moment starts now",
+                "build_up": "Pressure rises", "climax": "The decision lands", "resolution": "The line ends",
+                "caption_intent": "Preserve the spoken line",
+                "recommendations": [{"event_id": "event-1", "score": 91, "phase": "climax", "reason": "payoff"}],
+                "sequence": [{"block_id": block_id, "phase": "climax", "reason": "payoff",
+                               "transition_reason": "First source block", "required_dialogue_unit_ids": [],
+                               "dialogue_text": ""}],
+                "scene_order": ["event-1"], "approved_shot_ids": ["scene-1"],
+                "target_shot_ids": [], "context_shot_ids": [],
+            }
+            options = cinematic.normalize_options({"ai_mode": "enabled", "director_budget_usd": 0.2,
+                                                   "director_budget_permission": True})
+            options["_director_retry_only"] = True
+            discovery_answer["ai_cache_key"] = cinematic._ai_cache_key(options)
+            discovery_answer["discovery_model"] = options["discovery_model"]
+            discovery_answer["discovery_candidate_event_ids"] = ["event-1"]
+            discovery_answer["attempts"] = [{"stage": "discovery", "status": "success"}]
+            discovery_answer["semantic_blocks"] = [{"huge_report": "x" * 1000000}]
+            options["_cached_discovery_notes"] = discovery_answer
+            (root / "ai-request-discovery.json").write_text(json.dumps({
+                "status": "SUCCESS", "model": options["discovery_model"],
+                "paid_call_made": True, "response_hash": "saved-discovery-hash"
+            }), encoding="utf-8")
+            calls = []
+            prompts = []
+
+            def mocked_call(_job, _options, _prompt, *, purpose, **_kwargs):
+                calls.append(purpose)
+                prompts.append(_prompt)
+                return director_answer, "mock-director", 12
+
+            with patch.object(cinematic, "_ask_ai_with_budget", side_effect=mocked_call):
+                result = cinematic._ai_scene_notes(
+                    {"dir": str(root), "id": "job-director-only"}, events, options, {}, {"title": "music"})
+            self.assertEqual(calls, ["Cinematic final semantic plan"])
+            self.assertLess(len(prompts[0].encode("utf-8")), 20000)
+            self.assertEqual(result["attempts"][0]["status"], "reused")
+            self.assertEqual(result["director_response_status"], "LIVE_SOURCE_BOUND")
+            self.assertEqual(result["director_sequence"]["status"], "PASS")
 
 
 if __name__ == "__main__":

@@ -96,6 +96,41 @@ class SpeechIndexTests(unittest.TestCase):
             words = cinematic._read_existing_dialogue({"dir": str(root), "source_path": str(source)})
             self.assertEqual(words, [])
 
+    def test_full_source_search_does_not_inherit_ai_candidate_limit(self):
+        ranges, scope = speech_index.full_source_search_ranges(7200)
+        self.assertEqual(scope, "full_audio")
+        self.assertEqual(ranges, [(0, 7200)])
+        windows = speech_index.window_ranges(ranges, 7200)
+        self.assertGreater(len(windows), 16)
+        self.assertEqual(windows[0][0], 0)
+        self.assertEqual(windows[-1][1], 7200)
+        self.assertTrue(all(b[0] <= a[1] for a, b in zip(windows, windows[1:])))
+
+    def test_only_complete_source_vad_can_narrow_search(self):
+        vad = {"status": "complete", "source_start": 0, "source_end": 7200,
+               "checked_seconds": 7200,
+               "segments": [{"start": 10, "end": 20}, {"start": 7000, "end": 7010}]}
+        ranges, scope = speech_index.full_source_search_ranges(
+            7200, vad, [_word("missed", 4000, 4001)])
+        self.assertEqual(scope, "full_source_vad")
+        self.assertEqual(ranges, [(9.65, 20.35), (3999.65, 4001.35), (6999.65, 7010.35)])
+        for partial in ({**vad, "checked_seconds": 30}, {**vad, "status": "cancelled"},
+                        {**vad, "segments": []}, {**vad, "source_start": 100}):
+            self.assertEqual(speech_index.full_source_search_ranges(7200, partial),
+                             ([(0, 7200)], "full_audio"))
+
+    def test_source_search_coverage_counts_unique_seconds_and_missing_windows(self):
+        ranges = [(0, 24), (16, 40)]
+        first = _hypothesis("asr:0.000:24.000", 0, 24, [], status="unverified")
+        second = _hypothesis("asr:16.000:40.000", 16, 40, [_word("late", 30, 31)])
+        partial = speech_index.search_coverage(ranges, {"hypotheses": [first]}, 40)
+        self.assertEqual(partial["requested_seconds"], 40)
+        self.assertEqual(partial["completed_seconds"], 24)
+        self.assertFalse(partial["complete"])
+        complete = speech_index.search_coverage(ranges, {"hypotheses": [first, second]}, 40)
+        self.assertEqual(complete["completed_seconds"], 40)
+        self.assertTrue(complete["complete"])
+
     def test_no_asr_words_remain_unverified_and_no_boundary_is_invented(self):
         index = speech_index.build_index({"cache_key": "k"}, "film.mkv", 5,
                                          [_hypothesis("silent", 0, 5, [], status="unverified")])

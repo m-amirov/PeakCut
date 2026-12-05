@@ -627,7 +627,9 @@ def _probe(path: Path) -> dict:
                        "title": str(tags.get("title") or tags.get("handler_name") or "")[:160],
                        "channels": int(stream.get("channels") or 0),
                        "codec": str(stream.get("codec_name") or ""),
-                       "duration": cinematic_contract.stream_duration(stream)})
+                       "duration": cinematic_contract.stream_duration(stream),
+                       "start_time": stream.get("start_time"),
+                       "disposition": dict(stream.get("disposition") or {})})
     return {"duration": duration, "has_video": bool(video), "has_audio": bool(audio),
             "width": int(video.get("width") or 0) if video else 0,
             "height": int(video.get("height") or 0) if video else 0,
@@ -2270,7 +2272,96 @@ def _director_block_sequence(notes: dict | None, blocks: list[dict]) -> dict:
 
 
 def _semantic_block_for_event(blocks: list[dict], event_id: str) -> dict:
-    return next((block for block in blocks if str(block.get("source_event_id")) == str(event_id)), {})
+    return _semantic_block_by_event(blocks).get(str(event_id), {})
+
+
+def _semantic_block_by_event(blocks: list[dict]) -> dict[str, dict]:
+    """Map every source event to its single semantic owner without overwrites.
+
+    ``build_semantic_blocks`` keeps a dialogue unit in its earliest owner and
+    lists later events in ``source_event_ids``.  Continuation blocks can still
+    carry the same ``source_event_id`` in older cached artifacts, so choosing
+    the last row in a dict silently loses the real owner.  A block that owns a
+    dialogue unit wins over an empty continuation; otherwise the earliest
+    source-backed block is deterministic.
+    """
+    by_event: dict[str, dict] = {}
+    for block in blocks or []:
+        if not isinstance(block, dict):
+            continue
+        event_ids = [str(value) for value in (block.get("source_event_ids") or
+                                              [block.get("source_event_id")]) if value]
+        for event_id in event_ids:
+            current = by_event.get(event_id)
+            if current is None:
+                by_event[event_id] = block
+                continue
+            current_units = len(current.get("dialogue_units") or [])
+            candidate_units = len(block.get("dialogue_units") or [])
+            if candidate_units > current_units or (
+                    candidate_units == current_units and
+                    float(block.get("source_start") or 0) < float(current.get("source_start") or 0)):
+                by_event[event_id] = block
+    return by_event
+
+
+def _active_speaker_intervals_for_block(active_index: dict | None, block: dict) -> list[dict]:
+    """Return confirmed intervals for every source event owned by a block."""
+    if not isinstance(active_index, dict) or not isinstance(block, dict):
+        return []
+    event_ids = {str(value) for value in (block.get("source_event_ids") or
+                                          [block.get("source_event_id")]) if value}
+    scene_ids = {str(row.get("source_id")) for row in block.get("source_intervals") or []
+                 if isinstance(row, dict) and row.get("source_id")}
+    rows, seen = [], set()
+    for interval in active_index.get("eligible_intervals") or []:
+        if not isinstance(interval, dict) or interval.get("status") != "ELIGIBLE":
+            continue
+        interval_event_ids = {str(value) for value in (interval.get("source_event_ids") or
+                                                        [interval.get("event_id")]) if value}
+        interval_scene_ids = {str(value) for value in (interval.get("source_scene_ids") or
+                                                        [interval.get("scene_id")]) if value}
+        if not (interval_event_ids & event_ids or interval_scene_ids & scene_ids):
+            continue
+        key = (round(float(interval.get("source_start") or 0), 3),
+               round(float(interval.get("source_end") or 0), 3),
+               str(interval.get("face_track_id") or ""))
+        if key in seen:
+            continue
+        seen.add(key)
+        rows.append(dict(interval))
+    return sorted(rows, key=lambda row: (float(row.get("source_start") or 0),
+                                         float(row.get("source_end") or 0),
+                                         str(row.get("face_track_id") or "")))
+
+
+def _active_speaker_dialogue_coverage(active_index: dict | None, block: dict, unit: dict) -> dict:
+    """Measure one complete unit against all of its source-event intervals."""
+    interval = unit.get("source_interval") or {}
+    start = float(interval.get("start", unit.get("start", 0.0)) or 0.0)
+    end = float(interval.get("end", unit.get("end", start)) or start)
+    selected = []
+    ranges = []
+    unit_scene_ids = {str(value) for value in (unit.get("source_shot_ids") or [])}
+    for row in _active_speaker_intervals_for_block(active_index, block):
+        row_scene_ids = {str(value) for value in (row.get("source_scene_ids") or
+                                                  [row.get("scene_id")]) if value}
+        # A unit may cross events, but a confirmed interval still has to be
+        # in one of the unit's source shots when that evidence is available.
+        # Do not let membership in the enclosing block turn an unrelated
+        # event interval into dialogue coverage.
+        if unit_scene_ids and row_scene_ids and not (row_scene_ids & unit_scene_ids):
+            continue
+        left = max(start, float(row.get("source_start") or 0))
+        right = min(end, float(row.get("source_end") or 0))
+        if right <= left + 0.001:
+            continue
+        selected.append(dict(row))
+        ranges.append((left, right))
+    return {"unit_id": str(unit.get("id") or ""), "source_start": round(start, 3),
+            "source_end": round(end, 3), "intervals": selected,
+            "covered": cinematic_stage6d._union_covers(ranges, start, end),
+            "coverage_source": "dialogue_unit_source_events_and_confirmed_active_speaker_intervals"}
 
 
 def _semantic_units_for_shot(blocks: list[dict], shot_id: str) -> list[dict]:
@@ -3385,11 +3476,7 @@ def _strict_vertical_preflight(source: Path, source_info: dict, scenes: list[dic
             continue
         if right > left:
             narrative_segments[str(row["source_id"])] = {"source_in": left, "source_out": right}
-    block_by_event = {}
-    for block in semantic_blocks:
-        for event_id in block.get("source_event_ids") or [block.get("source_event_id")]:
-            if event_id:
-                block_by_event[str(event_id)] = block
+    block_by_event = _semantic_block_by_event(semantic_blocks)
     by_id = {str(row.get("id")): row for row in scenes}
     event_by_shot = {str(shot_id): str(event.get("id")) for event in events
                      for shot_id in (event.get("shot_ids") or [])}
@@ -3807,11 +3894,7 @@ def _make_active_speaker_plan(source: Path, source_info: dict, scenes: list[dict
                          "director_response_status": semantic_notes.get("director_response_status"),
                          "required": "new_source_bound_active_speaker_director_response"})
 
-    block_by_event = {}
-    for block in semantic_blocks:
-        for event_id in block.get("source_event_ids") or [block.get("source_event_id")]:
-            if event_id:
-                block_by_event[str(event_id)] = block
+    block_by_event = _semantic_block_by_event(semantic_blocks)
     approved_intervals, approved_by_id, excluded = [], {}, []
     for ordinal, row in enumerate(eligible, 1):
         try:
@@ -3826,6 +3909,11 @@ def _make_active_speaker_plan(source: Path, source_info: dict, scenes: list[dict
         event_id = str(row.get("event_id") or "")
         block = block_by_event.get(event_id)
         if not block:
+            row_scene_id = str(row.get("scene_id") or "")
+            block = next((candidate for candidate in semantic_blocks
+                          if row_scene_id in {str(item.get("source_id")) for item in
+                                              candidate.get("source_intervals") or []}), None)
+        if not block:
             excluded.append({**row, "reason": "no_source_backed_semantic_block"})
             continue
         trajectory = row.get("crop_trajectory") or {}
@@ -3838,6 +3926,10 @@ def _make_active_speaker_plan(source: Path, source_info: dict, scenes: list[dict
             "source_in": round(start, 3), "source_out": round(end, 3),
             "semantic_block_id": str(block.get("id")),
             "_semantic_event_id": event_id, "anchor_class": "active_speaker",
+            "semantic_dialogue_unit_ids": [str(unit.get("id")) for unit in block.get("dialogue_units") or []
+                                            if unit.get("complete") and
+                                            min(end, float((unit.get("source_interval") or {}).get("end", unit.get("end", 0)) or 0)) -
+                                            max(start, float((unit.get("source_interval") or {}).get("start", unit.get("start", 0)) or 0)) > 0.001],
             "crop_evidence": {"status": "confirmed" if crop_confirmed else "blocked",
                               "source": "active_speaker_index.crop_trajectory"},
             "identity_evidence": {"status": "confirmed",
@@ -9610,48 +9702,42 @@ def _build_compact_ai_payloads(job: dict, events: list[dict], options: dict,
     scenes = scene_data.get("scenes") if isinstance(scene_data, dict) else []
     scene_by_id = {str(row.get("id")): row for row in scenes or [] if isinstance(row, dict) and row.get("id")}
     blocks = semantic_blocks if isinstance(semantic_blocks, list) else cinematic_stage6d.build_semantic_blocks(events, scenes, [])
-    semantic_by_event = {}
-    for block in blocks:
-        if not isinstance(block, dict):
-            continue
-        for event_id in block.get("source_event_ids") or [block.get("source_event_id")]:
-            if event_id:
-                semantic_by_event[str(event_id)] = block
+    semantic_by_event = _semantic_block_by_event(blocks)
     candidates = _event_candidates(events, candidate_limit)
     active_story = _is_active_speaker_vertical_story(options)
     active_index = options.get("_active_speaker_index") if active_story else None
-    active_by_event = {}
-    if isinstance(active_index, dict):
-        for interval in active_index.get("eligible_intervals") or []:
-            if interval.get("status") != "ELIGIBLE":
-                continue
-            event_id = str(interval.get("event_id") or "")
-            if event_id:
-                active_by_event.setdefault(event_id, []).append(interval)
+    active_intervals_by_block = {}
     active_renderable_units = {}
+    active_coverage_by_block = {}
+    active_candidate_event_ids = set()
     if active_story and isinstance(active_index, dict):
-        for event_id, intervals in active_by_event.items():
-            block = semantic_by_event.get(event_id) or {}
-            covered_ids = []
+        for block in blocks:
+            block_id = str(block.get("id") or "")
+            intervals = _active_speaker_intervals_for_block(active_index, block)
+            coverage_rows = []
             for unit in block.get("dialogue_units") or []:
                 if not unit.get("complete"):
                     continue
-                ranges = [(float(item.get("source_start") or 0), float(item.get("source_end") or 0))
-                          for item in intervals]
-                if cinematic_stage6d._union_covers(ranges, float(unit.get("start") or 0), float(unit.get("end") or 0)):
-                    covered_ids.append(str(unit.get("id") or ""))
-            active_renderable_units[event_id] = covered_ids
+                coverage_rows.append(_active_speaker_dialogue_coverage(active_index, block, unit))
+            covered_ids = [row["unit_id"] for row in coverage_rows if row.get("covered")]
+            active_intervals_by_block[block_id] = intervals
+            active_renderable_units[block_id] = covered_ids
+            active_coverage_by_block[block_id] = coverage_rows
+            if covered_ids:
+                active_candidate_event_ids.update(
+                    str(value) for value in (block.get("source_event_ids") or
+                                             [block.get("source_event_id")]) if value)
         # Discovery/Director must review only material that can be rendered in
         # the mandatory vertical contract.  It still receives semantic units,
         # not the technical intervals as independent story candidates.
         if active_story:
             candidates = [event for event in candidates
-                          if str(event.get("id")) in active_by_event and
-                          active_renderable_units.get(str(event.get("id")))]
+                          if str(event.get("id")) in active_candidate_event_ids and
+                          active_renderable_units.get(str(semantic_by_event.get(str(event.get("id")), {}).get("id") or ""))]
             if not candidates:
                 candidates = sorted(
-                    [event for event in events if str(event.get("id")) in active_by_event and
-                     active_renderable_units.get(str(event.get("id")))],
+                    [event for event in events if str(event.get("id")) in active_candidate_event_ids and
+                     active_renderable_units.get(str(semantic_by_event.get(str(event.get("id")), {}).get("id") or ""))],
                     key=lambda row: float(row.get("local_discovery_score") or 0), reverse=True)[:candidate_limit]
     event_frames = {str(event.get("id")): _ai_frame_candidates(job_dir, event) for event in candidates}
     # Timeline anchors plus local-scoring coverage keep the source diverse;
@@ -9682,13 +9768,15 @@ def _build_compact_ai_payloads(job: dict, events: list[dict], options: dict,
                                 image_labels=discovery_labels.get(event_id, []))
         if active_story and isinstance(active_index, dict):
             block = semantic_by_event.get(event_id) or {}
-            intervals = active_by_event.get(event_id) or []
+            block_id = str(block.get("id") or "")
+            intervals = active_intervals_by_block.get(block_id) or []
             row["semantic_story_candidate"] = {
-                "semantic_block_id": str(block.get("id") or ""),
+                "semantic_block_id": block_id,
                 "source_event_ids": [str(value) for value in block.get("source_event_ids") or [event_id]],
-                "renderable_complete_dialogue_unit_ids": active_renderable_units.get(event_id, []),
+                "renderable_complete_dialogue_unit_ids": active_renderable_units.get(block_id, []),
                 "vertical_capacity_status": "PASS" if (
-                    active_renderable_units.get(event_id) or not (block.get("dialogue_units") or [])) else "BLOCKED",
+                    active_renderable_units.get(block_id) or not (block.get("dialogue_units") or [])) else "BLOCKED",
+                "dialogue_unit_coverage": active_coverage_by_block.get(block_id, []),
                 "dialogue_units": [{
                     "id": str(unit.get("id") or ""),
                     "source_timestamps": {"start": float(unit.get("start") or 0),
@@ -9710,7 +9798,7 @@ def _build_compact_ai_payloads(job: dict, events: list[dict], options: dict,
                 } for item in intervals[:24]],
                 "continuity": {
                     "status": "PASS" if intervals else "BLOCKED",
-                    "source": "same_source_event_and_canonical_dialogue_unit",
+                    "source": "same_semantic_block_and_canonical_dialogue_unit_across_source_events",
                     "speaker_ids": sorted({str(item.get("speaker_id") or "") for item in intervals if item.get("speaker_id")}),
                 },
                 "participants": [str(value)[:100] for value in (
@@ -9721,7 +9809,7 @@ def _build_compact_ai_payloads(job: dict, events: list[dict], options: dict,
     active_payload_fingerprint = ""
     if active_story and isinstance(active_index, dict):
         active_payload = {
-            "version": "peakcut-active-speaker-semantic-payload-1",
+            "version": "peakcut-active-speaker-semantic-payload-2-multi-event-av-sync",
             "index_version": active_index.get("version"),
             "index_status": active_index.get("status"),
             "index_scope": active_index.get("analysis_scope"),

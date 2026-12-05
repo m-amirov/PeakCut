@@ -20,7 +20,7 @@ REPO = Path(__file__).resolve().parents[1]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
-from studio import cinematic, cinematic_active_speaker, media  # noqa: E402
+from studio import cinematic, cinematic_active_speaker, cinematic_stage6d, media  # noqa: E402
 
 
 def read_json(path: Path, default=None):
@@ -137,14 +137,20 @@ def main() -> int:
                         help="Task-owned output directory name under the saved job")
     parser.add_argument("--resume-incomplete", action="store_true",
                         help="Resume evidence collection for this task-owned variant without overwriting its MP4.")
+    parser.add_argument("--output-name", default="result-active-speaker-vertical-v1.mp4",
+                        help="MP4 filename inside the task-owned variant")
     args = parser.parse_args()
 
     root = REPO / "data" / "users" / args.user / "cinematic" / args.job_id
     variant_name = str(args.variant or "").strip()
     if not variant_name or Path(variant_name).name != variant_name or variant_name in {".", ".."}:
         raise RuntimeError("--variant must be one directory name under the saved job.")
+    output_name = str(args.output_name or "").strip()
+    if (not output_name or Path(output_name).name != output_name or
+            Path(output_name).suffix.lower() != ".mp4"):
+        raise RuntimeError("--output-name must be one .mp4 filename inside the task-owned variant.")
     variant = root / variant_name
-    output = variant / "result-active-speaker-vertical-v1.mp4"
+    output = variant / output_name
     if variant.exists() and not args.resume_incomplete:
         raise RuntimeError(f"Refusing to overwrite existing variant directory: {variant}")
     variant.mkdir(parents=True, exist_ok=True)
@@ -204,16 +210,107 @@ def main() -> int:
                     "_active_speaker_source_root": str(variant.resolve()),
                     "_active_speaker_index_path": str((variant / "active-speaker-index.json").resolve())})
     source_info = cinematic.validate_video(source)
-    # The current active-speaker pass must be bound to source-wide speech
-    # evidence.  This is local ASR/VAD only; it does not touch provider files
-    # or the AI budget ledger.  The helper reuses a complete compatible index.
-    cinematic._discover_full_source_dialogue(source, variant, source_info, options, existing=[])
+    # Bind the already-complete canonical source index directly.  This avoids
+    # rerunning ASR/VAD and prevents a bounded dialogue cache from becoming
+    # the Active Speaker source of truth.
+    canonical_indexes = []
+    for path in sorted(variant.glob("speech-index-stage6e1-*.json")):
+        candidate = read_json(path, {})
+        metadata = candidate.get("metadata") if isinstance(candidate, dict) else {}
+        if (isinstance(candidate, dict) and candidate.get("status") == "complete" and
+                isinstance(candidate.get("intervals"), list) and
+                str(metadata.get("source_sha256") or "") == source_hash):
+            canonical_indexes.append((path, candidate))
+    if not canonical_indexes:
+        raise RuntimeError("A complete source-bound canonical speech index for this source is missing; ASR replay is not permitted by this task.")
+    canonical_path, canonical_index = canonical_indexes[-1]
+    options["_speech_index_reference"] = cinematic._speech_index_reference(
+        canonical_path, canonical_index, "full_source")
+    canonical_words = cinematic._canonical_words(canonical_index.get("words") or [])
+    semantic_blocks = cinematic_stage6d.build_semantic_blocks(events, scenes, canonical_words)
+    options["_active_speaker_semantic_blocks"] = semantic_blocks
+    options["_active_speaker_index"] = cinematic._ensure_active_speaker_index(
+        source, source_info, scenes, events, options)
+    active_index = options["_active_speaker_index"]
+    active_index = cinematic_active_speaker.refine_dialogue_units(
+        source, source_info, scenes, events, semantic_blocks, active_index,
+        audio_ordinal=int((active_index.get("audio_track_for_active_speaker") or {}).get("ordinal") or 0),
+        audio_time_offset=float((active_index.get("audio_timestamp_alignment") or {}).get(
+            "active_audio_time_offset_seconds") or 0.0))
+    variant.joinpath("active-speaker-index.json").write_text(
+        json.dumps(active_index, ensure_ascii=False, indent=2), encoding="utf-8")
+    options["_active_speaker_index"] = active_index
+
+    # Build the exact no-call Discovery/Director transport after the corrected
+    # index exists.  A local source-bound sequence is used only for this replay
+    # when a fresh paid response is unavailable; the proposed paid request and
+    # its cost estimate remain persisted as evidence.
+    preview = cinematic.build_cinematic_ai_previews(
+        {"id": f"{args.job_id}-{variant_name}", "dir": str(variant)}, events, options,
+        music_analysis, job.get("selected_music") if isinstance(job.get("selected_music"), dict) else None,
+        semantic_blocks=semantic_blocks)
+    preview_json = dict(preview)
+    for stage in ("discovery", "director"):
+        if isinstance(preview_json.get(stage), dict):
+            preview_json[stage] = {key: value for key, value in preview_json[stage].items() if key != "images"}
+            preview_json[stage]["image_count"] = len((preview.get(stage) or {}).get("images") or [])
+    budget_preview = cinematic._director_budget_plan(
+        {"id": f"{args.job_id}-{variant_name}", "dir": str(variant)}, options,
+        request_previews=preview)
+    write_json(variant / "source-bound-discovery-director-payload-v2.json", {
+        "status": "PREPARED_NO_PAID_CALL", "preview": preview_json,
+        "budget_preview": budget_preview, "canonical_speech_index": str(canonical_path),
+        "canonical_word_count": len(canonical_words),
+        "active_speaker_index_version": (options["_active_speaker_index"] or {}).get("version"),
+    })
+    story_candidates = ((preview.get("active_speaker_payload") or {}).get("candidates") or [])
+    by_block = {}
+    for candidate in story_candidates:
+        if not isinstance(candidate, dict) or candidate.get("vertical_capacity_status") != "PASS":
+            continue
+        block_id = str(candidate.get("semantic_block_id") or "")
+        if not block_id:
+            continue
+        current = by_block.get(block_id)
+        score = (len(candidate.get("renderable_complete_dialogue_unit_ids") or []),
+                 float(candidate.get("available_vertical_seconds") or 0))
+        if current is None or score > current[0]:
+            by_block[block_id] = (score, candidate)
+    if by_block:
+        selected_block_id, selected_candidate = max(by_block.items(), key=lambda item: item[1][0])
+        selected_unit_ids = list(selected_candidate[1].get("renderable_complete_dialogue_unit_ids") or [])
+        local_notes = {
+            "status": "fallback_local", "local_replay": True,
+            "active_speaker_payload_fingerprint": preview.get("active_speaker_payload_fingerprint"),
+            "active_speaker_payload": preview.get("active_speaker_payload"),
+            "semantic_blocks": semantic_blocks,
+            "director_response_status": "LOCAL_SOURCE_BOUND_NO_AI",
+            "director_sequence": {"status": "FALLBACK_LOCAL", "block_ids": [selected_block_id],
+                                   "rows": [{"block_id": selected_block_id, "phase": "conversation",
+                                             "required": True, "required_dialogue_unit_ids": selected_unit_ids,
+                                             "transition_reason": "single strongest source-bound connected dialogue block"}],
+                                   "transition_reasons": ["single strongest source-bound connected dialogue block"],
+                                   "errors": []},
+        }
+        notes = local_notes
+    else:
+        write_json(variant / "active-speaker-blocked.json", {
+            "status": "BLOCKED_NO_COMPLETE_VERTICAL_DIALOGUE_UNIT",
+            "reason": "Corrected Light-ASD and bounded dialogue refinement produced no complete source-bound vertical candidate.",
+            "active_speaker_index": active_index,
+            "source_bound_payload": preview_json,
+            "budget_preview": budget_preview,
+            "canonical_word_count": len(canonical_words),
+            "paid_ai_calls": 0, "additional_cost_usd": 0.0,
+            "forbidden_fallbacks_used": [],
+        })
+        raise RuntimeError("Corrected Light-ASD index produced no complete source-bound vertical dialogue candidate for local replay.")
     music = job.get("selected_music") if isinstance(job.get("selected_music"), dict) else None
     music_path = Path(str((music or {}).get("path") or "")) if music else None
     if music_path and not music_path.is_file():
         raise RuntimeError(f"Saved music source is missing: {music_path}")
 
-    replay_job = {"id": f"{args.job_id}-active-speaker-vertical-v1", "dir": str(variant),
+    replay_job = {"id": f"{args.job_id}-{variant_name}", "dir": str(variant),
                   "source_path": str(source), "source_sha256": source_hash,
                   "_speech_index_sha256": source_hash, "audio_track": job.get("audio_track"),
                   "effective_options": options, "reuse_cached_dialogue": True}

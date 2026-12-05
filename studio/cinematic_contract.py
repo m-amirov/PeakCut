@@ -6,6 +6,7 @@ from pathlib import Path
 def stream_duration(stream):
     if not stream:
         return None
+    duration = None
     try:
         duration = float(stream.get("duration"))
     except (ValueError, TypeError):
@@ -13,8 +14,20 @@ def stream_duration(stream):
             numerator, denominator = stream["time_base"].split("/")
             duration = float(stream["duration_ts"]) * float(numerator) / float(denominator)
         except (KeyError, ValueError, TypeError, ZeroDivisionError):
-            return None
-    return duration if math.isfinite(duration) and duration > 0 else None
+            duration = None
+    if duration is None or not (math.isfinite(duration) and duration > 0):
+        tags = stream.get("tags") if isinstance(stream, dict) else {}
+        tagged = (tags or {}).get("DURATION") or (tags or {}).get("duration")
+        if tagged:
+            try:
+                parts = str(tagged).split(":")
+                if len(parts) == 3:
+                    duration = float(parts[0]) * 3600 + float(parts[1]) * 60 + float(parts[2])
+                else:
+                    duration = float(tagged)
+            except (TypeError, ValueError):
+                duration = None
+    return duration if duration is not None and math.isfinite(duration) and duration > 0 else None
 
 
 def duration_matches(actual, target, tolerance):

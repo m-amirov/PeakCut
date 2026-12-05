@@ -24,13 +24,24 @@ import soundfile as sf
 from . import cinematic_contract, cinematic_stage6c
 
 
-VERSION = "cinematic-active-speaker-lightasd-8"
+VERSION = "cinematic-active-speaker-lightasd-13-av-sync-track-probe"
 DETECTION_FPS = 5.0
 VISUAL_FPS = 25.0
 WINDOW_SECONDS = 1.0
 WINDOW_FRAMES = 25
-WINDOW_STRIDE = 0.5
+INFERENCE_STRIDE_SECONDS = 0.5
+# Kept as a compatibility alias for local diagnostics which imported the old
+# constant.  Scheduling uses INFERENCE_STRIDE_SECONDS explicitly.
+WINDOW_STRIDE = INFERENCE_STRIDE_SECONDS
 AUDIO_RATE = 16000
+MFCC_FRAME_STEP_SECONDS = 0.010
+MFCC_FRAME_LENGTH_SECONDS = 0.025
+MFCC_FRAME_COUNT = 100
+LOCAL_REFINEMENT_FACE_FPS = 10.0
+# Keep this below the dialogue-unit split threshold (0.55s) while allowing a
+# frame/word boundary pause to be verified by the dense face-track pass.
+NATURAL_PAUSE_MAX_SECONDS = 0.50
+REFINEMENT_VERSION = "lightasd-dialogue-boundary-refinement-1"
 MODEL_FACE_SIZE = 112
 MIN_FACE_SPAN_SECONDS = 0.8
 MAX_TRACK_GAP = 0.8
@@ -191,6 +202,179 @@ def _audio_samples(source: Path, start: float, end: float, audio_ordinal: int = 
     return (np.asarray(samples, dtype=np.float32).reshape(-1) * 32768.0)
 
 
+def _audio_track_id_fields(track_id: str) -> dict:
+    fields = {}
+    for part in str(track_id or "").split("|"):
+        key, separator, value = part.partition("=")
+        if separator:
+            fields[key.strip()] = value.strip()
+    return fields
+
+
+def _track_matches_id(track: dict, track_id: str) -> bool:
+    fields = _audio_track_id_fields(track_id)
+    if not fields:
+        return False
+    checks = {
+        "ordinal": str(track.get("audio_ordinal", track.get("ordinal", ""))),
+        "stream": str(track.get("index", "")),
+        "language": str(track.get("language") or "").strip().lower(),
+        "title": str(track.get("title") or "").strip(),
+        "codec": str(track.get("codec") or track.get("codec_name") or "").strip().lower(),
+        "channels": str(track.get("channels", "")),
+    }
+    for key, expected in fields.items():
+        if expected and checks.get(key, "") != (expected.lower() if key in {"language", "codec"} else expected):
+            return False
+    return True
+
+
+def _track_time(value, fallback=0.0) -> float:
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return float(fallback)
+    return value if math.isfinite(value) else float(fallback)
+
+
+def _track_identity(track: dict) -> str:
+    return "|".join((f"ordinal={track.get('audio_ordinal', track.get('ordinal', ''))}",
+                      f"stream={track.get('index', '')}",
+                      f"language={str(track.get('language') or '').strip().lower()}",
+                      f"title={str(track.get('title') or '').strip()}",
+                      f"codec={str(track.get('codec') or track.get('codec_name') or '').strip().lower()}",
+                      f"channels={track.get('channels', '')}"))
+
+
+def _is_dubbed_track(track: dict) -> bool:
+    text = " ".join(str(track.get(key) or "") for key in ("title", "language")).lower()
+    return any(token in text for token in ("dub", "дуб", "перевод", "translation", "voiceover", "озвуч"))
+
+
+def _is_original_track(track: dict) -> bool:
+    disposition = track.get("disposition") if isinstance(track.get("disposition"), dict) else {}
+    if disposition.get("original"):
+        return True
+    text = " ".join(str(track.get(key) or "") for key in ("title", "language")).lower()
+    return (any(token in text for token in ("original", "оригинал")) and
+            not _is_dubbed_track(track))
+
+
+def _select_active_speaker_audio(source_streams: list[dict], selected_audio_id: str) -> dict:
+    """Resolve the Light-ASD track from the canonical speech-track identity.
+
+    Canonical words may come from a dub, while Light-ASD needs the original
+    source recording.  Stream ordinals are therefore resolved from probed
+    metadata and never guessed as ``0``.  Both streams retain the container
+    timestamps; a bounded PTS offset is applied when the streams expose one.
+    """
+    streams = [dict(row) for row in source_streams or [] if isinstance(row, dict)]
+    speech_track = next((row for row in streams if _track_matches_id(row, selected_audio_id)), None)
+    fields = _audio_track_id_fields(selected_audio_id)
+    if speech_track is None and fields.get("ordinal", "").isdigit():
+        speech_track = next((row for row in streams
+                             if str(row.get("audio_ordinal", "")) == fields["ordinal"]), None)
+    if speech_track is None and not streams and fields.get("ordinal", "").isdigit():
+        # A unit test or a recovered artifact may carry only the canonical
+        # track identity.  This is not a first-track fallback: it is the
+        # explicitly persisted canonical ordinal, marked as unverified until a
+        # real source probe is available.
+        ordinal = int(fields["ordinal"])
+        speech_track = {"audio_ordinal": ordinal, "index": fields.get("stream"),
+                        "language": fields.get("language", ""), "title": fields.get("title", ""),
+                        "codec": fields.get("codec", ""), "channels": fields.get("channels", ""),
+                        "metadata_status": "canonical_ordinal_only"}
+    if speech_track is None:
+        return {"status": "BLOCKED", "reason": "canonical_speech_audio_track_not_found",
+                "speech_track": {}, "active_track": {}, "timestamp_alignment": {}}
+
+    active_track = speech_track
+    reason = "canonical speech-index audio track is already source-original"
+    if _is_dubbed_track(speech_track):
+        originals = [row for row in streams if row is not speech_track and _is_original_track(row)]
+        if len(originals) != 1:
+            return {"status": "BLOCKED", "reason": "original_source_audio_track_not_unambiguous",
+                    "speech_track": speech_track, "active_track": {}, "timestamp_alignment": {},
+                    "candidate_original_tracks": originals}
+        active_track = originals[0]
+        reason = "original source audio selected because canonical speech index uses a dubbed track"
+    speech_start = _track_time(speech_track.get("start_time"))
+    active_start = _track_time(active_track.get("start_time"))
+    offset = round(active_start - speech_start, 6)
+    speech_duration = _track_time(speech_track.get("duration"), 0.0)
+    active_duration = _track_time(active_track.get("duration"), 0.0)
+    alignment = {
+        "status": "PASS" if speech_track.get("metadata_status") != "canonical_ordinal_only" else "NOT_VERIFIED",
+        "method": "source-container-audio-stream-PTS",
+        "canonical_speech_start_time": speech_start,
+        "active_speaker_start_time": active_start,
+        "active_audio_time_offset_seconds": offset,
+        "canonical_speech_duration_seconds": speech_duration,
+        "active_speaker_duration_seconds": active_duration,
+        "duration_delta_seconds": round(active_duration - speech_duration, 6)
+        if speech_duration and active_duration else None,
+        "timestamp_space": "source_container_seconds",
+        "drift_status": "NOT_INFERRED_FROM_LANGUAGE_DIFFERENT_AUDIO",
+    }
+    return {"status": alignment["status"], "reason": reason,
+            "speech_track": speech_track, "active_track": active_track,
+            "timestamp_alignment": alignment}
+
+
+def _measure_audio_stream_alignment(source: Path, speech_ordinal: int, active_ordinal: int,
+                                    ranges: list[tuple[float, float]]) -> dict:
+    """Measure short source-envelope lags before using a different audio track."""
+    if speech_ordinal == active_ordinal:
+        return {"status": "PASS", "method": "same_source_audio_stream", "lag_seconds": 0.0,
+                "score": 1.0, "windows_checked": 0}
+    measurements = []
+    for start, end in (ranges or [])[:3]:
+        try:
+            speech = _audio_samples(source, max(0.0, float(start) - 0.5), float(end) + 0.5,
+                                    audio_ordinal=speech_ordinal)
+            active = _audio_samples(source, max(0.0, float(start) - 0.5), float(end) + 0.5,
+                                    audio_ordinal=active_ordinal)
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+            return {"status": "NOT_VERIFIED", "method": "source_audio_envelope_cross_correlation",
+                    "reason": str(exc)[:240], "windows_checked": len(measurements)}
+        frame_size = int(AUDIO_RATE * 0.010)
+        count = min(len(speech), len(active)) // frame_size
+        if count < 10:
+            continue
+        speech_env = np.sqrt(np.mean(np.asarray(speech[:count * frame_size], dtype=np.float32)
+                                     .reshape(count, frame_size) ** 2, axis=1))
+        active_env = np.sqrt(np.mean(np.asarray(active[:count * frame_size], dtype=np.float32)
+                                     .reshape(count, frame_size) ** 2, axis=1))
+        speech_env = speech_env - np.median(speech_env)
+        active_env = active_env - np.median(active_env)
+        speech_norm, active_norm = np.linalg.norm(speech_env), np.linalg.norm(active_env)
+        if speech_norm <= 1e-8 or active_norm <= 1e-8:
+            continue
+        rows = []
+        for shift in range(-50, 51):
+            if shift < 0:
+                left, right = speech_env[-shift:], active_env[:count + shift]
+            elif shift > 0:
+                left, right = speech_env[:count - shift], active_env[shift:]
+            else:
+                left, right = speech_env, active_env
+            rows.append((float(np.dot(left, right) /
+                             max(1e-8, np.linalg.norm(left) * np.linalg.norm(right))), shift * 0.010))
+        score, lag = max(rows, key=lambda row: row[0])
+        measurements.append({"source_start": round(float(start), 3), "source_end": round(float(end), 3),
+                             "lag_seconds": round(lag, 3), "score": round(score, 4)})
+    if not measurements:
+        return {"status": "NOT_VERIFIED", "method": "source_audio_envelope_cross_correlation",
+                "reason": "insufficient_non_silent_audio", "windows_checked": 0}
+    lag = float(np.median([row["lag_seconds"] for row in measurements]))
+    score = float(np.median([row["score"] for row in measurements]))
+    return {"status": "PASS" if abs(lag) <= 0.05 and score >= 0.35 else "BLOCKED",
+            "method": "source_audio_envelope_cross_correlation", "lag_seconds": round(lag, 3),
+            "score": round(score, 4), "windows_checked": len(measurements),
+            "window_measurements": measurements, "max_allowed_lag_seconds": 0.05,
+            "min_correlation_score": 0.35}
+
+
 def _mfcc(samples: np.ndarray) -> np.ndarray:
     """python_speech_features-compatible 13-coefficient MFCCs at 100 Hz."""
     samples = np.asarray(samples, dtype=np.float32).reshape(-1)
@@ -199,7 +383,8 @@ def _mfcc(samples: np.ndarray) -> np.ndarray:
     pre = np.empty_like(samples)
     pre[0] = samples[0]
     pre[1:] = samples[1:] - 0.97 * samples[:-1]
-    frame_len, frame_step = int(round(0.025 * AUDIO_RATE)), int(round(0.010 * AUDIO_RATE))
+    frame_len = int(round(MFCC_FRAME_LENGTH_SECONDS * AUDIO_RATE))
+    frame_step = int(round(MFCC_FRAME_STEP_SECONDS * AUDIO_RATE))
     # Match python_speech_features.framesig: when the final frame is short,
     # it is zero-padded and retained (ceil, not floor).
     count = 1 if len(pre) <= frame_len else 1 + int(math.ceil((len(pre) - frame_len) / frame_step))
@@ -246,7 +431,8 @@ def _box_iou(a: dict, b: dict) -> float:
     return intersection / union if union > 0 else 0.0
 
 
-def _detect_tracks(source: Path, ranges: list[tuple[float, float]], width: int, height: int, cancel=None) -> tuple[list[dict], dict]:
+def _detect_tracks(source: Path, ranges: list[tuple[float, float]], width: int, height: int, cancel=None,
+                   detection_fps: float = DETECTION_FPS) -> tuple[list[dict], dict]:
     import cv2
     tracks = []
     next_id = 1
@@ -254,7 +440,7 @@ def _detect_tracks(source: Path, ranges: list[tuple[float, float]], width: int, 
     for range_start, range_end in ranges:
         local_last = []
         for timestamp, frame in _frame_stream(source, max(0.0, range_start - 0.1), range_end + 0.1,
-                                               width, height, DETECTION_FPS):
+                                               width, height, detection_fps):
             if cancel and cancel():
                 raise RuntimeError("active-speaker analysis cancelled")
             gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
@@ -352,9 +538,9 @@ def _face_crop(frame: np.ndarray, box: dict) -> np.ndarray | None:
 
 
 def _score_window(audio: np.ndarray, frame_rows: list[dict], tracks: list[dict], start: float, source_start: float) -> list[dict]:
-    if audio.shape[0] < 100:
-        audio = np.pad(audio, ((0, 100 - audio.shape[0]), (0, 0)))
-    audio = audio[:100]
+    if audio.shape[0] < MFCC_FRAME_COUNT:
+        audio = np.pad(audio, ((0, MFCC_FRAME_COUNT - audio.shape[0]), (0, 0)))
+    audio = audio[:MFCC_FRAME_COUNT]
     candidates = []
     session = _session()
     for track in tracks:
@@ -377,7 +563,8 @@ def _score_window(audio: np.ndarray, frame_rows: list[dict], tracks: list[dict],
 
 
 def _build_eligibility(source: Path, source_info: dict, speech_ranges: list[tuple[float, float]], tracks: list[dict], bars: dict,
-                        scenes: list[dict], events: list[dict], audio_ordinal: int = 0, cancel=None) -> tuple[list[dict], list[dict], int]:
+                        scenes: list[dict], events: list[dict], audio_ordinal: int = 0, cancel=None,
+                        audio_time_offset: float = 0.0) -> tuple[list[dict], list[dict], int]:
     if not speech_ranges or not tracks:
         return [], [{"source_start": start, "source_end": end, "status": "REJECTED",
                      "reasons": ["no_face_tracks"]} for start, end in speech_ranges], 0
@@ -386,12 +573,15 @@ def _build_eligibility(source: Path, source_info: dict, speech_ranges: list[tupl
     switches = 0
     previous_track = None
     for range_start, range_end in speech_ranges:
-        audio_origin = max(0.0, range_start - 0.2)
-        mfcc = _mfcc(_audio_samples(source, audio_origin, range_end + 0.2,
+        audio_origin = max(0.0, range_start + float(audio_time_offset) - 0.2)
+        audio_end = max(audio_origin + 0.05, range_end + float(audio_time_offset) + 0.2)
+        mfcc = _mfcc(_audio_samples(source, audio_origin, audio_end,
                                     audio_ordinal=audio_ordinal))
         rows = collections.deque(maxlen=WINDOW_FRAMES)
-        last_eval = range_start
-        for timestamp, frame in _frame_stream(source, max(0.0, range_start - 0.02), range_end + 0.02,
+        next_inference_target = float(range_start)
+        last_visual_start = None
+        frame_step = 1.0 / VISUAL_FPS
+        for timestamp, frame in _frame_stream(source, max(0.0, range_start), range_end,
                                                int(source_info.get("width") or 0), int(source_info.get("height") or 0), VISUAL_FPS):
             if cancel and cancel():
                 raise RuntimeError("active-speaker analysis cancelled")
@@ -403,16 +593,50 @@ def _build_eligibility(source: Path, source_info: dict, speech_ranges: list[tupl
                     if crop is not None:
                         crops[track["track_id"]] = crop
             rows.append({"time": timestamp, "crops": crops})
-            if len(rows) < WINDOW_FRAMES or timestamp + 1e-4 < last_eval:
+            if len(rows) < WINDOW_FRAMES:
                 continue
-            audio_index = max(0, int(round((last_eval - audio_origin) * 100)))
-            audio_window = mfcc[audio_index:audio_index + 100]
-            candidates = _score_window(audio_window, list(rows), tracks, last_eval, range_start)
-            last_eval += WINDOW_STRIDE
+            visual_start = float(rows[0]["time"])
+            if last_visual_start is not None and visual_start <= last_visual_start + 1e-6:
+                continue
+            # The deque may expose a window one decoded frame before or after
+            # the requested stride.  The target schedule remains exact; the
+            # actual visual timestamp is authoritative for the audio slice.
+            if visual_start + frame_step * 0.5 + 1e-4 < next_inference_target:
+                continue
+            visual_end = float(rows[-1]["time"]) + frame_step
+            audio_window_start = visual_start + float(audio_time_offset)
+            audio_index = max(0, int(round((audio_window_start - audio_origin) /
+                                           MFCC_FRAME_STEP_SECONDS)))
+            audio_frame_start = audio_origin + audio_index * MFCC_FRAME_STEP_SECONDS
+            audio_window = mfcc[audio_index:audio_index + MFCC_FRAME_COUNT]
+            candidates = _score_window(audio_window, list(rows), tracks, visual_start, range_start)
+            window_meta = {
+                "inference_target_start": round(next_inference_target, 3),
+                "visual_window_start": round(visual_start, 3),
+                "visual_window_end": round(visual_end, 3),
+                "visual_window_duration": round(visual_end - visual_start, 6),
+                "audio_window_start": round(audio_window_start, 3),
+                "audio_window_end": round(audio_window_start + WINDOW_SECONDS, 3),
+                "mfcc_frame_start": round(audio_frame_start, 3),
+                "mfcc_frame_step_seconds": MFCC_FRAME_STEP_SECONDS,
+                "mfcc_frame_count": MFCC_FRAME_COUNT,
+                "mfcc_alignment_error_seconds": round(audio_frame_start - audio_window_start, 6),
+                "audio_visual_offset_seconds": round(float(audio_time_offset), 6),
+                "model_visual_fps": VISUAL_FPS,
+                "model_window_frames": WINDOW_FRAMES,
+                "inference_stride_seconds": INFERENCE_STRIDE_SECONDS,
+            }
+            for candidate in candidates:
+                candidate.update({"source_start": round(visual_start, 3),
+                                  "source_end": round(visual_end, 3),
+                                  "inference_window": window_meta})
+            last_visual_start = visual_start
+            next_inference_target += INFERENCE_STRIDE_SECONDS
             if not candidates:
-                rejected_windows.append({"source_start": round(last_eval - WINDOW_STRIDE, 3),
-                                         "source_end": round(last_eval - WINDOW_STRIDE + WINDOW_SECONDS, 3),
-                                         "status": "REJECTED", "reasons": ["no_continuous_face_track"]})
+                rejected_windows.append({"source_start": round(visual_start, 3),
+                                         "source_end": round(visual_end, 3),
+                                         "status": "REJECTED", "reasons": ["no_continuous_face_track"],
+                                         "inference_window": window_meta})
                 continue
             best = candidates[0]
             second = candidates[1]["score_logit"] if len(candidates) > 1 else None
@@ -579,6 +803,224 @@ def _bound_eligible_intervals_to_face_observations(result: dict) -> dict:
     return result
 
 
+def _dialogue_unit_bounds(unit: dict) -> tuple[float, float] | None:
+    interval = unit.get("source_interval") if isinstance(unit, dict) else None
+    interval = interval if isinstance(interval, dict) else unit
+    try:
+        start = float(interval.get("start"))
+        end = float(interval.get("end"))
+    except (AttributeError, TypeError, ValueError):
+        return None
+    return (start, end) if end > start else None
+
+
+def _track_supports_interval(track: dict, start: float, end: float) -> tuple[bool, list[dict]]:
+    """Prove face visibility for a pause without extending a track artificially."""
+    observations = sorted(track.get("observations") or [], key=lambda row: float(row.get("time") or 0))
+    if not observations or end <= start:
+        return False, []
+    # Detection is local and dense here.  The small boundary margin accounts
+    # for a frame landing immediately outside a word timestamp, not for an
+    # unobserved face span.
+    if float(observations[0].get("time") or 0) > start + 0.15 or \
+            float(observations[-1].get("time") or 0) < end - 0.15:
+        return False, []
+    relevant = [row for row in observations
+                if start - 0.15 <= float(row.get("time") or 0) <= end + 0.15]
+    gaps = [float(right.get("time") or 0) - float(left.get("time") or 0)
+            for left, right in zip(relevant, relevant[1:])]
+    if max(gaps or [0.0]) > 0.35:
+        return False, []
+    points = [{"time": float(row["time"]), "box": dict(row["box"]),
+               "center_x": round(float(row["box"]["x"]) + float(row["box"]["w"]) / 2, 6),
+               "center_y": round(float(row["box"]["y"]) + float(row["box"]["h"]) / 2, 6),
+               "confidence": row.get("confidence", 0.0)} for row in relevant]
+    points = cinematic_stage6c.smooth_subject_trajectory(points)
+    return bool(points), points
+
+
+def _extend_row_over_natural_pause(row: dict, unit: dict, track: dict,
+                                   competing_rows: list[dict], width: int, height: int) -> dict | None:
+    """Extend only a small, face-observed dialogue boundary pause.
+
+    The returned row keeps the Light-ASD windows as the speech proof and adds
+    a separate continuation record for the face-only pause.  No score is
+    attributed to the continuation.
+    """
+    bounds = _dialogue_unit_bounds(unit)
+    if not bounds:
+        return None
+    unit_start, unit_end = bounds
+    row_start, row_end = float(row.get("source_start") or 0), float(row.get("source_end") or 0)
+    core_start, core_end = max(unit_start, row_start), min(unit_end, row_end)
+    if core_end <= core_start:
+        return None
+    left_gap, right_gap = core_start - unit_start, unit_end - core_end
+    if left_gap > NATURAL_PAUSE_MAX_SECONDS or right_gap > NATURAL_PAUSE_MAX_SECONDS:
+        return None
+    if any(str(other.get("face_track_id") or "") != str(row.get("face_track_id") or "") and
+           min(unit_end, float(other.get("source_end") or 0)) -
+           max(unit_start, float(other.get("source_start") or 0)) > 0.05
+           for other in competing_rows):
+        return None
+    supported, points = _track_supports_interval(track, unit_start, unit_end)
+    if not supported or len(points) < 2 or not cinematic_contract.trajectory_crop_safe(
+            points, width, height, 1080, 1920):
+        return None
+    pause_intervals = []
+    if left_gap > 0.001:
+        pause_intervals.append({"start": round(unit_start, 3), "end": round(core_start, 3)})
+    if right_gap > 0.001:
+        pause_intervals.append({"start": round(core_end, 3), "end": round(unit_end, 3)})
+    extended = dict(row)
+    extended["source_start"] = round(unit_start, 3)
+    extended["source_end"] = round(unit_end, 3)
+    extended["available_duration"] = round(unit_end - unit_start, 3)
+    extended["crop_trajectory"] = {**(row.get("crop_trajectory") or {}),
+                                    "status": "PASS", "points": points,
+                                    "actual_safe_vertical": True,
+                                    "source": "targeted_face_track_refinement"}
+    extended["natural_pause_evidence"] = {
+        "status": "CONTINUATION_CONFIRMED", "speech_score_claimed": False,
+        "pause_intervals": pause_intervals,
+        "face_track_continuous": True, "face_visible": True,
+        "crop_trajectory_safe": True,
+        "method": "targeted_dense_face_track_refinement_with_same_character",
+    }
+    extended["speech_activity"] = {
+        "status": "speech_active_with_natural_pause",
+        "speech_proof_intervals": [{"start": round(core_start, 3), "end": round(core_end, 3)}],
+        "natural_pause_intervals": pause_intervals,
+        "pause_is_not_speech": True,
+    }
+    evidence = dict(row.get("active_speaker_evidence") or {})
+    evidence["natural_pause_evidence"] = extended["natural_pause_evidence"]
+    extended["active_speaker_evidence"] = evidence
+    extended["eligibility_refinement"] = REFINEMENT_VERSION
+    return extended
+
+
+def refine_dialogue_units(source: Path, source_info: dict, scenes: list[dict], events: list[dict],
+                          semantic_blocks: list[dict], active_index: dict, audio_ordinal: int,
+                          audio_time_offset: float = 0.0, max_units: int = 8, cancel=None) -> dict:
+    """Recheck only almost-covered complete units with denser face detection.
+
+    This is deliberately downstream of the canonical speech index: it never
+    expands speech ranges and it never turns an unobserved face or a missing
+    Light-ASD score into an eligible interval.
+    """
+    from . import cinematic_stage6d
+
+    active_index = dict(active_index or {})
+    existing = [dict(row) for row in active_index.get("eligible_intervals") or []
+                if isinstance(row, dict) and row.get("status") == "ELIGIBLE"]
+    candidates = []
+    for block in semantic_blocks or []:
+        event_ids = {str(value) for value in (block.get("source_event_ids") or
+                                              [block.get("source_event_id")]) if value}
+        scene_ids = {str(value.get("source_id")) for value in block.get("source_intervals") or []
+                     if isinstance(value, dict) and value.get("source_id")}
+        related = [row for row in existing if str(row.get("event_id") or "") in event_ids or
+                   str(row.get("scene_id") or "") in scene_ids]
+        for unit in block.get("dialogue_units") or []:
+            if not unit.get("complete"):
+                continue
+            bounds = _dialogue_unit_bounds(unit)
+            if not bounds:
+                continue
+            start, end = bounds
+            ranges = [(max(start, float(row.get("source_start") or 0)),
+                       min(end, float(row.get("source_end") or 0))) for row in related]
+            ranges = [(left, right) for left, right in ranges if right > left]
+            overlap = sum(right - left for left, right in ranges)
+            if overlap <= 0 or overlap / (end - start) < 0.25:
+                continue
+            ordered = sorted(ranges)
+            gaps = [max(0.0, ordered[index][0] - ordered[index - 1][1])
+                    for index in range(1, len(ordered))]
+            edge_gaps = [max(0.0, ordered[0][0] - start), max(0.0, end - ordered[-1][1])]
+            if max(gaps + edge_gaps) > NATURAL_PAUSE_MAX_SECONDS:
+                continue
+            covered = cinematic_stage6d._union_covers(ranges, start, end)
+            if not covered:
+                candidates.append({"block": block, "unit": unit, "overlap": overlap,
+                                   "coverage_ratio": overlap / (end - start)})
+    candidates.sort(key=lambda row: (-float(row["coverage_ratio"]), -float(row["overlap"]),
+                                     str(row["unit"].get("id") or "")))
+    candidates = candidates[:max(1, int(max_units))]
+    refined_rows = []
+    report_rows = []
+    for candidate in candidates:
+        if cancel and cancel():
+            raise RuntimeError("active-speaker refinement cancelled")
+        unit = candidate["unit"]
+        start, end = _dialogue_unit_bounds(unit)
+        local_start, local_end = max(0.0, start - 0.55), min(float(source_info.get("duration") or end), end + 0.55)
+        tracks, bars = _detect_tracks(source, [(local_start, local_end)],
+                                      int(source_info.get("width") or 0), int(source_info.get("height") or 0),
+                                      cancel=cancel, detection_fps=LOCAL_REFINEMENT_FACE_FPS)
+        local_eligible, local_rejected, _switches = _build_eligibility(
+            source, source_info, [(start, end)], tracks, bars, scenes, events,
+            audio_ordinal=audio_ordinal, cancel=cancel, audio_time_offset=audio_time_offset)
+        extended_rows = []
+        for row in local_eligible:
+            track = next((item for item in tracks if str(item.get("track_id")) == str(row.get("face_track_id"))), None)
+            if not track:
+                continue
+            extended = _extend_row_over_natural_pause(
+                row, unit, track, local_eligible, int(source_info.get("width") or 0),
+                int(source_info.get("height") or 0))
+            extended_rows.append(extended or row)
+        refined_rows.extend(extended_rows)
+        report_rows.append({
+            "unit_id": str(unit.get("id") or ""), "source_start": round(start, 3),
+            "source_end": round(end, 3), "coverage_before_seconds": round(candidate["overlap"], 3),
+            "coverage_before_ratio": round(candidate["coverage_ratio"], 4),
+            "dense_face_detection_fps": LOCAL_REFINEMENT_FACE_FPS,
+            "face_track_count": len(tracks), "local_rejected_count": len(local_rejected),
+            "refined_interval_count": len(extended_rows),
+            "natural_pause_extensions": sum(1 for row in extended_rows if row.get("natural_pause_evidence")),
+            "status": "PASS" if extended_rows else "NOT_CONFIRMED",
+        })
+    merged = existing[:]
+    for row in refined_rows:
+        merged = [old for old in merged if not (
+            str(old.get("face_track_id") or "") == str(row.get("face_track_id") or "") and
+            float(row.get("source_start") or 0) <= float(old.get("source_start") or 0) + 0.05 and
+            float(row.get("source_end") or 0) >= float(old.get("source_end") or 0) - 0.05)]
+        merged.append(row)
+    deduped = []
+    seen = set()
+    for row in sorted(merged, key=lambda item: (float(item.get("source_start") or 0),
+                                                 float(item.get("source_end") or 0),
+                                                 str(item.get("face_track_id") or ""))):
+        key = (round(float(row.get("source_start") or 0), 3), round(float(row.get("source_end") or 0), 3),
+               str(row.get("face_track_id") or ""))
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(row)
+    active_index["eligible_intervals"] = deduped
+    merged_ranges = []
+    for row in sorted(deduped, key=lambda item: float(item.get("source_start") or 0)):
+        left, right = float(row.get("source_start") or 0), float(row.get("source_end") or 0)
+        if right <= left:
+            continue
+        if merged_ranges and left <= merged_ranges[-1][1] + 0.001:
+            merged_ranges[-1] = (merged_ranges[-1][0], max(merged_ranges[-1][1], right))
+        else:
+            merged_ranges.append((left, right))
+    active_index["eligible_seconds"] = round(sum(right - left for left, right in merged_ranges), 3)
+    active_index["eligibility_refinement"] = {
+        "version": REFINEMENT_VERSION, "status": "PASS" if report_rows else "NOT_NEEDED",
+        "selected_units": report_rows, "source": "canonical_dialogue_units_with_existing_active_speaker_overlap",
+        "natural_pause_max_seconds": NATURAL_PAUSE_MAX_SECONDS,
+        "speech_score_not_claimed_for_pause": True,
+    }
+    active_index["cache_reused"] = False
+    return active_index
+
+
 def analyze(source: Path, source_info: dict, scenes: list[dict], events: list[dict], speech_index: dict | list | None,
             cache_path: Path | None = None, cancel=None) -> dict:
     source = Path(source)
@@ -587,21 +1029,25 @@ def analyze(source: Path, source_info: dict, scenes: list[dict], events: list[di
     speech_metadata = speech_index.get("metadata") if isinstance(speech_index, dict) else {}
     speech_provenance = _speech_index_provenance(speech_index)
     source_streams = source_info.get("audio_streams") or []
-    source_audio_ordinal = 0
-    source_audio_reason = "selected speech-index audio track"
     selected_audio_id = str((speech_metadata or {}).get("audio_track_id") or "")
-    if any(token in selected_audio_id.lower() for token in ("dubbing", "dub", "перевод")):
-        original = next((row for row in source_streams if str(row.get("language") or "").lower().startswith("en") or
-                         "original" in str(row.get("title") or "").lower()), None)
-        if original is not None:
-            source_audio_ordinal = int(original.get("audio_ordinal") or 0)
-            source_audio_reason = "original synchronized source audio selected because the cached speech track is dubbed"
+    audio_selection = _select_active_speaker_audio(source_streams, selected_audio_id)
+    active_track = audio_selection.get("active_track") or {}
+    source_audio_ordinal = int(active_track.get("audio_ordinal") or 0)
+    source_audio_reason = str(audio_selection.get("reason") or "")
+    timestamp_alignment = audio_selection.get("timestamp_alignment") or {}
+    audio_time_offset = float(timestamp_alignment.get("active_audio_time_offset_seconds") or 0.0)
     settings = {"version": VERSION, "source_sha256": source_sha, "speech_index_version": speech_index.get("version") if isinstance(speech_index, dict) else "",
                 "speech_index_scope": speech_provenance["scope"],
                 "speech_index_status": speech_provenance["status"],
                 "speech_index_fingerprint": speech_provenance["fingerprint"],
                 "detection_fps": DETECTION_FPS, "visual_fps": VISUAL_FPS, "window_seconds": WINDOW_SECONDS,
-                "model_sha256": model_provenance().get("onnx_sha256"), "audio_ordinal": source_audio_ordinal}
+                "inference_stride_seconds": INFERENCE_STRIDE_SECONDS,
+                "mfcc_frame_step_seconds": MFCC_FRAME_STEP_SECONDS,
+                "mfcc_frame_count": MFCC_FRAME_COUNT,
+                "model_sha256": model_provenance().get("onnx_sha256"), "audio_ordinal": source_audio_ordinal,
+                "audio_track_id": _track_identity(active_track),
+                "audio_time_offset_seconds": round(audio_time_offset, 6),
+                "audio_alignment_status": timestamp_alignment.get("status", "BLOCKED")}
     if cache_path and cache_path.is_file():
         try:
             cached = json.loads(cache_path.read_text(encoding="utf-8"))
@@ -627,6 +1073,16 @@ def analyze(source: Path, source_info: dict, scenes: list[dict], events: list[di
             pass
     started = time.monotonic()
     ranges = _speech_ranges(speech_index, source_duration)
+    if audio_selection.get("status") != "BLOCKED" and source.is_file() and ranges:
+        content_alignment = _measure_audio_stream_alignment(
+            source, int((audio_selection.get("speech_track") or {}).get("audio_ordinal") or 0),
+            source_audio_ordinal, ranges)
+        timestamp_alignment = {**timestamp_alignment, "content_probe": content_alignment}
+        settings["audio_content_alignment_status"] = content_alignment.get("status")
+        settings["audio_content_alignment_lag_seconds"] = content_alignment.get("lag_seconds")
+        if content_alignment.get("status") == "BLOCKED":
+            audio_selection = {**audio_selection, "status": "BLOCKED",
+                               "reason": "audio_stream_content_alignment_exceeds_tolerance"}
     common = {"speech_index_scope": speech_provenance["scope"],
               "speech_index_status": speech_provenance["status"],
               "speech_index_fingerprint": speech_provenance["fingerprint"],
@@ -637,21 +1093,42 @@ def analyze(source: Path, source_info: dict, scenes: list[dict], events: list[di
                   "full_audio", "full_source", "full_source_vad"} else "canonical_speech_index_scope_unproven",
               "speech_ranges_source": "canonical_speech_index.intervals",
               "event_pool_used_for_ranges": False}
-    if not ranges:
+    if audio_selection.get("status") == "BLOCKED":
+        result = {"version": VERSION, "status": "BLOCKED_AUDIO_TRACK_ALIGNMENT", "settings": settings,
+                  "model_provenance": model_provenance(), "diarization_status": "NOT_AVAILABLE",
+                  "speech_intervals": [{"start": a, "end": b} for a, b in ranges],
+                  "eligible_intervals": [], "rejected_intervals": [], "eligible_seconds": 0.0,
+                  "audio_track_for_active_speaker": {"ordinal": None, "reason": audio_selection.get("reason"),
+                                                      "cached_speech_track": selected_audio_id,
+                                                      "selection_status": "BLOCKED",
+                                                      "candidate_original_tracks": audio_selection.get("candidate_original_tracks") or []},
+                  "audio_timestamp_alignment": timestamp_alignment,
+                  "analysis_seconds": round(time.monotonic() - started, 3), **common}
+    elif not ranges:
         result = {"version": VERSION, "status": "BLOCKED_NO_SPEECH_INTERVALS", "settings": settings,
                   "model_provenance": model_provenance(), "diarization_status": "NOT_AVAILABLE",
                   "speech_intervals": [], "eligible_intervals": [], "rejected_intervals": [],
-                  "eligible_seconds": 0.0, "analysis_seconds": round(time.monotonic() - started, 3), **common}
+                  "eligible_seconds": 0.0,
+                  "audio_track_for_active_speaker": {"ordinal": source_audio_ordinal, "reason": source_audio_reason,
+                                                      "cached_speech_track": selected_audio_id,
+                                                      "source_track": active_track,
+                                                      "timestamp_alignment": timestamp_alignment},
+                  "audio_timestamp_alignment": timestamp_alignment,
+                  "analysis_seconds": round(time.monotonic() - started, 3), **common}
     else:
         tracks, bars = _detect_tracks(source, ranges, int(source_info.get("width") or 0), int(source_info.get("height") or 0), cancel=cancel)
         eligible, rejected, switches = _build_eligibility(source, source_info, ranges, tracks, bars, scenes, events,
-                                                          audio_ordinal=source_audio_ordinal, cancel=cancel)
+                                                          audio_ordinal=source_audio_ordinal, cancel=cancel,
+                                                          audio_time_offset=audio_time_offset)
         eligible = [row for row in eligible if row.get("status") == "ELIGIBLE"]
         result = {"version": VERSION, "status": "PASS" if eligible else "BLOCKED_NO_CONFIRMED_ACTIVE_SPEAKER",
                   "settings": settings, "model_provenance": model_provenance(),
                   "diarization_status": "NOT_AVAILABLE", "speech_intervals": [{"start": a, "end": b} for a, b in ranges],
-                  "audio_track_for_active_speaker": {"ordinal": source_audio_ordinal, "reason": source_audio_reason,
-                                                      "cached_speech_track": selected_audio_id},
+                   "audio_track_for_active_speaker": {"ordinal": source_audio_ordinal, "reason": source_audio_reason,
+                                                       "cached_speech_track": selected_audio_id,
+                                                       "source_track": active_track,
+                                                       "timestamp_alignment": timestamp_alignment},
+                   "audio_timestamp_alignment": timestamp_alignment,
                   "face_track_count": len(tracks), "cached_face_track_reuse": sum(1 for row in scenes or [] if row.get("subject_track_ids")),
                   "source_bars": bars, "eligible_intervals": eligible, "rejected_intervals": rejected,
                   "eligible_seconds": round(sum(float(row.get("available_duration") or 0) for row in eligible), 3),

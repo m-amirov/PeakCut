@@ -18,7 +18,140 @@ def _track(track_id: str, center_x: float) -> dict:
     ]}
 
 
+def _synthetic_audio_streams() -> list[dict]:
+    return [{"audio_ordinal": 0, "index": 1, "language": "eng", "title": "Original",
+             "codec": "aac", "channels": 2, "start_time": 0.0, "duration": 7200.0,
+             "disposition": {"original": 1}}]
+
+
 class ActiveSpeakerContractTests(unittest.TestCase):
+    def test_multi_event_dialogue_unit_uses_all_confirmed_source_intervals(self):
+        scenes = [{"id": f"shot-{name}", "start": start, "end": start + 1.0, "duration": 1.0}
+                  for name, start in (("a", 0.0), ("b", 1.0), ("c", 2.0))]
+        block = {
+            "id": "block-cross-event", "source_event_id": "event-a",
+            "source_event_ids": ["event-a", "event-b", "event-c"],
+            "source_intervals": [{"source_id": scene["id"], "start": scene["start"], "end": scene["end"]}
+                                  for scene in scenes],
+            "dialogue_units": [{"id": "unit-cross-event", "start": 0.0, "end": 3.0,
+                                 "source_interval": {"start": 0.0, "end": 3.0},
+                                 "source_shot_ids": [scene["id"] for scene in scenes],
+                                 "complete": True, "text": "A complete line across three shots."}],
+            "required_dialogue_unit_ids": ["unit-cross-event"], "duration": 3.0,
+        }
+        active_rows = []
+        for index, (event_id, scene_id) in enumerate(zip(
+                ("event-a", "event-b", "event-c"), ("shot-a", "shot-b", "shot-c"))):
+            start = float(index)
+            active_rows.append({
+                "id": f"active-{event_id}", "source_start": start, "source_end": start + 1.0,
+                "available_duration": 1.0, "event_id": event_id, "scene_id": scene_id,
+                "speaker_id": f"speaker-{index}", "face_track_id": f"face-{index}",
+                "status": "ELIGIBLE", "active_speaker_evidence": {"status": "CONFIRMED"},
+                "crop_trajectory": {"points": [
+                    {"time": start, "box": {"x": 0.4, "y": 0.2, "w": 0.1, "h": 0.2},
+                     "center_x": 0.45, "center_y": 0.3},
+                    {"time": start + 1.0, "box": {"x": 0.4, "y": 0.2, "w": 0.1, "h": 0.2},
+                     "center_x": 0.45, "center_y": 0.3},
+                ], "actual_safe_vertical": True},
+                "temporal_association": {"status": "PASS"},
+                "source_bars": {"status": "NOT_DETECTED"},
+            })
+        index = {"version": "test-active-index-multi-event", "status": "PASS",
+                 "eligible_intervals": active_rows, "rejected_intervals": [],
+                 "eligible_seconds": 3.0, "diarization_status": "NOT_AVAILABLE"}
+        notes = {"semantic_blocks": [block],
+                 "director_sequence": {"status": "PASS", "block_ids": [block["id"]],
+                                        "rows": [{"block_id": block["id"], "phase": "build",
+                                                  "required": True,
+                                                  "required_dialogue_unit_ids": ["unit-cross-event"],
+                                                  "transition_reason": "one complete cross-event line"}]}}
+        options = {"duration": 3.0, "music_source": "original_audio", "music_start_offset": 0.0,
+                   "color_grading": "clean", "atmosphere": "dramatic", "effects_intensity": 0.0}
+        with patch.object(cinematic, "_ensure_active_speaker_index", return_value=index), \
+             patch.object(active, "crop_points_for_interval",
+                          side_effect=lambda row, start, end: row["crop_trajectory"]["points"]), \
+             patch.object(cinematic.cinematic_contract, "trajectory_crop_safe", return_value=True):
+            plan = cinematic._make_active_speaker_plan(
+                Path("fixture.mkv"), {"duration": 100.0, "width": 1920, "height": 1080},
+                scenes, [], options, None, None, "test", [], notes)
+
+        self.assertEqual(plan["total_duration"], 3.0)
+        self.assertEqual([row["event_id"] for row in plan["segments"]],
+                         ["event-a", "event-b", "event-c"])
+        self.assertEqual(plan["semantic_dialogue_units"][0]["id"], "unit-cross-event")
+        self.assertEqual(plan["timeline_diagnostics"]["director_blocks"][0]["implementation_status"],
+                         "IMPLEMENTED")
+
+    def test_light_asd_window_audio_matches_visual_timestamp_with_source_offset(self):
+        tracks = [_track("face-track-1", 0.5)]
+        mfcc_starts = []
+
+        class FakeSession:
+            def run(self, _outputs, feeds):
+                mfcc_starts.append(float(feeds["audio_mfcc"][0, 0, 0]))
+                return [np.ones((25, 1), dtype=np.float32)]
+
+        def fake_frames(_source, start, _end, _width, _height, _fps):
+            for frame_index in range(90):
+                yield start + frame_index / 25.0, np.zeros((8, 8, 3), dtype=np.uint8)
+
+        def fake_mfcc(_samples):
+            rows = np.zeros((500, 13), dtype=np.float32)
+            rows[:, 0] = np.arange(500, dtype=np.float32)
+            return rows
+
+        with patch.object(active, "_frame_stream", side_effect=fake_frames), \
+             patch.object(active, "_audio_samples", return_value=np.zeros(50000, dtype=np.float32)), \
+             patch.object(active, "_mfcc", side_effect=fake_mfcc), \
+             patch.object(active, "_face_crop", return_value=np.zeros((112, 112), dtype=np.uint8)), \
+             patch.object(active, "_session", return_value=FakeSession()):
+            eligible, _rejected, _switches = active._build_eligibility(
+                source=None, source_info={"width": 1920, "height": 1080},
+                speech_ranges=[(0.0, 2.6)], tracks=tracks,
+                bars={"status": "NOT_DETECTED"}, scenes=[], events=[], cancel=None,
+                audio_ordinal=3, audio_time_offset=0.125)
+
+        windows = [window["inference_window"] for row in eligible
+                   for window in (row.get("active_speaker_evidence") or {}).get("windows", [])]
+        self.assertGreaterEqual(len(windows), 4)
+        starts = [float(window["visual_window_start"]) for window in windows]
+        targets = [float(window["inference_target_start"]) for window in windows]
+        self.assertTrue(all(abs(start - target) <= 1 / 25 + 1e-6 for start, target in zip(starts, targets)))
+        self.assertTrue(all(abs((right - left) - 0.5) <= 1 / 25 + 1e-6
+                            for left, right in zip(targets, targets[1:])))
+        self.assertTrue(all(abs(float(window["audio_window_start"]) -
+                               float(window["visual_window_start"]) - 0.125) <= 1e-6
+                            for window in windows))
+        expected_mfcc = [round((float(window["visual_window_start"]) + 0.125) / 0.01)
+                         for window in windows]
+        self.assertEqual(mfcc_starts[:len(expected_mfcc)], [float(value) for value in expected_mfcc])
+        self.assertTrue(all(float(window["source_start"]) == float(window["inference_window"]["visual_window_start"])
+                            for row in eligible
+                            for window in (row.get("active_speaker_evidence") or {}).get("windows", [])))
+
+    def test_natural_pause_extension_requires_continuous_face_and_claims_no_score(self):
+        unit = {"id": "unit-pause", "source_interval": {"start": 1.0, "end": 3.0},
+                "complete": True}
+        track = {"track_id": "face-track-1", "observations": [
+            {"time": round(index / 10, 3),
+             "box": {"x": 0.4, "y": 0.2, "w": 0.1, "h": 0.2}, "confidence": 0.9}
+            for index in range(8, 33)
+        ]}
+        row = {"source_start": 1.4, "source_end": 2.7, "available_duration": 1.3,
+               "face_track_id": "face-track-1", "active_speaker_evidence": {
+                   "status": "CONFIRMED", "windows": [{"source_start": 1.4, "source_end": 2.4}]},
+               "crop_trajectory": {"actual_safe_vertical": True},
+               "source_bars": {"status": "NOT_DETECTED"}}
+        extended = active._extend_row_over_natural_pause(
+            row, unit, track, [], 1920, 1080)
+        self.assertIsNotNone(extended)
+        self.assertEqual((extended["source_start"], extended["source_end"]), (1.0, 3.0))
+        self.assertTrue(extended["speech_activity"]["pause_is_not_speech"])
+        self.assertTrue(extended["natural_pause_evidence"]["pause_intervals"])
+        self.assertFalse(any("score_logit" in pause for pause in
+                             extended["natural_pause_evidence"]["pause_intervals"]))
+
     def test_active_story_solver_never_assigns_unrelated_interval_to_director_block(self):
         scenes = [
             {"id": "conversation-a", "start": 10.0, "end": 12.0, "duration": 2.0},
@@ -104,6 +237,22 @@ class ActiveSpeakerContractTests(unittest.TestCase):
             {"edit_mode": "cinematic_story", "_active_speaker_vertical_enforced": True}))
         self.assertFalse(cinematic._is_active_speaker_vertical_story({"edit_mode": "action_edit"}))
         self.assertFalse(cinematic._is_active_speaker_vertical_story({"edit_mode": "character_edit"}))
+
+    def test_dubbed_canonical_speech_track_resolves_original_active_audio_by_metadata(self):
+        streams = [
+            {"audio_ordinal": 0, "index": 1, "language": "rus", "title": "Dub",
+             "codec": "ac3", "channels": 6, "start_time": "0.000", "duration": 9316.224,
+             "disposition": {"dub": 1}},
+            {"audio_ordinal": 3, "index": 4, "language": "eng", "title": "Original",
+             "codec": "ac3", "channels": 6, "start_time": "0.000", "duration": 9317.248,
+             "disposition": {"original": 0}},
+        ]
+        result = active._select_active_speaker_audio(
+            streams, "ordinal=0|stream=1|language=rus|title=Dub|codec=ac3|channels=6")
+        self.assertEqual(result["status"], "PASS")
+        self.assertEqual(result["active_track"]["audio_ordinal"], 3)
+        self.assertEqual(result["timestamp_alignment"]["active_audio_time_offset_seconds"], 0.0)
+        self.assertEqual(result["timestamp_alignment"]["timestamp_space"], "source_container_seconds")
 
     def test_short_crop_split_reuses_only_same_confirmed_track(self):
         row = {"crop_trajectory": {"points": [
@@ -213,7 +362,8 @@ class ActiveSpeakerContractTests(unittest.TestCase):
         speech_index = {
             "version": "stage6e1-canonical-speech-index-1", "status": "complete",
             "search_scope": "full_source", "source": {"duration": 7200},
-            "metadata": {"source_sha256": "source"},
+            "metadata": {"source_sha256": "source",
+                          "audio_track_id": "ordinal=0|stream=1|language=eng|title=Original|codec=aac|channels=2"},
             "intervals": [{"source_start": 10, "source_end": 20, "status": "speech_detected"},
                           {"source_start": 7000, "source_end": 7010, "status": "speech_detected"}],
             "words": [{"w": "late", "s": 7001, "e": 7002}],
@@ -226,7 +376,8 @@ class ActiveSpeakerContractTests(unittest.TestCase):
 
         with patch.object(active, "_sha256", return_value="source"), \
              patch.object(active, "_detect_tracks", side_effect=fake_detect):
-            result = active.analyze("source.mkv", {"duration": 7200, "width": 1920, "height": 1080},
+            result = active.analyze("source.mkv", {"duration": 7200, "width": 1920, "height": 1080,
+                                                    "audio_streams": _synthetic_audio_streams()},
                                     scenes=[], events=[{"id": "only-discovery-event", "start": 0, "end": 1}],
                                     speech_index=speech_index)
         self.assertEqual(seen, [(10.0, 20.0), (7000.0, 7010.0)])
@@ -244,7 +395,10 @@ class ActiveSpeakerContractTests(unittest.TestCase):
         }
         with patch.object(active, "_sha256", return_value="source"), \
              patch.object(active, "_detect_tracks", return_value=([], {"status": "NOT_DETECTED"})):
-            result = active.analyze("source.mkv", {"duration": 7200, "width": 1920, "height": 1080},
+            speech_index["metadata"]["audio_track_id"] = (
+                "ordinal=0|stream=1|language=eng|title=Original|codec=aac|channels=2")
+            result = active.analyze("source.mkv", {"duration": 7200, "width": 1920, "height": 1080,
+                                                    "audio_streams": _synthetic_audio_streams()},
                                     scenes=[], events=[], speech_index=speech_index)
         self.assertEqual(result["analysis_scope"], "full_source_canonical_speech_index")
 

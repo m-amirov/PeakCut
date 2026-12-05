@@ -71,6 +71,7 @@ class ContractTests(unittest.TestCase):
         self.assertTrue(c.duration_matches(c.stream_duration({"duration": "30.000"}), 30, 2/30))
         self.assertFalse(c.duration_matches(c.stream_duration({"duration": "27.100"}), 30, 2/30))
         self.assertFalse(c.duration_matches(None, 30, 2/30))
+        self.assertAlmostEqual(c.stream_duration({"tags": {"DURATION": "02:35:17.248000000"}}), 9317.248, places=3)
         self.assertAlmostEqual(c.stream_duration({"duration_ts": "1440000", "time_base": "1/48000"}), 30)
 
     def test_ass_events(self):

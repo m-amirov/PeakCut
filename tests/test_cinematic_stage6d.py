@@ -449,6 +449,19 @@ class Stage6DTests(unittest.TestCase):
         report = stage6d.semantic_quality_report(plan)
         self.assertFalse(report["checks"]["caption_coverage"])
 
+    def test_quality_report_accepts_canonical_boundary_realignment(self):
+        words = [{"w": "hello", "s": 0.10, "e": 0.30, "word_id": "legacy-window"}]
+        blocks = stage6d.build_semantic_blocks(_events(), _scenes(), words)
+        unit = blocks[0]["dialogue_units"][0]
+        plan = {"semantic_blocks": blocks, "semantic_dialogue_units": [unit],
+                "director_sequence": {"block_ids": [blocks[0]["id"]], "transition_reasons": []},
+                "segments": [{"source_id": "s1", "semantic_block_id": blocks[0]["id"],
+                              "source_in": 0, "source_out": 1}],
+                "retained_dialogue_timeline": {"words": [{"w": "hello", "word_id": "canonical-index",
+                                                             "source_s": 0.10, "source_e": 0.34}]}}
+        report = stage6d.semantic_quality_report(plan)
+        self.assertTrue(report["checks"]["caption_coverage"])
+
     def test_block_capacity_variant_keeps_complete_dialogue_atomic(self):
         blocks = stage6d.build_semantic_blocks(_events(), _scenes(), [])
         variants = stage6d.block_capacity_variants(
@@ -557,6 +570,50 @@ class Stage6DTests(unittest.TestCase):
             {}, {})
         self.assertEqual(summary["available"], 0.0)
         self.assertEqual(summary["available_provenance"], "NOT_MEASURED")
+
+    def test_visual_role_is_optional_and_legacy_phase_is_normalized(self):
+        blocks = stage6d.build_semantic_blocks(_events(), _scenes(), [])
+        sequence = stage6d.director_sequence({"sequence": [
+            {"block_id": blocks[0]["id"], "phase": "build_up", "reason": "build",
+             "transition_reason": "cut", "visual_role": "build"},
+            {"block_id": blocks[1]["id"], "phase": "resolution", "reason": "resolve",
+             "transition_reason": "fade"},
+        ]}, blocks)
+        self.assertEqual([row["visual_role"] for row in sequence["rows"]], ["build", "resolution"])
+
+    def test_solver_preserves_required_director_spine_around_optional_capacity_fallback(self):
+        variants = [
+            self._variant("hook", "hook-source", 0, 1),
+            self._variant("build", "build-source", 10, 11),
+            self._variant("fallback", "fallback-source", 20, 21),
+            self._variant("climax", "climax-source", 30, 32),
+        ]
+        solved = stage6d.solve_semantic_timeline(
+            variants,
+            {"block_ids": ["hook", "build", "fallback", "climax"], "rows": [
+                {"block_id": "hook", "required": True, "transition_reason": "hook to build"},
+                {"block_id": "build", "required": True, "transition_reason": "build to fallback"},
+                {"block_id": "fallback", "capacity_fallback": True, "transition_reason": "fallback to climax"},
+                {"block_id": "climax", "required": True, "transition_reason": "climax"},
+            ]},
+            target_frames=150)
+        self.assertEqual(solved["status"], "PASS")
+        self.assertEqual(solved["selected_block_ids"], ["hook", "build", "fallback", "climax"])
+        self.assertTrue(solved["source_intervals"][2]["capacity_fallback"])
+
+    def test_caption_timeline_splits_unrelated_source_audio_at_short_gap(self):
+        plan = {"segments": [
+            {"source_id": "source-a", "source_in": 0, "source_out": 1,
+             "timeline_in": 0, "timeline_out": 1},
+            {"source_id": "source-b", "source_in": 10, "source_out": 11,
+             "timeline_in": 1, "timeline_out": 2},
+        ]}
+        words = [
+            {"w": "Davno", "s": 0.10, "e": 0.30, "source_segment": "source-a", "source_s": 0.10, "source_e": 0.30},
+            {"w": "vas", "s": 1.00, "e": 1.20, "source_segment": "source-b", "source_s": 10.80, "source_e": 11.00},
+        ]
+        timeline = cinematic._dialogue_timeline(words, plan, {"audio_mode": "dialogue_music"})
+        self.assertEqual([phrase["text"] for phrase in timeline["phrases"]], ["Davno", "vas"])
 
 
 if __name__ == "__main__":

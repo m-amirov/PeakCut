@@ -86,6 +86,7 @@ CINEMATIC_DIRECTOR_SCHEMA = {
                     "event_id": {"type": "string"},
                     "score": {"type": "number", "minimum": 0, "maximum": 100},
                     "phase": {"type": "string", "enum": ["hook", "build_up", "climax", "resolution"]},
+                    "visual_role": {"type": "string", "enum": ["hook", "build", "escalation", "climax", "payoff", "resolution"]},
                     "reason": {"type": "string"},
                 },
             },
@@ -148,6 +149,7 @@ CINEMATIC_DIRECTOR_TRANSPORT_SCHEMA = {
                 "properties": {
                     "block_id": {"type": "string"},
                     "phase": {"type": "string"},
+                    "visual_role": {"type": "string", "enum": ["hook", "build", "escalation", "climax", "payoff", "resolution"]},
                     "reason": {"type": "string"},
                     "transition_reason": {"type": "string"},
                     "required_dialogue_unit_ids": {"type": "array", "items": {"type": "string"}},

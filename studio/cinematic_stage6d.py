@@ -16,6 +16,17 @@ import time
 SEMANTIC_VERSION = "cinematic-semantic-5"
 _PUNCTUATION = ".?!。！？…"
 _WORD_RE = re.compile(r"\S+")
+VISUAL_ROLES = ("hook", "build", "escalation", "climax", "payoff", "resolution")
+
+
+def normalize_visual_role(value, phase=""):
+    """Normalize the compact Director role while keeping legacy phases valid."""
+    role = str(value or "").strip().lower()
+    if role in VISUAL_ROLES:
+        return role
+    return {"build_up": "build"}.get(str(phase or "").strip().lower(),
+                                      str(phase or "").strip().lower()
+                                      if str(phase or "").strip().lower() in VISUAL_ROLES else "")
 
 
 DEFAULT_SEARCH_LIMITS = {
@@ -442,7 +453,9 @@ def _uncertain_speech_evidence(evidence):
 
 
 def block_capacity_variants(blocks, scenes, approved_intervals=None, fps=30,
-                            budget=None, limits=None, cancel=None, progress=None):
+                            budget=None, limits=None, cancel=None, progress=None,
+                            require_identity_evidence=True, require_crop_evidence=True,
+                            allow_visual_frame_trims=True, visual_trim_steps=None):
     """Build whole, source-backed semantic variants for the timeline solver."""
     budget = budget or SearchBudget(limits=limits, cancel=cancel, progress=progress)
     approved = [row for row in (approved_intervals or []) if isinstance(row, dict)]
@@ -619,12 +632,14 @@ def block_capacity_variants(blocks, scenes, approved_intervals=None, fps=30,
                     "dramaturgical_function": ("source-backed visual interlude outside dialogue" if visual_only else
                                                 str(block.get("dramaturgical_function") or "source-backed semantic block")),
                     "full_dialogue_text": [str(unit.get("text") or "") for unit in (block.get("dialogue_units") or []) if str(unit.get("id")) in variant_required],
-                    "eligible": bool(identity_ok and crop_ok and boundary_ok and (bool(variant_required) or visual_only)),
+                    "eligible": bool((identity_ok or not require_identity_evidence) and
+                                     (crop_ok or not require_crop_evidence) and boundary_ok and
+                                     (bool(variant_required) or visual_only)),
                 }
                 if not add_variant(variant):
                     generation_stopped = True
                     break
-                if visual_only and variant["eligible"] and variant["duration_frames"] > 1:
+                if allow_visual_frame_trims and visual_only and variant["eligible"] and variant["duration_frames"] > 1:
                     # A silent visual interval may end on any frame inside its
                     # independently VAD-verified source range.  This is a
                     # bounded duration alternative, never a speech trim or a
@@ -639,7 +654,13 @@ def block_capacity_variants(blocks, scenes, approved_intervals=None, fps=30,
                                     if float(row.get("end") or 0) > final_row["source_in"]), default=0.0)
                     final_full_frames = int(round(_interval_seconds(final_row) * float(fps)))
                     max_final_frames = min(final_full_frames, int(math.floor((safe_end - final_row["source_in"]) * float(fps) + 1e-6)))
-                    for final_frames in range(1, max_final_frames + 1):
+                    if visual_trim_steps is None:
+                        final_frame_values = range(1, max_final_frames + 1)
+                    else:
+                        trim_steps = {int(step) for step in visual_trim_steps if int(step) > 0}
+                        final_frame_values = sorted({final_full_frames - step for step in trim_steps
+                                                     if 0 < final_full_frames - step <= max_final_frames})
+                    for final_frames in final_frame_values:
                         if not budget.tick(phase="variant_generation", fraction=left / max(1, len(rows))):
                             generation_stopped = True
                             break
@@ -1031,6 +1052,7 @@ def solve_semantic_timeline(block_variants, director_sequence, target_frames, fp
     selected_blocks, dialogue_text, required_units, transition_reasons = [], [], [], []
     for variant in selected_variants:
         block_id = str(variant.get("block_id") or "")
+        sequence_row = sequence_rows.get(block_id) or {}
         selected_blocks.append(block_id)
         required_units.extend(str(value) for value in variant.get("required_dialogue_unit_ids") or [])
         dialogue_text.extend(str(value) for value in variant.get("full_dialogue_text") or [] if str(value).strip())
@@ -1047,7 +1069,11 @@ def solve_semantic_timeline(block_variants, director_sequence, target_frames, fp
             item = dict(interval)
             item.update({"semantic_block_id": block_id, "variant_id": variant.get("variant_id"),
                          "transition_reason": transition_reasons[-1],
-                         "required_dialogue_unit_ids": [str(value) for value in variant.get("required_dialogue_unit_ids") or []]})
+                         "required_dialogue_unit_ids": [str(value) for value in variant.get("required_dialogue_unit_ids") or []],
+                         "phase": str(sequence_row.get("phase") or ""),
+                         "visual_role": normalize_visual_role(sequence_row.get("visual_role"), sequence_row.get("phase")),
+                         "director_required": bool(sequence_row.get("director_required") or sequence_row.get("required")),
+                         "capacity_fallback": bool(sequence_row.get("capacity_fallback"))})
             intervals.append(item)
     errors = ["missing_required_block_variant:" + block_id for block_id in missing_required]
     if source_overlap_error:
@@ -1111,13 +1137,15 @@ def director_sequence(notes, blocks):
             reason = str(item.get("reason") or "")[:300]
             transition_reason = str(item.get("transition_reason") or item.get("transition") or "")[:300]
             phase = str(item.get("phase") or "")[:40]
+            visual_role = normalize_visual_role(item.get("visual_role"), phase) if isinstance(item, dict) else ""
         else:
-            block_id, reason, transition_reason, phase = str(item), "", "", ""
+            block_id, reason, transition_reason, phase, visual_role = str(item), "", "", "", ""
         block_id = str(by_event.get(block_id, {}).get("id") or block_id)
         if block_id not in known or block_id in seen:
             continue
         seen.add(block_id)
         rows.append({"block_id": block_id, "reason": reason, "transition_reason": transition_reason, "phase": phase,
+                     "visual_role": visual_role,
                      "required_dialogue_unit_ids": [str(x) for x in item.get("required_dialogue_unit_ids", [])]
                      if isinstance(item, dict) and isinstance(item.get("required_dialogue_unit_ids"), list) else [],
                      "allowed_visual_interludes": [str(x) for x in item.get("allowed_visual_interludes", [])]
@@ -1182,6 +1210,39 @@ def _word_key(word):
             round(float(word.get("source_e", word.get("e", 0)) or 0), 3))
 
 
+def _caption_word_present(unit_word, retained_words):
+    """Match saved semantic words to canonical speech evidence.
+
+    A canonical speech index may clip a word at a recovered scene boundary or
+    realign its end by a few frames.  That is still the same source-backed
+    word; requiring the historical window ``word_id`` and exact endpoints
+    would reject valid legacy responses.  Text and a tight source-time match
+    remain mandatory, so this is not substring or speculative caption credit.
+    """
+    if _word_key(unit_word) in {_word_key(word) for word in retained_words}:
+        return True
+    text = str(unit_word.get("w") or "").strip().lower()
+    if not text:
+        return False
+    try:
+        start = float(unit_word.get("source_s", unit_word.get("s")))
+        end = float(unit_word.get("source_e", unit_word.get("e")))
+    except (TypeError, ValueError):
+        return False
+    for word in retained_words:
+        if str(word.get("w") or "").strip().lower() != text:
+            continue
+        try:
+            other_start = float(word.get("source_s", word.get("s")))
+            other_end = float(word.get("source_e", word.get("e")))
+        except (TypeError, ValueError):
+            continue
+        overlap = min(end, other_end) - max(start, other_start)
+        if overlap > 0.02 and abs(start - other_start) <= 0.12 and abs(end - other_end) <= 0.12:
+            return True
+    return False
+
+
 def semantic_quality_report(plan):
     """Independently verify source-backed semantic ordering and boundaries."""
     blocks = plan.get("semantic_blocks") or []
@@ -1189,8 +1250,10 @@ def semantic_quality_report(plan):
         return {"status": "NOT_APPLICABLE", "checks": {}, "errors": []}
     known = {str(block.get("id")): block for block in blocks}
     sequence = plan.get("director_sequence") or {}
+    original_sequence = plan.get("director_sequence_original") or sequence
     selected = _selected_block_ids(plan)
     sequence_ids = [str(x) for x in sequence.get("block_ids") or [] if str(x) in known]
+    original_sequence_ids = [str(x) for x in original_sequence.get("block_ids") or [] if str(x) in known]
     segment_block_ids = [str(row.get("semantic_block_id") or "") for row in plan.get("segments") or []
                          if str(row.get("semantic_block_id") or "")]
     collapsed_segment_block_ids = []
@@ -1199,8 +1262,9 @@ def semantic_quality_report(plan):
             collapsed_segment_block_ids.append(block_id)
     sequence_subset = [block_id for block_id in sequence_ids if block_id in selected]
     selected_sequence_order = [block_id for block_id in selected if block_id in sequence_ids]
-    required_sequence = [str(row.get("block_id")) for row in sequence.get("rows") or []
-                         if isinstance(row, dict) and (row.get("required_dialogue_unit_ids") or row.get("required"))]
+    required_sequence = [str(row.get("block_id")) for row in (original_sequence.get("rows") or sequence.get("rows") or [])
+                         if isinstance(row, dict) and (row.get("required_dialogue_unit_ids") or row.get("required") or
+                                                       row.get("director_required"))]
     actual_rank = [sequence_ids.index(block_id) for block_id in collapsed_segment_block_ids if block_id in sequence_ids]
     block_membership = all(_segment_belongs_to_block(segment, known.get(str(segment.get("semantic_block_id") or ""), {}))
                            for segment in plan.get("segments") or [])
@@ -1213,13 +1277,14 @@ def semantic_quality_report(plan):
         "source_intervals_connected": all(bool(block.get("source_connected")) and isinstance(block.get("source_intervals"), list)
                                            and all(float(row.get("end") or 0) > float(row.get("start") or 0)
                                                    for row in block.get("source_intervals") or []) for block in blocks),
-        "director_order_applied": bool(sequence_ids) and selected == sequence_subset and
+        "director_order_applied": bool(sequence_ids) and all(block_id in sequence_ids for block_id in selected) and
                                   selected_sequence_order == selected and
                                   collapsed_segment_block_ids == list(dict.fromkeys(collapsed_segment_block_ids)) and
                                   all(left <= right for left, right in zip(actual_rank, actual_rank[1:])) and
-                                  all(block_id in selected for block_id in required_sequence),
+                                  all(block_id in selected for block_id in required_sequence) and
+                                  all(block_id in selected for block_id in original_sequence_ids),
         "transition_reasoning": len(collapsed_segment_block_ids) <= 1 or
-                               len(transition_values) >= len(segment_block_ids) - 1 and
+                               len(transition_values) >= len(collapsed_segment_block_ids) - 1 and
                                all(value.strip() for value in transition_values[:len(collapsed_segment_block_ids) - 1]),
         "no_irrelevant_scenes": bool(segment_block_ids) and block_membership,
         "dialogue_boundary_integrity": True,
@@ -1251,19 +1316,19 @@ def semantic_quality_report(plan):
             break
     timeline = plan.get("retained_dialogue_timeline") or {}
     if timeline and any(block.get("required_dialogue_unit_ids") for block in known.values() if block.get("id") in selected):
-        retained = {_word_key(word) for word in timeline.get("words") or []}
+        retained_words = list(timeline.get("words") or [])
         for block_id in selected:
             for unit_id in known[block_id].get("required_dialogue_unit_ids") or []:
                 unit = units.get(str(unit_id))
-                if unit and any(_word_key(word) not in retained for word in unit.get("words") or []):
+                if unit and any(not _caption_word_present(word, retained_words) for word in unit.get("words") or []):
                     checks["caption_coverage"] = False
     # A complete unit must be represented by complete source words even when
     # it was not marked required by the Director. Exact timestamp/word keys
     # avoid accepting a coincidental substring from another caption.
     if timeline:
-        retained = {_word_key(word) for word in timeline.get("words") or []}
+        retained_words = list(timeline.get("words") or [])
         for unit in units.values():
-            if unit.get("complete") and any(_word_key(word) not in retained for word in unit.get("words") or []):
+            if unit.get("complete") and any(not _caption_word_present(word, retained_words) for word in unit.get("words") or []):
                 if any(min(float(row.get("source_out") or 0), float(unit.get("end") or 0)) -
                        max(float(row.get("source_in") or 0), float(unit.get("start") or 0)) > 0.05
                        for row in selected_segments):
@@ -1272,6 +1337,7 @@ def semantic_quality_report(plan):
     errors = [name for name, value in checks.items() if not value]
     return {"status": "PASS" if not errors else "FAIL", "checks": checks, "errors": errors,
             "selected_block_ids": selected, "director_block_ids": sequence_ids,
+            "original_director_block_ids": original_sequence_ids,
             "transition_reasons": sequence.get("transition_reasons") or []}
 
 

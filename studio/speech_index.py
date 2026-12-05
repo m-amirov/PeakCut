@@ -482,6 +482,61 @@ def source_intervals(intervals: list[dict] | None, duration: float, padding: flo
     return [(round(start, 3), round(end, 3)) for start, end in merged if end - start >= 0.02]
 
 
+def full_source_search_ranges(duration: float, vad_result: dict | None = None,
+                              words: list[dict] | None = None) -> tuple[list[tuple[float, float]], str]:
+    """Plan speech search independently of the AI candidate pool.
+
+    Only completed source-wide VAD may narrow ASR windows. Keep positive
+    existing ASR evidence even when VAD misses it. An absent, partial, empty
+    or malformed VAD result is not proof of silence.
+    """
+    limit = max(0.0, _number(duration))
+    if limit <= 0:
+        return [], "empty_source"
+    vad = vad_result if isinstance(vad_result, dict) else {}
+    complete = (vad.get("status") == "complete"
+                and abs(_number(vad.get("source_start"), -1.0)) <= 0.001
+                and _number(vad.get("source_end")) >= limit - 0.02
+                and _number(vad.get("checked_seconds")) >= limit - 0.02)
+    if not complete:
+        return [(0.0, limit)], "full_audio"
+    positive = []
+    for row in vad.get("segments") or []:
+        if not isinstance(row, dict):
+            continue
+        start = _number(row.get("start"), -1.0)
+        end = min(limit, _number(row.get("end"), -1.0))
+        if 0 <= start < end:
+            positive.append({"start": start, "end": end})
+    if not positive:
+        return [(0.0, limit)], "full_audio"
+    positive.extend({"start": word["s"], "end": word["e"]}
+                    for word in normalise_words(words) if word["s"] < limit)
+    return source_intervals(positive, limit, padding=0.35), "full_source_vad"
+
+
+def search_coverage(ranges: list[tuple[float, float]], index: dict, duration: float) -> dict:
+    """Count unique seconds of requested and completed ASR, not overlap sums."""
+    planned = {(round(float(start), 3), round(float(end), 3)) for start, end in ranges}
+    by_id = {str(row.get("window_id")): row for row in index.get("hypotheses") or []
+             if isinstance(row, dict)}
+    completed = []
+    for start, end in sorted(planned):
+        row = by_id.get(f"asr:{start:.3f}:{end:.3f}")
+        if (row is not None and _number(row.get("source_start"), -1.0) == start
+                and _number(row.get("source_end"), -1.0) == end):
+            completed.append((start, end))
+
+    def seconds(rows):
+        if not rows:
+            return 0.0
+        return round(sum(right - left for left, right in source_intervals(rows, duration)), 3)
+
+    return {"requested_windows": len(planned), "completed_windows": len(completed),
+            "requested_seconds": seconds(planned), "completed_seconds": seconds(completed),
+            "complete": len(completed) == len(planned)}
+
+
 def window_ranges(intervals: list[dict] | None, duration: float, window_seconds: float = 24.0,
                   stride_seconds: float = 16.0, padding: float = 0.0) -> list[tuple[float, float]]:
     """Create overlapping continuous ASR windows, never montage-shot windows."""

@@ -1714,6 +1714,92 @@ def _write_analysis_provenance(job: dict, scenes: list[dict], events: list[dict]
         "note": "Stage timers are recorded on future runs; an incident job without persisted timers is not assigned invented durations."})
 
 
+def _discover_full_source_dialogue(source: Path, output_dir: Path, source_info: dict, options: dict,
+                                   existing: list[dict] | None = None, cancel=None, progress=None) -> list[dict]:
+    """Search the whole source before the bounded AI payload is constructed."""
+    from . import transcribe
+
+    duration = float(source_info["duration"])
+    language = str(options.get("audio_language") or options.get("caption_language") or "en").lower()
+    track = _selected_audio_stream(source_info, options)
+    if not track:
+        return list(existing or [])
+    cache_path = output_dir / "dialogue-search.json"
+    try:
+        source_sha = speech_index.source_sha256(source, cancel=cancel)
+    except InterruptedError:
+        raise Cancelled()
+    metadata = speech_index.cache_metadata(source_sha, track, language, transcribe.model_provenance(language))
+    found = speech_index.load_matching_index(output_dir, metadata)
+    previous = found[1] if found else None
+    cached = _json_read(cache_path, {})
+    if (previous and isinstance(cached, dict) and cached.get("version") == "cinematic-dialogue-search-2"
+            and cached.get("metadata") == metadata and cached.get("status") == "complete"):
+        ranges = [tuple(row) for row in cached.get("search_ranges") or []]
+        if ranges and speech_index.search_coverage(
+                speech_index.window_ranges(ranges, duration), previous, duration)["complete"]:
+            return _canonical_words(previous.get("words"))
+
+    started = time.monotonic()
+    def stopped():
+        return bool(cancel and cancel()) or time.monotonic() - started > config.CINEMATIC_ANALYSIS_TIMEOUT_SECONDS
+
+    vad = None
+    vad_error = ""
+    model_path = config.MODELS_DIR / speech_vad.MODEL_FILENAME
+    if model_path.is_file():
+        try:
+            vad = speech_vad.infer_source(source, int(track["audio_ordinal"]), duration, model_path,
+                                          cancel=stopped)
+        except (OSError, RuntimeError, ValueError) as exc:
+            vad_error = str(exc)[:240]
+    else:
+        vad_error = "Local neural VAD model unavailable; searching continuous source audio."
+    if cancel and cancel():
+        raise Cancelled()
+    if stopped():
+        raise TimeoutError("Cinematic full-source dialogue discovery exceeded its configured time limit.")
+
+    ranges, scope = speech_index.full_source_search_ranges(duration, vad, (previous or {}).get("words"))
+    if not ranges:
+        return list(existing or [])
+
+    def decode(start, end):
+        wav = config.TMP_DIR / f"cinematic-dialogue-search-{uuid.uuid4().hex}.wav"
+        try:
+            media.run(["ffmpeg", "-y", "-v", "error", "-ss", f"{start:.3f}", "-t", f"{end-start:.3f}",
+                       "-i", str(source), "-map", f"0:a:{int(track['audio_ordinal'])}", "-vn",
+                       "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(wav)], timeout=300)
+            return media.load_audio(wav)
+        finally:
+            wav.unlink(missing_ok=True)
+
+    def report_progress(current, total, start, end, state):
+        if progress:
+            progress(current / max(1, total), "dialogue_search", current, total, time.monotonic() - started)
+
+    result = speech_index.build_from_audio(
+        metadata, source.name, duration, ranges, decode,
+        lambda pcm, lang: transcribe.transcribe(pcm, lang=lang), language,
+        existing_index=previous, cancel=stopped, progress=report_progress,
+        output_path=speech_index.index_path(output_dir, metadata["cache_key"]))
+    coverage = speech_index.search_coverage(speech_index.window_ranges(ranges, duration), result, duration)
+    words = _canonical_words(result.get("words"))
+    status = "complete" if coverage["complete"] and result.get("status") == "complete" else "partial"
+    _json_write(cache_path, {"version": "cinematic-dialogue-search-2", "status": status,
+                             "metadata": metadata, "language": language, "audio_track": track,
+                             "source_duration_seconds": duration, "search_scope": scope,
+                             "search_ranges": ranges, "vad_checked_seconds": (vad or {}).get("checked_seconds", 0.0),
+                             "vad_error": vad_error, "coverage": coverage,
+                             "failures": result.get("build", {}).get("failures") or [],
+                             "words": words, "phrases": cinematic_stage6c.merge_dialogue_phrases(words)})
+    if cancel and cancel():
+        raise Cancelled()
+    if result.get("status") == "cancelled":
+        raise TimeoutError("Cinematic full-source dialogue discovery exceeded its configured time limit.")
+    return words or list(existing or [])
+
+
 def _discover_dialogue(source: Path, output_dir: Path, source_info: dict, events: list[dict], options: dict,
                        existing: list[dict] | None = None, cancel=None, progress=None) -> list[dict]:
     """Bounded whole-film dialogue discovery before Director/plan selection.
@@ -4985,6 +5071,15 @@ def _extract_selected_words(source: Path, plan: dict, options: dict, job: dict, 
                 hypotheses = [{"window_id": "persisted-canonical", "source_start": existing[0]["s"],
                                "source_end": existing[-1]["e"], "words": existing,
                                "status": "speech_detected"}]
+        full_search = _json_read(_job_file(job, "dialogue-search.json"), {})
+        if (isinstance(full_search, dict) and full_search.get("version") == "cinematic-dialogue-search-2"
+                and full_search.get("metadata") == metadata):
+            prior = speech_index.load_matching_index(Path(job["dir"]), metadata)
+            if prior:
+                merged = {str(row["window_id"]): row for row in prior[1].get("hypotheses") or []
+                          if isinstance(row, dict) and row.get("window_id")}
+                merged.update({str(row["window_id"]): row for row in hypotheses if row.get("window_id")})
+                hypotheses = list(merged.values())
         index_data = speech_index.build_index(metadata, source.name, source_info.get("duration", 0), hypotheses)
         path = speech_index.index_path(Path(job["dir"]), metadata["cache_key"])
         speech_index.atomic_write(path, index_data)
@@ -10523,7 +10618,7 @@ def _run_job(job: dict):
     def analysis_progress(fraction, phase, current, total, elapsed=0):
         labels = {"scene_features": "Analyzing source frames", "scene_representatives": "Saving representative frames",
                   "event_features": "Analyzing visual events", "event_grouping": "Grouping visual events",
-                  "dialogue_search": "Searching bounded dialogue windows"}
+                  "dialogue_search": "Searching source dialogue windows"}
         base = 0.24 if phase.startswith("scene") else 0.32 if phase.startswith("event") else 0.34
         span = 0.08 if phase.startswith("scene") else 0.04
         value = max(0.0, min(1.0, float(fraction or 0)))
@@ -10730,10 +10825,25 @@ def _run_job(job: dict):
             else:
                 events = analyze_events(scenes, Path(job["dir"]), dialogue=dialogue, cancel=cancelled,
                                         progress=analysis_progress)
-            if not dialogue and options.get("audio_mode") != "music_only" and source_info.get("has_audio"):
+            # Fresh Story jobs must search source speech before the AI candidate cap.
+            # Do not silently change the request inputs of an already paid replay.
+            full_story_search = (
+                options.get("edit_mode") == "cinematic_story"
+                and not any(job.get(key) for key in ("repeat", "recovery_local_only", "reuse_cached_dialogue",
+                                                     "reuse_cached_director_notes", "resume_from_ai_stage",
+                                                     "director_retry_only"))
+                and ai_mode != "cached"
+                and not any(_job_file(job, name).is_file()
+                            for name in ("ai-request-discovery.json", "ai-request-director.json")))
+            if (full_story_search or not dialogue) and options.get("audio_mode") != "music_only" and source_info.get("has_audio"):
                 _update(job, stage="Finding complete dialogue", progress=0.34)
-                dialogue = _discover_dialogue(source, Path(job["dir"]), source_info, events, options, cancel=cancelled,
-                                              progress=analysis_progress)
+                if full_story_search:
+                    dialogue = _discover_full_source_dialogue(
+                        source, Path(job["dir"]), source_info, options, existing=dialogue,
+                        cancel=cancelled, progress=analysis_progress)
+                else:
+                    dialogue = _discover_dialogue(source, Path(job["dir"]), source_info, events, options,
+                                                  cancel=cancelled, progress=analysis_progress)
                 events = analyze_events(scenes, Path(job["dir"]), dialogue=dialogue, cancel=cancelled,
                                         progress=analysis_progress)
             _write_analysis_provenance(job, scenes, events, dialogue)

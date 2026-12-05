@@ -31,6 +31,49 @@ def scene(scene_id="scene-1"):
 
 
 class CinematicAIPayloadTests(unittest.TestCase):
+    def test_active_story_payload_is_vertical_semantic_and_source_bound(self):
+        with tempfile.TemporaryDirectory(prefix="peakcut-active-ai-") as tmp:
+            root = Path(tmp)
+            (root / "frames").mkdir()
+            (root / "frames" / "frame.jpg").write_bytes(b"not decoded; preview only")
+            events = [event(), event("event-2", "scene-2", "frames/frame.jpg", 20.0)]
+            scenes = [scene(), scene("scene-2")]
+            (root / "scene-analysis.json").write_text(json.dumps({"scenes": scenes}), encoding="utf-8")
+            blocks = [
+                {"id": "block-1", "source_event_id": "event-1", "source_event_ids": ["event-1"],
+                 "dialogue_units": [{"id": "unit-1", "start": 1.0, "end": 2.0,
+                                     "complete": True, "text": "A complete source-backed line.",
+                                     "context_before": "Question", "context_after": "Answer"}],
+                 "dialogue_unit_ids": ["unit-1"]},
+                {"id": "block-2", "source_event_id": "event-2", "source_event_ids": ["event-2"],
+                 "dialogue_units": [], "dialogue_unit_ids": []},
+            ]
+            options = cinematic.normalize_options({
+                "ai_mode": "enabled", "ai_scene_selector": True,
+                "director_budget_usd": 0.2, "director_budget_permission": True,
+            })
+            options["_active_speaker_vertical_enforced"] = True
+            options["_active_speaker_index"] = {
+                "version": "cinematic-active-speaker-lightasd-test", "status": "PASS",
+                "analysis_scope": "full_source_canonical_speech_index",
+                "speech_index_fingerprint": "speech-fingerprint",
+                "eligible_intervals": [{
+                    "event_id": "event-1", "source_start": 1.0, "source_end": 2.0,
+                    "available_duration": 1.0, "status": "ELIGIBLE",
+                    "speaker_id": "speaker-1", "face_track_id": "face-1",
+                    "active_speaker_evidence": {"status": "CONFIRMED"},
+                }],
+            }
+            preview = cinematic.build_cinematic_ai_previews(
+                {"dir": str(root)}, events, options, {}, {"title": "Test music"}, blocks)
+            payload = preview["active_speaker_payload"]
+            self.assertTrue(preview["active_speaker_payload_fingerprint"])
+            self.assertEqual(payload["candidate_event_ids"], ["event-1"])
+            self.assertIn("Create a coherent standalone story", preview["director"]["prompt"])
+            self.assertIn("active_speaker_intervals", preview["director"]["prompt"])
+            self.assertIn("available_vertical_seconds", preview["director"]["prompt"])
+            self.assertEqual(payload["candidates"][0]["dialogue_units"][0]["complete"], True)
+
     def test_compact_preview_keeps_source_anchors_without_technical_arrays(self):
         with tempfile.TemporaryDirectory(prefix="peakcut-compact-ai-") as tmp:
             root = Path(tmp)

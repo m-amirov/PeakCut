@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
@@ -18,6 +19,86 @@ def _track(track_id: str, center_x: float) -> dict:
 
 
 class ActiveSpeakerContractTests(unittest.TestCase):
+    def test_active_story_solver_never_assigns_unrelated_interval_to_director_block(self):
+        scenes = [
+            {"id": "conversation-a", "start": 10.0, "end": 12.0, "duration": 2.0},
+            {"id": "conversation-b", "start": 12.0, "end": 14.0, "duration": 2.0},
+            {"id": "unrelated", "start": 50.0, "end": 54.0, "duration": 4.0},
+        ]
+        blocks = [
+            {"id": "block-0001", "source_event_id": "conversation-a",
+             "source_event_ids": ["conversation-a"],
+             "source_intervals": [{"source_id": "conversation-a", "start": 10.0, "end": 12.0}],
+             "dialogue_units": [{"id": "unit-a", "start": 10.0, "end": 12.0,
+                                 "complete": True, "text": "First complete line."}],
+             "required_dialogue_unit_ids": ["unit-a"], "duration": 2.0},
+            {"id": "block-0002", "source_event_id": "conversation-b",
+             "source_event_ids": ["conversation-b"],
+             "source_intervals": [{"source_id": "conversation-b", "start": 12.0, "end": 14.0}],
+             "dialogue_units": [{"id": "unit-b", "start": 12.0, "end": 14.0,
+                                 "complete": True, "text": "Second complete line."}],
+             "required_dialogue_unit_ids": ["unit-b"], "duration": 2.0},
+            {"id": "block-0003", "source_event_id": "unrelated",
+             "source_event_ids": ["unrelated"],
+             "source_intervals": [{"source_id": "unrelated", "start": 50.0, "end": 54.0}],
+             "dialogue_units": [{"id": "unit-x", "start": 50.0, "end": 54.0,
+                                 "complete": True, "text": "Unrelated line."}],
+             "required_dialogue_unit_ids": ["unit-x"], "duration": 4.0},
+        ]
+        active_rows = []
+        for source_id, start, end in (
+                ("unrelated", 50.0, 54.0),
+                ("conversation-a", 10.0, 12.0),
+                ("conversation-b", 12.0, 14.0)):
+            active_rows.append({
+                "id": source_id, "source_start": start, "source_end": end,
+                "available_duration": end - start, "event_id": source_id,
+                "scene_id": source_id, "speaker_id": f"speaker-{source_id}",
+                "face_track_id": f"face-{source_id}",
+                "status": "ELIGIBLE",
+                "active_speaker_evidence": {"status": "CONFIRMED"},
+                "crop_trajectory": {"points": [
+                    {"time": start, "box": {"x": 0.4, "y": 0.2, "w": 0.1, "h": 0.2},
+                     "center_x": 0.45, "center_y": 0.3},
+                    {"time": end, "box": {"x": 0.4, "y": 0.2, "w": 0.1, "h": 0.2},
+                     "center_x": 0.45, "center_y": 0.3},
+                ], "actual_safe_vertical": True},
+                "temporal_association": {"status": "PASS"},
+                "source_bars": {"status": "NOT_DETECTED"},
+            })
+        index = {"version": "test-active-index", "status": "PASS",
+                 "eligible_intervals": active_rows, "rejected_intervals": [],
+                 "eligible_seconds": 8.0, "diarization_status": "NOT_AVAILABLE"}
+        notes = {
+            "semantic_blocks": blocks,
+            "director_sequence": {"status": "PASS", "block_ids": ["block-0001", "block-0002"],
+                                   "rows": [
+                                       {"block_id": "block-0001", "phase": "hook",
+                                        "required_dialogue_unit_ids": ["unit-a"],
+                                        "transition_reason": "question to answer"},
+                                       {"block_id": "block-0002", "phase": "resolution",
+                                        "required_dialogue_unit_ids": ["unit-b"],
+                                        "transition_reason": "answer completes the thought"},
+                                   ]},
+        }
+        options = {"duration": 4.0, "music_source": "original_audio",
+                   "music_start_offset": 0.0, "color_grading": "clean",
+                   "atmosphere": "dramatic",
+                   "effects_intensity": 0.0}
+        with patch.object(cinematic, "_ensure_active_speaker_index", return_value=index), \
+             patch.object(active, "crop_points_for_interval",
+                          side_effect=lambda row, start, end: row["crop_trajectory"]["points"]), \
+             patch.object(cinematic.cinematic_contract, "trajectory_crop_safe", return_value=True):
+            plan = cinematic._make_active_speaker_plan(
+                Path("fixture.mkv"), {"duration": 100.0, "width": 1920, "height": 1080},
+                scenes, [], options, None, None, "test", [], notes)
+
+        self.assertEqual([row["event_id"] for row in plan["segments"]],
+                         ["conversation-a", "conversation-b"])
+        self.assertNotIn("unrelated", [row["event_id"] for row in plan["segments"]])
+        self.assertTrue(plan["semantic_director_required"])
+        self.assertTrue(plan["ai_recommendations_applied"])
+
     def test_story_is_strict_but_other_edit_modes_keep_their_contract(self):
         self.assertTrue(cinematic._is_active_speaker_vertical_story(
             {"edit_mode": "cinematic_story", "_active_speaker_vertical_enforced": True}))

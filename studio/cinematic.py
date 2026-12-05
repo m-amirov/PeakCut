@@ -3767,206 +3767,270 @@ def _ensure_active_speaker_index(source: Path, source_info: dict, scenes: list[d
 def _make_active_speaker_plan(source: Path, source_info: dict, scenes: list[dict], events: list[dict], options: dict,
                               music: dict | None, music_analysis: dict | None, reason: str, warnings: list[str],
                               semantic_notes: dict | None, cancel=None) -> dict:
-    """Build a source-bound Story timeline from confirmed active-speaker intervals only."""
+    """Build a Director-selected semantic timeline from confirmed speaker intervals."""
     index = _ensure_active_speaker_index(source, source_info, scenes, events, options, cancel=cancel)
     eligible = [dict(row) for row in index.get("eligible_intervals") or []
                 if row.get("status") == "ELIGIBLE"]
-    renderable_rejections = []
-    renderable_eligible = []
-    for row in eligible:
-        duration = float(row.get("available_duration") or 0)
-        if duration + 1e-6 < ACTIVE_SPEAKER_MIN_RENDERABLE_INTERVAL:
-            renderable_rejections.append({
-                **row,
-                "status": "REJECTED",
-                "rejection_reasons": [*(row.get("rejection_reasons") or []),
-                                       "insufficient_renderable_source_interval"],
-                "renderable_minimum_seconds": ACTIVE_SPEAKER_MIN_RENDERABLE_INTERVAL,
-            })
-            continue
-        renderable_eligible.append(row)
-    eligible = renderable_eligible
     index = dict(index)
-    index["eligible_intervals"] = eligible
-    index["rejected_intervals"] = [*(index.get("rejected_intervals") or []), *renderable_rejections]
+    # The 0.50s value is a mechanical render diagnostic only.  It must not
+    # remove short technical intervals before a complete dialogue unit is
+    # assembled by the semantic solver.
     index["renderable_interval_minimum_seconds"] = ACTIVE_SPEAKER_MIN_RENDERABLE_INTERVAL
     requested = float(options["duration"])
-    available = round(sum(float(row.get("available_duration") or 0) for row in eligible), 3)
     if not eligible:
         raise InsufficientSuitableFootage(
             "Active Speaker Montage is blocked: no source interval contains a confirmed speaking face with a safe fullscreen 9:16 crop.",
-            diagnostics={"active_speaker_index": index, "active_speaker_capacity_seconds": available})
-    sequence = _director_block_sequence(semantic_notes, _semantic_blocks(semantic_notes, events, scenes))
-    if not sequence.get("block_ids"):
+            diagnostics={"active_speaker_index": index, "active_speaker_capacity_seconds": 0.0})
+
+    semantic_blocks = options.get("_active_speaker_semantic_blocks")
+    if not isinstance(semantic_blocks, list) or not semantic_blocks:
+        semantic_blocks = _semantic_blocks(semantic_notes, events, scenes)
+    semantic_blocks = [dict(block) for block in semantic_blocks if isinstance(block, dict) and block.get("id")]
+    sequence = _director_block_sequence(semantic_notes, semantic_blocks)
+    if not sequence.get("block_ids") or sequence.get("status") not in {"PASS", "FALLBACK_LOCAL"}:
         raise InsufficientSuitableFootage(
-            "Active Speaker Montage is blocked: the saved Director sequence is unavailable.",
-            diagnostics={"active_speaker_index": index})
-    semantic_blocks = _semantic_blocks(semantic_notes, events, scenes)
-    by_block = {str(row.get("id")): row for row in semantic_blocks}
-    sequence_rows = {str(row.get("block_id")): row for row in sequence.get("rows") or []}
-    original_sequence = {**sequence, "rows": [dict(row) for row in sequence.get("rows") or []],
-                         "block_ids": [str(value) for value in sequence.get("block_ids") or []]}
+            "Active Speaker Montage is blocked: the saved Director sequence is unavailable or invalid.",
+            diagnostics={"active_speaker_index": index, "semantic_blocks": semantic_blocks,
+                         "director_sequence": sequence})
+
+    # A cached response is admissible only when it was produced for the
+    # current Active Speaker semantic candidate set.  A legacy response may
+    # have the same event IDs but never saw the vertical evidence and cannot
+    # be rebound by assigning its roles to arbitrary intervals.
+    if (isinstance(semantic_notes, dict) and semantic_notes.get("status") in {
+            "available", "fallback_local"} and
+            not semantic_notes.get("active_speaker_payload_fingerprint")):
+        raise InsufficientSuitableFootage(
+            "Active Speaker Montage is blocked: the saved Director response predates the semantic vertical candidate payload.",
+            diagnostics={"active_speaker_index": index, "semantic_blocks": semantic_blocks,
+                         "director_sequence": sequence,
+                         "director_response_status": semantic_notes.get("director_response_status"),
+                         "required": "new_source_bound_active_speaker_director_response"})
+
+    block_by_event = {}
+    for block in semantic_blocks:
+        for event_id in block.get("source_event_ids") or [block.get("source_event_id")]:
+            if event_id:
+                block_by_event[str(event_id)] = block
+    approved_intervals, approved_by_id, excluded = [], {}, []
+    for ordinal, row in enumerate(eligible, 1):
+        try:
+            start = float(row.get("source_start"))
+            end = float(row.get("source_end"))
+        except (TypeError, ValueError):
+            excluded.append({**row, "reason": "invalid_source_bounds"})
+            continue
+        if end <= start + 0.001:
+            excluded.append({**row, "reason": "empty_source_interval"})
+            continue
+        event_id = str(row.get("event_id") or "")
+        block = block_by_event.get(event_id)
+        if not block:
+            excluded.append({**row, "reason": "no_source_backed_semantic_block"})
+            continue
+        trajectory = row.get("crop_trajectory") or {}
+        crop_confirmed = trajectory.get("actual_safe_vertical") is True
+        interval_id = f"active-speaker-{ordinal:05d}-{start:.3f}-{end:.3f}"
+        approved = dict(row)
+        approved.update({
+            "id": interval_id, "source_id": interval_id, "parent_shot_id": str(row.get("scene_id") or interval_id),
+            "start": round(start, 3), "end": round(end, 3),
+            "source_in": round(start, 3), "source_out": round(end, 3),
+            "semantic_block_id": str(block.get("id")),
+            "_semantic_event_id": event_id, "anchor_class": "active_speaker",
+            "crop_evidence": {"status": "confirmed" if crop_confirmed else "blocked",
+                              "source": "active_speaker_index.crop_trajectory"},
+            "identity_evidence": {"status": "confirmed",
+                                  "source": "active_speaker_index.face_track"},
+            "dialogue_boundary_evidence": {
+                "status": "confirmed", "source": "canonical_speech_index_and_dialogue_units"},
+        })
+        approved_intervals.append(approved)
+        approved_by_id[interval_id] = approved
+
+    if not approved_intervals:
+        raise InsufficientSuitableFootage(
+            "Active Speaker Montage is blocked: no confirmed interval belongs to a Director-selected semantic block.",
+            diagnostics={"active_speaker_index": index, "semantic_blocks": semantic_blocks,
+                         "director_sequence": sequence, "excluded_intervals": excluded})
+
+    search_budget = cinematic_stage6d.SearchBudget(limits=_semantic_search_limits(), cancel=cancel)
+    block_variants = cinematic_stage6d.block_capacity_variants(
+        semantic_blocks, scenes, approved_intervals, fps=FPS, budget=search_budget,
+        require_identity_evidence=False, require_crop_evidence=True,
+        allow_visual_frame_trims=False)
+    timeline = cinematic_stage6d.solve_semantic_timeline(
+        block_variants, sequence, int(round(requested * FPS)), fps=FPS,
+        beam_width=512, budget=search_budget)
+    if timeline.get("status") != "PASS":
+        diagnostics = {
+            "active_speaker_index": index, "semantic_blocks": semantic_blocks,
+            "director_sequence": sequence, "semantic_block_variants": block_variants,
+            "semantic_timeline": timeline, "excluded_intervals": excluded,
+            "requested_duration": requested,
+            "method": "Director-selected semantic blocks -> complete dialogue units -> confirmed Active Speaker intervals",
+        }
+        raise InsufficientSuitableFootage(
+            "Active Speaker semantic timeline is blocked: " +
+            ", ".join(timeline.get("errors") or ["no exact source-backed semantic sequence"]),
+            diagnostics=diagnostics)
+
     effective_rows = []
-    for block_id in original_sequence["block_ids"]:
-        row = dict(sequence_rows.get(block_id) or {"block_id": block_id})
-        row["visual_role"] = cinematic_stage6d.normalize_visual_role(row.get("visual_role"), row.get("phase"))
-        row["implementation_status"] = "PENDING"
-        effective_rows.append(row)
-    effective_sequence = {**sequence, "rows": effective_rows, "block_ids": list(original_sequence["block_ids"]),
-                          "source": "saved_director_sequence_active_speaker_capacity"}
-    weights = [max(0.5, float((by_block.get(block_id) or {}).get("duration") or 1.0))
-               for block_id in original_sequence["block_ids"]]
-    target_total = min(requested, available)
-    targets = [target_total * weight / sum(weights) for weight in weights]
-    segments, cursor_time, eligible_index = [], 0.0, 0
-    carry = 0.0
-    capacity_rows = []
-    for block_number, block_id in enumerate(original_sequence["block_ids"]):
-        target = targets[block_number] + carry
-        carry = 0.0
-        need = target
-        block_start_count = len(segments)
-        # A final source-backed carry may be shorter than the ordinary
-        # renderability floor, but only at the end of the last Director block;
-        # it must still be decoded and pass the same strict output gate.
-        selection_floor = (0.04 if block_number == len(original_sequence["block_ids"]) - 1
-                           else ACTIVE_SPEAKER_MIN_RENDERABLE_INTERVAL)
-        while need >= selection_floor and eligible_index < len(eligible):
-            row = eligible[eligible_index]
-            source_start = float(row.get("source_start") or 0)
-            source_end = float(row.get("source_end") or 0)
-            current = float(row.get("_cursor") or source_start)
-            if current >= source_end - 0.04:
-                eligible_index += 1
+    actual_by_block = {str(value): [] for value in sequence.get("block_ids") or []}
+    segments = []
+    cursor_time = 0.0
+    for interval in timeline.get("source_intervals") or []:
+        interval_id = str(interval.get("source_id") or "")
+        source_row = approved_by_id.get(interval_id)
+        if not source_row:
+            raise InsufficientSuitableFootage(
+                "Active Speaker semantic timeline is blocked: solver returned an interval outside its approved index.",
+                diagnostics={"semantic_timeline": timeline, "missing_source_id": interval_id})
+        start = float(interval.get("source_in") or 0)
+        end = float(interval.get("source_out") or 0)
+        points = cinematic_active_speaker.crop_points_for_interval(source_row, start, end)
+        if len(points) < 2 or not cinematic_contract.trajectory_crop_safe(
+                points, int(source_info.get("width") or 0), int(source_info.get("height") or 0), 1080, 1920):
+            raise InsufficientSuitableFootage(
+                "Active Speaker semantic timeline is blocked: a selected interval lost its confirmed safe vertical crop.",
+                diagnostics={"semantic_timeline": timeline, "source_id": interval_id})
+        duration = round(max(0.0, end - start), 3)
+        block_id = str(interval.get("semantic_block_id") or "")
+        rank = list(sequence.get("block_ids") or []).index(block_id)
+        sequence_row = next((row for row in sequence.get("rows") or []
+                             if str(row.get("block_id")) == block_id), {})
+        speaker_id = str(source_row.get("speaker_id") or "")
+        center = points[len(points) // 2]
+        anchor = {
+            "anchor_class": "active_speaker", "speaker_id": speaker_id,
+            "face_track_id": source_row.get("face_track_id"), "actual_safe_vertical": True,
+            "identity_status": "ACTIVE_SPEAKER_ASSOCIATED",
+            "crop_anchor_center": [round(float(center.get("center_x") or 0.5), 6),
+                                   round(float(center.get("center_y") or 0.5), 6)],
+            "trajectory": points, "active_speaker_evidence": source_row.get("active_speaker_evidence"),
+            "source_bars": source_row.get("source_bars"),
+        }
+        segment = {
+            "source_id": interval_id, "parent_shot_id": source_row.get("parent_shot_id") or interval_id,
+            "event_id": str(source_row.get("event_id") or source_row.get("_semantic_event_id") or ""),
+            "semantic_block_id": block_id, "director_sequence_rank": rank,
+            "visual_role": str(sequence_row.get("visual_role") or cinematic_stage6d.normalize_visual_role(
+                sequence_row.get("phase"), sequence_row.get("phase"))),
+            "director_required": bool(sequence_row.get("required") or
+                                      sequence_row.get("required_dialogue_unit_ids")),
+            "capacity_fallback": False, "active_speaker_replacement": False,
+            "source_in": round(start, 3), "source_out": round(end, 3),
+            "approved_source_start": round(float(source_row.get("source_start") or start), 3),
+            "approved_source_end": round(float(source_row.get("source_end") or end), 3),
+            "timeline_in": round(cursor_time, 3), "timeline_out": round(cursor_time + duration, 3),
+            "playback_speed": 1.0,
+            "crop": {"mode": "speaker_vertical", "smart_reframe": True,
+                     "reframe_limit": "confirmed active-speaker trajectory only",
+                     "center_x": anchor["crop_anchor_center"][0], "center_y": anchor["crop_anchor_center"][1],
+                     "zoom": 1.0, "anchor_class": "active_speaker", "identity_credited": True,
+                     "speaker_id": speaker_id, "face_track_id": source_row.get("face_track_id"),
+                     "crop_anchor": anchor, "active_speaker_evidence": source_row.get("active_speaker_evidence"),
+                     "vertical_eligibility": source_row},
+            "transition": {"type": "hard_cut", "duration": 0.0},
+            "effects": {"color_grading": options["color_grading"], "intensity": options["effects_intensity"],
+                        "dynamic_zoom": "off", "speed_ramp": "off"},
+            "music_phase": str(sequence_row.get("phase") or "active_speaker"),
+            "caption_window": {"start": round(cursor_time, 3), "end": round(cursor_time + duration, 3)},
+            "selection_reason": "Director-selected complete semantic unit implemented by confirmed Active Speaker interval",
+            "semantic_interval": dict(interval),
+        }
+        previous = segments[-1] if segments else None
+        if (previous and previous.get("semantic_block_id") == block_id and
+                previous.get("event_id") == segment.get("event_id") and
+                previous.get("crop", {}).get("speaker_id") == speaker_id and
+                previous.get("crop", {}).get("face_track_id") == source_row.get("face_track_id") and
+                start <= float(previous.get("source_out") or 0) + 0.08):
+            previous_points = list((previous.get("crop", {}).get("crop_anchor") or {}).get("trajectory") or [])
+            combined_points = sorted(previous_points + points, key=lambda point: float(point.get("time") or 0))
+            if cinematic_contract.trajectory_crop_safe(
+                    combined_points, int(source_info.get("width") or 0), int(source_info.get("height") or 0), 1080, 1920):
+                previous["source_out"] = round(end, 3)
+                previous["approved_source_end"] = max(float(previous.get("approved_source_end") or end),
+                                                       float(source_row.get("source_end") or end))
+                previous["timeline_out"] = round(cursor_time + duration, 3)
+                previous["caption_window"]["end"] = round(cursor_time + duration, 3)
+                previous["crop"]["crop_anchor"]["trajectory"] = combined_points
+                previous["semantic_interval"]["source_out"] = round(end, 3)
+                previous["semantic_interval"].setdefault("merged_source_ids", []).append(interval_id)
+                actual_by_block.setdefault(block_id, []).append(duration)
+                cursor_time += duration
                 continue
-            remaining = source_end - current
-            # Do not manufacture a sub-100ms capacity tail at a Director
-            # block boundary.  Such a fragment cannot carry bounded source
-            # audio preservation evidence; the next confirmed interval is
-            # still eligible and the selected source remains source-backed.
-            if remaining < 0.10:
-                row["_cursor"] = round(source_end, 3)
-                eligible_index += 1
-                continue
-            take = min(need, remaining)
-            points = cinematic_active_speaker.crop_points_for_interval(row, current, current + take)
-            if len(points) < 2:
-                eligible_index += 1
-                continue
-            if not cinematic_contract.trajectory_crop_safe(points, int(source_info.get("width") or 0),
-                                                           int(source_info.get("height") or 0), 1080, 1920):
-                eligible_index += 1
-                continue
-            segment_duration = round(take, 3)
-            source_id = f"active-speaker-{len(segments) + 1:04d}-{current:.3f}"
-            event_id = str(row.get("event_id") or "")
-            role = str((effective_rows[block_number] or {}).get("visual_role") or "")
-            speaker_id = str(row.get("speaker_id") or "")
-            anchor = {"anchor_class": "active_speaker", "speaker_id": speaker_id,
-                      "face_track_id": row.get("face_track_id"), "actual_safe_vertical": True,
-                      "identity_status": "ACTIVE_SPEAKER_ASSOCIATED",
-                      "crop_anchor_center": [round(float(points[len(points) // 2].get("center_x") or 0.5), 6),
-                                              round(float(points[len(points) // 2].get("center_y") or 0.5), 6)],
-                      "trajectory": points, "active_speaker_evidence": row.get("active_speaker_evidence"),
-                      "source_bars": row.get("source_bars")}
-            segments.append({"source_id": source_id, "event_id": event_id, "semantic_block_id": block_id,
-                             "director_sequence_rank": block_number, "visual_role": role,
-                             "director_required": bool((effective_rows[block_number] or {}).get("required") or
-                                                       (effective_rows[block_number] or {}).get("required_dialogue_unit_ids")),
-                             "capacity_fallback": not bool(str(row.get("event_id") or "") in {
-                                 str(value) for value in (by_block.get(block_id) or {}).get("source_event_ids") or []}),
-                             "active_speaker_replacement": str(row.get("event_id") or "") not in {
-                                 str(value) for value in (by_block.get(block_id) or {}).get("source_event_ids") or []},
-                             "source_in": round(current, 3), "source_out": round(current + segment_duration, 3),
-                             "approved_source_start": round(source_start, 3), "approved_source_end": round(source_end, 3),
-                             "timeline_in": round(cursor_time, 3), "timeline_out": round(cursor_time + segment_duration, 3),
-                             "playback_speed": 1.0, "crop": {"mode": "speaker_vertical", "smart_reframe": True,
-                                                                  "reframe_limit": "confirmed active-speaker trajectory only",
-                                                                  "center_x": anchor["crop_anchor_center"][0], "center_y": anchor["crop_anchor_center"][1],
-                                                                  "zoom": 1.0, "anchor_class": "active_speaker", "identity_credited": True,
-                                                                  "speaker_id": speaker_id, "face_track_id": row.get("face_track_id"),
-                                                                  "crop_anchor": anchor, "active_speaker_evidence": row.get("active_speaker_evidence"),
-                                                                  "vertical_eligibility": row},
-                             "transition": {"type": "hard_cut", "duration": 0.0},
-                             "effects": {"color_grading": options["color_grading"], "intensity": options["effects_intensity"],
-                                         "dynamic_zoom": "off", "speed_ramp": "off"},
-                             "music_phase": role or "active_speaker", "caption_window": {"start": round(cursor_time, 3),
-                                                                                              "end": round(cursor_time + segment_duration, 3)},
-                             "selection_reason": "Director block implemented by confirmed source-backed active-speaker interval",
-                             "terminal_capacity_tail": bool(block_number == len(original_sequence["block_ids"]) - 1 and
-                                                              segment_duration < ACTIVE_SPEAKER_MIN_RENDERABLE_INTERVAL)})
-            cursor_time += segment_duration
-            need -= take
-            row["_cursor"] = round(current + take, 3)
-            if row["_cursor"] >= source_end - 0.04:
-                eligible_index += 1
-        actual = round(sum(float(x["timeline_out"]) - float(x["timeline_in"]) for x in segments[block_start_count:]), 3)
-        if 0.0 < need < ACTIVE_SPEAKER_MIN_RENDERABLE_INTERVAL:
-            # Carry a sub-floor remainder into the next Director block rather
-            # than emitting a tiny tail.  This preserves the requested total
-            # while keeping every rendered source interval independently
-            # measurable for face, audio, and caption evidence.
-            carry = need
-        effective_rows[block_number]["implementation_status"] = "IMPLEMENTED" if actual > 0 else "BLOCKED"
-        if actual <= 0:
-            effective_rows[block_number]["fallback_reason"] = "no confirmed active-speaker capacity for this Director block"
-        elif any(segment.get("active_speaker_replacement") for segment in segments[block_start_count:]):
-            effective_rows[block_number]["implementation_status"] = "SOURCE_BACKED_ROLE_REPLACEMENT"
-            effective_rows[block_number]["fallback_reason"] = "original Director interval was not vertically eligible; same ordered role used from confirmed speech material"
-        capacity_rows.append({"block_id": block_id, "visual_role": effective_rows[block_number].get("visual_role"),
-                              "requested_seconds": round(target, 3), "actual_seconds": actual,
-                              "status": effective_rows[block_number]["implementation_status"],
-                              "fallback_reason": effective_rows[block_number].get("fallback_reason", "")})
-    if not segments:
-        raise InsufficientSuitableFootage("Active Speaker Montage is blocked: no safe crop trajectory survived planning.",
-                                          diagnostics={"active_speaker_index": index})
+        segments.append(segment)
+        actual_by_block.setdefault(block_id, []).append(duration)
+        cursor_time += duration
+
+    for row in sequence.get("rows") or []:
+        block_id = str(row.get("block_id"))
+        actual = round(sum(actual_by_block.get(block_id) or []), 3)
+        effective_rows.append({**dict(row), "implementation_status": "IMPLEMENTED" if actual else "BLOCKED",
+                               "actual_seconds": actual})
+
     total = round(cursor_time, 3)
-    selected_blocks = [row for row in capacity_rows if row["actual_seconds"] > 0]
-    warnings.append(f"Active Speaker capacity: {available:.3f}s confirmed; planned {total:.3f}s of requested {requested:.3f}s.")
-    if total < requested - DURATION_TOLERANCE:
-        warnings.append("A 45-second strict vertical result was not possible without forbidden fallback; this plan is a shorter valid draft.")
-    actual_block_order = list(dict.fromkeys(str(segment.get("semantic_block_id")) for segment in segments))
-    selected_block_order = [str(row["block_id"]) for row in selected_blocks]
-    terminal_tails = [segment for segment in segments if segment.get("terminal_capacity_tail")]
-    diagnostics = {"timeline_version": TIMELINE_VERSION, "planning_mode": "active_speaker_vertical",
-                   "active_speaker_index_version": index.get("version"), "active_speaker_eligible_seconds": available,
-                   "requested_duration": requested, "planned_duration": total, "director_blocks": capacity_rows,
-                   "director_order_preserved": actual_block_order == selected_block_order,
-                   "forbidden_fallbacks": [], "source_bound_capacity_repair": True,
-                   "terminal_capacity_tail_count": len(terminal_tails),
-                   "terminal_capacity_tail_seconds": round(sum(float(row.get("timeline_out") or 0) -
-                                                               float(row.get("timeline_in") or 0)
-                                                               for row in terminal_tails), 3)}
-    plan = {"planner_version": PLANNER_VERSION, "semantic_version": SEMANTIC_VERSION, "source_name": source.name,
-            "source_duration": round(float(source_info["duration"]), 3), "track_id": (music or {}).get("track_id", ""),
-            "track_title": (music or {}).get("title", "Original Audio" if options["music_source"] == "original_audio" else ""),
-            "music_source": options["music_source"], "music_offset": round(float(options["music_start_offset"]), 3),
-            "music_duration": round(float((music_analysis or {}).get("duration") or 0), 3),
-            "music_segment": {"start": round(float(options["music_start_offset"]), 3), "end": round(float(options["music_start_offset"]) + total, 3)} if music else None,
-            "atmosphere": options["atmosphere"], "intensity": options["effects_intensity"], "requested_duration": requested,
-            "total_duration": total, "transition_overlap": 0.0, "selection_reason": reason,
-            "timeline_version": TIMELINE_VERSION, "timeline_diagnostics": diagnostics,
-            "edit_mode": "cinematic_story", "pacing_profile": PACING_PROFILES["cinematic_story"],
-            "semantic_concept": (semantic_notes or {}).get("concept", "") if isinstance(semantic_notes, dict) else "",
-            "semantic_blocks": semantic_blocks, "semantic_dialogue_units": [dict(unit) for block in semantic_blocks
-                                                                            for unit in (block.get("dialogue_units") or [])],
-            "director_sequence": {**effective_sequence, "rows": effective_rows},
-            "director_sequence_original": original_sequence, "director_capacity_diagnostics": diagnostics,
-            "director_sequence_active_speaker_required": True, "active_speaker_vertical_required": True,
-            "strict_vertical_required": True, "allow_short_active_draft": total < requested - DURATION_TOLERANCE,
-            "active_speaker_index": index, "active_speaker_diagnostics": diagnostics,
-            "semantic_director_required": False, "target_identity_status": "not_applicable",
-            "semantic_status": "active_speaker_vertical", "warnings": warnings, "segments": segments,
-            "beat_sync": False, "sync_mode": "off", "rhythm_confidence": 0.0,
-            "ai_scene_selector": False, "ai_recommendations_applied": False,
-            "semantic_planning_mode": "active_speaker_vertical", "capacity_audit": {
-                "status": "PASS", "requested_seconds": requested, "confirmed_active_speaker_seconds": available,
-                "planned_seconds": total, "excluded_intervals": len(index.get("rejected_intervals") or []),
-                "method": "source-backed active-speaker intervals only; no horizontal or repeated filler"}}
-    plan["active_speaker_index_reference"] = {"version": index.get("version"), "model": index.get("model_provenance"),
-                                                "eligible_seconds": index.get("eligible_seconds"),
-                                                "diarization_status": index.get("diarization_status")}
+    warnings.append(f"Active Speaker semantic timeline: planned {total:.3f}s of requested {requested:.3f}s.")
+    diagnostics = {
+        "timeline_version": TIMELINE_VERSION, "planning_mode": "active_speaker_semantic",
+        "active_speaker_index_version": index.get("version"),
+        "active_speaker_eligible_seconds": round(sum(float(row.get("available_duration") or 0) for row in eligible), 3),
+        "semantic_director_required": True, "requested_duration": requested, "planned_duration": total,
+        "director_blocks": effective_rows, "director_order_preserved": True,
+        "excluded_intervals": excluded, "forbidden_fallbacks": [],
+        "source_bound_capacity_repair": False, "technical_interval_minimum_not_used_for_selection": True,
+    }
+    director_applied = bool(sequence.get("block_ids")) and (
+        not isinstance(semantic_notes, dict) or
+        bool(semantic_notes.get("active_speaker_payload_fingerprint") or
+             semantic_notes.get("director_sequence") or sequence.get("status") == "PASS"))
+    plan = {
+        "planner_version": PLANNER_VERSION, "semantic_version": SEMANTIC_VERSION, "source_name": source.name,
+        "source_duration": round(float(source_info["duration"]), 3), "track_id": (music or {}).get("track_id", ""),
+        "track_title": (music or {}).get("title", "Original Audio" if options["music_source"] == "original_audio" else ""),
+        "music_source": options["music_source"], "music_offset": round(float(options["music_start_offset"]), 3),
+        "music_duration": round(float((music_analysis or {}).get("duration") or 0), 3),
+        "music_segment": {"start": round(float(options["music_start_offset"]), 3),
+                          "end": round(float(options["music_start_offset"]) + total, 3)} if music else None,
+        "atmosphere": options["atmosphere"], "intensity": options["effects_intensity"],
+        "requested_duration": requested, "total_duration": total, "transition_overlap": 0.0,
+        "selection_reason": reason, "timeline_version": TIMELINE_VERSION,
+        "timeline_diagnostics": diagnostics, "edit_mode": "cinematic_story",
+        "pacing_profile": PACING_PROFILES["cinematic_story"], "semantic_concept": (
+            semantic_notes or {}).get("concept", "") if isinstance(semantic_notes, dict) else "",
+        "semantic_blocks": semantic_blocks,
+        "semantic_dialogue_units": [dict(unit) for block in semantic_blocks
+                                    for unit in (block.get("dialogue_units") or [])],
+        "director_sequence": {**dict(sequence), "rows": effective_rows,
+                              "source": "validated_active_speaker_semantic_director"},
+        "director_sequence_original": {**dict(sequence), "rows": [dict(row) for row in sequence.get("rows") or []]},
+        "director_capacity_diagnostics": diagnostics,
+        "semantic_block_variants": block_variants, "semantic_timeline": timeline,
+        "director_sequence_active_speaker_required": True,
+        "active_speaker_vertical_required": True, "strict_vertical_required": True,
+        "allow_short_active_draft": False, "active_speaker_index": index,
+        "active_speaker_diagnostics": diagnostics, "semantic_director_required": True,
+        "target_identity_status": "not_applicable", "semantic_status": "ai_semantic",
+        "warnings": warnings, "segments": segments, "beat_sync": False,
+        "sync_mode": "off", "rhythm_confidence": 0.0,
+        "ai_scene_selector": bool(options.get("ai_scene_selector")),
+        "ai_recommendations_applied": director_applied,
+        "semantic_planning_mode": "active_speaker_semantic",
+        "capacity_audit": {
+            "status": "PASS", "requested_seconds": requested,
+            "confirmed_active_speaker_seconds": round(sum(float(row.get("available_duration") or 0)
+                                                         for row in eligible), 3),
+            "planned_seconds": total, "excluded_intervals": len(excluded),
+            "method": "Director-selected semantic blocks and complete dialogue units; no global eligible fallback",
+        },
+    }
+    plan["active_speaker_index_reference"] = {
+        "version": index.get("version"), "model": index.get("model_provenance"),
+        "eligible_seconds": index.get("eligible_seconds"), "diarization_status": index.get("diarization_status"),
+    }
     return plan
+
 
 
 def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], events: list[dict], options: dict,
@@ -9546,8 +9610,49 @@ def _build_compact_ai_payloads(job: dict, events: list[dict], options: dict,
     scenes = scene_data.get("scenes") if isinstance(scene_data, dict) else []
     scene_by_id = {str(row.get("id")): row for row in scenes or [] if isinstance(row, dict) and row.get("id")}
     blocks = semantic_blocks if isinstance(semantic_blocks, list) else cinematic_stage6d.build_semantic_blocks(events, scenes, [])
-    semantic_by_event = {str(row.get("source_event_id")): row for row in blocks if isinstance(row, dict)}
+    semantic_by_event = {}
+    for block in blocks:
+        if not isinstance(block, dict):
+            continue
+        for event_id in block.get("source_event_ids") or [block.get("source_event_id")]:
+            if event_id:
+                semantic_by_event[str(event_id)] = block
     candidates = _event_candidates(events, candidate_limit)
+    active_story = _is_active_speaker_vertical_story(options)
+    active_index = options.get("_active_speaker_index") if active_story else None
+    active_by_event = {}
+    if isinstance(active_index, dict):
+        for interval in active_index.get("eligible_intervals") or []:
+            if interval.get("status") != "ELIGIBLE":
+                continue
+            event_id = str(interval.get("event_id") or "")
+            if event_id:
+                active_by_event.setdefault(event_id, []).append(interval)
+    active_renderable_units = {}
+    if active_story and isinstance(active_index, dict):
+        for event_id, intervals in active_by_event.items():
+            block = semantic_by_event.get(event_id) or {}
+            covered_ids = []
+            for unit in block.get("dialogue_units") or []:
+                if not unit.get("complete"):
+                    continue
+                ranges = [(float(item.get("source_start") or 0), float(item.get("source_end") or 0))
+                          for item in intervals]
+                if cinematic_stage6d._union_covers(ranges, float(unit.get("start") or 0), float(unit.get("end") or 0)):
+                    covered_ids.append(str(unit.get("id") or ""))
+            active_renderable_units[event_id] = covered_ids
+        # Discovery/Director must review only material that can be rendered in
+        # the mandatory vertical contract.  It still receives semantic units,
+        # not the technical intervals as independent story candidates.
+        if active_story:
+            candidates = [event for event in candidates
+                          if str(event.get("id")) in active_by_event and
+                          active_renderable_units.get(str(event.get("id")))]
+            if not candidates:
+                candidates = sorted(
+                    [event for event in events if str(event.get("id")) in active_by_event and
+                     active_renderable_units.get(str(event.get("id")))],
+                    key=lambda row: float(row.get("local_discovery_score") or 0), reverse=True)[:candidate_limit]
     event_frames = {str(event.get("id")): _ai_frame_candidates(job_dir, event) for event in candidates}
     # Timeline anchors plus local-scoring coverage keep the source diverse;
     # image count is bounded independently of event count.
@@ -9570,11 +9675,63 @@ def _build_compact_ai_payloads(job: dict, events: list[dict], options: dict,
         frame = event_frames[event_id][0]
         discovery_images.append((frame[0], frame[1]))
         discovery_labels[event_id] = [frame[2]]
-    discovery_rows = [
-        _compact_ai_event(event, scene_by_id, semantic_by_event,
-                          image_labels=discovery_labels.get(str(event.get("id")), []))
-        for event in candidates
-    ]
+    discovery_rows = []
+    for event in candidates:
+        event_id = str(event.get("id"))
+        row = _compact_ai_event(event, scene_by_id, semantic_by_event,
+                                image_labels=discovery_labels.get(event_id, []))
+        if active_story and isinstance(active_index, dict):
+            block = semantic_by_event.get(event_id) or {}
+            intervals = active_by_event.get(event_id) or []
+            row["semantic_story_candidate"] = {
+                "semantic_block_id": str(block.get("id") or ""),
+                "source_event_ids": [str(value) for value in block.get("source_event_ids") or [event_id]],
+                "renderable_complete_dialogue_unit_ids": active_renderable_units.get(event_id, []),
+                "vertical_capacity_status": "PASS" if (
+                    active_renderable_units.get(event_id) or not (block.get("dialogue_units") or [])) else "BLOCKED",
+                "dialogue_units": [{
+                    "id": str(unit.get("id") or ""),
+                    "source_timestamps": {"start": float(unit.get("start") or 0),
+                                           "end": float(unit.get("end") or 0)},
+                    "text": _ai_safe_source_text(unit.get("text"), 360),
+                    "complete": bool(unit.get("complete")),
+                    "context_before": _ai_safe_source_text(unit.get("context_before"), 120),
+                    "context_after": _ai_safe_source_text(unit.get("context_after"), 120),
+                } for unit in (block.get("dialogue_units") or [])[:12]],
+                "available_vertical_seconds": round(sum(
+                    float(item.get("available_duration") or 0) for item in intervals), 3),
+                "active_speaker_intervals": [{
+                    "source_timestamps": {"start": round(float(item.get("source_start") or 0), 3),
+                                           "end": round(float(item.get("source_end") or 0), 3)},
+                    "duration": round(float(item.get("available_duration") or 0), 3),
+                    "speaker_id": str(item.get("speaker_id") or ""),
+                    "face_track_id": str(item.get("face_track_id") or ""),
+                    "status": str((item.get("active_speaker_evidence") or {}).get("status") or ""),
+                } for item in intervals[:24]],
+                "continuity": {
+                    "status": "PASS" if intervals else "BLOCKED",
+                    "source": "same_source_event_and_canonical_dialogue_unit",
+                    "speaker_ids": sorted({str(item.get("speaker_id") or "") for item in intervals if item.get("speaker_id")}),
+                },
+                "participants": [str(value)[:100] for value in (
+                    event.get("characters") or event.get("target_characters") or [])[:8]],
+            }
+        discovery_rows.append(row)
+    active_payload = None
+    active_payload_fingerprint = ""
+    if active_story and isinstance(active_index, dict):
+        active_payload = {
+            "version": "peakcut-active-speaker-semantic-payload-1",
+            "index_version": active_index.get("version"),
+            "index_status": active_index.get("status"),
+            "index_scope": active_index.get("analysis_scope"),
+            "speech_index_fingerprint": active_index.get("speech_index_fingerprint"),
+            "candidate_event_ids": [str(row.get("event_id")) for row in discovery_rows],
+            "candidates": [row.get("semantic_story_candidate") for row in discovery_rows],
+        }
+        active_payload_fingerprint = hashlib.sha256(json.dumps(
+            active_payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+        options["_active_speaker_payload_fingerprint"] = active_payload_fingerprint
     mode_context = _ai_mode_context(options, music_analysis, music)
     discovery_prompt = (
         "You are Discovery AI for a source-backed cinematic edit. Evaluate the supplied events only. "
@@ -9592,8 +9749,10 @@ def _build_compact_ai_payloads(job: dict, events: list[dict], options: dict,
     by_id = {str(event.get("id")): event for event in candidates}
     # A Director preview can be requested before Discovery has answered.  The
     # real path replaces this list with Discovery-approved IDs before calling.
+    allowed_director_event_ids = {str(event.get("id")) for event in candidates}
     for event in events:
-        if str(event.get("id")) in requested_ids:
+        if str(event.get("id")) in requested_ids and (
+                not active_story or str(event.get("id")) in allowed_director_event_ids):
             by_id.setdefault(str(event.get("id")), event)
             event_frames.setdefault(str(event.get("id")), _ai_frame_candidates(job_dir, event))
     director_images, director_labels = [], {}
@@ -9611,10 +9770,22 @@ def _build_compact_ai_payloads(job: dict, events: list[dict], options: dict,
                           image_labels=director_labels.get(event_id, []), include_shot_ids=True)
         for event_id in requested_ids if event_id in by_id
     ]
+    if active_story:
+        discovery_by_event = {str(row.get("event_id")): row for row in discovery_rows}
+        for row in director_rows:
+            story_candidate = discovery_by_event.get(str(row.get("event_id")), {}).get("semantic_story_candidate")
+            if story_candidate:
+                row["semantic_story_candidate"] = story_candidate
     vertical_contract = (" Select only source-backed intervals containing the currently speaking visible character "
                          "with confirmed fullscreen 9:16 reframing eligibility. Horizontal compositions, blurred "
                          "backgrounds, letterboxing and non-speaking reaction shots are prohibited."
                          if _is_active_speaker_vertical_story(options) else "")
+    semantic_story_instruction = (
+        "Create a coherent standalone story that the viewer can understand without watching the original film. "
+        "Prefer one complete compelling conversation or a small number of causally connected scenes. "
+        "Preserve question-answer relationships, speaker turns and complete thoughts. "
+        "Never assemble unrelated dialogue merely to reach the requested duration.\n"
+        if active_story else "")
     director_prompt = (
         "You are Final Director for a source-backed cinematic edit. Use only the selected event rows and "
         "their source-backed semantic anchors. Decide the theme, hook, build-up, climax, resolution and ordered "
@@ -9627,12 +9798,14 @@ def _build_compact_ai_payloads(job: dict, events: list[dict], options: dict,
         "scene_order, approved_shot_ids, dialogue_text or technical arrays; PeakCut restores those from the "
         "source-bound candidate index and validates them locally. For Character Edit modes, include the requested "
         "target_shot_ids and context_shot_ids only when you make that explicit identity split. "
-        "Use only block_id and dialogue_unit_ids present in this request.\n" + vertical_contract + "\n"
-        "Edit mode and constraints:\n" + json.dumps(mode_context, ensure_ascii=False, separators=(",", ":")) +
+        "Use only block_id and dialogue_unit_ids present in this request.\n" + vertical_contract + "\n" +
+        semantic_story_instruction + "Edit mode and constraints:\n" + json.dumps(mode_context, ensure_ascii=False, separators=(",", ":")) +
         "\nSelected events:\n" + json.dumps(director_rows, ensure_ascii=False, separators=(",", ":")) +
         "\nDiscovery review is a preview placeholder; the live path replaces it with the validated Discovery response.")
     return {
         "candidates": candidates, "scene_by_id": scene_by_id, "semantic_blocks": blocks,
+        "active_speaker_payload": active_payload,
+        "active_speaker_payload_fingerprint": active_payload_fingerprint,
         "event_frames": event_frames, "discovery_rows": discovery_rows, "discovery_images": discovery_images,
         "discovery_prompt": discovery_prompt, "director_rows": director_rows,
         "director_images": director_images, "director_prompt": director_prompt,
@@ -9656,6 +9829,8 @@ def build_cinematic_ai_previews(job: dict, events: list[dict], options: dict,
         sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
     return {
         "version": "peakcut-cinematic-ai-preview-2",
+        "active_speaker_payload": payloads.get("active_speaker_payload"),
+        "active_speaker_payload_fingerprint": payloads.get("active_speaker_payload_fingerprint"),
         "discovery": {"model": options.get("discovery_model") or DEFAULT_OPTIONS["discovery_model"],
                       "purpose": "Cinematic semantic montage", "prompt": payloads["discovery_prompt"],
                       "images": payloads["discovery_images"], "candidate_event_ids": [
@@ -9737,7 +9912,10 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
     scene_data = _json_read(job_dir / "scene-analysis.json", {})
     scenes = scene_data.get("scenes") if isinstance(scene_data, dict) else []
     scenes = scenes if isinstance(scenes, list) else []
-    semantic_blocks = cinematic_stage6d.build_semantic_blocks(events, scenes, dialogue or [])
+    semantic_blocks = options.get("_active_speaker_semantic_blocks") if (
+        _is_active_speaker_vertical_story(options) and
+        isinstance(options.get("_active_speaker_semantic_blocks"), list)) else None
+    semantic_blocks = semantic_blocks or cinematic_stage6d.build_semantic_blocks(events, scenes, dialogue or [])
     target_character = str(options.get("target_character") or options.get("edit_focus_text") or "target character")[:160]
     if _is_narrative_character_edit(options):
         package = _json_read(job_dir / "director-input-package.json", {})
@@ -10117,7 +10295,8 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                   "climax": str((answer or {}).get("climax") or "")[:240],
                   "resolution": str((answer or {}).get("outro") or (answer or {}).get("resolution") or "")[:240],
                   "caption_intent": str((answer or {}).get("caption_intent") or "")[:240],
-                  "music_context": payloads.get("mode_context") or {}, "concept": concept, "semantic": True}
+                  "music_context": payloads.get("mode_context") or {}, "concept": concept, "semantic": True,
+                  "active_speaker_payload_fingerprint": payloads.get("active_speaker_payload_fingerprint")}
         if final_error:
             result["final_model_note"] = final_error
         return result
@@ -10844,8 +11023,13 @@ def _run_job(job: dict):
             # Keep the canonical index returned by _preplan_dialogue_context;
             # rereading the older bounded caption cache here would silently
             # discard the current Stage 6E.1 word set during a rebuild.
-            dialogue = dialogue if _is_character_edit(options) else []
+            dialogue = dialogue if (_is_character_edit(options) or
+                                   _is_active_speaker_vertical_story(options)) else []
             semantic_blocks = cinematic_stage6d.build_semantic_blocks(events, scenes, dialogue)
+            if _is_active_speaker_vertical_story(options):
+                options["_active_speaker_semantic_blocks"] = semantic_blocks
+                options["_active_speaker_index"] = _ensure_active_speaker_index(
+                    source, source_info, scenes, events, options, cancel=cancelled)
             if options.get("semantic_director_v3"):
                 if _is_narrative_character_edit(options):
                     director_package = _build_narrative_director_input_package(
@@ -10984,6 +11168,10 @@ def _run_job(job: dict):
             if _is_character_edit(options) and options.get("_resolved_target_reference_shot_ids"):
                 _update(job, stage="Global Character Discovery: preparing reference frames", progress=0.36)
             semantic_blocks = cinematic_stage6d.build_semantic_blocks(events, scenes, dialogue)
+            if _is_active_speaker_vertical_story(options):
+                options["_active_speaker_semantic_blocks"] = semantic_blocks
+                options["_active_speaker_index"] = _ensure_active_speaker_index(
+                    source, source_info, scenes, events, options, cancel=cancelled)
             _json_write(_job_file(job, "semantic-blocks.json"), {"version": cinematic_stage6d.SEMANTIC_VERSION,
                                                                   "blocks": semantic_blocks,
                                                                   "dialogue_units": [unit for block in semantic_blocks

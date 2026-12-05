@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from studio import ai_budget, brain, cinematic
+from studio import ai_budget, brain, cinematic, cinematic_stage6d
 
 
 JOB_ID = "cin-0a442562a03949"
@@ -80,8 +80,12 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--job-id", default=JOB_ID)
     parser.add_argument("--root", type=Path, default=DEFAULT_ROOT)
+    parser.add_argument("--output-dir", type=Path,
+                        help="Write new preview artifacts to this task-owned directory instead of the saved job root.")
     args = parser.parse_args()
     job_dir = (args.root / args.job_id).resolve()
+    output_dir = (args.output_dir or job_dir).resolve()
+    output_dir.mkdir(parents=True, exist_ok=True)
     job = read_json(job_dir / "job.json", {})
     if not isinstance(job, dict) or str(job.get("id")) != str(args.job_id):
         raise SystemExit(f"Saved job not found: {job_dir}")
@@ -93,6 +97,46 @@ def main() -> int:
     events = read_json(job_dir / "event-analysis.json", {}).get("events") or []
     scenes = read_json(job_dir / "scene-analysis.json", {}).get("scenes") or []
     semantic = read_json(job_dir / "semantic-blocks.json", {}).get("blocks") or []
+    active_coverage = None
+    if cinematic._is_active_speaker_vertical_story({**options, "_active_speaker_vertical_enforced": True}):
+        active_root = job_dir / "active-speaker-vertical-full-source-v2"
+        active_root = active_root if active_root.is_dir() else job_dir
+        active_index_path = active_root / "active-speaker-index.json"
+        speech_paths = sorted(active_root.glob("speech-index-stage6e1-*.json"))
+        active_index = read_json(active_index_path, {})
+        speech = read_json(speech_paths[0], {}) if speech_paths else {}
+        if isinstance(active_index, dict) and active_index.get("version"):
+            options.update({"_active_speaker_vertical_enforced": True,
+                            "_active_speaker_source_root": str(active_root),
+                            "_active_speaker_index_path": str(active_index_path),
+                            "_active_speaker_index": active_index})
+        if isinstance(speech, dict) and speech.get("words"):
+            options["_speech_index_reference"] = {"path": str(speech_paths[0]),
+                                                   "metadata": speech.get("metadata")}
+            semantic = cinematic_stage6d.build_semantic_blocks(events, scenes, speech.get("words") or [])
+        eligible_by_event = {}
+        for interval in (active_index.get("eligible_intervals") or []) if isinstance(active_index, dict) else []:
+            if interval.get("status") == "ELIGIBLE" and interval.get("event_id"):
+                eligible_by_event.setdefault(str(interval.get("event_id")), []).append(interval)
+        complete_units = [unit for block in semantic if isinstance(block, dict)
+                          for unit in (block.get("dialogue_units") or []) if unit.get("complete")]
+        covered_units = 0
+        for block in semantic:
+            event_ids = [str(value) for value in block.get("source_event_ids") or [block.get("source_event_id")]
+                         if value]
+            intervals = [item for event_id in event_ids for item in eligible_by_event.get(event_id, [])]
+            ranges = [(float(item.get("source_start") or 0), float(item.get("source_end") or 0))
+                      for item in intervals]
+            for unit in (block.get("dialogue_units") or []):
+                if unit.get("complete") and cinematic_stage6d._union_covers(
+                        ranges, float(unit.get("start") or 0), float(unit.get("end") or 0)):
+                    covered_units += 1
+        active_coverage = {
+            "eligible_interval_count": sum(len(rows) for rows in eligible_by_event.values()),
+            "complete_dialogue_unit_count": len(complete_units),
+            "complete_dialogue_units_with_full_vertical_coverage": covered_units,
+            "method": "union of confirmed Active Speaker intervals against canonical complete dialogue unit source bounds",
+        }
     music_analysis = read_json(job_dir / "music-analysis.json", {})
     music = {"title": options.get("audio_track_title") or options.get("music_title") or "Selected music"}
     previews = cinematic.build_cinematic_ai_previews(
@@ -232,13 +276,98 @@ def main() -> int:
         "new_paid_ai_calls_usd": 0.0,
         "provider_generation_records": old_response_evidence,
     }
-    write_json(job_dir / "ai-preview-discovery.json", discovery)
-    write_json(job_dir / "ai-preview-director.json", director)
-    write_json(job_dir / "ai-preview-comparison.json", comparison)
-    write_json(job_dir / "ai-request-audit.json", audit)
+    comparison["active_speaker_payload"] = {
+        "fingerprint": previews.get("active_speaker_payload_fingerprint"),
+        "candidate_count": len((previews.get("active_speaker_payload") or {}).get("candidates") or []),
+        "index_version": (previews.get("active_speaker_payload") or {}).get("index_version"),
+        "index_scope": (previews.get("active_speaker_payload") or {}).get("index_scope"),
+    }
+    write_json(output_dir / "ai-preview-discovery.json", discovery)
+    write_json(output_dir / "ai-preview-director.json", director)
+    write_json(output_dir / "ai-preview-comparison.json", comparison)
+    write_json(output_dir / "ai-request-audit.json", audit)
+    write_json(output_dir / "active-speaker-semantic-payload.json", {
+        "version": "peakcut-active-speaker-semantic-payload-1",
+        "fingerprint": previews.get("active_speaker_payload_fingerprint"),
+        "payload": previews.get("active_speaker_payload"),
+        "coverage_summary": active_coverage,
+        "paid_call_made": False,
+    })
+    cost = comparison["new_two_stage_cost"]
+    story_payload = previews.get("active_speaker_payload") or {}
+    has_vertical_candidates = bool(story_payload.get("candidates"))
+    preview_status = ("BLOCKED_PENDING_SEPARATE_PERMISSION" if has_vertical_candidates
+                      else "BLOCKED_NO_VERTICAL_COMPLETE_DIALOGUE_CANDIDATES")
+    write_json(output_dir / "director-budget-report.json", {
+        "version": "cinematic-director-budget-semantic-story-preview-1",
+        "status": preview_status,
+        "source": "provider-free-semantic-story-preview",
+        "discovery_model": discovery["model"], "director_model": director["model"],
+        "cost_estimate_status": "AVAILABLE" if has_vertical_candidates else "NOT_REQUESTABLE",
+        "initial_one_attempt_max_usd": cost["initial_one_attempt_max_usd"] if has_vertical_candidates else 0.0,
+        "max_expected_cost_usd": cost["configured_retry_max_usd"] if has_vertical_candidates else 0.0,
+        "preview_estimate_if_candidates_available": {
+            "initial_one_attempt_max_usd": cost["initial_one_attempt_max_usd"],
+            "configured_retry_max_usd": cost["configured_retry_max_usd"],
+        },
+        "configured_budget_usd": budget_usd,
+        "new_paid_ai_calls": 0, "new_paid_ai_calls_usd": 0.0,
+        "paid_call_made": False,
+        "retry_reservation_policy": cost["retry_reservation_policy"],
+        "note": ("No provider request is requestable: no complete canonical dialogue unit has confirmed vertical coverage."
+                 if not has_vertical_candidates else
+                 "A new source-bound Director response is required for this Active Speaker payload; no provider request was made."),
+    })
+    old_active_notes = read_json(job_dir / "active-speaker-vertical-full-source-v2" / "ai-scene-selection.json", {})
+    old_fingerprint = old_active_notes.get("active_speaker_payload_fingerprint") if isinstance(old_active_notes, dict) else None
+    write_json(output_dir / "semantic-story-status.json", {
+        "version": "peakcut-semantic-story-status-1",
+        "status": preview_status,
+        "requested_result": "result-semantic-story-v1.mp4",
+        "render_status": "NOT_RUN",
+        "artistic_acceptance": "NOT_RUN",
+        "listening_acceptance": "NOT_RUN",
+        "source_analysis_reused": True,
+        "analysis_repeated": False,
+        "active_speaker_index_version": story_payload.get("index_version"),
+        "active_speaker_index_scope": story_payload.get("index_scope"),
+        "active_speaker_payload_fingerprint": previews.get("active_speaker_payload_fingerprint"),
+        "coverage_summary": active_coverage,
+        "candidate_event_count": len(story_payload.get("candidates") or []),
+        "old_director_response": {
+            "status": "INCOMPATIBLE",
+            "reason": "saved response has no fingerprint for the new vertical semantic payload",
+            "active_speaker_payload_fingerprint": old_fingerprint,
+        },
+        "new_paid_ai_calls": 0,
+        "new_paid_ai_calls_usd": 0.0,
+        "required_next_action": ("obtain additional source-backed Active Speaker coverage for complete dialogue units; a paid AI request cannot repair this local evidence gap"
+                                  if not has_vertical_candidates else
+                                  "separately authorize the bounded Discovery and Final Director request, then rerun the production pipeline"),
+    })
+    transcript_lines = [
+        "STATUS: candidate transcript for human review; no final montage was rendered.",
+        "SOURCE TIMESTAMPS ARE IN THE ORIGINAL SOURCE SPACE.",
+        "",
+    ]
+    transcript_candidates = []
+    for candidate in story_payload.get("candidates") or []:
+        if not isinstance(candidate, dict):
+            continue
+        units = candidate.get("dialogue_units") or []
+        first = min((float((unit.get("source_timestamps") or {}).get("start") or 0) for unit in units), default=0.0)
+        transcript_candidates.append((first, candidate))
+    for _start, candidate in sorted(transcript_candidates, key=lambda item: item[0]):
+        transcript_lines.append(f"EVENT {candidate.get('semantic_block_id')} | {candidate.get('source_event_ids')} | available_vertical_seconds={candidate.get('available_vertical_seconds')}")
+        for unit in candidate.get("dialogue_units") or []:
+            timestamps = unit.get("source_timestamps") or {}
+            transcript_lines.append(f"  {timestamps.get('start', 0):.3f}-{timestamps.get('end', 0):.3f} | {unit.get('text', '')}")
+        transcript_lines.append("")
+    (output_dir / "semantic-story-candidate-transcript.txt").write_text("\n".join(transcript_lines), encoding="utf-8")
     print(json.dumps({
         "job_id": args.job_id,
-        "output_files": ["ai-request-audit.json", "ai-preview-discovery.json", "ai-preview-director.json", "ai-preview-comparison.json"],
+        "output_dir": str(output_dir),
+        "output_files": ["ai-request-audit.json", "ai-preview-discovery.json", "ai-preview-director.json", "ai-preview-comparison.json", "active-speaker-semantic-payload.json", "director-budget-report.json", "semantic-story-status.json", "semantic-story-candidate-transcript.txt"],
         "discovery": {"prompt_bytes": discovery["prompt_bytes"], "estimated_input_tokens": discovery["estimated_input_tokens"],
                       "images": discovery["payload"]["image_count"], "one_attempt_usd": discovery["one_attempt_estimate"].get("one_attempt_usd")},
         "director": {"prompt_bytes": director["prompt_bytes"], "estimated_input_tokens": director["estimated_input_tokens"],

@@ -249,9 +249,17 @@ cinematic._save_library(saved_library)
 check("Auto without an eligible track stops at Music required", fallback_record["status"] == "music_required" and
       not (Path(fallback_record["dir"]) / "result.mp4").exists() and not fallback_record.get("selected_music"))
 
-explicit_opts = cinematic.normalize_options({"duration": 15, "atmosphere": "dramatic", "music_source": "original_audio"})
+# This fixture verifies the explicit original-audio fallback, not the strict
+# production Cinematic Story contract.  Use the general action profile so the
+# test does not require source speech/face evidence that its synthetic source
+# intentionally does not contain.
+explicit_opts = cinematic.normalize_options({"duration": 15, "atmosphere": "dramatic", "music_source": "original_audio",
+                                             "edit_mode": "action_edit"})
 explicit_source = work / "explicit-source.mp4"
-explicit_source.write_bytes(source.read_bytes())
+# Give this isolated audio-fallback fixture enough source duration for the
+# normal capacity contract; the source itself remains synthetic and local.
+subprocess.run(["ffmpeg", "-y", "-v", "error", "-stream_loop", "2", "-i", str(source), "-t", "45",
+                "-c", "copy", str(explicit_source)], check=True)
 explicit_job = cinematic.create_job("u_local", explicit_source, explicit_source.name, explicit_opts)
 cinematic._run_job(cinematic.get_job("u_local", explicit_job["id"]))
 explicit_record = cinematic.get_job("u_local", explicit_job["id"])

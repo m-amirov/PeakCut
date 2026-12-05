@@ -42,6 +42,11 @@ AI_DISCOVERY_MAX_TEXT_TOKENS = 12_000
 AI_DIRECTOR_MAX_TEXT_TOKENS = 20_000
 FPS = 30
 DURATION_TOLERANCE = 2 / FPS
+# This is an output-evidence floor, not a discovery or Active Speaker search
+# limit.  A shorter source fragment cannot provide a stable decoded-face and
+# caption/audio-overlap observation in the strict vertical deliverable.
+ACTIVE_SPEAKER_MIN_RENDERABLE_INTERVAL = 0.50
+_FILTER_COMPLEX_SCRIPT_SUPPORT = None
 DIALOGUE_BOUNDARY_RECOVERY_VERSION = "cinematic-dialogue-boundary-recovery-1"
 DIALOGUE_BOUNDARY_RECOVERY_MAX_ATTEMPTS = 4
 DIALOGUE_BOUNDARY_RECOVERY_MAX_SECONDS = 45.0
@@ -1437,6 +1442,30 @@ def _canonical_words(rows: list[dict] | None) -> list[dict]:
     return out
 
 
+def _speech_index_reference(index_path: Path, index_data: dict, search_scope: str = "") -> dict:
+    """Bind the exact canonical source index used by downstream local stages."""
+    metadata = index_data.get("metadata") if isinstance(index_data, dict) else {}
+    metadata = metadata if isinstance(metadata, dict) else {}
+    source = index_data.get("source") if isinstance(index_data, dict) else {}
+    source = source if isinstance(source, dict) else {}
+    words = index_data.get("words") if isinstance(index_data, dict) else []
+    intervals = index_data.get("intervals") if isinstance(index_data, dict) else []
+    scope = str(search_scope or (index_data.get("search_scope") if isinstance(index_data, dict) else "") or "")
+    return {
+        "path": str(Path(index_path).resolve()),
+        "version": index_data.get("version") if isinstance(index_data, dict) else "",
+        "metadata": metadata,
+        "stats": (index_data.get("stats") or {}) if isinstance(index_data, dict) else {},
+        "word_count": len(words) if isinstance(words, list) else 0,
+        "interval_count": len(intervals) if isinstance(intervals, list) else 0,
+        "word_fingerprint": cinematic_stage6e.fingerprint(words if isinstance(words, list) else []),
+        "source_duration_seconds": float(source.get("duration") or 0),
+        "speech_search_scope": scope,
+        "full_source_search": scope in {"full_audio", "full_source", "full_source_vad"},
+        "scene_index_version": "cinematic-scenes-6c",
+    }
+
+
 def _legacy_hypotheses(rows: list[dict], prefix: str) -> list[dict]:
     words = speech_index.normalise_words(rows)
     if not words:
@@ -1738,6 +1767,8 @@ def _discover_full_source_dialogue(source: Path, output_dir: Path, source_info: 
         ranges = [tuple(row) for row in cached.get("search_ranges") or []]
         if ranges and speech_index.search_coverage(
                 speech_index.window_ranges(ranges, duration), previous, duration)["complete"]:
+            options["_speech_index_reference"] = _speech_index_reference(
+                found[0], previous, cached.get("search_scope") or "full_source")
             return _canonical_words(previous.get("words"))
 
     started = time.monotonic()
@@ -1783,6 +1814,9 @@ def _discover_full_source_dialogue(source: Path, output_dir: Path, source_info: 
         lambda pcm, lang: transcribe.transcribe(pcm, lang=lang), language,
         existing_index=previous, cancel=stopped, progress=report_progress,
         output_path=speech_index.index_path(output_dir, metadata["cache_key"]))
+    index_path = speech_index.index_path(output_dir, metadata["cache_key"])
+    result["search_scope"] = scope
+    speech_index.atomic_write(index_path, result)
     coverage = speech_index.search_coverage(speech_index.window_ranges(ranges, duration), result, duration)
     words = _canonical_words(result.get("words"))
     status = "complete" if coverage["complete"] and result.get("status") == "complete" else "partial"
@@ -1797,75 +1831,19 @@ def _discover_full_source_dialogue(source: Path, output_dir: Path, source_info: 
         raise Cancelled()
     if result.get("status") == "cancelled":
         raise TimeoutError("Cinematic full-source dialogue discovery exceeded its configured time limit.")
+    options["_speech_index_reference"] = _speech_index_reference(index_path, result, scope)
     return words or list(existing or [])
 
 
 def _discover_dialogue(source: Path, output_dir: Path, source_info: dict, events: list[dict], options: dict,
                        existing: list[dict] | None = None, cancel=None, progress=None) -> list[dict]:
-    """Bounded whole-film dialogue discovery before Director/plan selection.
+    """Compatibility wrapper for source-wide canonical dialogue discovery.
 
-    Visual discovery covers the whole source.  ASR is then spent only on a
-    spread of approved event windows, cached by source/audio/language, so long
-    films do not require a second full decode while still searching beyond one
-    scene.  Captions and mixing consume the resulting words, not a new ASR
-    decision later in the pipeline.
+    The former event-capped implementation is intentionally gone: local
+    speech evidence must not inherit the bounded Discovery/Director pool.
     """
-    if existing:
-        return list(existing)
-    language = str(options.get("audio_language") or options.get("caption_language") or "en").lower()
-    cache_path = output_dir / "dialogue-search.json"
-    cached = _json_read(cache_path, {})
-    if isinstance(cached, dict) and cached.get("language") == language and isinstance(cached.get("words"), list):
-        return cinematic_stage6c.normalize_words(cached.get("words"))
-    track = _selected_audio_stream(source_info, options)
-    if not track:
-        _json_write(cache_path, {"version": "cinematic-dialogue-search-1", "status": "not_available",
-                                 "language": language, "reason": "No audio track was selected.", "words": []})
-        return []
-    candidates = _event_candidates(events, 16)
-    words = []
-    attempts = []
-    try:
-        from . import transcribe
-        started = time.monotonic()
-        for index, event in enumerate(candidates, 1):
-            if cancel and cancel():
-                raise Cancelled()
-            if time.monotonic() - started > config.CINEMATIC_ANALYSIS_TIMEOUT_SECONDS:
-                raise TimeoutError("Cinematic dialogue discovery exceeded its configured time limit.")
-            start = max(0.0, float(event.get("start") or 0) - 0.35)
-            end = min(float(source_info["duration"]), float(event.get("end") or start) + 0.35)
-            if end - start < 0.5:
-                continue
-            wav = config.TMP_DIR / f"cinematic-dialogue-search-{uuid.uuid4().hex}.wav"
-            row = {"event_id": event.get("id"), "start": round(start, 3), "end": round(end, 3), "status": "started"}
-            attempts.append(row)
-            try:
-                media.run(["ffmpeg", "-y", "-v", "error", "-ss", f"{start:.3f}", "-t", f"{end - start:.3f}",
-                           "-i", str(source), "-map", f"0:a:{int(track['audio_ordinal'])}", "-vn", "-ac", "1", "-ar", "16000",
-                           "-c:a", "pcm_s16le", str(wav)], timeout=300)
-                pcm = media.load_audio(wav)
-                local = cinematic_stage6c.normalize_words(transcribe.transcribe(pcm, lang=language))
-                shifted = [{**word, "s": round(start + float(word["s"]), 3), "e": round(min(end, start + float(word["e"])), 3)}
-                           for word in local if float(word["e"]) > float(word["s"])]
-                words.extend(shifted)
-                row.update(status="success", words=len(shifted))
-            except Exception as exc:  # noqa: BLE001 - the report records a bounded ASR gap
-                row.update(status="failed", error=str(exc)[:180])
-            finally:
-                wav.unlink(missing_ok=True)
-            if progress:
-                progress(index / max(1, len(candidates)), "dialogue_search", index, len(candidates), time.monotonic() - started)
-    except Cancelled:
-        raise
-    except Exception as exc:  # noqa: BLE001
-        attempts.append({"status": "failed", "error": str(exc)[:180]})
-    words = cinematic_stage6c.normalize_words(words)
-    _json_write(cache_path, {"version": "cinematic-dialogue-search-1", "status": "available" if words else "not_available",
-                             "language": language, "audio_track": track, "candidate_event_ids": [x.get("id") for x in candidates],
-                             "attempts": attempts, "words": words,
-                             "phrases": cinematic_stage6c.merge_dialogue_phrases(words)})
-    return words
+    return _discover_full_source_dialogue(source, output_dir, source_info, options,
+                                          existing=existing, cancel=cancel, progress=progress)
 
 
 def _event_candidates(events: list[dict], limit: int = 32) -> list[dict]:
@@ -3726,21 +3704,46 @@ def _strict_vertical_preflight(source: Path, source_info: dict, scenes: list[dic
 
 
 def _active_speaker_index_input(options: dict) -> tuple[dict | list | None, Path | None]:
-    """Resolve an immutable local speech index without invoking ASR."""
+    """Resolve the complete source speech index without invoking ASR.
+
+    Active Speaker must never silently consume a bounded Discovery/Director
+    cache.  Fresh Story analysis binds the exact full-source index; replay
+    artifacts carry the same scope in ``dialogue-search.json`` and the index
+    itself.  If that proof is absent, fail closed and let the strict contract
+    report unavailable speech evidence.
+    """
     reference = options.get("_speech_index_reference") if isinstance(options.get("_speech_index_reference"), dict) else {}
     candidates = []
     if reference.get("path"):
         candidates.append(Path(str(reference["path"])))
     root_value = str(options.get("_active_speaker_source_root") or "").strip()
     root = Path(root_value) if root_value else None
+    search_report = _json_read(root / "dialogue-search.json", {}) if root is not None else {}
     if root is not None and root.is_dir():
         candidates.extend(sorted(root.glob("speech-index-stage6e1-*.json")))
+    expected_metadata = reference.get("metadata") if isinstance(reference.get("metadata"), dict) else None
+    if expected_metadata is None and isinstance(search_report, dict) and isinstance(search_report.get("metadata"), dict):
+        expected_metadata = search_report["metadata"]
     for path in candidates:
         data = _json_read(path, None)
-        if isinstance(data, dict) and isinstance(data.get("intervals"), list):
+        if not isinstance(data, dict) or not isinstance(data.get("intervals"), list):
+            continue
+        if data.get("version") != speech_index.INDEX_VERSION or data.get("status") != "complete":
+            continue
+        if expected_metadata is not None and data.get("metadata") != expected_metadata:
+            continue
+        data_scope = str(data.get("search_scope") or "")
+        explicit_reference = bool(reference.get("path") and
+                                  Path(str(reference.get("path"))).resolve() == path.resolve())
+        if data_scope not in {"full_audio", "full_source", "full_source_vad"} and not explicit_reference:
+            continue
+        if data_scope in {"full_audio", "full_source", "full_source_vad"} or explicit_reference:
             return data, path
+    explicit_scope = str(options.get("_active_speaker_speech_index_scope") or "")
     explicit = options.get("_active_speaker_speech_index")
-    return (explicit if isinstance(explicit, (dict, list)) else None), None
+    if isinstance(explicit, (dict, list)) and explicit_scope in {"full_audio", "full_source", "full_source_vad"}:
+        return explicit, None
+    return None, None
 
 
 def _ensure_active_speaker_index(source: Path, source_info: dict, scenes: list[dict], events: list[dict],
@@ -3766,7 +3769,27 @@ def _make_active_speaker_plan(source: Path, source_info: dict, scenes: list[dict
                               semantic_notes: dict | None, cancel=None) -> dict:
     """Build a source-bound Story timeline from confirmed active-speaker intervals only."""
     index = _ensure_active_speaker_index(source, source_info, scenes, events, options, cancel=cancel)
-    eligible = [dict(row) for row in index.get("eligible_intervals") or [] if row.get("status") == "ELIGIBLE"]
+    eligible = [dict(row) for row in index.get("eligible_intervals") or []
+                if row.get("status") == "ELIGIBLE"]
+    renderable_rejections = []
+    renderable_eligible = []
+    for row in eligible:
+        duration = float(row.get("available_duration") or 0)
+        if duration + 1e-6 < ACTIVE_SPEAKER_MIN_RENDERABLE_INTERVAL:
+            renderable_rejections.append({
+                **row,
+                "status": "REJECTED",
+                "rejection_reasons": [*(row.get("rejection_reasons") or []),
+                                       "insufficient_renderable_source_interval"],
+                "renderable_minimum_seconds": ACTIVE_SPEAKER_MIN_RENDERABLE_INTERVAL,
+            })
+            continue
+        renderable_eligible.append(row)
+    eligible = renderable_eligible
+    index = dict(index)
+    index["eligible_intervals"] = eligible
+    index["rejected_intervals"] = [*(index.get("rejected_intervals") or []), *renderable_rejections]
+    index["renderable_interval_minimum_seconds"] = ACTIVE_SPEAKER_MIN_RENDERABLE_INTERVAL
     requested = float(options["duration"])
     available = round(sum(float(row.get("available_duration") or 0) for row in eligible), 3)
     if not eligible:
@@ -3796,12 +3819,19 @@ def _make_active_speaker_plan(source: Path, source_info: dict, scenes: list[dict
     target_total = min(requested, available)
     targets = [target_total * weight / sum(weights) for weight in weights]
     segments, cursor_time, eligible_index = [], 0.0, 0
+    carry = 0.0
     capacity_rows = []
     for block_number, block_id in enumerate(original_sequence["block_ids"]):
-        target = targets[block_number]
+        target = targets[block_number] + carry
+        carry = 0.0
         need = target
         block_start_count = len(segments)
-        while need > 0.04 and eligible_index < len(eligible):
+        # A final source-backed carry may be shorter than the ordinary
+        # renderability floor, but only at the end of the last Director block;
+        # it must still be decoded and pass the same strict output gate.
+        selection_floor = (0.04 if block_number == len(original_sequence["block_ids"]) - 1
+                           else ACTIVE_SPEAKER_MIN_RENDERABLE_INTERVAL)
+        while need >= selection_floor and eligible_index < len(eligible):
             row = eligible[eligible_index]
             source_start = float(row.get("source_start") or 0)
             source_end = float(row.get("source_end") or 0)
@@ -3809,7 +3839,16 @@ def _make_active_speaker_plan(source: Path, source_info: dict, scenes: list[dict
             if current >= source_end - 0.04:
                 eligible_index += 1
                 continue
-            take = min(need, source_end - current)
+            remaining = source_end - current
+            # Do not manufacture a sub-100ms capacity tail at a Director
+            # block boundary.  Such a fragment cannot carry bounded source
+            # audio preservation evidence; the next confirmed interval is
+            # still eligible and the selected source remains source-backed.
+            if remaining < 0.10:
+                row["_cursor"] = round(source_end, 3)
+                eligible_index += 1
+                continue
+            take = min(need, remaining)
             points = cinematic_active_speaker.crop_points_for_interval(row, current, current + take)
             if len(points) < 2:
                 eligible_index += 1
@@ -3853,13 +3892,21 @@ def _make_active_speaker_plan(source: Path, source_info: dict, scenes: list[dict
                                          "dynamic_zoom": "off", "speed_ramp": "off"},
                              "music_phase": role or "active_speaker", "caption_window": {"start": round(cursor_time, 3),
                                                                                               "end": round(cursor_time + segment_duration, 3)},
-                             "selection_reason": "Director block implemented by confirmed source-backed active-speaker interval"})
+                             "selection_reason": "Director block implemented by confirmed source-backed active-speaker interval",
+                             "terminal_capacity_tail": bool(block_number == len(original_sequence["block_ids"]) - 1 and
+                                                              segment_duration < ACTIVE_SPEAKER_MIN_RENDERABLE_INTERVAL)})
             cursor_time += segment_duration
             need -= take
             row["_cursor"] = round(current + take, 3)
             if row["_cursor"] >= source_end - 0.04:
                 eligible_index += 1
         actual = round(sum(float(x["timeline_out"]) - float(x["timeline_in"]) for x in segments[block_start_count:]), 3)
+        if 0.0 < need < ACTIVE_SPEAKER_MIN_RENDERABLE_INTERVAL:
+            # Carry a sub-floor remainder into the next Director block rather
+            # than emitting a tiny tail.  This preserves the requested total
+            # while keeping every rendered source interval independently
+            # measurable for face, audio, and caption evidence.
+            carry = need
         effective_rows[block_number]["implementation_status"] = "IMPLEMENTED" if actual > 0 else "BLOCKED"
         if actual <= 0:
             effective_rows[block_number]["fallback_reason"] = "no confirmed active-speaker capacity for this Director block"
@@ -3880,11 +3927,16 @@ def _make_active_speaker_plan(source: Path, source_info: dict, scenes: list[dict
         warnings.append("A 45-second strict vertical result was not possible without forbidden fallback; this plan is a shorter valid draft.")
     actual_block_order = list(dict.fromkeys(str(segment.get("semantic_block_id")) for segment in segments))
     selected_block_order = [str(row["block_id"]) for row in selected_blocks]
+    terminal_tails = [segment for segment in segments if segment.get("terminal_capacity_tail")]
     diagnostics = {"timeline_version": TIMELINE_VERSION, "planning_mode": "active_speaker_vertical",
                    "active_speaker_index_version": index.get("version"), "active_speaker_eligible_seconds": available,
                    "requested_duration": requested, "planned_duration": total, "director_blocks": capacity_rows,
                    "director_order_preserved": actual_block_order == selected_block_order,
-                   "forbidden_fallbacks": [], "source_bound_capacity_repair": True}
+                   "forbidden_fallbacks": [], "source_bound_capacity_repair": True,
+                   "terminal_capacity_tail_count": len(terminal_tails),
+                   "terminal_capacity_tail_seconds": round(sum(float(row.get("timeline_out") or 0) -
+                                                               float(row.get("timeline_in") or 0)
+                                                               for row in terminal_tails), 3)}
     plan = {"planner_version": PLANNER_VERSION, "semantic_version": SEMANTIC_VERSION, "source_name": source.name,
             "source_duration": round(float(source_info["duration"]), 3), "track_id": (music or {}).get("track_id", ""),
             "track_title": (music or {}).get("title", "Original Audio" if options["music_source"] == "original_audio" else ""),
@@ -5370,15 +5422,22 @@ def _attach_vad_audio_windows(source: Path, plan: dict, options: dict, dialogue:
         focus_end = float(window.get("source_e") or focus_start)
         vad = _source_vad_window(source, ordinal, source_in, source_out, focus_start, focus_end)
         vad_start, vad_end = float(vad["source_s"]), float(vad["source_e"])
+        # VAD is an activity boundary, not a transcription boundary.  Keep
+        # every canonical source-time ASR word and union it with the measured
+        # VAD interval; a short VAD result must never erase proven speech.
+        asr_start = max(source_in, min(source_out, focus_start))
+        asr_end = max(source_in, min(source_out, focus_end))
+        speech_start = min(vad_start, asr_start)
+        speech_end = max(vad_end, asr_end)
         speed = max(0.01, float(segment.get("playback_speed") or 1.0))
-        timeline_start = float(segment.get("timeline_in") or 0) + (vad_start - source_in) / speed
-        timeline_end = float(segment.get("timeline_in") or 0) + (vad_end - source_in) / speed
+        timeline_start = float(segment.get("timeline_in") or 0) + (speech_start - source_in) / speed
+        timeline_end = float(segment.get("timeline_in") or 0) + (speech_end - source_in) / speed
         item = {"start": round(max(float(segment.get("timeline_in") or 0), timeline_start), 3),
                 "end": round(min(float(segment.get("timeline_out") or timeline_end), timeline_end), 3),
                 "source_segment": str(window.get("source_segment") or ""),
-                "source_s": round(vad_start, 3), "source_e": round(vad_end, 3),
+                "source_s": round(speech_start, 3), "source_e": round(speech_end, 3),
                 "asr_source_s": window.get("source_s"), "asr_source_e": window.get("source_e"),
-                "vad": vad}
+                "vad": vad, "source_audio_bound": "union_vad_and_canonical_asr_interval"}
         if item["end"] > item["start"]:
             audio_windows.append(item)
             evidence.append(vad)
@@ -6526,6 +6585,23 @@ def _ffmpeg_cancel(cmd: list[str], cancel=None):
         raise RuntimeError(f"FFmpeg render failed: {stderr[-1200:]}")
 
 
+def _ffmpeg_supports_filter_complex_script() -> bool:
+    """Detect the graph-file option while keeping old local FFmpeg usable."""
+    global _FILTER_COMPLEX_SCRIPT_SUPPORT
+    if _FILTER_COMPLEX_SCRIPT_SUPPORT is not None:
+        return bool(_FILTER_COMPLEX_SCRIPT_SUPPORT)
+    try:
+        completed = subprocess.run(["ffmpeg", "-hide_banner", "-h", "full"],
+                                   capture_output=True, text=True, encoding="utf-8",
+                                   errors="replace", timeout=20,
+                                   creationflags=_NO_WINDOW, check=False)
+        help_text = f"{completed.stdout}\n{completed.stderr}".lower()
+        _FILTER_COMPLEX_SCRIPT_SUPPORT = "filter_complex_script" in help_text
+    except (OSError, subprocess.SubprocessError):
+        _FILTER_COMPLEX_SCRIPT_SUPPORT = False
+    return bool(_FILTER_COMPLEX_SCRIPT_SUPPORT)
+
+
 _audio_samples = cinematic_audio.samples
 _audio_stereo_samples = cinematic_audio.stereo_samples
 _energy_vad_windows = cinematic_audio.energy_vad_windows
@@ -7356,6 +7432,39 @@ def _require_dialogue_and_captions(plan: dict, options: dict, captions_ass: Path
             raise ValueError("Requested subtitles are missing: no recognized dialogue or ASS Dialogue events.")
 
 
+def _caption_covers_speech_window(window: dict, phrases: list[dict]) -> tuple[bool, str]:
+    """Match captions to a retained VAD window without dropping source audio.
+
+    A source VAD interval can end exactly where the first ASR word begins.
+    That boundary is not evidence that the audio was silent, so accept only
+    an exact source-segment adjacency to the persisted phrase; unrelated
+    captions never satisfy the check.
+    """
+    start = float(window.get("start") or 0)
+    end = float(window.get("end") or 0)
+    source_segment = str(window.get("source_segment") or "")
+    source_start = window.get("source_s")
+    source_end = window.get("source_e")
+    for phrase in phrases or []:
+        if float(phrase.get("end") or 0) > start and float(phrase.get("start") or 0) < end:
+            return True, "timeline_overlap"
+        phrase_sources = [str(value) for value in (phrase.get("source_segments") or []) if value]
+        if phrase.get("source_segment"):
+            phrase_sources.append(str(phrase.get("source_segment")))
+        if source_segment and source_segment not in phrase_sources:
+            continue
+        try:
+            phrase_source_start = phrase.get("source_s", phrase.get("source_start"))
+            phrase_source_end = phrase.get("source_e", phrase.get("source_end"))
+            if source_start is not None and phrase_source_start is not None and abs(float(source_start) - float(phrase_source_end)) <= 0.01:
+                return True, "source_boundary_adjacency"
+            if source_end is not None and phrase_source_end is not None and abs(float(source_end) - float(phrase_source_start)) <= 0.01:
+                return True, "source_boundary_adjacency"
+        except (TypeError, ValueError):
+            continue
+    return False, "uncovered"
+
+
 def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict, output: Path,
                 captions_ass: Path | None = None, cancel=None) -> dict:
     errors = validate_plan(plan, float(plan.get("source_duration") or 0))
@@ -7527,7 +7636,13 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
         # frame clock.  Without an explicit timebase, concat can emit a
         # microsecond clock while a later source remains at 1/FPS, which
         # makes xfade fail before any frame is written.
-        video_chain = f"[{i}:v]setpts=PTS/{speed:.5f},fps={FPS},settb=1/{FPS},setpts=N"
+        # Bound each decoded input before concat.  Input-side -t is only an
+        # I/O bound and can decode an extra frame at a Matroska timestamp
+        # boundary; without this filter concat can expose that tail at the
+        # next timeline position.
+        video_duration = max(0.0, float(seg["timeline_out"]) - float(seg["timeline_in"]))
+        video_chain = (f"[{i}:v]setpts=PTS/{speed:.5f},fps={FPS},settb=1/{FPS},"
+                       f"trim=duration={video_duration:.3f},setpts=N")
         if safe_letterbox:
             # Keep the source aspect ratio but replace dominant black bars by
             # a blurred, dimmed version of the same frame.
@@ -7666,7 +7781,20 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
         audio = "aout"
     filter_graph = ";".join(filters)
     (output.parent / "render-filter-graph.txt").write_text(filter_graph, encoding="utf-8")
-    cmd += ["-filter_complex", filter_graph, "-map", "[vout]"]
+    # Keep the filter graph out of the Windows command line. Full-source
+    # Active Speaker plans can contain hundreds of source-bound segments;
+    # passing the graph inline then fails before FFmpeg starts with WinError
+    # 206. The persisted graph is the exact same bytes used by FFmpeg.
+    filter_graph_path = output.parent / "render-filter-graph.txt"
+    if _ffmpeg_supports_filter_complex_script():
+        cmd += ["-filter_complex_script", str(filter_graph_path.resolve())]
+    else:
+        # Older system FFmpeg builds used by the local regression harness do
+        # not expose the graph-file option. Their fixtures are intentionally
+        # short enough for the inline graph; production full-source renders
+        # run with a capability-checked FFmpeg that uses the file above.
+        cmd += ["-filter_complex", filter_graph]
+    cmd += ["-map", "[vout]"]
     if audio:
         cmd += ["-map", f"[{audio}]"]
     else:
@@ -7876,14 +8004,22 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
             if any(float(phrase.get("end") or 0) > float(word.get("s") or 0) and
                    float(phrase.get("start") or 0) < float(word.get("e") or 0)
                    for phrase in caption_phrases or []))
-        uncovered_intervals = [row for row in retained_windows if not any(
-            float(phrase.get("end") or 0) > float(row.get("start") or 0) and
-            float(phrase.get("start") or 0) < float(row.get("end") or 0)
-            for phrase in caption_phrases or [])]
+        uncovered_intervals = []
+        boundary_matches = []
+        for row in retained_windows:
+            covered, reason = _caption_covers_speech_window(row, caption_phrases or [])
+            if not covered:
+                uncovered_intervals.append(row)
+            elif reason == "source_boundary_adjacency":
+                boundary_matches.append({"source_segment": row.get("source_segment"),
+                                         "source_s": row.get("source_s"),
+                                         "source_e": row.get("source_e"),
+                                         "reason": reason})
         caption_coverage = {"version": "cinematic-caption-coverage-6c5",
                             "status": "PASS" if not uncovered_intervals and (not retained_windows or caption_phrases) else "FAIL",
                             "speech_intervals": len(retained_windows), "caption_phrases": len(caption_phrases or []),
                             "uncovered_intervals": uncovered_intervals,
+                            "source_boundary_matches": boundary_matches,
                             "final_asr_word_count": len(final_words), "final_asr_words_covered": covered_final_words,
                             "final_asr_coverage_fraction": round(covered_final_words / len(final_words), 4) if final_words else None,
                             "source": "decoded-final-AAC-ASR-plus-immutable-source-VAD-intervals"}
@@ -10837,13 +10973,9 @@ def _run_job(job: dict):
                             for name in ("ai-request-discovery.json", "ai-request-director.json")))
             if (full_story_search or not dialogue) and options.get("audio_mode") != "music_only" and source_info.get("has_audio"):
                 _update(job, stage="Finding complete dialogue", progress=0.34)
-                if full_story_search:
-                    dialogue = _discover_full_source_dialogue(
-                        source, Path(job["dir"]), source_info, options, existing=dialogue,
-                        cancel=cancelled, progress=analysis_progress)
-                else:
-                    dialogue = _discover_dialogue(source, Path(job["dir"]), source_info, events, options,
-                                                  cancel=cancelled, progress=analysis_progress)
+                dialogue = _discover_full_source_dialogue(
+                    source, Path(job["dir"]), source_info, options, existing=dialogue,
+                    cancel=cancelled, progress=analysis_progress)
                 events = analyze_events(scenes, Path(job["dir"]), dialogue=dialogue, cancel=cancelled,
                                         progress=analysis_progress)
             _write_analysis_provenance(job, scenes, events, dialogue)

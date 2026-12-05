@@ -119,6 +119,11 @@ class SpeechIndexTests(unittest.TestCase):
             self.assertEqual(speech_index.full_source_search_ranges(7200, partial),
                              ([(0, 7200)], "full_audio"))
 
+        near_complete = {**vad, "source_end": 7198.0, "checked_seconds": 7198.0}
+        ranges, scope = speech_index.full_source_search_ranges(7200, near_complete)
+        self.assertEqual(scope, "full_source_vad")
+        self.assertEqual(ranges, [(9.65, 20.35), (6999.65, 7010.35), (7197.65, 7200.0)])
+
     def test_source_search_coverage_counts_unique_seconds_and_missing_windows(self):
         ranges = [(0, 24), (16, 40)]
         first = _hypothesis("asr:0.000:24.000", 0, 24, [], status="unverified")
@@ -130,6 +135,25 @@ class SpeechIndexTests(unittest.TestCase):
         complete = speech_index.search_coverage(ranges, {"hypotheses": [first, second]}, 40)
         self.assertEqual(complete["completed_seconds"], 40)
         self.assertTrue(complete["complete"])
+
+    def test_active_speaker_resolves_only_index_marked_source_wide(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            metadata = {"source_sha256": "source", "audio_track_id": "track", "language": "ru"}
+            bounded = speech_index.build_index(metadata, "film.mkv", 7200,
+                                               [_hypothesis("bounded", 0, 24, [_word("early", 1, 2)])])
+            full = speech_index.build_index(metadata, "film.mkv", 7200,
+                                            [_hypothesis("full", 7000, 7024, [_word("late", 7001, 7002)])])
+            speech_index.atomic_write(root / "speech-index-stage6e1-000000000000000000000000.json", bounded)
+            full["search_scope"] = "full_source"
+            speech_index.atomic_write(root / "speech-index-stage6e1-ffffffffffffffffffffffff.json", full)
+            (root / "dialogue-search.json").write_text(json.dumps({
+                "version": "cinematic-dialogue-search-2", "status": "complete", "search_scope": "full_source",
+                "metadata": metadata,
+            }), encoding="utf-8")
+            data, path = cinematic._active_speaker_index_input({"_active_speaker_source_root": str(root)})
+            self.assertEqual(path.name, "speech-index-stage6e1-ffffffffffffffffffffffff.json")
+            self.assertEqual(data["search_scope"], "full_source")
 
     def test_no_asr_words_remain_unverified_and_no_boundary_is_invented(self):
         index = speech_index.build_index({"cache_key": "k"}, "film.mkv", 5,

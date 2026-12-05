@@ -494,10 +494,17 @@ def full_source_search_ranges(duration: float, vad_result: dict | None = None,
     if limit <= 0:
         return [], "empty_source"
     vad = vad_result if isinstance(vad_result, dict) else {}
+    # A selected audio stream can end a small amount before the container's
+    # video duration (for example, a short video-only tail). Treat that
+    # bounded tail as an explicit unknown/full-audio range instead of
+    # discarding an otherwise complete source-wide VAD pass.
+    vad_tail_tolerance = 2.5
+    vad_end = _number(vad.get("source_end"), -1.0)
+    vad_checked = _number(vad.get("checked_seconds"), -1.0)
     complete = (vad.get("status") == "complete"
                 and abs(_number(vad.get("source_start"), -1.0)) <= 0.001
-                and _number(vad.get("source_end")) >= limit - 0.02
-                and _number(vad.get("checked_seconds")) >= limit - 0.02)
+                and vad_end >= limit - vad_tail_tolerance
+                and vad_checked >= limit - vad_tail_tolerance)
     if not complete:
         return [(0.0, limit)], "full_audio"
     positive = []
@@ -512,6 +519,8 @@ def full_source_search_ranges(duration: float, vad_result: dict | None = None,
         return [(0.0, limit)], "full_audio"
     positive.extend({"start": word["s"], "end": word["e"]}
                     for word in normalise_words(words) if word["s"] < limit)
+    if vad_end < limit:
+        positive.append({"start": max(0.0, vad_end), "end": limit})
     return source_intervals(positive, limit, padding=0.35), "full_source_vad"
 
 

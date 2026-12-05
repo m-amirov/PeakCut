@@ -1,9 +1,10 @@
 """Replay the saved cinematic job with the strict active-speaker contract.
 
 The command is local-only: it reuses the saved Discovery/Director answer and
-the existing source analysis, runs the local Light-ASD/YuNet eligibility pass,
-and renders only confirmed source-bound intervals.  It never calls an AI
-provider and refuses to overwrite an existing result.
+the existing source analysis, refreshes or reuses the complete canonical
+source speech index, runs the local Light-ASD/YuNet eligibility pass, and
+renders only confirmed source-bound intervals.  It never calls an AI provider
+and refuses to overwrite an existing result.
 """
 from __future__ import annotations
 
@@ -132,12 +133,17 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Render strict fullscreen active-speaker cinematic montage locally.")
     parser.add_argument("--job-id", required=True)
     parser.add_argument("--user", default="u_local")
+    parser.add_argument("--variant", default="active-speaker-vertical-full-source-v1",
+                        help="Task-owned output directory name under the saved job")
     parser.add_argument("--resume-incomplete", action="store_true",
                         help="Resume evidence collection for this task-owned variant without overwriting its MP4.")
     args = parser.parse_args()
 
     root = REPO / "data" / "users" / args.user / "cinematic" / args.job_id
-    variant = root / "active-speaker-vertical-v1"
+    variant_name = str(args.variant or "").strip()
+    if not variant_name or Path(variant_name).name != variant_name or variant_name in {".", ".."}:
+        raise RuntimeError("--variant must be one directory name under the saved job.")
+    variant = root / variant_name
     output = variant / "result-active-speaker-vertical-v1.mp4"
     if variant.exists() and not args.resume_incomplete:
         raise RuntimeError(f"Refusing to overwrite existing variant directory: {variant}")
@@ -172,14 +178,23 @@ def main() -> int:
     source_hash = sha256(source)
 
     copied = []
-    for pattern in ("speech-index-stage6e1-*.json", "scene-analysis.json", "event-analysis.json", "music-analysis.json"):
+    for pattern in ("speech-index-stage6e1-*.json", "dialogue-search.json", "scene-analysis.json",
+                    "event-analysis.json", "music-analysis.json"):
         for path in root.glob(pattern):
-            shutil.copy2(path, variant / path.name)
+            destination = variant / path.name
+            if args.resume_incomplete and destination.is_file():
+                copied.append(f"{path.name}:preserved")
+                continue
+            shutil.copy2(path, destination)
             copied.append(path.name)
     for name in paid_names:
         path = root / name
         if path.is_file():
-            shutil.copy2(path, variant / path.name)
+            destination = variant / path.name
+            if args.resume_incomplete and destination.is_file():
+                copied.append(f"{path.name}:preserved")
+                continue
+            shutil.copy2(path, destination)
             copied.append(path.name)
 
     saved_options = job.get("effective_options") or job.get("options") or {}
@@ -189,6 +204,10 @@ def main() -> int:
                     "_active_speaker_source_root": str(variant.resolve()),
                     "_active_speaker_index_path": str((variant / "active-speaker-index.json").resolve())})
     source_info = cinematic.validate_video(source)
+    # The current active-speaker pass must be bound to source-wide speech
+    # evidence.  This is local ASR/VAD only; it does not touch provider files
+    # or the AI budget ledger.  The helper reuses a complete compatible index.
+    cinematic._discover_full_source_dialogue(source, variant, source_info, options, existing=[])
     music = job.get("selected_music") if isinstance(job.get("selected_music"), dict) else None
     music_path = Path(str((music or {}).get("path") or "")) if music else None
     if music_path and not music_path.is_file():

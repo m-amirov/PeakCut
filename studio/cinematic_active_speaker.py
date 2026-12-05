@@ -24,7 +24,7 @@ import soundfile as sf
 from . import cinematic_contract, cinematic_stage6c
 
 
-VERSION = "cinematic-active-speaker-lightasd-7"
+VERSION = "cinematic-active-speaker-lightasd-8"
 DETECTION_FPS = 5.0
 VISUAL_FPS = 25.0
 WINDOW_SECONDS = 1.0
@@ -128,6 +128,26 @@ def _speech_ranges(speech_index: dict | list | None, source_duration: float) -> 
         else:
             merged.append((start, end))
     return merged
+
+
+def _speech_index_provenance(speech_index: dict | list | None) -> dict:
+    """Describe the exact canonical source speech evidence consumed by ASD."""
+    if not isinstance(speech_index, dict):
+        return {"scope": "missing", "status": "NOT_AVAILABLE", "fingerprint": "",
+                "word_count": 0, "interval_count": 0, "source_duration_seconds": 0.0}
+    metadata = speech_index.get("metadata") if isinstance(speech_index.get("metadata"), dict) else {}
+    source = speech_index.get("source") if isinstance(speech_index.get("source"), dict) else {}
+    words = speech_index.get("words") if isinstance(speech_index.get("words"), list) else []
+    intervals = speech_index.get("intervals") if isinstance(speech_index.get("intervals"), list) else []
+    payload = {"metadata": metadata, "intervals": intervals, "words": words,
+               "scope": str(speech_index.get("search_scope") or "")}
+    fingerprint = hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True,
+                                            separators=(",", ":")).encode("utf-8")).hexdigest()
+    scope = str(speech_index.get("search_scope") or "")
+    return {"scope": scope or "unscoped", "status": str(speech_index.get("status") or ""),
+            "fingerprint": fingerprint, "word_count": len(words), "interval_count": len(intervals),
+            "source_duration_seconds": round(float(source.get("duration") or 0), 3),
+            "metadata": metadata}
 
 
 def _frame_stream(source: Path, start: float, end: float, width: int, height: int, fps: float):
@@ -361,13 +381,14 @@ def _build_eligibility(source: Path, source_info: dict, speech_ranges: list[tupl
     if not speech_ranges or not tracks:
         return [], [{"source_start": start, "source_end": end, "status": "REJECTED",
                      "reasons": ["no_face_tracks"]} for start, end in speech_ranges], 0
-    audio_start, audio_end = speech_ranges[0][0], speech_ranges[-1][1]
-    mfcc = _mfcc(_audio_samples(source, max(0.0, audio_start - 0.2), audio_end + 0.2, audio_ordinal=audio_ordinal))
     selected_windows = []
     rejected_windows = []
     switches = 0
     previous_track = None
     for range_start, range_end in speech_ranges:
+        audio_origin = max(0.0, range_start - 0.2)
+        mfcc = _mfcc(_audio_samples(source, audio_origin, range_end + 0.2,
+                                    audio_ordinal=audio_ordinal))
         rows = collections.deque(maxlen=WINDOW_FRAMES)
         last_eval = range_start
         for timestamp, frame in _frame_stream(source, max(0.0, range_start - 0.02), range_end + 0.02,
@@ -384,9 +405,9 @@ def _build_eligibility(source: Path, source_info: dict, speech_ranges: list[tupl
             rows.append({"time": timestamp, "crops": crops})
             if len(rows) < WINDOW_FRAMES or timestamp + 1e-4 < last_eval:
                 continue
-            audio_index = max(0, int(round((last_eval - (audio_start - 0.2)) * 100)))
+            audio_index = max(0, int(round((last_eval - audio_origin) * 100)))
             audio_window = mfcc[audio_index:audio_index + 100]
-            candidates = _score_window(audio_window, list(rows), tracks, last_eval, audio_start)
+            candidates = _score_window(audio_window, list(rows), tracks, last_eval, range_start)
             last_eval += WINDOW_STRIDE
             if not candidates:
                 rejected_windows.append({"source_start": round(last_eval - WINDOW_STRIDE, 3),
@@ -501,12 +522,70 @@ def _build_eligibility(source: Path, source_info: dict, speech_ranges: list[tupl
     return by_event, rejected_windows, switches
 
 
+def _bound_eligible_intervals_to_face_observations(result: dict) -> dict:
+    """Fail closed when an ASD window outlives its observed face track.
+
+    Light-ASD evidence is window-level, but the strict vertical crop must not
+    extrapolate a face trajectory through a cut or a detector gap.  Keep only
+    the source-time portion for which the selected track has actual YuNet
+    observations; the next confirmed interval remains available to planning.
+    """
+    if not isinstance(result, dict):
+        return result
+    bounded, rejected = [], list(result.get("rejected_intervals") or [])
+    changed = False
+    for original in result.get("eligible_intervals") or []:
+        row = dict(original)
+        points = [dict(point) for point in (row.get("crop_trajectory") or {}).get("points") or []
+                  if isinstance(point, dict) and point.get("time") is not None]
+        if not points:
+            bounded.append(row)
+            continue
+        points.sort(key=lambda point: float(point.get("time") or 0))
+        original_start = float(row.get("source_start") or 0)
+        original_end = float(row.get("source_end") or 0)
+        start = max(original_start, float(points[0].get("time") or original_start))
+        end = min(original_end, float(points[-1].get("time") or original_end))
+        if end <= start + 0.05:
+            rejected.append({**row, "status": "REJECTED",
+                             "rejection_reasons": ["face_track_observation_span_too_short"]})
+            changed = True
+            continue
+        if abs(start - original_start) > 0.001 or abs(end - original_end) > 0.001:
+            changed = True
+        row["source_start"], row["source_end"] = round(start, 3), round(end, 3)
+        row["available_duration"] = round(end - start, 3)
+        row["speech_interval"] = {**(row.get("speech_interval") or {}),
+                                   "start": round(start, 3), "end": round(end, 3)}
+        trajectory = {**(row.get("crop_trajectory") or {}),
+                      "points": [point for point in points
+                                 if start - 0.001 <= float(point.get("time") or 0) <= end + 0.001],
+                      "bounded_to_face_observations": True}
+        row["crop_trajectory"] = trajectory
+        row["active_speaker_evidence"] = {**(row.get("active_speaker_evidence") or {}),
+                                           "bounded_source_start": round(start, 3),
+                                           "bounded_source_end": round(end, 3),
+                                           "bounded_to_face_observations": True}
+        bounded.append(row)
+    if changed:
+        result["eligible_intervals"] = bounded
+        result["rejected_intervals"] = rejected
+        result["eligible_seconds"] = round(sum(float(row.get("available_duration") or 0)
+                                                for row in bounded), 3)
+        result["excluded_seconds"] = round(sum(max(0.0, float(row.get("source_end") or 0) -
+                                                    float(row.get("source_start") or 0))
+                                             for row in rejected if row.get("source_end") is not None), 3)
+        result["eligibility_bound"] = "face_track_observation_span"
+    return result
+
+
 def analyze(source: Path, source_info: dict, scenes: list[dict], events: list[dict], speech_index: dict | list | None,
             cache_path: Path | None = None, cancel=None) -> dict:
     source = Path(source)
     source_duration = float(source_info.get("duration") or 0)
     source_sha = _sha256(source)
     speech_metadata = speech_index.get("metadata") if isinstance(speech_index, dict) else {}
+    speech_provenance = _speech_index_provenance(speech_index)
     source_streams = source_info.get("audio_streams") or []
     source_audio_ordinal = 0
     source_audio_reason = "selected speech-index audio track"
@@ -518,23 +597,51 @@ def analyze(source: Path, source_info: dict, scenes: list[dict], events: list[di
             source_audio_ordinal = int(original.get("audio_ordinal") or 0)
             source_audio_reason = "original synchronized source audio selected because the cached speech track is dubbed"
     settings = {"version": VERSION, "source_sha256": source_sha, "speech_index_version": speech_index.get("version") if isinstance(speech_index, dict) else "",
+                "speech_index_scope": speech_provenance["scope"],
+                "speech_index_status": speech_provenance["status"],
+                "speech_index_fingerprint": speech_provenance["fingerprint"],
                 "detection_fps": DETECTION_FPS, "visual_fps": VISUAL_FPS, "window_seconds": WINDOW_SECONDS,
                 "model_sha256": model_provenance().get("onnx_sha256"), "audio_ordinal": source_audio_ordinal}
     if cache_path and cache_path.is_file():
         try:
             cached = json.loads(cache_path.read_text(encoding="utf-8"))
             if cached.get("settings") == settings:
+                expected_scope = ("full_source_canonical_speech_index"
+                                  if speech_provenance["scope"] in {"full_audio", "full_source", "full_source_vad"}
+                                  else "canonical_speech_index_scope_unproven")
+                if cached.get("analysis_scope") != expected_scope:
+                    # Migrate metadata-only cache records produced before
+                    # full_audio became an explicit source-wide scope. The
+                    # underlying ASD evidence and settings are unchanged.
+                    cached["analysis_scope"] = expected_scope
+                    cached["speech_ranges_source"] = "canonical_speech_index.intervals"
+                    cached["event_pool_used_for_ranges"] = False
+                    cache_path.write_text(json.dumps(cached, ensure_ascii=False, indent=1), encoding="utf-8")
+                bounded_cached = _bound_eligible_intervals_to_face_observations(cached)
+                if bounded_cached is not cached or bounded_cached.get("eligibility_bound"):
+                    cache_path.write_text(json.dumps(bounded_cached, ensure_ascii=False, indent=1), encoding="utf-8")
+                    cached = bounded_cached
                 cached["cache_reused"] = True
                 return cached
         except (OSError, ValueError, TypeError):
             pass
     started = time.monotonic()
     ranges = _speech_ranges(speech_index, source_duration)
+    common = {"speech_index_scope": speech_provenance["scope"],
+              "speech_index_status": speech_provenance["status"],
+              "speech_index_fingerprint": speech_provenance["fingerprint"],
+              "speech_index_word_count": speech_provenance["word_count"],
+              "speech_index_interval_count": speech_provenance["interval_count"],
+              "speech_index_source_duration_seconds": speech_provenance["source_duration_seconds"],
+              "analysis_scope": "full_source_canonical_speech_index" if speech_provenance["scope"] in {
+                  "full_audio", "full_source", "full_source_vad"} else "canonical_speech_index_scope_unproven",
+              "speech_ranges_source": "canonical_speech_index.intervals",
+              "event_pool_used_for_ranges": False}
     if not ranges:
         result = {"version": VERSION, "status": "BLOCKED_NO_SPEECH_INTERVALS", "settings": settings,
                   "model_provenance": model_provenance(), "diarization_status": "NOT_AVAILABLE",
                   "speech_intervals": [], "eligible_intervals": [], "rejected_intervals": [],
-                  "eligible_seconds": 0.0, "analysis_seconds": round(time.monotonic() - started, 3)}
+                  "eligible_seconds": 0.0, "analysis_seconds": round(time.monotonic() - started, 3), **common}
     else:
         tracks, bars = _detect_tracks(source, ranges, int(source_info.get("width") or 0), int(source_info.get("height") or 0), cancel=cancel)
         eligible, rejected, switches = _build_eligibility(source, source_info, ranges, tracks, bars, scenes, events,
@@ -551,10 +658,11 @@ def analyze(source: Path, source_info: dict, scenes: list[dict], events: list[di
                   "excluded_seconds": round(sum(max(0.0, float(row.get("source_end") or 0) - float(row.get("source_start") or 0))
                                                for row in rejected if row.get("source_end") is not None), 3),
                   "speaker_switch_count": switches,
-                  "association_summary": {"confirmed": len(eligible), "rejected": len(rejected),
-                                          "active_speaker_model": "Light-ASD", "face_detector": "YuNet",
-                                          "speaker_diarization": "NOT_AVAILABLE"},
-                  "analysis_seconds": round(time.monotonic() - started, 3)}
+                   "association_summary": {"confirmed": len(eligible), "rejected": len(rejected),
+                                           "active_speaker_model": "Light-ASD", "face_detector": "YuNet",
+                                           "speaker_diarization": "NOT_AVAILABLE"},
+                   "analysis_seconds": round(time.monotonic() - started, 3), **common}
+        result = _bound_eligible_intervals_to_face_observations(result)
     result["cache_reused"] = False
     if cache_path:
         cache_path.parent.mkdir(parents=True, exist_ok=True)
@@ -579,6 +687,33 @@ def crop_points_for_interval(row: dict, start: float, end: float) -> list[dict]:
     return points
 
 
+def _decoded_face_detection(detector, frame) -> tuple[int, float | None]:
+    """Detect a face at native and bounded rescaled views with one threshold.
+
+    Large close-ups and motion-blurred faces can be missed at the encoded
+    1080x1920 view even when YuNet detects the same frame after rescaling.
+    Rescaling is a detector robustness measure; the strict confidence
+    threshold remains the model's configured 0.55 and no visual fallback is
+    accepted.
+    """
+    import cv2
+
+    height, width = frame.shape[:2]
+    for scale in (1.0, 0.5, 2.0):
+        if scale == 1.0:
+            candidate = frame
+        else:
+            candidate = cv2.resize(frame, (max(1, int(round(width * scale))),
+                                           max(1, int(round(height * scale)))),
+                                   interpolation=cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LINEAR)
+        detector.setInputSize((candidate.shape[1], candidate.shape[0]))
+        _status, faces = detector.detect(candidate)
+        count = int(len(faces) if faces is not None else 0)
+        if count:
+            return count, scale
+    return 0, None
+
+
 def verify_decoded_output(output: Path, plan: dict, crop_rows: list[dict]) -> dict:
     """Mechanical decoded-frame check for strict Story output.
 
@@ -593,8 +728,13 @@ def verify_decoded_output(output: Path, plan: dict, crop_rows: list[dict]) -> di
     if total <= 0:
         return {"status": "BLOCKED", "reason": "decoded_frame_count_zero", "checked_frames": 0}
     detector = cv2.FaceDetectorYN.create(str(YUNET_PATH), "", (1080, 1920), 0.55, 0.3, 5000)
-    samples = sorted(set([0, max(0, total // 2), max(0, total - 1)] +
-                         [min(total - 1, int(round((float(row.get("timeline_in") or 0) * fps)))) for row in crop_rows]))
+    # Sample the interior of every source-backed segment.  Exact segment
+    # boundaries are hard-cut decode frames and may legitimately contain the
+    # outgoing/incoming shot rather than the confirmed speaking face.
+    samples = sorted(set([max(0, total // 2)] + [
+        min(total - 1, max(0, int(round(((float(row.get("timeline_in") or 0) +
+                                          float(row.get("timeline_out") or 0)) * 0.5) * fps))))
+        for row in crop_rows]))
     rows, failures = [], []
     for frame_index in samples:
         capture.set(cv2.CAP_PROP_POS_FRAMES, frame_index)
@@ -606,20 +746,20 @@ def verify_decoded_output(output: Path, plan: dict, crop_rows: list[dict]) -> di
         edge = np.concatenate((gray[:4, :].reshape(-1), gray[-4:, :].reshape(-1),
                                gray[:, :4].reshape(-1), gray[:, -4:].reshape(-1)))
         black_fraction = float(np.mean(edge < 12))
-        detector.setInputSize((frame.shape[1], frame.shape[0]))
-        _status, faces = detector.detect(frame)
+        face_count, detector_scale = _decoded_face_detection(detector, frame)
         rows.append({"frame": frame_index, "time": round(frame_index / fps, 3),
-                     "edge_black_fraction": round(black_fraction, 5), "face_count": int(len(faces) if faces is not None else 0)})
+                     "edge_black_fraction": round(black_fraction, 5), "face_count": face_count,
+                     "detector_scale": detector_scale})
         edge_std = float(np.std(edge))
         # A dark source scene is not a padding failure.  Only reject a nearly
         # uniform black border; source-bar eligibility is checked separately
         # from the source analysis artifact.
-        if (black_fraction > 0.98 and edge_std < 5.0) or faces is None or len(faces) == 0:
+        if (black_fraction > 0.98 and edge_std < 5.0) or face_count == 0:
             failures.append({"frame": frame_index, "reason": "black_padding_or_missing_face",
                              "edge_black_fraction": round(black_fraction, 5),
                              "edge_std": round(edge_std, 5),
-                             "face_count": int(len(faces) if faces is not None else 0)})
+                             "face_count": face_count, "detector_scale": detector_scale})
     capture.release()
-    return {"version": "cinematic-active-speaker-decoded-1", "status": "PASS" if not failures else "BLOCKED",
+    return {"version": "cinematic-active-speaker-decoded-3", "status": "PASS" if not failures else "BLOCKED",
             "checked_frames": len(rows), "rows": rows, "failures": failures,
-            "method": "FFmpeg-decoded output frames, edge-black check and YuNet face presence"}
+            "method": "FFmpeg-decoded output frames, edge-black check and multi-scale YuNet face presence at confidence 0.55"}

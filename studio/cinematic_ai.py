@@ -215,9 +215,13 @@ def ask_with_budget(job: dict, options: dict, prompt: str, *, purpose: str,
     if estimate.get("status") != "AVAILABLE":
         artifact.update(status="BLOCKED", block_reason=estimate.get("reason", "cost_estimate_unavailable"))
         write_request_artifact(job, purpose, artifact)
-        ledger.reserve(request_key=key, purpose=ledger_purpose, model=model, estimated_cost_usd=None,
-                       input_tokens=estimate.get("input_tokens"), output_tokens=limit, multimodal=multimodal,
-                       image_billing_available=False)
+        try:
+            ledger.reserve(request_key=key, purpose=ledger_purpose, model=model, estimated_cost_usd=None,
+                          input_tokens=estimate.get("input_tokens"), output_tokens=limit, multimodal=multimodal,
+                          image_billing_available=False)
+        except ai_budget.BudgetBlocked:
+            pass
+        raise ai_budget.BudgetBlocked("AI request blocked: " + str(estimate.get("reason") or "cost_estimate_unavailable"))
     try:
         reservation = ledger.reserve(request_key=key, purpose=ledger_purpose, model=model,
                                      estimated_cost_usd=estimate.get("max_expected_usd"),
@@ -257,7 +261,13 @@ def ask_with_budget(job: dict, options: dict, prompt: str, *, purpose: str,
         artifact.update(status="FAILED", error=str(exc)[:240], paid_call_made=True,
                         failure_kind=failure_kind, http_status=getattr(exc, "status_code", None),
                         audit=provider_metadata, provider_metadata=provider_metadata)
-        write_request_artifact(job, purpose, artifact)
+        try:
+            write_request_artifact(job, purpose, artifact)
+        except OSError:
+            # Preserve the provider failure as the raised exception, but never
+            # leave a paid reservation stranded merely because diagnostics are
+            # not writable.  The ledger remains the durable cost boundary.
+            pass
         # Missing usage is unknown; the ledger conservatively accounts the reservation.
         ledger.settle(reservation["reservation_id"], status="failed", error=str(exc),
                       actual_cost_usd=provider_metadata.get("provider_cost_usd"),

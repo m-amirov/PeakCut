@@ -46,6 +46,11 @@ ANALYSIS_BATCH_MAX_GAP_SECONDS = 2.0
 PROGRESSIVE_MAX_DIALOGUE_GAP_SECONDS = 2.0
 PROGRESSIVE_POOL_MULTIPLIER = 1.35
 PROGRESSIVE_INITIAL_SOURCE_SECONDS = 120.0
+PROGRESSIVE_SEARCH_VERSION = "active-speaker-progressive-search-2"
+# Bump this when the elementary-span conflict resolution changes.  A prior
+# checkpoint may have discarded an entire speaker group, so the affected
+# source ranges must be decoded again under the new partition contract.
+SPEAKER_PARTITION_VERSION = "lightasd-speaker-partition-2"
 # Keep this below the dialogue-unit split threshold (0.55s) while allowing a
 # frame/word boundary pause to be verified by the dense face-track pass.
 NATURAL_PAUSE_MAX_SECONDS = 0.50
@@ -396,6 +401,54 @@ def complete_conversation_windows(blocks, covered_unit_ids, target_duration, fps
     return sorted(windows, key=lambda row: (abs(row["estimated_frames"] - target_frames),
                                              row["source_end"] - row["source_start"],
                                              row["source_start"], tuple(row["unit_ids"])))
+
+
+def _checkpoint_reanalysis_ranges(persisted: dict | None, candidate_results: list[dict],
+                                  ranked: list[dict]) -> dict[str, list[tuple[float, float]]]:
+    """Select only source ranges affected by an older speaker partition pass.
+
+    A compatible checkpoint is useful evidence, but old candidate summaries and
+    eligible intervals cannot prove that the corrected overlap partition kept
+    uncontested spans.  Recheck candidates that previously produced complete
+    units or were explicitly selected for boundary refinement; leave unrelated
+    ranges resumable and untouched.
+    """
+    if not isinstance(persisted, dict):
+        return {}
+    progressive = persisted.get("progressive_search") if isinstance(persisted.get("progressive_search"), dict) else {}
+    refinement = persisted.get("eligibility_refinement") if isinstance(persisted.get("eligibility_refinement"), dict) else {}
+    stale = (progressive.get("version") != PROGRESSIVE_SEARCH_VERSION or
+             refinement.get("version") != REFINEMENT_VERSION or
+             any(not isinstance(row.get("inference_window"), dict)
+                 for row in persisted.get("eligible_intervals") or [] if isinstance(row, dict)))
+    if not stale:
+        return {}
+    ranked_by_id = {str(row.get("candidate_id")): row for row in ranked or []}
+    refinement_ranges = []
+    for row in refinement.get("selected_units") or []:
+        try:
+            start, end = float(row.get("source_start")), float(row.get("source_end"))
+        except (AttributeError, TypeError, ValueError):
+            continue
+        if end > start:
+            refinement_ranges.append((start, end))
+    selected = {}
+    for summary in candidate_results or []:
+        if not isinstance(summary, dict):
+            continue
+        candidate_id = str(summary.get("candidate_id") or "")
+        candidate = ranked_by_id.get(candidate_id)
+        if not candidate:
+            continue
+        ranges = _normalise_ranges(candidate.get("source_ranges"))
+        if not ranges:
+            continue
+        has_complete_proof = bool(summary.get("confirmed_complete_dialogue_unit_ids"))
+        touches_refinement = any(max(left, start) < min(right, end)
+                                 for left, right in ranges for start, end in refinement_ranges)
+        if has_complete_proof or touches_refinement:
+            selected[candidate_id] = ranges
+    return selected
 
 
 def _speech_ranges(speech_index: dict | list | None, source_duration: float) -> list[tuple[float, float]]:
@@ -1449,7 +1502,8 @@ def refine_dialogue_units(source: Path, source_info: dict, scenes: list[dict], e
 
 def analyze(source: Path, source_info: dict, scenes: list[dict], events: list[dict], speech_index: dict | list | None,
             cache_path: Path | None = None, cancel=None, analysis_ranges: list[tuple[float, float]] | None = None,
-            progress=None, source_sha256=None) -> dict:
+            progress=None, source_sha256=None,
+            force_analysis_ranges: list[tuple[float, float]] | None = None) -> dict:
     """Run source-bound ASD, resumably and optionally over selected ranges only.
 
     ``analysis_ranges`` is a progressive-search scope, never a replacement for
@@ -1507,6 +1561,7 @@ def analyze(source: Path, source_info: dict, scenes: list[dict], events: list[di
                 "audio_time_offset_seconds": round(audio_time_offset, 6),
                 "audio_alignment_status": timestamp_alignment.get("status", "BLOCKED"),
                 "audio_content_alignment_status": content_alignment.get("status"),
+                "speaker_partition_version": SPEAKER_PARTITION_VERSION,
                 "audio_content_alignment_lag_seconds": content_alignment.get("lag_seconds")}
     started = time.monotonic()
     cached = None
@@ -1533,6 +1588,11 @@ def analyze(source: Path, source_info: dict, scenes: list[dict], events: list[di
                 for key in ("audio_content_alignment_status", "audio_content_alignment_lag_seconds"):
                     comparable_settings.pop(key, None)
                     comparable_cached_settings.pop(key, None)
+                # The old checkpoint remains useful outside explicitly selected
+                # repair ranges.  Its missing partition version is handled by
+                # ``force_analysis_ranges`` instead of discarding all evidence.
+                comparable_settings.pop("speaker_partition_version", None)
+                comparable_cached_settings.pop("speaker_partition_version", None)
             settings_match = comparable_cached_settings == comparable_settings
             if analysis_mode != "progressive_candidate_ranges":
                 settings_match = settings_match and not (
@@ -1557,6 +1617,22 @@ def analyze(source: Path, source_info: dict, scenes: list[dict], events: list[di
                     return bounded
         except (OSError, ValueError, TypeError):
             cached = None
+    forced_ranges = (_intersect_ranges(canonical_ranges, force_analysis_ranges)
+                     if force_analysis_ranges else [])
+    if forced_ranges and cached is not None:
+        def overlaps_forced(row):
+            try:
+                left, right = float(row.get("source_start")), float(row.get("source_end"))
+            except (AttributeError, TypeError, ValueError):
+                return False
+            return any(min(right, forced_right) > max(left, forced_left) + 0.001
+                       for forced_left, forced_right in forced_ranges)
+
+        completed_ranges = [row for row in completed_ranges
+                            if not any(min(row[1], forced_right) > max(row[0], forced_left) + 0.001
+                                       for forced_left, forced_right in forced_ranges)]
+        eligible = [row for row in eligible if not overlaps_forced(row)]
+        rejected = [row for row in rejected if not overlaps_forced(row)]
     completed_keys = {(round(left, 3), round(right, 3)) for left, right in completed_ranges}
     pending_ranges = [row for row in ranges if not any(left <= row[0] + 0.001 and right >= row[1] - 0.001 for left, right in completed_ranges)]
     common = {"speech_index_scope": speech_provenance["scope"],
@@ -1703,6 +1779,7 @@ def analyze_progressive(source: Path, source_info: dict, scenes: list[dict], eve
     requested_pool = float(target_duration or 45.0)
     candidate_summaries = []
     analyzed_ids = []
+    reanalysis_ranges_by_id = {}
     best_index = None
     started = time.monotonic()
 
@@ -1796,13 +1873,16 @@ def analyze_progressive(source: Path, source_info: dict, scenes: list[dict], eve
                     candidate_summaries = [row for row in candidate_summaries
                                            if str(row.get("candidate_id")) in ranked_by_id and
                                            row.get("complete_dialogue_unit_ids") == ranked_by_id[str(row.get("candidate_id"))].get("complete_dialogue_unit_ids") and
-                                           _normalise_ranges(row.get("source_ranges")) ==
-                                           _normalise_ranges(ranked_by_id[str(row.get("candidate_id"))].get("source_ranges"))]
+                                            _normalise_ranges(row.get("source_ranges")) ==
+                                            _normalise_ranges(ranked_by_id[str(row.get("candidate_id"))].get("source_ranges"))]
                     analyzed_ids = [str(row["candidate_id"]) for row in candidate_summaries]
-                    proof = conversation_probe(persisted) if conversation_probe else None
+                    reanalysis_ranges_by_id = _checkpoint_reanalysis_ranges(
+                        persisted, candidate_summaries, ranked)
+                    proof = (conversation_probe(persisted) if conversation_probe and
+                             not reanalysis_ranges_by_id else None)
                     if proof:
                         persisted["progressive_search"] = {**persisted_search,
-                            "version": "active-speaker-progressive-search-2",
+                            "version": PROGRESSIVE_SEARCH_VERSION,
                             "status": ("VERIFIED_CONVERSATION_READY" if proof.get("exact") else
                                        "NEAR_TARGET_CONVERSATION_READY"), "verified_conversation": proof,
                             "target_duration_seconds": float(target_duration)}
@@ -1816,14 +1896,16 @@ def analyze_progressive(source: Path, source_info: dict, scenes: list[dict], eve
         if cancel and cancel():
             raise RuntimeError("active-speaker progressive analysis cancelled")
         candidate_id = str(candidate.get("candidate_id") or "")
-        if candidate_id in analyzed_ids:
+        force_ranges = reanalysis_ranges_by_id.get(candidate_id)
+        if candidate_id in analyzed_ids and not force_ranges:
             continue
         if progress:
             progress(len(analyzed_ids) / max(1, len(ranked)),
                      "active_speaker_candidate", len(analyzed_ids), len(ranked))
         index = analyze(source, source_info, scenes, events, speech_index,
                         cache_path=cache_path, analysis_ranges=candidate.get("source_ranges") or [],
-                        cancel=cancel, progress=progress, source_sha256=source_sha)
+                        cancel=cancel, progress=progress, source_sha256=source_sha,
+                        force_analysis_ranges=force_ranges)
         candidate_block_ids = {str(value) for value in candidate.get("semantic_block_ids") or []}
         candidate_blocks = [block for block in semantic_blocks or []
                             if str(block.get("id") or "") in candidate_block_ids]
@@ -1882,8 +1964,12 @@ def analyze_progressive(source: Path, source_info: dict, scenes: list[dict], eve
                              "confirmed_eligible_ranges": [[round(left, 3), round(right, 3)]
                                                            for left, right in merged],
                              "checked_source_seconds": round(sum(right - left for left, right in candidate_ranges), 3)}
+        candidate_summaries = [row for row in candidate_summaries
+                               if str(row.get("candidate_id") or "") != candidate_id]
         candidate_summaries.append(candidate_summary)
+        analyzed_ids = [value for value in analyzed_ids if value != candidate_id]
         analyzed_ids.append(candidate_id)
+        reanalysis_ranges_by_id.pop(candidate_id, None)
         covered_units, cumulative_connected_seconds, _exact_connected_seconds = progressive_pool_totals(
             candidate_summaries)
         persisted_pool_seconds = active_index_pool_seconds(index)
@@ -1892,7 +1978,7 @@ def analyze_progressive(source: Path, source_info: dict, scenes: list[dict], eve
         proof = (conversation_probe(index) if conversation_probe and
                  cumulative_connected_seconds >= float(target_duration) - 3.0 else None)
         progressive = {
-            "version": "active-speaker-progressive-search-2",
+            "version": PROGRESSIVE_SEARCH_VERSION,
             "status": (("VERIFIED_CONVERSATION_READY" if proof.get("exact") else
                         "NEAR_TARGET_CONVERSATION_READY") if proof else "SEARCHING"),
             "verified_conversation": proof,
@@ -1928,7 +2014,7 @@ def analyze_progressive(source: Path, source_info: dict, scenes: list[dict], eve
     progressive = dict(best_index.get("progressive_search") or {})
     if progressive.get("status") not in {"VERIFIED_CONVERSATION_READY", "NEAR_TARGET_CONVERSATION_READY"}:
         progressive["status"] = "EXHAUSTED_CANDIDATES_NO_VERIFIED_CONVERSATION"
-        progressive["version"] = "active-speaker-progressive-search-2"
+        progressive["version"] = PROGRESSIVE_SEARCH_VERSION
         progressive.pop("verified_conversation", None)
         progressive["full_source_analysis_complete"] = False
         best_index = dict(best_index)

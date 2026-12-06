@@ -41,6 +41,95 @@ class ActiveSpeakerContractTests(unittest.TestCase):
                          "complete_canonical_dialogue_units_connected_by_source_time")
         self.assertLessEqual(ranked[0]["max_dialogue_gap_seconds"], 2.0)
 
+    def test_stale_checkpoint_rechecks_only_proven_problem_ranges(self):
+        persisted = {
+            "progressive_search": {"version": "active-speaker-progressive-search-1"},
+            "eligibility_refinement": {
+                "version": "lightasd-dialogue-boundary-refinement-1",
+                "selected_units": [{"unit_id": "unit-refined", "source_start": 98.0,
+                                    "source_end": 101.0, "status": "NOT_CONFIRMED"}],
+            },
+            "eligible_intervals": [{"source_start": 10.0, "source_end": 11.0}],
+        }
+        ranked = [
+            {"candidate_id": "candidate-complete", "source_ranges": [[9.0, 21.0]]},
+            {"candidate_id": "candidate-refined", "source_ranges": [[97.0, 102.0]]},
+            {"candidate_id": "candidate-unrelated", "source_ranges": [[200.0, 220.0]]},
+        ]
+        summaries = [
+            {"candidate_id": "candidate-complete", "source_ranges": [[9.0, 21.0]],
+             "confirmed_complete_dialogue_unit_ids": ["unit-complete"]},
+            {"candidate_id": "candidate-refined", "source_ranges": [[97.0, 102.0]],
+             "confirmed_complete_dialogue_unit_ids": []},
+            {"candidate_id": "candidate-unrelated", "source_ranges": [[200.0, 220.0]],
+             "confirmed_complete_dialogue_unit_ids": []},
+        ]
+        result = active._checkpoint_reanalysis_ranges(persisted, summaries, ranked)
+        self.assertEqual(set(result), {"candidate-complete", "candidate-refined"})
+        self.assertNotIn("candidate-unrelated", result)
+        self.assertEqual(result["candidate-refined"], [(97.0, 102.0)])
+
+    def test_progressive_replay_passes_targeted_force_ranges_to_analyzer(self):
+        speech_index = {
+            "version": "stage6e1-canonical-speech-index-1", "status": "complete",
+            "search_scope": "full_source", "source": {"duration": 20},
+            "metadata": {"source_sha256": "source",
+                          "audio_track_id": "ordinal=0|stream=1|language=eng|title=Original|codec=aac|channels=2",
+                          "language": "eng", "model": {"model_id": "test"},
+                          "algorithm_version": "test", "word_normalisation_version": "test"},
+            "words": [{"w": "line", "s": 1.0, "e": 2.0}],
+        }
+        blocks = [{"id": "block-1", "dialogue_units": [{"id": "unit-1", "start": 1.0,
+                                                            "end": 2.0, "complete": True}]}]
+        ranked = [{"candidate_id": "candidate-1", "source_ranges": [[0.5, 2.5]],
+                   "complete_dialogue_unit_ids": ["unit-1"], "semantic_block_ids": ["block-1"]}]
+        persisted = {
+            "version": active.VERSION,
+            "settings": {"source_sha256": "source", "speech_index_fingerprint": "fingerprint",
+                          "model_sha256": "model", "detection_fps": active.DETECTION_FPS,
+                          "visual_fps": active.VISUAL_FPS, "inference_stride_seconds": active.INFERENCE_STRIDE_SECONDS},
+            "progressive_search": {"version": "active-speaker-progressive-search-1",
+                                    "candidate_results": [{"candidate_id": "candidate-1",
+                                                           "source_ranges": [[0.5, 2.5]],
+                                                           "complete_dialogue_unit_ids": ["unit-1"],
+                                                           "confirmed_complete_dialogue_unit_ids": ["unit-1"]}],
+                                    "analyzed_candidate_ids": ["candidate-1"]},
+            "eligibility_refinement": {"version": "lightasd-dialogue-boundary-refinement-1",
+                                        "selected_units": []},
+            "eligible_intervals": [{"source_start": 1.0, "source_end": 2.0,
+                                     "status": "ELIGIBLE"}],
+        }
+        with TemporaryDirectory() as temporary:
+            source = Path(temporary) / "source.mkv"
+            source.write_bytes(b"source")
+            cache = Path(temporary) / "active-speaker-index.json"
+            cache.write_text(json.dumps(persisted), encoding="utf-8")
+            calls = []
+
+            def fake_analyze(*_args, **kwargs):
+                calls.append(kwargs.get("force_analysis_ranges"))
+                return {"version": active.VERSION, "status": "PARTIAL", "index_completeness": "partial",
+                        "eligible_intervals": [{"source_start": 0.5, "source_end": 2.5,
+                                                 "status": "ELIGIBLE"}],
+                        "rejected_intervals": [], "completed_source_ranges": [{"start": 0.5, "end": 2.5}],
+                        "settings": {}, "progressive_search": {}}
+
+            def fake_refine(*_args, **_kwargs):
+                return _args[5]
+
+            with patch.object(active, "_sha256", return_value="source"), \
+                 patch.object(active, "model_provenance", return_value={"onnx_sha256": "model"}), \
+                 patch.object(active, "_speech_index_provenance",
+                              return_value={"fingerprint": "fingerprint", "scope": "full_source",
+                                            "status": "complete", "word_count": 1,
+                                            "interval_count": 1, "source_duration_seconds": 20}), \
+                 patch.object(active, "rank_semantic_dialogue_candidates", return_value=ranked), \
+                 patch.object(active, "analyze", side_effect=fake_analyze), \
+                 patch.object(active, "refine_dialogue_units", side_effect=fake_refine):
+                active.analyze_progressive(source, {"duration": 20}, [], [], speech_index, blocks,
+                                           target_duration=1.0, cache_path=cache)
+            self.assertEqual(calls, [[(0.5, 2.5)]])
+
     def test_conversation_windows_do_not_combine_unrelated_or_uncovered_utterances(self):
         def unit(i, start, end, complete=True):
             return {"id": str(i), "start": start, "end": end, "complete": complete}

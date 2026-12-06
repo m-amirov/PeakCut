@@ -3983,7 +3983,7 @@ def _ensure_active_speaker_index(source: Path, source_info: dict, scenes: list[d
     if isinstance(cached, dict) and options.get("_active_speaker_preflight"):
         return cached
     if (isinstance(cached, dict) and cached.get("version") == cinematic_active_speaker.VERSION and
-            (cached.get("progressive_search") or {}).get("version") == "active-speaker-progressive-search-2" and
+            (cached.get("progressive_search") or {}).get("version") == cinematic_active_speaker.PROGRESSIVE_SEARCH_VERSION and
             float((cached.get("progressive_search") or {}).get("target_duration_seconds") or -1) == float(options.get("duration") or 45) and
             ((cached.get("progressive_search") or {}).get("status") in {
                 "VERIFIED_CONVERSATION_READY", "EXHAUSTED_CANDIDATES_NO_VERIFIED_CONVERSATION"} or

@@ -545,6 +545,28 @@ class CinematicAIPayloadTests(unittest.TestCase):
                                                  model="google/gemini-3.1-flash-lite")
                 provider.assert_not_called()
 
+    def test_provider_failure_settles_reservation_when_failure_artifact_cannot_be_written(self):
+        from studio import cinematic_ai
+        with tempfile.TemporaryDirectory() as tmp:
+            job = {"dir": tmp, "source_sha256": "source"}
+            original_writer = cinematic_ai.write_request_artifact
+
+            def fail_failed_artifact(current_job, purpose, payload):
+                if payload.get("status") == "FAILED":
+                    raise OSError("diagnostics disk full")
+                return original_writer(current_job, purpose, payload)
+
+            with patch.object(cinematic_ai, "write_request_artifact", side_effect=fail_failed_artifact), \
+                 patch.object(brain, "ask_ai", side_effect=RuntimeError("provider unavailable")):
+                with self.assertRaisesRegex(RuntimeError, "provider unavailable"):
+                    cinematic_ai.ask_with_budget(
+                        job, {"ai_budget_usd": 0.2}, "prompt",
+                        purpose="Cinematic semantic montage", model="google/gemini-3.1-flash-lite")
+            ledger = json.loads((Path(tmp) / "ai-budget-ledger.json").read_text(encoding="utf-8"))
+            self.assertEqual(ledger.get("reserved_usd"), 0.0)
+            self.assertEqual(ledger["attempts"][-1].get("status"), "failed")
+            self.assertGreater(float(ledger.get("spent_usd") or 0), 0.0)
+
     def test_local_recovery_never_calls_provider_on_missing_checkpoint(self):
         with tempfile.TemporaryDirectory(prefix="peakcut-local-recovery-") as tmp:
             job = {"dir": tmp, "recovery_local_only": True}

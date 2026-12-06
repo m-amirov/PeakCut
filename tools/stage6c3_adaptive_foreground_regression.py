@@ -16,7 +16,7 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from studio import cinematic  # noqa: E402
+from studio import cinematic, config  # noqa: E402
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -98,7 +98,7 @@ def _comparative_contact_sheet(old_video: Path, new_video: Path, destination: Pa
     columns, rows = 8, 2
     sheet = Image.new("RGB", (columns * tile_w, rows * tile_h * len(timestamps) // columns + tile_h), "#101010")
     draw = ImageDraw.Draw(sheet)
-    with tempfile.TemporaryDirectory(prefix="stage6c3-contact-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="stage6c3-contact-", dir=config.TMP_DIR) as tmp:
         tmp_path = Path(tmp)
         for index, timestamp in enumerate(timestamps):
             for side, video in enumerate((old_video, new_video)):

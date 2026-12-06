@@ -16,6 +16,7 @@ from pathlib import Path
 from . import config, load
 
 _used = {"at": 0.0, "bytes": 0, "logical": 0}
+_breakdown = {"at": 0.0, "categories": []}
 
 
 def _file_key(path: Path):
@@ -79,43 +80,352 @@ def _cache_bytes() -> int:
     return total
 
 
-def cleanup_temporary(now: float | None = None) -> dict:
-    """Remove only stale, known temporary upload files; never touch source, clips or analysis caches."""
-    now = time.time() if now is None else float(now)
-    removed_bytes = 0
-    removed_files = 0
-    upload_root = config.TMP_DIR / "uploads"
-    if upload_root.is_dir():
-        for entry in upload_root.iterdir():
-            try:
-                files = list(entry.rglob("*")) if entry.is_dir() else [entry]
-                newest = max([entry.stat().st_mtime] + [x.stat().st_mtime for x in files if x.is_file()])
-                if now - newest < 15 * 60:
-                    continue
-                bytes_before = _size(entry) if entry.is_dir() else entry.stat().st_size
-                if entry.is_dir():
-                    shutil.rmtree(entry)
-                else:
-                    entry.unlink()
-                removed_bytes += bytes_before
-                removed_files += len([x for x in files if x.is_file()]) or 1
-            except OSError:
-                pass
-    for name in ("cinematic-incoming", "cinematic-music"):
-        folder = config.TMP_DIR / name
-        if not folder.is_dir():
+_ACTIVE_STATUSES = {"queued", "running", "live"}
+_SAFE_TEMP_SUFFIXES = {".part", ".tmp", ".ytdl", ".unpacking"}
+def _read_storage_file() -> dict:
+    try:
+        value = json.loads(config.STORAGE_FILE.read_text(encoding="utf-8"))
+        return value if isinstance(value, dict) else {}
+    except (OSError, ValueError, TypeError):
+        return {}
+
+
+def storage_policy() -> dict:
+    """The Storage page policy; it never includes secrets or user media paths beyond the existing folder setting."""
+    value = _read_storage_file()
+    keep = value.get("cinematic_keep_source")
+    if keep is None:
+        keep = config.KEEP_SOURCE
+    return {"automatic_cleanup": value.get("automatic_cleanup", True) is not False,
+            "minimal_storage": value.get("minimal_storage", True) is not False,
+            "cinematic_keep_source": bool(keep),
+            "source_policy": "keep_for_editing" if bool(keep) else "delete_internal_copy_after_success",
+            "source_policy_note": ("The imported source remains available for later editing."
+                                    if bool(keep) else
+                                    "Only PeakCut's internal copy is removed after success; the original outside PeakCut is never deleted, and a later edit needs that original again.")}
+
+
+def set_storage_policy(*, keep_source=None, automatic_cleanup=None, minimal_storage=None) -> dict:
+    value = _read_storage_file()
+    if keep_source is not None:
+        value["cinematic_keep_source"] = bool(keep_source)
+    if automatic_cleanup is not None:
+        value["automatic_cleanup"] = bool(automatic_cleanup)
+    if minimal_storage is not None:
+        value["minimal_storage"] = bool(minimal_storage)
+    config.STORAGE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = config.STORAGE_FILE.with_suffix(config.STORAGE_FILE.suffix + ".tmp")
+    tmp.write_text(json.dumps(value, ensure_ascii=False, indent=1), encoding="utf-8")
+    tmp.replace(config.STORAGE_FILE)
+    return storage_policy()
+
+
+def _job_roots():
+    users = [x for x in config.USERS_DIR.iterdir() if x.is_dir()] if config.USERS_DIR.is_dir() else []
+    for user in users:
+        root = user / "cinematic"
+        if not root.is_dir():
             continue
-        for path in folder.iterdir():
+        for job_root in root.iterdir():
+            if job_root.is_dir() and job_root.name != ".sources":
+                yield user.name, job_root
+
+
+def _job_status(root: Path) -> str:
+    try:
+        value = json.loads((root / "job.json").read_text(encoding="utf-8"))
+        return str(value.get("status") or "").lower()
+    except (OSError, ValueError, TypeError):
+        return ""
+
+
+def _cinematic_active() -> bool:
+    try:
+        from . import cinematic
+        return bool(cinematic.any_running())
+    except Exception:  # noqa: BLE001 - storage cleanup must never stop startup
+        return False
+
+
+def _path_in_recovery(path: Path, root: Path) -> bool:
+    try:
+        return "recovery-history" in path.relative_to(root).parts
+    except ValueError:
+        return True
+
+
+def _job_candidate(path: Path, root: Path, status: str, now: float, outcome: str = "") -> str:
+    """Return a reason only for a generated, reproducible artifact."""
+    if _path_in_recovery(path, root) or path.name in {"source.mkv", "source.mp4", "source.mov"}:
+        return ""
+    name = path.name.lower()
+    if path.suffix.lower() in _SAFE_TEMP_SUFFIXES:
+        return "unfinished staging file"
+    if name.startswith("result.candidate-") and path.suffix.lower() == ".mp4":
+        return "orphan candidate render"
+    if ".base." in name and path.suffix.lower() == ".mp4" and any(x.suffix.lower() == ".mp4" for x in path.parent.iterdir() if x != path):
+        return "caption base render after final output"
+    if ".pre-" in path.stem and path.suffix.lower() == ".mp4":
+        final_name = path.name.split(".pre-", 1)[0] + path.suffix
+        if (path.parent / final_name).is_file():
+            return "superseded render checkpoint"
+    if status == "done" and path.suffix.lower() == ".wav" and name not in {"music-source.wav"} \
+            and not name.startswith("music-source"):
+        return "regenerable audio stem after successful render"
+    rel = set(path.relative_to(root).parts)
+    if status not in _ACTIVE_STATUSES and ("frames" in rel or "stage6e1-evidence" in rel or "source-dialogue-excerpts" in rel) \
+            and now - path.stat().st_mtime >= config.STORAGE_DIAGNOSTICS_TTL_SECONDS:
+        return "expired regenerable diagnostic"
+    if status in {"error", "failed", "cancelled", "interrupted"} and path.suffix.lower() == ".wav" \
+            and now - path.stat().st_mtime >= config.STORAGE_FAILED_ARTIFACT_TTL_SECONDS:
+        return "failed-job temporary audio"
+    return ""
+
+
+def _tmp_candidates(now: float, active: bool) -> list[dict]:
+    out = []
+    if active or not config.TMP_DIR.is_dir():
+        return out
+    for entry in config.TMP_DIR.iterdir():
+        name = entry.name.lower()
+        if name in {"runtime"}:
+            continue
+        if name == "uploads":
+            ttl = 15 * 60
+        elif name in {"cinematic-incoming", "cinematic-music"}:
+            ttl = 24 * 3600
+        else:
+            ttl = config.STORAGE_DIAGNOSTICS_TTL_SECONDS
+        targets = list(entry.iterdir()) if name in {"uploads", "cinematic-incoming", "cinematic-music"} and entry.is_dir() else [entry]
+        for target in targets:
+            paths = [target] if target.is_file() else [x for x in target.rglob("*") if x.is_file()]
             try:
-                if path.is_file() and now - path.stat().st_mtime >= 24 * 3600:
-                    removed_bytes += path.stat().st_size
-                    path.unlink()
-                    removed_files += 1
+                newest = max([target.stat().st_mtime] + [x.stat().st_mtime for x in paths])
+            except OSError:
+                continue
+            if now - newest < ttl:
+                continue
+            for path in paths:
+                try:
+                    out.append({"path": path, "reason": "stale temporary artifact", "job_id": "", "bytes": path.stat().st_size})
+                except OSError:
+                    pass
+    return out
+
+
+def _cleanup_candidates(now: float | None = None, outcome: str = "") -> list[dict]:
+    now = time.time() if now is None else float(now)
+    active = _cinematic_active()
+    out = _tmp_candidates(now, active)
+    for uid, root in _job_roots():
+        status = _job_status(root)
+        if status in _ACTIVE_STATUSES:
+            continue
+        for path in root.rglob("*"):
+            try:
+                if not path.is_file():
+                    continue
+                reason = _job_candidate(path, root, status, now, outcome)
+                if reason:
+                    out.append({"path": path, "reason": reason, "job_id": root.name, "uid": uid, "bytes": path.stat().st_size})
+            except (OSError, ValueError):
+                pass
+    return out
+
+
+def _cleanup_summary(candidates: list[dict]) -> dict:
+    links = {}
+    for item in candidates:
+        try:
+            path = Path(item["path"])
+            st = path.stat()
+            key = _file_key(path)
+            links.setdefault(key, {"size": st.st_size, "links": int(getattr(st, "st_nlink", 1)), "count": 0})["count"] += 1
+        except OSError:
+            continue
+    physical = sum(row["size"] for row in links.values() if row["links"] <= row["count"])
+    logical = sum(int(item.get("bytes") or 0) for item in candidates)
+    return {"files": len(candidates), "logical_bytes": logical, "logical_gb": round(logical / 1e9, 3),
+            "physical_bytes": physical, "physical_gb": round(physical / 1e9, 3),
+            "candidates": [{"path": str(item["path"]), "reason": item["reason"], "job_id": item.get("job_id", ""),
+                            "bytes": int(item.get("bytes") or 0)} for item in candidates]}
+
+
+def cleanup_temporary(now: float | None = None, *, dry_run: bool = False, automatic: bool = False) -> dict:
+    """Preview/apply only owned, reproducible artifacts; never touch source, finals, AI, ledgers or recovery history."""
+    if automatic and not storage_policy()["automatic_cleanup"]:
+        return {"files": 0, "bytes": 0, "logical_bytes": 0, "physical_bytes": 0, "gb": 0.0, "skipped": "automatic_cleanup_disabled"}
+    candidates = _cleanup_candidates(now)
+    summary = _cleanup_summary(candidates)
+    result = {**summary, "dry_run": bool(dry_run), "bytes": 0, "gb": 0.0, "reclaimed_bytes": 0, "reclaimed_gb": 0.0}
+    if dry_run or not candidates:
+        result["bytes"] = summary["physical_bytes"]
+        result["gb"] = summary["physical_gb"]
+        return result
+    try:
+        before = shutil.disk_usage(config.DATA_DIR).free
+    except OSError:
+        before = None
+    removed = 0
+    for item in candidates:
+        try:
+            path = Path(item["path"])
+            if path.is_file():
+                path.unlink()
+                removed += 1
+        except OSError:
+            pass
+    # Empty directories are only the containers of the files just removed;
+    # pruning them keeps the old upload/incoming layout from accumulating.
+    for folder in sorted({Path(item["path"]).parent for item in candidates}, key=lambda p: len(p.parts), reverse=True):
+        try:
+            while folder != config.TMP_DIR and folder.is_relative_to(config.TMP_DIR):
+                folder.rmdir()
+                folder = folder.parent
+        except OSError:
+            pass
+    if removed:
+        _used["at"] = 0
+        _breakdown["at"] = 0
+    try:
+        after = shutil.disk_usage(config.DATA_DIR).free
+    except OSError:
+        after = None
+    free_delta = max(0, after - before) if before is not None and after is not None else 0
+    # The filesystem free-space counter is allocation-granular and can remain
+    # unchanged for small files.  Physical reclaim is still exact from file
+    # IDs, and unlike logical bytes does not count surviving hard links.
+    reclaimed = max(free_delta, summary["physical_bytes"])
+    result.update(files=removed, bytes=reclaimed, gb=round(reclaimed / 1e9, 3), reclaimed_bytes=reclaimed,
+                  reclaimed_gb=round(reclaimed / 1e9, 3), free_delta_bytes=free_delta,
+                  free_before_bytes=before, free_after_bytes=after)
+    return result
+
+
+def cleanup_job_artifacts(job: dict, outcome: str) -> dict:
+    """Clean the current job's owned render scratch after success/error/cancel without touching its evidence."""
+    policy = storage_policy()
+    if not policy["automatic_cleanup"]:
+        return {"files": 0, "bytes": 0, "reclaimed_bytes": 0, "skipped": "automatic_cleanup_disabled"}
+    root = Path(str(job.get("dir") or ""))
+    if not root.is_dir() or str(job.get("status") or "").lower() in _ACTIVE_STATUSES:
+        return {"files": 0, "bytes": 0, "reclaimed_bytes": 0}
+    now = time.time()
+    candidates = []
+    for path in root.rglob("*"):
+        try:
+            if path.is_file():
+                reason = _job_candidate(path, root, str(job.get("status") or "").lower(), now, outcome)
+                if reason and (outcome == "success" or reason not in {"expired regenerable diagnostic", "failed-job temporary audio"}):
+                    candidates.append({"path": path, "reason": reason, "job_id": str(job.get("id") or ""), "bytes": path.stat().st_size})
+        except (OSError, ValueError):
+            pass
+    if outcome == "success" and not policy["minimal_storage"]:
+        candidates = [item for item in candidates if item["reason"] in {"unfinished staging file", "orphan candidate render"}]
+    summary = _cleanup_summary(candidates)
+    if candidates:
+        before = shutil.disk_usage(config.DATA_DIR).free
+        for item in candidates:
+            try:
+                Path(item["path"]).unlink()
             except OSError:
                 pass
-    if removed_files:
         _used["at"] = 0
-    return {"files": removed_files, "bytes": removed_bytes, "gb": round(removed_bytes / 1e9, 3)}
+        _breakdown["at"] = 0
+        try:
+            reclaimed = max(0, shutil.disk_usage(config.DATA_DIR).free - before)
+        except OSError:
+            reclaimed = summary["physical_bytes"]
+    else:
+        reclaimed = 0
+    if outcome == "success" and not policy["cinematic_keep_source"]:
+        source = Path(str(job.get("source_path") or ""))
+        try:
+            if source.is_file() and source.parent.resolve() == root.resolve() and source.name.startswith("source."):
+                source.unlink()
+                from . import cinematic
+                cinematic._prune_source_store(str(job.get("user") or ""))
+        except (OSError, ValueError):
+            pass
+    return {**summary, "files": len(candidates), "bytes": reclaimed, "reclaimed_bytes": reclaimed,
+            "reclaimed_gb": round(reclaimed / 1e9, 3)}
+
+
+def expected_peak_bytes(source_path: Path) -> int:
+    """Conservative local estimate: source, decoded audio/analysis and one render, not a media quota."""
+    try:
+        size = max(1, int(Path(source_path).stat().st_size))
+    except OSError:
+        size = 1 << 30
+    return int(size * 1.75 + 4 * 1e9)
+
+
+def ensure_capacity(source_path: Path) -> dict:
+    expected = expected_peak_bytes(source_path)
+    reserve = int(config.STORAGE_FREE_RESERVE_GB * 1e9)
+    try:
+        free_before = shutil.disk_usage(config.DATA_DIR).free
+    except OSError as exc:
+        raise ValueError(f"PeakCut could not inspect free space on {drive_of(config.DATA_DIR)}.") from exc
+    cleaned = {"files": 0, "bytes": 0}
+    if free_before < reserve + expected:
+        cleaned = cleanup_temporary(automatic=True)
+    try:
+        free_after = shutil.disk_usage(config.DATA_DIR).free
+    except OSError:
+        free_after = free_before
+    if free_after < reserve + expected:
+        raise ValueError(f"Not enough room on {drive_of(config.DATA_DIR)} for this job: {free_after / 1e9:.1f} GB free, "
+                         f"about {expected / 1e9:.1f} GB peak space is expected, and {config.STORAGE_FREE_RESERVE_GB:g} GB must remain free.")
+    return {"free_before_bytes": free_before, "free_after_bytes": free_after, "expected_peak_bytes": expected,
+            "cleaned": cleaned}
+
+
+def _category_stats() -> list[dict]:
+    if time.time() - _breakdown["at"] <= 60:
+        return _breakdown["categories"]
+    totals = {}
+    seen = {}
+    categories = ("final_videos", "sources", "models", "analysis", "temporary", "other")
+    for key in categories:
+        totals[key] = {"logical": 0, "physical": 0, "files": 0}
+        seen[key] = set()
+    for root, _dirs, files in os.walk(config.DATA_DIR):
+        for name in files:
+            path = Path(root) / name
+            try:
+                size = path.stat().st_size
+                rel = path.relative_to(config.DATA_DIR)
+                parts = set(rel.parts)
+                if "models" in parts:
+                    key = "models"
+                elif "tmp" in parts or path.suffix.lower() in _SAFE_TEMP_SUFFIXES:
+                    key = "temporary"
+                elif ".sources" in parts or path.name.lower().startswith("source."):
+                    key = "sources"
+                elif path.suffix.lower() == ".mp4":
+                    key = "final_videos"
+                elif "cinematic" in parts and path.suffix.lower() in {".json", ".jpg", ".jpeg", ".png", ".ass", ".srt", ".txt", ".md"}:
+                    key = "analysis"
+                elif path.suffix.lower() == ".wav":
+                    key = "temporary"
+                else:
+                    key = "other"
+                totals[key]["logical"] += size
+                totals[key]["files"] += 1
+                file_key = _file_key(path)
+                if file_key not in seen[key]:
+                    seen[key].add(file_key)
+                    totals[key]["physical"] += size
+            except OSError:
+                pass
+    labels = {"final_videos": "Final and comparison videos", "sources": "Original sources", "models": "ML models",
+              "analysis": "Analysis caches and reports", "temporary": "Temporary and regenerable files", "other": "Other PeakCut data"}
+    result = [{"key": key, "label": labels[key], "files": totals[key]["files"], "logical_bytes": totals[key]["logical"],
+               "physical_bytes": totals[key]["physical"], "logical_gb": round(totals[key]["logical"] / 1e9, 3),
+               "physical_gb": round(totals[key]["physical"] / 1e9, 3)} for key in categories]
+    _breakdown.update(at=time.time(), categories=result)
+    return result
 
 
 def deduplicate_sources(dry_run: bool = True, uid: str | None = None) -> dict:
@@ -165,12 +475,20 @@ def info(local: bool) -> dict:
     source = cinematic.source_storage_stats()
     physical = used_bytes()
     logical = logical_used_bytes()
+    usage = (total - free) / total if total else 0.0
+    preview = cleanup_temporary(dry_run=True)
     return {"path": str(config.DATA_DIR.resolve()), "drive": drive_of(config.DATA_DIR), "free_gb": round(free, 1),
             "total_gb": round(total, 1), "used_gb": round(physical / 1e9, 2), "physical_bytes": physical,
             "logical_bytes": logical, "logical_gb": round(logical / 1e9, 2), "cache_bytes": _cache_bytes(),
             "cache_gb": round(_cache_bytes() / 1e9, 2), "min_free_gb": load.MIN_FREE_DISK_GB,
             "source": source, "duplicate_count": source["duplicate_count"], "duplicate_bytes": source["duplicate_bytes"],
             "duplicate_gb": source["duplicate_gb"],
+            "warning": usage >= config.STORAGE_WARNING_THRESHOLD,
+            "usage_percent": round(usage * 100, 2), "free_reserve_gb": config.STORAGE_FREE_RESERVE_GB,
+            "cleanup_threshold": config.STORAGE_CLEANUP_THRESHOLD,
+            "regenerable_cache_limit_gb": config.STORAGE_REGENERABLE_CACHE_LIMIT_GB,
+            "categories": _category_stats(), "cleanable": preview,
+            "policy": storage_policy(), "models_path": str(config.MODELS_DIR.resolve()), "tmp_path": str(config.TMP_DIR.resolve()),
             "full": free < load.MIN_FREE_DISK_GB, "fixed": config.DATA_FROM == "env", "pending": pending(),
             # opening a folder or showing a "choose folder" window only makes sense on the computer PeakCut runs on
             "local": bool(local)}

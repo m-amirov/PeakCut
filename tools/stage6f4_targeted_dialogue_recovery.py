@@ -16,7 +16,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from studio import cinematic_stage6d, cinematic_stage6e
+from studio import cinematic_stage6d, cinematic_stage6e, config
 from studio.cinematic_stage6f import bind_external_director_plan
 
 
@@ -181,7 +181,7 @@ def build_bound_plan():
     filtered = copy.deepcopy(raw_plan)
     filtered["segments"] = [row for row in raw_plan.get("segments") or []
                              if str(row.get("candidate_id") or "") not in EXCLUDED]
-    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as handle:
+    with tempfile.NamedTemporaryFile("w", suffix=".json", dir=config.TMP_DIR, delete=False, encoding="utf-8") as handle:
         json.dump(filtered, handle, ensure_ascii=False)
         temp_path = Path(handle.name)
     try:

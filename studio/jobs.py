@@ -676,7 +676,7 @@ HEAR_BEFORE, HEAR_AFTER = 8, 20
 def _clip_sound(src: Path, a: float, b: float) -> tuple:
     """This stretch of a file's sound: small and compressed for the AI, and as 16 kHz samples to find quiet moments."""
     import tempfile
-    with tempfile.TemporaryDirectory(prefix="pc-listen-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="pc-listen-", dir=config.TMP_DIR) as tmp:
         wav, small = Path(tmp) / "a.wav", Path(tmp) / "a.ogg"
         media.run(["ffmpeg", "-y", "-v", "error", "-ss", f"{max(0.0, a):.2f}", "-t", f"{b - a:.2f}", "-i", str(src), "-vn",
                    "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(wav)])
@@ -1137,7 +1137,7 @@ def _housekeeping_loop():
                 print(f"[PeakCut] housekeeping freed {got['bytes'] / 1e9:.1f} GB: {got['videos']} finished videos, "
                       f"{got['recordings']} old recordings", flush=True)
             from . import storage
-            temp = storage.cleanup_temporary()
+            temp = storage.cleanup_temporary(automatic=True)
             if temp["bytes"]:
                 print(f"[PeakCut] temporary cleanup freed {temp['bytes'] / 1e9:.1f} GB: {temp['files']} files", flush=True)
         except Exception:  # noqa: BLE001

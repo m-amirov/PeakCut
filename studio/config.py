@@ -120,7 +120,17 @@ DATA_DIR, DATA_FROM = _data_folder()
 USERS_DIR = DATA_DIR / "users"          # users/<user id>/{creators,jobs,accounts}
 MODELS_DIR = Path(env("PEAKCUT_MODELS") or DATA_DIR / "models")
 TMP_DIR = DATA_DIR / "tmp"
+RUNTIME_DIR = DATA_DIR / "runtime"       # native helper copies, never a system TEMP/AppData cache
 FONTS_DIR = DATA_DIR / "fonts"          # caption fonts, copied from studio/fonts so every server renders the same
+
+# Storage safety is deliberately separate from user media, models and paid
+# artifacts.  These values govern only regenerable work and admission checks.
+STORAGE_FREE_RESERVE_GB = max(1.0, float(env("PEAKCUT_STORAGE_FREE_RESERVE_GB", "50")))
+STORAGE_WARNING_THRESHOLD = min(0.99, max(0.50, float(env("PEAKCUT_STORAGE_WARNING_THRESHOLD", "0.85"))))
+STORAGE_CLEANUP_THRESHOLD = min(0.995, max(STORAGE_WARNING_THRESHOLD, float(env("PEAKCUT_STORAGE_CLEANUP_THRESHOLD", "0.90"))))
+STORAGE_REGENERABLE_CACHE_LIMIT_GB = max(0.1, float(env("PEAKCUT_STORAGE_REGENERABLE_CACHE_LIMIT_GB", "10")))
+STORAGE_FAILED_ARTIFACT_TTL_SECONDS = max(3600.0, float(env("PEAKCUT_STORAGE_FAILED_ARTIFACT_TTL_HOURS", "24")) * 3600)
+STORAGE_DIAGNOSTICS_TTL_SECONDS = max(86400.0, float(env("PEAKCUT_STORAGE_DIAGNOSTICS_TTL_DAYS", "7")) * 86400)
 # YouTube already has a word-by-word transcript of most videos. With this on, that is what the AI reads to find the
 # clips (seconds instead of transcribing hours), and our own model is run only on the clips themselves.
 YT_TRANSCRIPT = env("PEAKCUT_YT_TRANSCRIPT", "1") != "0"
@@ -177,7 +187,7 @@ VIEWER_MAX_CALLS = max(1, min(20, int(env("PEAKCUT_VIEWER_MAX_CALLS", "20"))))
 VIEWER_TOKEN_BUDGET = max(100, int(env("PEAKCUT_VIEWER_TOKEN_BUDGET", "20000")))
 VIEWER_COST_BUDGET = max(0.0, min(10.0, float(env("PEAKCUT_VIEWER_COST_BUDGET", "0.25"))))
 
-for d in (USERS_DIR, MODELS_DIR, TMP_DIR, FONTS_DIR):
+for d in (USERS_DIR, MODELS_DIR, TMP_DIR, RUNTIME_DIR, FONTS_DIR):
     d.mkdir(parents=True, exist_ok=True)
 
 

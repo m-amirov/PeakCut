@@ -98,7 +98,7 @@ def _startup():
     jobs.start()
     cinematic.start()
     from . import storage
-    storage.cleanup_temporary()
+    storage.cleanup_temporary(automatic=True)
     live.start()
     posting.start()
     updates.note_version(used_before=any(config.USERS_DIR.glob("*/*")))
@@ -1092,6 +1092,12 @@ def create_from_file(file: UploadFile = File(...), options: str = Form("{}"), cr
         try:
             with _create_lock:
                 _job_slots()
+                from . import storage
+                storage.cleanup_temporary(automatic=True)
+                try:
+                    storage.ensure_capacity(tmp)
+                except ValueError as exc:
+                    raise HTTPException(507, str(exc))
                 job = jobs.create({"type": "file", "path": str(tmp), "name": name}, opts, enqueue=False, creator=creator or None)
         except (ValueError, TypeError):
             raise HTTPException(400, "Those options aren't valid.")
@@ -2494,10 +2500,10 @@ def storage_get(request: Request):
 
 
 @app.post("/api/storage/cleanup")
-def storage_cleanup(request: Request):
+def storage_cleanup(request: Request, body: dict = Body(default={})):
     from . import storage
     _admin(request)
-    return storage.cleanup_temporary()
+    return storage.cleanup_temporary(dry_run=not bool(body.get("apply")), automatic=not bool(body.get("manual")))
 
 
 @app.post("/api/storage/deduplicate")
@@ -2539,7 +2545,13 @@ def storage_put(request: Request, body: dict = Body(...)):
         if body.get("cancel"):
             storage.cancel_change()
             return storage.info(_on_this_computer(request))
-        storage.change(str(body.get("path") or ""), bool(body.get("move", True)))
+        policy_keys = {"keep_source", "automatic_cleanup", "minimal_storage"}
+        if any(key in body for key in policy_keys):
+            storage.set_storage_policy(keep_source=body.get("keep_source") if "keep_source" in body else None,
+                                       automatic_cleanup=body.get("automatic_cleanup") if "automatic_cleanup" in body else None,
+                                       minimal_storage=body.get("minimal_storage") if "minimal_storage" in body else None)
+        if body.get("path") is not None or not any(key in body for key in policy_keys):
+            storage.change(str(body.get("path") or ""), bool(body.get("move", True)))
     except ValueError as e:
         raise HTTPException(400, str(e))
     return storage.info(_on_this_computer(request))

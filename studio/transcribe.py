@@ -13,7 +13,7 @@ import time
 
 import numpy as np
 
-from . import fetch_model
+from . import config, fetch_model
 
 _lock = threading.Lock()
 
@@ -160,7 +160,9 @@ def _load_sherpa():
         if mod:
             return mod
     # A copy of the library in a short folder. Same version check each start, so an update replaces it.
-    base = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "PeakCut" / "lib"
+    # A long repository path may require a short DLL-loading copy.  Keep it
+    # beside the configured PeakCut data, never in AppData on C:.
+    base = config.RUNTIME_DIR / "lib"
     stamp = base / "sherpa_onnx.from"
     want = f"{pkg}|{(pkg / '__init__.py').stat().st_mtime_ns}"
     try:

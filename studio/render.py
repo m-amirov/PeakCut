@@ -761,7 +761,9 @@ def render_clip(src: Path, out_dir: Path, name: str, clip: dict, words: list, sr
     # open files whose full path is longer than 260 characters on Windows, which a data folder deep inside other
     # folders easily reaches. Inside the work folder every name is short and relative (a drive colon would also
     # break the filter syntax).
-    work = Path(tempfile.mkdtemp(prefix="pk"))
+    # Keep FFmpeg's short-path work folder on PeakCut's configured drive.  The
+    # old default used Windows TEMP (usually C:) and was invisible to Storage.
+    work = Path(tempfile.mkdtemp(prefix="pk", dir=config.TMP_DIR))
     try:
         # The title and description are also written into the file itself, for any place that reads them from it.
         meta = {"title": clip.get("title") or "", "description": clip.get("description") or "", "comment": clip.get("description") or ""}

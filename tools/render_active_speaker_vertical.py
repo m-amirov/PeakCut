@@ -35,6 +35,30 @@ def write_json(path: Path, value):
     path.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
+def select_full_source_speech_index(root: Path, source_hash: str) -> tuple[Path, dict]:
+    """Select only a complete source-wide index; bounded replay indexes are never a fallback."""
+    full_scopes = {"full_audio", "full_source", "full_source_vad", "full_timeline"}
+    candidates = []
+    for path in sorted(root.rglob("speech-index-stage6e1-*.json")):
+        candidate = read_json(path, {})
+        metadata = candidate.get("metadata") if isinstance(candidate, dict) else {}
+        if not (isinstance(candidate, dict) and candidate.get("status") == "complete" and
+                isinstance(candidate.get("intervals"), list) and
+                str(metadata.get("source_sha256") or "") == source_hash):
+            continue
+        scope = str(metadata.get("search_scope") or candidate.get("search_scope") or "").strip().lower()
+        relative = str(path.relative_to(root)).lower().replace("\\", "/")
+        full_marker = scope in full_scopes or "full-source" in relative or "full_source" in relative or "full-audio" in relative
+        if not full_marker:
+            continue
+        words = candidate.get("words") if isinstance(candidate.get("words"), list) else []
+        candidates.append((len(words), len(candidate.get("intervals") or []), path.stat().st_size, path, candidate))
+    if not candidates:
+        raise RuntimeError("A complete full-source canonical speech index for this source is missing; bounded replay is blocked.")
+    _words, _intervals, _bytes, path, candidate = max(candidates, key=lambda row: row[:3])
+    return path, candidate
+
+
 def sha256(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as handle:
@@ -213,17 +237,7 @@ def main() -> int:
     # Bind the already-complete canonical source index directly.  This avoids
     # rerunning ASR/VAD and prevents a bounded dialogue cache from becoming
     # the Active Speaker source of truth.
-    canonical_indexes = []
-    for path in sorted(variant.glob("speech-index-stage6e1-*.json")):
-        candidate = read_json(path, {})
-        metadata = candidate.get("metadata") if isinstance(candidate, dict) else {}
-        if (isinstance(candidate, dict) and candidate.get("status") == "complete" and
-                isinstance(candidate.get("intervals"), list) and
-                str(metadata.get("source_sha256") or "") == source_hash):
-            canonical_indexes.append((path, candidate))
-    if not canonical_indexes:
-        raise RuntimeError("A complete source-bound canonical speech index for this source is missing; ASR replay is not permitted by this task.")
-    canonical_path, canonical_index = canonical_indexes[-1]
+    canonical_path, canonical_index = select_full_source_speech_index(root, source_hash)
     options["_speech_index_reference"] = cinematic._speech_index_reference(
         canonical_path, canonical_index, "full_source")
     canonical_words = cinematic._canonical_words(canonical_index.get("words") or [])

@@ -232,7 +232,7 @@ def state() -> dict:
 
 def _starts_ok():
     """Does the new code at least load? Tried in a separate process with an empty, throwaway data folder."""
-    with tempfile.TemporaryDirectory(prefix="pc-update-", ignore_cleanup_errors=True) as d:
+    with tempfile.TemporaryDirectory(prefix="pc-update-", dir=config.TMP_DIR, ignore_cleanup_errors=True) as d:
         r = subprocess.run([sys.executable, "-c", "import studio.server"], cwd=config.ROOT, capture_output=True, text=True,
                            timeout=180, env={**os.environ, "PEAKCUT_DATA": d, "PEAKCUT_UPDATE_CHECK": "0", "DATABASE_URL": ""})
     if r.returncode != 0:

@@ -528,9 +528,18 @@ def _prune_source_store(uid: str):
     store = _source_store(uid)
     if not store.is_dir():
         return
+    managed_sources = []
+    for row in _source_records(uid):
+        path = row.get("path")
+        if isinstance(path, Path) and path.is_file():
+            managed_sources.append(path)
     for path in store.iterdir():
         try:
-            if path.is_file() and path.stat().st_nlink <= 1:
+            # Link counts also include an original outside PeakCut.  Remove
+            # only the managed canonical entry when no PeakCut job references
+            # its file ID; never remove that outside original.
+            referenced = any(_same_file(path, source) for source in managed_sources)
+            if path.is_file() and not referenced:
                 path.unlink()
         except OSError:
             pass
@@ -8564,6 +8573,11 @@ def any_running() -> bool:
 
 
 def create_job(uid: str, source_path: Path, filename: str, options: dict | None = None) -> dict:
+    from . import storage
+    # Admission and the pre-job sweep use the same storage policy as the
+    # dashboard.  Active jobs are protected by storage.cleanup_temporary().
+    storage.cleanup_temporary(automatic=True)
+    storage.ensure_capacity(source_path)
     info = validate_video(source_path)
     opts = normalize_options(options)
     music, reason, warnings = choose_music(opts, opts["duration"])
@@ -8591,7 +8605,8 @@ def create_job(uid: str, source_path: Path, filename: str, options: dict | None 
                           "audio_streams": info.get("audio_streams") or []}, "source_path": str(dest),
                "source_sha256": digest, "source_store_path": str(canonical),
                "warnings": warnings, "selection_reason": reason, "selected_music": selected, "repeat": False,
-               "music_required": music_required, "ai_cache_key": _ai_cache_key(effective)}
+               "music_required": music_required, "ai_cache_key": _ai_cache_key(effective),
+               "storage_policy": storage.storage_policy()}
         if effective.get("ai_mode") == "enabled":
             # A new AI request may reuse source-bound analysis, but never a
             # prior editorial answer whose options/provenance may differ.
@@ -8621,6 +8636,7 @@ def cancel_job(uid: str, jid: str) -> dict:
         job["cancel_requested"] = False
         _update(job, status="cancelled", stage="Cancelled", resource_status="CANCELLED",
                 error="Cancelled before the edit started.", repeat=False)
+        _storage_cleanup(job, "cancelled")
         return public_job(job)
     job["cancel_requested"] = True
     job["stage"] = "Cancelling"
@@ -8806,6 +8822,21 @@ def _update(job: dict, **values):
     _save_job(job)
 
 
+def _storage_cleanup(job: dict, outcome: str):
+    """Record best-effort lifecycle cleanup without turning a finished job into a failure."""
+    try:
+        from . import storage
+        report = storage.cleanup_job_artifacts(job, outcome)
+        _json_write(_job_file(job, "storage-cleanup.json"), {
+            "version": "peakcut-storage-cleanup-1",
+            "outcome": outcome,
+            "completed_at": _now(),
+            **report,
+        })
+    except Exception as exc:  # noqa: BLE001 - cleanup must not change render outcome
+        print(f"[PeakCut] storage cleanup for {job.get('id', '')} was deferred: {exc}", flush=True)
+
+
 def _source_bound_cache_job(job: dict) -> tuple[dict | None, str]:
     """Find an earlier job with the same immutable source and a Director answer.
 
@@ -8821,6 +8852,8 @@ def _source_bound_cache_job(job: dict) -> tuple[dict | None, str]:
     found = []
     for candidate in _all_jobs():
         if str(candidate.get("id") or "") == current_id or candidate.get("user") != job.get("user"):
+            continue
+        if str(candidate.get("status") or "").lower() in {"queued", "running", "live"}:
             continue
         candidate_dir = Path(str(candidate.get("dir") or ""))
         response_path = candidate_dir / "ai-scene-selection.json"
@@ -8861,6 +8894,8 @@ def _source_analysis_cache_job(job: dict) -> dict | None:
     for candidate in _all_jobs():
         if str(candidate.get("id") or "") == str(job.get("id") or "") or candidate.get("user") != job.get("user"):
             continue
+        if str(candidate.get("status") or "").lower() in {"queued", "running", "live"}:
+            continue
         candidate_dir = Path(str(candidate.get("dir") or ""))
         if not (candidate_dir / "scene-analysis.json").is_file() or not (candidate_dir / "event-analysis.json").is_file():
             continue
@@ -8877,10 +8912,33 @@ def _hardlink_or_copy(source: Path, destination: Path):
     destination.parent.mkdir(parents=True, exist_ok=True)
     if destination.exists():
         return
+    # Analysis JSON is mutable job state.  Hard-linking it would let a later
+    # rerender accidentally rewrite another job's source-bound evidence.
+    if source.suffix.lower() == ".json":
+        shutil.copy2(source, destination)
+        return
     try:
         os.link(source, destination)
     except OSError:
         shutil.copy2(source, destination)
+
+
+def _link_source_bound(source: Path, destination: Path):
+    """Share an immutable source-bound artifact; job writes replace the link atomically."""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if destination.exists():
+        return
+    try:
+        os.link(source, destination)
+    except OSError:
+        shutil.copy2(source, destination)
+
+
+def _source_artifact_reference(source: Path, source_job: dict, name: str) -> dict:
+    stat = source.stat()
+    return {"artifact": name, "source_job_id": source_job.get("id"),
+            "source_sha256": source_job.get("source_sha256") or "", "bytes": stat.st_size,
+            "sha256": _sha256(source), "file_id": list(_file_id(source))}
 
 
 def _usable_narrative_response(payload: dict) -> bool:
@@ -8905,26 +8963,30 @@ def _seed_source_bound_cache(job: dict) -> tuple[dict | None, str]:
         return None, ""
     source_dir = Path(str(source_job.get("dir") or ""))
     copied = []
+    artifact_refs = []
     for name in ("scene-analysis.json", "event-analysis.json", "semantic-blocks.json",
                  "caption-asr-cache.json", "source-reference.json", "stage6e-narrative-candidates.json",
                  "strict-vertical-preflight.json", "global-discovery.json", "music-analysis.json"):
         source = source_dir / name
         if source.is_file():
-            _hardlink_or_copy(source, _job_file(job, name))
+            _link_source_bound(source, _job_file(job, name))
             copied.append(name)
+            artifact_refs.append(_source_artifact_reference(source, source_job, name))
     for source in source_dir.glob("speech-index-stage6e1-*.json"):
         if source.is_file():
-            _hardlink_or_copy(source, _job_file(job, source.name))
+            _link_source_bound(source, _job_file(job, source.name))
             copied.append(source.name)
+            artifact_refs.append(_source_artifact_reference(source, source_job, source.name))
     source_map = next(iter(source_dir.glob("speech-map-stage6e2-*.json")), None)
     if source_map and source_map.is_file():
-        _hardlink_or_copy(source_map, _job_file(job, source_map.name))
+        _link_source_bound(source_map, _job_file(job, source_map.name))
         copied.append(source_map.name)
+        artifact_refs.append(_source_artifact_reference(source_map, source_job, source_map.name))
     frames = source_dir / "frames"
     if frames.is_dir():
         for source in frames.rglob("*"):
             if source.is_file():
-                _hardlink_or_copy(source, _job_file(job, str(source.relative_to(source_dir))))
+                _link_source_bound(source, _job_file(job, str(source.relative_to(source_dir))))
         copied.append("frames/")
     response = _json_read(Path(response_path), {})
     if isinstance(response, dict):
@@ -8946,8 +9008,10 @@ def _seed_source_bound_cache(job: dict) -> tuple[dict | None, str]:
         source_hash = str(provenance.get("source_sha256") or "")
     job["source_cache"] = {"status": "REUSED", "source_job_id": source_job.get("id"),
                             "source_sha256": source_hash, "response_path": response_path,
-                            "files": copied, "new_paid_ai_calls": 0}
+                            "files": copied, "artifact_references": artifact_refs, "new_paid_ai_calls": 0}
     _json_write(_job_file(job, "cache-reuse.json"), job["source_cache"])
+    _json_write(_job_file(job, "source-artifact-references.json"), {"version": 1, "source_sha256": source_hash,
+                                                                       "artifacts": artifact_refs})
     return source_job, response_path
 
 
@@ -8958,25 +9022,29 @@ def _seed_source_analysis_cache(job: dict) -> dict | None:
         return None
     source_dir = Path(str(source_job.get("dir") or ""))
     copied = []
+    artifact_refs = []
     for name in ("scene-analysis.json", "event-analysis.json", "semantic-blocks.json", "music-analysis.json",
                  "dialogue-search.json", "analysis-provenance.json"):
         source = source_dir / name
         if source.is_file():
-            _hardlink_or_copy(source, _job_file(job, name))
+            _link_source_bound(source, _job_file(job, name))
             copied.append(name)
+            artifact_refs.append(_source_artifact_reference(source, source_job, name))
     frames = source_dir / "frames"
     if frames.is_dir():
         for source in frames.rglob("*"):
             if source.is_file():
-                _hardlink_or_copy(source, _job_file(job, str(source.relative_to(source_dir))))
+                _link_source_bound(source, _job_file(job, str(source.relative_to(source_dir))))
         copied.append("frames/")
     job["reuse_cached_scene_analysis"] = "scene-analysis.json" in copied
     job["reuse_cached_event_analysis"] = "event-analysis.json" in copied
     source_hash = str(source_job.get("source_sha256") or job.get("source_sha256") or "")
     job["source_cache"] = {"status": "REUSED_ANALYSIS", "source_job_id": source_job.get("id"),
                             "source_sha256": source_hash, "files": copied, "new_paid_ai_calls": 0,
-                            "response_reused": False}
+                            "response_reused": False, "artifact_references": artifact_refs}
     _json_write(_job_file(job, "cache-reuse.json"), job["source_cache"])
+    _json_write(_job_file(job, "source-artifact-references.json"), {"version": 1, "source_sha256": source_hash,
+                                                                       "artifacts": artifact_refs})
     return source_job
 
 
@@ -10988,6 +11056,7 @@ def _run_job(job: dict):
                                                      "director_budget": report})
         _update(job, status="error", stage="Director response required", progress=0.95,
                 error=message, repeat=False, finished_at=_now())
+        _storage_cleanup(job, "error")
         return
     if ai_mode == "cached" and not job.get("reuse_cached_director_notes"):
         report = _director_budget_report(job, options, status="BLOCKED_CACHE_MISS", source="cache-reuse-required")
@@ -11000,6 +11069,7 @@ def _run_job(job: dict):
                                                      "director_budget": report})
         _update(job, status="error", stage="Cached AI response unavailable", progress=0.95,
                 error=message, repeat=False, finished_at=_now())
+        _storage_cleanup(job, "error")
         return
     render_candidate = None
     def cancelled():
@@ -11424,16 +11494,19 @@ def _run_job(job: dict):
             if not draft:
                 render_candidate.unlink(missing_ok=True)
             render_candidate = None
+            _storage_cleanup(job, "error")
             return
         render_candidate.replace(_job_file(job, "result.mp4"))
         render_candidate = None
         _update(job, status="done", stage="Ready", progress=1.0, error="", repeat=False, finished_at=_now())
+        _storage_cleanup(job, "success")
     except cinematic_stage6d.SearchCancelled:
         if render_candidate:
             render_candidate.unlink(missing_ok=True)
         _update(job, status="cancelled", stage="Cancelled", resource_status="CANCELLED",
                 progress=job.get("progress", 0), error="Cancelled by you.", repeat=False,
                 finished_at=_now())
+        _storage_cleanup(job, "cancelled")
     except InsufficientSuitableFootage as e:
         if render_candidate:
             render_candidate.unlink(missing_ok=True)
@@ -11492,19 +11565,23 @@ def _run_job(job: dict):
         _json_write(_job_file(job, "error.json"), error_payload)
         _update(job, status="error", stage="Search limit reached" if search_limited else "Insufficient suitable footage", progress=0.95, error=message,
                 repeat=False, finished_at=_now())
+        _storage_cleanup(job, "error")
     except MusicRequired as e:
         if render_candidate:
             render_candidate.unlink(missing_ok=True)
         _update(job, status="music_required", stage="Music required", progress=0.0, error=str(e), repeat=False)
+        _storage_cleanup(job, "error")
     except Cancelled:
         if render_candidate:
             render_candidate.unlink(missing_ok=True)
         _update(job, status="cancelled", stage="Cancelled", progress=job.get("progress", 0), error="Cancelled by you.", repeat=False)
+        _storage_cleanup(job, "cancelled")
     except Exception as e:  # noqa: BLE001
         if render_candidate:
             render_candidate.unlink(missing_ok=True)
         _json_write(_job_file(job, "error.json"), {"error": str(e)[:1000]})
         _update(job, status="error", stage="Stopped", error=str(e)[:500], repeat=False)
+        _storage_cleanup(job, "error")
 
 
 def _worker():
@@ -11522,12 +11599,14 @@ def _worker():
                     elif job.get("status") == "queued":
                         _update(job, status="cancelled", stage="Cancelled", resource_status="CANCELLED",
                                 error="Cancelled before the edit started.", repeat=False)
+                        _storage_cleanup(job, "cancelled")
         except Exception as exc:  # noqa: BLE001
             if job:
                 try:
                     message = str(exc)[:500]
                     _json_write(_job_file(job, "error.json"), {"kind": "worker_failure", "error": message})
                     _update(job, status="failed", stage="Failed", error=message, repeat=False, finished_at=_now())
+                    _storage_cleanup(job, "error")
                 except Exception:
                     pass
         finally:

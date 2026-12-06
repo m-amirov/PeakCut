@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import uuid
 from pathlib import Path
 
 from . import ai_budget
@@ -15,9 +17,15 @@ from . import ai_budget
 
 def _json_write(path: Path, value: object):
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(value, ensure_ascii=False, indent=1), encoding="utf-8")
-    tmp.replace(path)
+    tmp = path.with_name(path.name + "." + uuid.uuid4().hex + ".tmp")
+    try:
+        with tmp.open("w", encoding="utf-8") as handle:
+            json.dump(value, handle, ensure_ascii=False, indent=1)
+            handle.flush()
+            os.fsync(handle.fileno())
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def _json_read(path: Path, default):
@@ -63,11 +71,16 @@ def payload_manifest(prompt: str, images=None, audio=None) -> dict:
 
 
 def write_request_artifact(job: dict, purpose: str, payload: dict):
-    try:
-        _json_write(_artifact_path(job, purpose), payload)
-    except OSError:
-        # Diagnostics must not turn a bounded request into an unaccounted call.
-        pass
+    path = _artifact_path(job, purpose)
+    # A new attempt must not overwrite the only copy of a previous paid response.
+    if payload.get("status") == "PENDING_RESERVATION" and path.is_file():
+        previous = _json_read(path, None)
+        if not isinstance(previous, dict):
+            raise OSError("Existing AI request artifact is unreadable: " + str(path))
+        if previous.get("paid_call_made") or previous.get("reservation_id"):
+            archive = path.parent / "recovery-history" / ("ai-attempt-" + uuid.uuid4().hex) / path.name
+            _json_write(archive, previous)
+    _json_write(path, payload)
 
 
 def replay_paid_response(job: dict, prompt: str, *, purpose: str, model: str,
@@ -92,7 +105,7 @@ def replay_paid_response(job: dict, prompt: str, *, purpose: str, model: str,
         manifest = _json_read(path, {})
         if not isinstance(manifest, dict):
             continue
-        if (manifest.get("status") != "SUCCESS" or manifest.get("paid_call_made") is not True
+        if (manifest.get("status") not in {"SUCCESS", "RESPONSE_RECEIVED"} or manifest.get("paid_call_made") is not True
                 or manifest.get("purpose") != purpose or manifest.get("model") != model
                 or manifest.get("payload") != payload):
             continue
@@ -157,9 +170,13 @@ def ask_with_budget(job: dict, options: dict, prompt: str, *, purpose: str,
     from . import brain
     budget = options.get("ai_budget_usd")
     if budget is None:
+        if options.get("edit_mode") == "cinematic_story" and options.get("_active_speaker_vertical_enforced"):
+            raise ai_budget.BudgetBlocked("Active Speaker paid requests require a persistent explicit budget.")
         return brain.ask_ai(prompt, schema, purpose=purpose, timeout=timeout, audio=audio,
                             temperature=temperature, cheap=cheap, images=images, audit=audit,
                             model_override=model, structured_mode=structured_mode)
+    if audit is None:
+        audit = {}
     limit = int(output_token_limit or options.get("ai_output_token_limit") or 2048)
     multimodal = bool(images or audio)
     ledger_purpose = purpose
@@ -192,7 +209,8 @@ def ask_with_budget(job: dict, options: dict, prompt: str, *, purpose: str,
                 "attempt_kind": "explicit_retry" if job.get("resume_from_ai_stage") else "initial",
                 "model": model, "budget_usd": round(float(budget), 8), "output_token_limit": limit,
                 "payload": payload_manifest(provider_prompt, images, audio), "transport": transport,
-                "estimate": estimate, "status": "PENDING_RESERVATION", "paid_call_made": False}
+                "estimate": estimate, "status": "PENDING_RESERVATION", "paid_call_made": False,
+                "source_sha256": job.get("source_sha256"), "request_key": key}
     write_request_artifact(job, purpose, artifact)
     if estimate.get("status") != "AVAILABLE":
         artifact.update(status="BLOCKED", block_reason=estimate.get("reason", "cost_estimate_unavailable"))
@@ -216,7 +234,13 @@ def ask_with_budget(job: dict, options: dict, prompt: str, *, purpose: str,
         raise ai_budget.BudgetBlocked("AI request is already accounted for in the persistent ledger")
     artifact.update(status="RESERVED", reservation_id=reservation.get("reservation_id"),
                     request_key=key, paid_call_made=True)
-    write_request_artifact(job, purpose, artifact)
+    try:
+        write_request_artifact(job, purpose, artifact)
+    except OSError:
+        # The provider has not been called. Do not retain a misleading spend.
+        ledger.settle(reservation["reservation_id"], status="failed", actual_cost_usd=0.0,
+                      usage_status="NOT_SENT", error="Cannot persist reserved request")
+        raise
     try:
         result = brain.ask_ai(prompt, schema, purpose=purpose, timeout=timeout, audio=audio,
                               temperature=temperature, cheap=cheap, images=images, audit=audit,
@@ -230,12 +254,14 @@ def ask_with_budget(job: dict, options: dict, prompt: str, *, purpose: str,
             pass
         failure_kind = (getattr(exc, "error_kind", None) or provider_metadata.get("error_kind") or
                         ("PROVIDER_ERROR" if getattr(exc, "status_code", None) else "REQUEST_ERROR"))
-        ledger.settle(reservation["reservation_id"], status="failed", error=str(exc),
-                      usage_status="PROVIDER_ERROR" if getattr(exc, "status_code", None) else "REQUEST_ERROR")
         artifact.update(status="FAILED", error=str(exc)[:240], paid_call_made=True,
                         failure_kind=failure_kind, http_status=getattr(exc, "status_code", None),
                         audit=provider_metadata, provider_metadata=provider_metadata)
         write_request_artifact(job, purpose, artifact)
+        # Missing usage is unknown; the ledger conservatively accounts the reservation.
+        ledger.settle(reservation["reservation_id"], status="failed", error=str(exc),
+                      actual_cost_usd=provider_metadata.get("provider_cost_usd"),
+                      usage_status="PROVIDER_ERROR" if getattr(exc, "status_code", None) else "REQUEST_ERROR")
         raise
     usage_status = "PROVIDER_USAGE" if isinstance(audit, dict) and audit.get("input_tokens") is not None and audit.get("output_tokens") is not None else "ESTIMATE_USED"
     provider_cost = (audit or {}).get("provider_cost_usd")
@@ -245,10 +271,17 @@ def ask_with_budget(job: dict, options: dict, prompt: str, *, purpose: str,
                                     audio_tokens=int((audit or {}).get("audio_tokens") or 0)))
     response = result[0] if isinstance(result, tuple) else result
     response_hash = ai_budget.response_hash(response)
-    ledger.settle(reservation["reservation_id"], status="success", actual_cost_usd=actual,
-                  usage_status=usage_status, response_hash=response_hash)
-    artifact.update(status="SUCCESS", paid_call_made=True, audit=audit or {}, actual_cost_usd=actual,
+    # Persist the paid result before settlement or downstream validation.
+    # If settlement is interrupted, the reserved record still prevents a retry,
+    # and the response/usage remains available for explicit reconciliation.
+    artifact.update(status="RESPONSE_RECEIVED", paid_call_made=True, audit=audit or {}, actual_cost_usd=actual,
                     usage_status=usage_status, source_sha256=job.get("source_sha256"),
                     response=response, response_hash=response_hash)
+    write_request_artifact(job, purpose, artifact)
+    settled = ledger.settle(reservation["reservation_id"], status="success", actual_cost_usd=actual,
+                            usage_status=usage_status, response_hash=response_hash)
+    row = next((item for item in settled.get("attempts") or []
+                if item.get("reservation_id") == reservation["reservation_id"]), {})
+    artifact.update(status="SUCCESS", accounted_cost_usd=row.get("actual_cost_usd"))
     write_request_artifact(job, purpose, artifact)
     return result

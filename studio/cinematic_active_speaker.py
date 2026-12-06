@@ -10,6 +10,7 @@ rejected instead of being padded with a different face or a horizontal frame.
 from __future__ import annotations
 
 import collections
+from functools import lru_cache
 import bisect
 import hashlib
 import io
@@ -48,7 +49,7 @@ PROGRESSIVE_INITIAL_SOURCE_SECONDS = 120.0
 # Keep this below the dialogue-unit split threshold (0.55s) while allowing a
 # frame/word boundary pause to be verified by the dense face-track pass.
 NATURAL_PAUSE_MAX_SECONDS = 0.50
-REFINEMENT_VERSION = "lightasd-dialogue-boundary-refinement-1"
+REFINEMENT_VERSION = "lightasd-dialogue-boundary-refinement-2"
 MODEL_FACE_SIZE = 112
 MIN_FACE_SPAN_SECONDS = 0.8
 MAX_TRACK_GAP = 0.8
@@ -74,16 +75,22 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+@lru_cache(maxsize=4)
+def _model_hash(path: str, size: int, modified_ns: int) -> str:
+    return _sha256(Path(path))
+
+
 def model_provenance() -> dict:
     runtime = _runtime_provenance()
+    model_stat = MODEL_PATH.stat() if MODEL_PATH.is_file() else None
     return {
         "model_id": "Light-ASD pretrain_AVA_CVPR",
         "repository": "https://github.com/Junhua-Liao/Light-ASD",
         "license": "MIT",
         "weights": "pretrain_AVA_CVPR.model converted to ONNX for local inference",
         "onnx_path": str(MODEL_PATH),
-        "onnx_sha256": _sha256(MODEL_PATH) if MODEL_PATH.is_file() else None,
-        "onnx_bytes": MODEL_PATH.stat().st_size if MODEL_PATH.is_file() else 0,
+        "onnx_sha256": _model_hash(str(MODEL_PATH), model_stat.st_size, model_stat.st_mtime_ns) if model_stat else None,
+        "onnx_bytes": model_stat.st_size if model_stat else 0,
         "runtime": "onnxruntime",
         "providers": runtime["selected_providers"],
         "available_providers": runtime["available_providers"],
@@ -810,7 +817,9 @@ def _detect_tracks(source: Path, ranges: list[tuple[float, float]], width: int, 
                 track_id = local_last[index]["track_id"]
                 used.add(index)
             else:
-                track_id = f"face-track-{next_id:04d}"
+                # The counter restarts for each batch/refinement. Namespace by
+                # actual source range and detector cadence; IDs are not diarization.
+                track_id = f"face-track-{round(range_start * 1000):010d}-{round(detection_fps * 100):04d}-{next_id:04d}"
                 next_id += 1
             observation = {"time": round(timestamp, 3), "box": item["box"],
                            "confidence": round(item["confidence"], 5), "track_id": track_id}
@@ -1294,7 +1303,8 @@ def _extend_row_over_natural_pause(row: dict, unit: dict, track: dict,
 
 def refine_dialogue_units(source: Path, source_info: dict, scenes: list[dict], events: list[dict],
                           semantic_blocks: list[dict], active_index: dict, audio_ordinal: int,
-                          audio_time_offset: float = 0.0, max_units: int = 8, cancel=None) -> dict:
+                          audio_time_offset: float = 0.0, max_units: int = 8, cancel=None,
+                          unit_ids=None) -> dict:
     """Recheck only almost-covered complete units with denser face detection.
 
     This is deliberately downstream of the canonical speech index: it never
@@ -1304,6 +1314,11 @@ def refine_dialogue_units(source: Path, source_info: dict, scenes: list[dict], e
     from . import cinematic_stage6d
 
     active_index = dict(active_index or {})
+    prior = active_index.get("eligibility_refinement") or {}
+    history = list(prior.get("selected_units") or []) if prior.get("version") == REFINEMENT_VERSION else []
+    completed = {(str(row.get("unit_id")), float(row.get("source_start") or 0),
+                  float(row.get("source_end") or 0)) for row in history}
+    selected_unit_ids = {str(value) for value in unit_ids} if unit_ids is not None else None
     existing = [dict(row) for row in active_index.get("eligible_intervals") or []
                 if isinstance(row, dict) and row.get("status") == "ELIGIBLE"]
     candidates = []
@@ -1321,6 +1336,10 @@ def refine_dialogue_units(source: Path, source_info: dict, scenes: list[dict], e
             if not bounds:
                 continue
             start, end = bounds
+            unit_id = str(unit.get("id") or "")
+            if ((selected_unit_ids is not None and unit_id not in selected_unit_ids) or
+                    (unit_id, round(start, 3), round(end, 3)) in completed):
+                continue
             ranges = [(max(start, float(row.get("source_start") or 0)),
                        min(end, float(row.get("source_end") or 0))) for row in related]
             ranges = [(left, right) for left, right in ranges if right > left]
@@ -1400,17 +1419,17 @@ def refine_dialogue_units(source: Path, source_info: dict, scenes: list[dict], e
     active_index["eligible_seconds"] = round(sum(right - left for left, right in merged_ranges), 3)
     active_index["eligibility_refinement"] = {
         "version": REFINEMENT_VERSION, "status": "PASS" if report_rows else "NOT_NEEDED",
-        "selected_units": report_rows, "source": "canonical_dialogue_units_with_existing_active_speaker_overlap",
+        "selected_units": history + report_rows, "source": "canonical_dialogue_units_with_existing_active_speaker_overlap",
         "natural_pause_max_seconds": NATURAL_PAUSE_MAX_SECONDS,
         "speech_score_not_claimed_for_pause": True,
     }
     active_index["cache_reused"] = False
-    return active_index
+    return _bound_eligible_intervals_to_face_observations(active_index)
 
 
 def analyze(source: Path, source_info: dict, scenes: list[dict], events: list[dict], speech_index: dict | list | None,
             cache_path: Path | None = None, cancel=None, analysis_ranges: list[tuple[float, float]] | None = None,
-            progress=None) -> dict:
+            progress=None, source_sha256=None) -> dict:
     """Run source-bound ASD, resumably and optionally over selected ranges only.
 
     ``analysis_ranges`` is a progressive-search scope, never a replacement for
@@ -1420,7 +1439,7 @@ def analyze(source: Path, source_info: dict, scenes: list[dict], events: list[di
     """
     source = Path(source)
     source_duration = float(source_info.get("duration") or 0)
-    source_sha = _sha256(source)
+    source_sha = source_sha256 or _sha256(source)
     speech_metadata = speech_index.get("metadata") if isinstance(speech_index, dict) else {}
     speech_provenance = _speech_index_provenance(speech_index)
     source_streams = source_info.get("audio_streams") or []
@@ -1565,6 +1584,8 @@ def analyze(source: Path, source_info: dict, scenes: list[dict], events: list[di
                   "audio_timestamp_alignment": timestamp_alignment,
                   "analysis_seconds": round(time.monotonic() - started, 3),
                   "cache_reused": cache_reused, **common}
+        if cached and isinstance(cached.get("eligibility_refinement"), dict):
+            result["eligibility_refinement"] = cached["eligibility_refinement"]
         if cached and isinstance(cached.get("progressive_search"), dict):
             result["progressive_search"] = {**cached["progressive_search"],
                                             "status": "SEARCHING", "verified_conversation": None}
@@ -1645,15 +1666,21 @@ def analyze_progressive(source: Path, source_info: dict, scenes: list[dict], eve
     The returned index is intentionally partial: only the selected candidate
     ranges were checked, never the entire feature-length source.
     """
+    source = Path(source)
+    source_stat = source.stat()
+    source_sha = _sha256(source)
+    if (source.stat().st_size, source.stat().st_mtime_ns) != (source_stat.st_size, source_stat.st_mtime_ns):
+        raise RuntimeError("Source changed during Active Speaker fingerprinting")
+    speech_fingerprint = _speech_index_provenance(speech_index)["fingerprint"]
     ranked = rank_semantic_dialogue_candidates(semantic_blocks, target_duration)
     if not ranked:
         return analyze(source, source_info, scenes, events, speech_index,
-                       cache_path=cache_path, analysis_ranges=[], cancel=cancel, progress=progress)
+                       cache_path=cache_path, analysis_ranges=[], cancel=cancel, progress=progress,
+                       source_sha256=source_sha)
 
     from . import cinematic_stage6d
 
-    requested_pool = max(float(target_duration or 45.0) * 1.15,
-                         float(target_duration or 45.0) + 8.0)
+    requested_pool = float(target_duration or 45.0)
     candidate_summaries = []
     analyzed_ids = []
     best_index = None
@@ -1737,9 +1764,12 @@ def analyze_progressive(source: Path, source_info: dict, scenes: list[dict], eve
                 # Aggregate-pool readiness is not a renderable conversation.
                 settings = persisted.get("settings") or {}
                 if (persisted.get("version") != VERSION or
-                        settings.get("source_sha256") != _sha256(Path(source)) or
-                        settings.get("speech_index_fingerprint") != _speech_index_provenance(speech_index)["fingerprint"] or
-                        settings.get("model_sha256") != model_provenance().get("onnx_sha256")):
+                        settings.get("source_sha256") != source_sha or
+                        settings.get("speech_index_fingerprint") != speech_fingerprint or
+                        settings.get("model_sha256") != model_provenance().get("onnx_sha256") or
+                        settings.get("detection_fps") != DETECTION_FPS or
+                        settings.get("visual_fps") != VISUAL_FPS or
+                        settings.get("inference_stride_seconds") != INFERENCE_STRIDE_SECONDS):
                     candidate_summaries, analyzed_ids, best_index = [], [], None
                 else:
                     ranked_by_id = {str(row.get("candidate_id")): row for row in ranked}
@@ -1753,28 +1783,31 @@ def analyze_progressive(source: Path, source_info: dict, scenes: list[dict], eve
                     if proof:
                         persisted["progressive_search"] = {**persisted_search,
                             "version": "active-speaker-progressive-search-2",
-                            "status": "VERIFIED_CONVERSATION_READY", "verified_conversation": proof}
+                            "status": ("VERIFIED_CONVERSATION_READY" if proof.get("exact") else
+                                       "NEAR_TARGET_CONVERSATION_READY"), "verified_conversation": proof,
+                            "target_duration_seconds": float(target_duration)}
                         _atomic_json_write(cache_path, persisted)
                         return persisted
         except (OSError, ValueError, TypeError):
             pass
     for candidate in ranked:
+        if (source.stat().st_size, source.stat().st_mtime_ns) != (source_stat.st_size, source_stat.st_mtime_ns):
+            raise RuntimeError("Source changed during Active Speaker progressive analysis")
         if cancel and cancel():
             raise RuntimeError("active-speaker progressive analysis cancelled")
         candidate_id = str(candidate.get("candidate_id") or "")
         if candidate_id in analyzed_ids:
             continue
-        analyzed_ids.append(candidate_id)
         if progress:
-            progress((len(analyzed_ids) - 1) / max(1, len(ranked)),
-                     "active_speaker_candidate", len(analyzed_ids) - 1, len(ranked))
+            progress(len(analyzed_ids) / max(1, len(ranked)),
+                     "active_speaker_candidate", len(analyzed_ids), len(ranked))
         index = analyze(source, source_info, scenes, events, speech_index,
                         cache_path=cache_path, analysis_ranges=candidate.get("source_ranges") or [],
-                        cancel=cancel, progress=progress)
+                        cancel=cancel, progress=progress, source_sha256=source_sha)
         candidate_block_ids = {str(value) for value in candidate.get("semantic_block_ids") or []}
         candidate_blocks = [block for block in semantic_blocks or []
                             if str(block.get("id") or "") in candidate_block_ids]
-        if (candidate_blocks and
+        if (candidate_blocks and not index.get("analysis_blocked_for_requested_range") and
                 any(row.get("status") == "ELIGIBLE" for row in index.get("eligible_intervals") or [])):
             audio_row = index.get("audio_track_for_active_speaker") or {}
             alignment = index.get("audio_timestamp_alignment") or {}
@@ -1783,7 +1816,7 @@ def analyze_progressive(source: Path, source_info: dict, scenes: list[dict], eve
                 audio_ordinal=int(audio_row.get("ordinal") or 0),
                 audio_time_offset=float(alignment.get("active_audio_time_offset_seconds") or 0.0),
                 max_units=max(1, len(candidate.get("complete_dialogue_unit_ids") or [])),
-                cancel=cancel)
+                unit_ids=candidate.get("complete_dialogue_unit_ids") or [], cancel=cancel)
             index = refined
             if cache_path:
                 _atomic_json_write(cache_path, index)
@@ -1830,16 +1863,18 @@ def analyze_progressive(source: Path, source_info: dict, scenes: list[dict], eve
                                                            for left, right in merged],
                              "checked_source_seconds": round(sum(right - left for left, right in candidate_ranges), 3)}
         candidate_summaries.append(candidate_summary)
+        analyzed_ids.append(candidate_id)
         covered_units, cumulative_connected_seconds, _exact_connected_seconds = progressive_pool_totals(
             candidate_summaries)
         persisted_pool_seconds = active_index_pool_seconds(index)
         if persisted_pool_seconds is not None:
             cumulative_connected_seconds = persisted_pool_seconds
         proof = (conversation_probe(index) if conversation_probe and
-                 cumulative_connected_seconds >= float(target_duration) - 0.05 else None)
+                 cumulative_connected_seconds >= float(target_duration) - 3.0 else None)
         progressive = {
             "version": "active-speaker-progressive-search-2",
-            "status": "VERIFIED_CONVERSATION_READY" if proof else "SEARCHING",
+            "status": (("VERIFIED_CONVERSATION_READY" if proof.get("exact") else
+                        "NEAR_TARGET_CONVERSATION_READY") if proof else "SEARCHING"),
             "verified_conversation": proof,
             "technical_pre_ranking": "canonical_complete_dialogue_units_scene_analysis_semantic_blocks",
             "target_duration_seconds": round(float(target_duration or 45.0), 3),
@@ -1851,9 +1886,8 @@ def analyze_progressive(source: Path, source_info: dict, scenes: list[dict], eve
             "candidate_results": candidate_summaries,
             "confirmed_complete_dialogue_unit_count": len(covered_units),
             "aggregate_eligible_seconds": round(cumulative_connected_seconds, 3),
-            "source_seconds_checked": round(sum(
-                max(0.0, float(row.get("source_end") or 0) - float(row.get("source_start") or 0))
-                for row in candidate_summaries), 3),
+            "source_seconds_checked": round(sum(right - left for left, right in
+                                                _normalise_ranges(index.get("completed_source_ranges"))), 3),
             "analysis_scope": "selected_progressive_semantic_candidates_only",
             "full_source_analysis_complete": False,
             "paid_ai_calls": 0,
@@ -1864,14 +1898,15 @@ def analyze_progressive(source: Path, source_info: dict, scenes: list[dict], eve
         if cache_path:
             _atomic_json_write(cache_path, index)
         best_index = index
-        if progressive["status"] == "VERIFIED_CONVERSATION_READY":
+        if progressive["status"] in {"VERIFIED_CONVERSATION_READY", "NEAR_TARGET_CONVERSATION_READY"}:
             break
 
     if best_index is None:
         best_index = analyze(source, source_info, scenes, events, speech_index,
-                             cache_path=cache_path, analysis_ranges=[], cancel=cancel, progress=progress)
+                             cache_path=cache_path, analysis_ranges=[], cancel=cancel, progress=progress,
+                             source_sha256=source_sha)
     progressive = dict(best_index.get("progressive_search") or {})
-    if progressive.get("status") != "VERIFIED_CONVERSATION_READY":
+    if progressive.get("status") not in {"VERIFIED_CONVERSATION_READY", "NEAR_TARGET_CONVERSATION_READY"}:
         progressive["status"] = "EXHAUSTED_CANDIDATES_NO_VERIFIED_CONVERSATION"
         progressive["version"] = "active-speaker-progressive-search-2"
         progressive.pop("verified_conversation", None)
@@ -1880,6 +1915,8 @@ def analyze_progressive(source: Path, source_info: dict, scenes: list[dict], eve
         best_index["progressive_search"] = progressive
         if cache_path:
             _atomic_json_write(cache_path, best_index)
+    if (source.stat().st_size, source.stat().st_mtime_ns) != (source_stat.st_size, source_stat.st_mtime_ns):
+        raise RuntimeError("Source changed during Active Speaker progressive analysis")
     if progress:
         progress(1.0, "active_speaker_progressive_complete", len(analyzed_ids), len(ranked))
     return best_index

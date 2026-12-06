@@ -3952,7 +3952,7 @@ def _find_active_conversation(source, source_info, scenes, events, options, inde
                  "local_conversation_unit_ids": window["unit_ids"],
                  "director_sequence": {"status": "PASS", "block_ids": window["block_ids"], "rows": rows}}
         local_options = {**options, "_active_speaker_index": index, "_active_speaker_preflight": True,
-                         "duration": window["estimated_frames"] / FPS}
+                         "duration": window["estimated_frames"] / FPS, "ai_scene_selector": False}
         try:
             plan = _make_active_speaker_plan(source, source_info, scenes, events, local_options,
                                              music, music_analysis, "Local source-bound conversation", [], notes,
@@ -3980,8 +3980,11 @@ def _ensure_active_speaker_index(source: Path, source_info: dict, scenes: list[d
         return cached
     if (isinstance(cached, dict) and cached.get("version") == cinematic_active_speaker.VERSION and
             (cached.get("progressive_search") or {}).get("version") == "active-speaker-progressive-search-2" and
-            (cached.get("progressive_search") or {}).get("status") in {
-                "VERIFIED_CONVERSATION_READY", "EXHAUSTED_CANDIDATES_NO_VERIFIED_CONVERSATION"}):
+            float((cached.get("progressive_search") or {}).get("target_duration_seconds") or -1) == float(options.get("duration") or 45) and
+            ((cached.get("progressive_search") or {}).get("status") in {
+                "VERIFIED_CONVERSATION_READY", "EXHAUSTED_CANDIDATES_NO_VERIFIED_CONVERSATION"} or
+             ((cached.get("progressive_search") or {}).get("status") == "NEAR_TARGET_CONVERSATION_READY" and
+              options.get("_active_speaker_allow_near_draft")))):
         return cached
     speech_data, _speech_path = _active_speaker_index_input(options)
     cache_value = str(options.get("_active_speaker_index_path") or "").strip()
@@ -3998,7 +4001,8 @@ def _ensure_active_speaker_index(source: Path, source_info: dict, scenes: list[d
             target_duration=float(options.get("duration") or 45.0),
             cache_path=cache_path if cache_path else None, cancel=cancel,
             conversation_probe=lambda index: _find_active_conversation(
-                source, source_info, scenes, events, options, index, cancel=cancel))
+                source, source_info, scenes, events, options, index, cancel=cancel,
+                allow_near=bool(options.get("_active_speaker_allow_near_draft"))))
     else:
         result = cinematic_active_speaker.analyze(source, source_info, scenes, events, speech_data,
                                                   cache_path=cache_path if cache_path else None, cancel=cancel)
@@ -10175,7 +10179,10 @@ def _build_compact_ai_payloads(job: dict, events: list[dict], options: dict,
         "Do not build an edit plan, order scenes, invent dialogue, or return IDs not in this request. "
         "The event_id and source_timestamps are canonical source-space references.\n"
         "Edit mode and constraints:\n" + json.dumps(mode_context, ensure_ascii=False, separators=(",", ":")) +
-        "\nDiscovery candidates:\n" + json.dumps(discovery_rows, ensure_ascii=False, separators=(",", ":")))
+        "\nDiscovery candidates:\n" + json.dumps(discovery_rows, ensure_ascii=False, separators=(",", ":")) +
+        ("\nLocally verified conversation (ordered complete unit IDs):\n" +
+         json.dumps((active_payload or {}).get("verified_conversation") or {}, ensure_ascii=False, separators=(",", ":"))
+         if active_story else ""))
 
     requested_ids = [str(value) for value in (selected_event_ids or [])]
     if not requested_ids:
@@ -10237,6 +10244,9 @@ def _build_compact_ai_payloads(job: dict, events: list[dict], options: dict,
         "Use only block_id and dialogue_unit_ids present in this request.\n" + vertical_contract + "\n" +
         semantic_story_instruction + "Edit mode and constraints:\n" + json.dumps(mode_context, ensure_ascii=False, separators=(",", ":")) +
         "\nSelected events:\n" + json.dumps(director_rows, ensure_ascii=False, separators=(",", ":")) +
+        ("\nLocally verified conversation; preserve this whole ordered run if selecting it:\n" +
+         json.dumps((active_payload or {}).get("verified_conversation") or {}, ensure_ascii=False, separators=(",", ":"))
+         if active_story else "") +
         "\nDiscovery review is a preview placeholder; the live path replaces it with the validated Discovery response.")
     return {
         "candidates": candidates, "scene_by_id": scene_by_id, "semantic_blocks": blocks,
@@ -11709,7 +11719,15 @@ def _run_job(job: dict):
                     "director_response_status": "FINAL_DIRECTOR_REQUIRED",
                     "error": "Final Director did not return a valid source-bound response; Discovery cannot replace it.",
                 })
-            if ai_mode == "enabled" and str(ai_notes.get("status") or "").lower() != "available":
+            if (ai_mode == "enabled" and str(ai_notes.get("status") or "").lower() != "available"
+                    and _is_active_speaker_vertical_story(options)):
+                proof = ((options.get("_active_speaker_index") or {}).get("progressive_search") or {}).get("verified_conversation")
+                if isinstance(proof, dict) and proof.get("exact") and isinstance(proof.get("notes"), dict):
+                    # An already-proven local conversation remains usable if
+                    # the provider fails. Preserve actual AI outcome separately.
+                    ai_notes = {**proof["notes"], "ai_failure_or_unavailable": ai_notes}
+            if (ai_mode == "enabled" and str(ai_notes.get("status") or "").lower() != "available"
+                    and ai_notes.get("director_response_status") != "LOCAL_SOURCE_BOUND_CONVERSATION"):
                 error_text = str(ai_notes.get("error") or "AI Director did not return a usable source-bound plan.")[:300]
                 failure_kind = str(ai_notes.get("failure_kind") or "").upper()
                 response_status = str(ai_notes.get("director_response_status") or "").upper()

@@ -515,6 +515,36 @@ class CinematicAIPayloadTests(unittest.TestCase):
             self.assertEqual(ledger_path.read_bytes(), ledger_before)
             self.assertEqual(manifest_path.read_bytes(), manifest_before)
 
+    def test_active_story_never_calls_provider_without_persistent_budget(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(brain, "ask_ai") as provider:
+                with self.assertRaises(ai_budget.BudgetBlocked):
+                    cinematic._ask_ai_with_budget(
+                        {"dir": tmp}, {"edit_mode": "cinematic_story", "_active_speaker_vertical_enforced": True},
+                        "prompt", purpose="Cinematic semantic montage", model="google/gemini-3.1-flash-lite")
+                provider.assert_not_called()
+
+    def test_paid_request_requires_writable_manifest_and_preserves_old_response(self):
+        from studio import cinematic_ai
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            job = {"dir": tmp, "source_sha256": "source"}
+            purpose = "Cinematic semantic montage"
+            old = {"status": "SUCCESS", "paid_call_made": True, "reservation_id": "old",
+                   "response": {"recommendations": []}}
+            manifest = root / "ai-request-discovery.json"
+            manifest.write_text(json.dumps(old), encoding="utf-8")
+            cinematic_ai.write_request_artifact(job, purpose, {"status": "PENDING_RESERVATION"})
+            history = list((root / "recovery-history").glob("*/ai-request-discovery.json"))
+            self.assertEqual(len(history), 1)
+            self.assertEqual(json.loads(history[0].read_text(encoding="utf-8")), old)
+            with patch.object(cinematic_ai, "_json_write", side_effect=OSError("disk full")), \
+                 patch.object(brain, "ask_ai") as provider:
+                with self.assertRaises(OSError):
+                    cinematic_ai.ask_with_budget(job, {"ai_budget_usd": 0.2}, "prompt", purpose=purpose,
+                                                 model="google/gemini-3.1-flash-lite")
+                provider.assert_not_called()
+
     def test_local_recovery_never_calls_provider_on_missing_checkpoint(self):
         with tempfile.TemporaryDirectory(prefix="peakcut-local-recovery-") as tmp:
             job = {"dir": tmp, "recovery_local_only": True}

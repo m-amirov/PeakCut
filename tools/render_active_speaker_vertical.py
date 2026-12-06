@@ -143,6 +143,7 @@ def main() -> int:
     parser.add_argument("--user", default="u_local")
     parser.add_argument("--variant", default="active-speaker-vertical-full-source-v1",
                         help="Task-owned output directory name under the saved job")
+    parser.add_argument("--resume-index", help="Existing compatible Active Speaker index under this job; copied into the new variant.")
     parser.add_argument("--allow-near-draft", action="store_true",
                         help="Allow a separate natural-duration comparison within three seconds of the target.")
     parser.add_argument("--resume-incomplete", action="store_true",
@@ -218,7 +219,8 @@ def main() -> int:
 
     saved_options = job.get("effective_options") or job.get("options") or {}
     options = cinematic.normalize_options(saved_options)
-    options.update({"ai_mode": "cached", "duration": 45, "reuse_cached_dialogue": True,
+    options.update({"ai_mode": "cached", "ai_scene_selector": False, "duration": 45, "reuse_cached_dialogue": True,
+                    "_active_speaker_allow_near_draft": bool(args.allow_near_draft),
                     "_active_speaker_vertical_enforced": True,
                     "_active_speaker_progressive": True,
                     "_active_speaker_source_root": str(variant.resolve()),
@@ -233,18 +235,24 @@ def main() -> int:
     canonical_words = cinematic._canonical_words(canonical_index.get("words") or [])
     semantic_blocks = cinematic_stage6d.build_semantic_blocks(events, scenes, canonical_words)
     options["_active_speaker_semantic_blocks"] = semantic_blocks
+    if args.resume_index:
+        prior_index_path = Path(args.resume_index).resolve()
+        target_index_path = variant / "active-speaker-index.json"
+        if not prior_index_path.is_relative_to(root.resolve()) or prior_index_path.name != "active-speaker-index.json":
+            raise RuntimeError("Resume index must be an Active Speaker index inside the current job.")
+        prior_index = read_json(prior_index_path, {})
+        settings = prior_index.get("settings") or {}
+        if (prior_index.get("version") != cinematic_active_speaker.VERSION or
+                settings.get("source_sha256") != source_hash or
+                settings.get("speech_index_fingerprint") !=
+                cinematic_active_speaker._speech_index_provenance(canonical_index)["fingerprint"] or
+                settings.get("model_sha256") != cinematic_active_speaker.model_provenance().get("onnx_sha256")):
+            raise RuntimeError("Resume index does not match source, canonical speech or ASD model.")
+        if not target_index_path.exists():
+            shutil.copy2(prior_index_path, target_index_path)
     options["_active_speaker_index"] = cinematic._ensure_active_speaker_index(
         source, source_info, scenes, events, options)
     active_index = options["_active_speaker_index"]
-    active_index = cinematic_active_speaker.refine_dialogue_units(
-        source, source_info, scenes, events, semantic_blocks, active_index,
-        audio_ordinal=int((active_index.get("audio_track_for_active_speaker") or {}).get("ordinal") or 0),
-        audio_time_offset=float((active_index.get("audio_timestamp_alignment") or {}).get(
-            "active_audio_time_offset_seconds") or 0.0))
-    variant.joinpath("active-speaker-index.json").write_text(
-        json.dumps(active_index, ensure_ascii=False, indent=2), encoding="utf-8")
-    options["_active_speaker_index"] = active_index
-
     # Build the exact no-call Discovery/Director transport after the corrected
     # index exists.  A local source-bound sequence is used only for this replay
     # when a fresh paid response is unavailable; the proposed paid request and
@@ -297,7 +305,7 @@ def main() -> int:
                   "effective_options": options, "reuse_cached_dialogue": True}
     try:
         plan = cinematic.make_plan(source, source_info, scenes, options, music, music_analysis,
-                                   "saved Discovery/Director replay with strict active-speaker vertical eligibility",
+                                   "local verified conversation with strict active-speaker vertical eligibility",
                                    [], ai_notes=notes, events=events)
         plan["source_sha256"] = source_hash
         plan["license"] = (music or {}).get("license") if music else {}
@@ -323,7 +331,7 @@ def main() -> int:
         make_contact_sheet(output, variant / "decoded-contact-sheet.jpg")
         make_track_visual(index, variant / "active-speaker-tracks-crop-trajectories.jpg")
         new_measurement = media_measurement(output)
-        status = "PASS" if quality_gate.get("technical_status") == "PASS" else "BLOCKED_TECHNICAL"
+        status = ("PASS" if proof["exact"] else "NEAR_TARGET_DRAFT_NOT_45") if quality_gate.get("technical_status") == "PASS" else "BLOCKED_TECHNICAL"
     except cinematic.InsufficientSuitableFootage as exc:
         diagnostics = getattr(exc, "diagnostics", {}) or {}
         index = diagnostics.get("active_speaker_index") or read_json(variant / "active-speaker-index.json", {}) or {}
@@ -370,7 +378,8 @@ def main() -> int:
                                      "forbidden_fallback_segments": sum(1 for mode in final_modes if mode in forbidden_mode_names),
                                      "caption_timeline": caption_measurement(variant / "captions-timeline.json")},
         "acceptance_boundary": {"technical_media": quality_gate.get("technical_status"),
-                                "requested_45_seconds": "PASS" if abs(float(plan.get("total_duration") or 0) - 45) <= 0.1 else "NOT_MET_SHORT_DRAFT",
+                                "requested_45_seconds": "PASS" if proof["exact"] and
+                                new_measurement["frame_count"].get("decoded_frames") == 1350 else "NOT_MET",
                                 "artistic_acceptance": "NOT_RUN", "listening_acceptance": "NOT_RUN",
                                 "rights_acceptance": "SEPARATE_LICENSE_GATE"},
         "copied_local_evidence": copied,
@@ -380,7 +389,7 @@ def main() -> int:
     write_json(variant / "billing-protection.json", {"new_paid_ai_calls": 0, "additional_cost_usd": 0.0,
                                                        "ledger_unchanged": ledger_unchanged,
                                                        "paid_ai_artifacts_unchanged": paid_artifacts_unchanged,
-                                                       "method": "local Light-ASD/YuNet analysis and saved Director replay; no provider call"})
+                                                       "method": "local Light-ASD/YuNet and verified conversation; no provider call"})
     if not (ledger_unchanged and paid_artifacts_unchanged and prior_unchanged):
         raise RuntimeError("Immutable billing or prior-output evidence changed unexpectedly.")
     print(json.dumps({"status": status, "variant": str(variant), "output": str(output),

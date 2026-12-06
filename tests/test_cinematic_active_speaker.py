@@ -60,6 +60,14 @@ class ActiveSpeakerContractTests(unittest.TestCase):
         self.assertEqual(windows[0]["required_by_block"], {"a": ["1"], "b": ["2"]})
         self.assertEqual(windows[0]["estimated_frames"], 1350)
 
+    def test_conversation_near_target_requires_explicit_tolerance(self):
+        blocks = [{"id": "a", "dialogue_units": [
+            {"id": "1", "start": 10, "end": 53, "complete": True}]}]
+        self.assertEqual(active.complete_conversation_windows(blocks, {"1"}, 45), [])
+        windows = active.complete_conversation_windows(blocks, {"1"}, 45, near_seconds=3)
+        self.assertEqual(windows[0]["estimated_frames"], 1290)
+        self.assertEqual(windows[0]["target_frames"], 1350)
+
     def test_partial_checkpoint_resumes_remaining_source_range_and_stays_partial(self):
         speech_index = {
             "version": "stage6e1-canonical-speech-index-1", "status": "complete",

@@ -139,13 +139,18 @@ class SpeechIndexTests(unittest.TestCase):
     def test_active_speaker_resolves_only_index_marked_source_wide(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            metadata = {"source_sha256": "source", "audio_track_id": "track", "language": "ru"}
+            metadata = {"source_sha256": "source", "audio_track_id": "track", "language": "ru",
+                        "model": {"model_id": "test-model"},
+                        "algorithm_version": speech_index.ALGORITHM_VERSION,
+                        "word_normalisation_version": speech_index.WORD_NORMALISATION_VERSION,
+                        "cache_key": "test-cache"}
             bounded = speech_index.build_index(metadata, "film.mkv", 7200,
                                                [_hypothesis("bounded", 0, 24, [_word("early", 1, 2)])])
             full = speech_index.build_index(metadata, "film.mkv", 7200,
-                                            [_hypothesis("full", 7000, 7024, [_word("late", 7001, 7002)])])
+                                            [_hypothesis("full", 0, 7200, [_word("late", 7001, 7002)])])
             speech_index.atomic_write(root / "speech-index-stage6e1-000000000000000000000000.json", bounded)
             full["search_scope"] = "full_source"
+            full["build"] = {"status": "complete", "completed_windows": 1, "total_windows": 1, "failures": []}
             speech_index.atomic_write(root / "speech-index-stage6e1-ffffffffffffffffffffffff.json", full)
             (root / "dialogue-search.json").write_text(json.dumps({
                 "version": "cinematic-dialogue-search-2", "status": "complete", "search_scope": "full_source",

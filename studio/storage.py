@@ -257,10 +257,15 @@ def cleanup_temporary(now: float | None = None, *, dry_run: bool = False, automa
         return {"files": 0, "bytes": 0, "logical_bytes": 0, "physical_bytes": 0, "gb": 0.0, "skipped": "automatic_cleanup_disabled"}
     candidates = _cleanup_candidates(now)
     summary = _cleanup_summary(candidates)
-    result = {**summary, "dry_run": bool(dry_run), "bytes": 0, "gb": 0.0, "reclaimed_bytes": 0, "reclaimed_gb": 0.0}
+    result = {**summary, "dry_run": bool(dry_run), "bytes": 0, "gb": 0.0,
+              "estimated_reclaimed_bytes": 0, "estimated_reclaimed_gb": 0.0,
+              "reclaimed_bytes": 0, "reclaimed_gb": 0.0,
+              "free_space_change_bytes": None, "free_space_change_gb": None}
     if dry_run or not candidates:
         result["bytes"] = summary["physical_bytes"]
         result["gb"] = summary["physical_gb"]
+        result["estimated_reclaimed_bytes"] = summary["physical_bytes"]
+        result["estimated_reclaimed_gb"] = summary["physical_gb"]
         return result
     try:
         before = shutil.disk_usage(config.DATA_DIR).free
@@ -292,12 +297,14 @@ def cleanup_temporary(now: float | None = None, *, dry_run: bool = False, automa
     except OSError:
         after = None
     free_delta = max(0, after - before) if before is not None and after is not None else 0
-    # The filesystem free-space counter is allocation-granular and can remain
-    # unchanged for small files.  Physical reclaim is still exact from file
-    # IDs, and unlike logical bytes does not count surviving hard links.
-    reclaimed = max(free_delta, summary["physical_bytes"])
-    result.update(files=removed, bytes=reclaimed, gb=round(reclaimed / 1e9, 3), reclaimed_bytes=reclaimed,
-                  reclaimed_gb=round(reclaimed / 1e9, 3), free_delta_bytes=free_delta,
+    # Physical bytes estimate data no longer needed by the files; reclaimed
+    # bytes is the measured filesystem free-space change only.
+    estimated = summary["physical_bytes"]
+    result.update(files=removed, bytes=estimated, gb=round(estimated / 1e9, 3),
+                  estimated_reclaimed_bytes=estimated, estimated_reclaimed_gb=round(estimated / 1e9, 3),
+                  reclaimed_bytes=free_delta, reclaimed_gb=round(free_delta / 1e9, 3),
+                  free_delta_bytes=free_delta, free_space_change_bytes=free_delta,
+                  free_space_change_gb=round(free_delta / 1e9, 3),
                   free_before_bytes=before, free_after_bytes=after)
     return result
 
@@ -333,9 +340,10 @@ def cleanup_job_artifacts(job: dict, outcome: str) -> dict:
         _used["at"] = 0
         _breakdown["at"] = 0
         try:
-            reclaimed = max(0, shutil.disk_usage(config.DATA_DIR).free - before)
+            after = shutil.disk_usage(config.DATA_DIR).free
+            reclaimed = max(0, after - before)
         except OSError:
-            reclaimed = summary["physical_bytes"]
+            after, reclaimed = None, 0
     else:
         reclaimed = 0
     if outcome == "success" and not policy["cinematic_keep_source"]:
@@ -347,8 +355,13 @@ def cleanup_job_artifacts(job: dict, outcome: str) -> dict:
                 cinematic._prune_source_store(str(job.get("user") or ""))
         except (OSError, ValueError):
             pass
-    return {**summary, "files": len(candidates), "bytes": reclaimed, "reclaimed_bytes": reclaimed,
-            "reclaimed_gb": round(reclaimed / 1e9, 3)}
+    estimated = summary["physical_bytes"]
+    return {**summary, "files": len(candidates), "bytes": estimated,
+            "estimated_reclaimed_bytes": estimated, "estimated_reclaimed_gb": round(estimated / 1e9, 3),
+            "reclaimed_bytes": reclaimed, "reclaimed_gb": round(reclaimed / 1e9, 3),
+            "free_space_change_bytes": reclaimed, "free_space_change_gb": round(reclaimed / 1e9, 3),
+            "free_before_bytes": before if candidates else None,
+            "free_after_bytes": after if candidates else None}
 
 
 def expected_peak_bytes(source_path: Path) -> int:

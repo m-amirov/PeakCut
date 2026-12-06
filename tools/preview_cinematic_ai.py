@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from studio import ai_budget, brain, cinematic, cinematic_stage6d
+from studio import ai_budget, brain, cinematic, cinematic_active_speaker, cinematic_stage6d, cinematic_stage6e, speech_index
 
 
 JOB_ID = "cin-0a442562a03949"
@@ -99,20 +99,40 @@ def main() -> int:
     semantic = read_json(job_dir / "semantic-blocks.json", {}).get("blocks") or []
     active_coverage = None
     if cinematic._is_active_speaker_vertical_story({**options, "_active_speaker_vertical_enforced": True}):
-        active_root = job_dir / "active-speaker-vertical-full-source-v2"
-        active_root = active_root if active_root.is_dir() else job_dir
-        active_index_path = active_root / "active-speaker-index.json"
-        speech_paths = sorted(active_root.glob("speech-index-stage6e1-*.json"))
+        source = job_dir / "source.mkv"
+        if not source.is_file():
+            source = Path(str(job.get("source_path") or ""))
+        context_job = {**job, "dir": str(job_dir), "source_path": str(source)}
+        context = cinematic._speech_job_context(context_job, source=source, options=options, need_hash=True)
+        if context is None:
+            raise RuntimeError("Cannot prove source/audio/model provenance for the Active Speaker preview.")
+        _source_info, _track, _language, metadata = context
+        canonical = speech_index.load_full_source_index(job_dir, metadata=metadata)
+        if not canonical:
+            raise RuntimeError("A complete full-source canonical speech index is required for the Active Speaker preview.")
+        canonical_path, speech = canonical
+        active_candidates = []
+        for path in job_dir.rglob("active-speaker-index.json"):
+            candidate = read_json(path, {})
+            settings = candidate.get("settings") if isinstance(candidate, dict) else {}
+            if (isinstance(candidate, dict) and candidate.get("version") == cinematic_active_speaker.VERSION and
+                    str(settings.get("source_sha256") or "") == str(metadata.get("source_sha256") or "") and
+                    str(settings.get("speech_index_fingerprint") or "") ==
+                    cinematic_stage6e.fingerprint(speech.get("words") or [])):
+                active_candidates.append(path)
+        if not active_candidates:
+            raise RuntimeError("A current Light-ASD index bound to the selected full speech index is required for the preview.")
+        active_index_path = sorted(active_candidates, key=lambda path: str(path).lower())[-1]
+        active_root = active_index_path.parent
         active_index = read_json(active_index_path, {})
-        speech = read_json(speech_paths[0], {}) if speech_paths else {}
         if isinstance(active_index, dict) and active_index.get("version"):
             options.update({"_active_speaker_vertical_enforced": True,
                             "_active_speaker_source_root": str(active_root),
                             "_active_speaker_index_path": str(active_index_path),
                             "_active_speaker_index": active_index})
         if isinstance(speech, dict) and speech.get("words"):
-            options["_speech_index_reference"] = {"path": str(speech_paths[0]),
-                                                   "metadata": speech.get("metadata")}
+            options["_speech_index_reference"] = cinematic._speech_index_reference(
+                canonical_path, speech, speech.get("search_scope") or "full_source")
             semantic = cinematic_stage6d.build_semantic_blocks(events, scenes, speech.get("words") or [])
         eligible_by_event = {}
         for interval in (active_index.get("eligible_intervals") or []) if isinstance(active_index, dict) else []:

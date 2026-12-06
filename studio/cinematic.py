@@ -1517,14 +1517,15 @@ def _read_existing_dialogue(job: dict) -> list[dict]:
     """Read one canonical source-time index, migrating old windows in memory only."""
     root = Path(job.get("dir") or "")
     context = _speech_job_context(job, need_hash=False)
-    if context is not None and list(root.glob(f"{speech_index.INDEX_FILE_PREFIX}*.json")):
+    if context is not None and list(root.rglob(f"{speech_index.INDEX_FILE_PREFIX}*.json")):
         # A cache file is trusted only after its full source/track/language/model
         # key matches.  Computing the source digest is intentionally lazy.
         source_info, track, language, _ = context
         context = _speech_job_context(job, source=Path(str(job.get("source_path") or "")), need_hash=True)
         if context is not None:
             _source_info, track, language, metadata = context
-            found = speech_index.load_matching_index(root, metadata)
+            found = (speech_index.load_full_source_index(root, metadata=metadata) or
+                     speech_index.load_matching_index(root, metadata))
             if found:
                 return _canonical_words(found[1].get("words"))
 
@@ -1770,6 +1771,11 @@ def _discover_full_source_dialogue(source: Path, output_dir: Path, source_info: 
     except InterruptedError:
         raise Cancelled()
     metadata = speech_index.cache_metadata(source_sha, track, language, transcribe.model_provenance(language))
+    full_found = speech_index.load_full_source_index(output_dir, metadata=metadata)
+    if full_found:
+        options["_speech_index_reference"] = _speech_index_reference(
+            full_found[0], full_found[1], full_found[1].get("search_scope") or "full_source")
+        return _canonical_words(full_found[1].get("words"))
     found = speech_index.load_matching_index(output_dir, metadata)
     previous = found[1] if found else None
     cached = _json_read(cache_path, {})
@@ -3809,35 +3815,29 @@ def _active_speaker_index_input(options: dict) -> tuple[dict | list | None, Path
     report unavailable speech evidence.
     """
     reference = options.get("_speech_index_reference") if isinstance(options.get("_speech_index_reference"), dict) else {}
-    candidates = []
-    if reference.get("path"):
-        candidates.append(Path(str(reference["path"])))
+    reference_path = Path(str(reference["path"])) if reference.get("path") else None
     root_value = str(options.get("_active_speaker_source_root") or "").strip()
     root = Path(root_value) if root_value else None
     search_report = _json_read(root / "dialogue-search.json", {}) if root is not None else {}
-    if root is not None and root.is_dir():
-        candidates.extend(sorted(root.glob("speech-index-stage6e1-*.json")))
     expected_metadata = reference.get("metadata") if isinstance(reference.get("metadata"), dict) else None
     if expected_metadata is None and isinstance(search_report, dict) and isinstance(search_report.get("metadata"), dict):
         expected_metadata = search_report["metadata"]
+    if root is not None and root.is_dir():
+        found = speech_index.load_full_source_index(root, metadata=expected_metadata,
+                                                    preferred_path=reference_path)
+        if found:
+            return found[1], found[0]
+    candidates = []
+    if reference_path:
+        candidates.append(reference_path)
+    if root is not None and root.is_dir():
+        candidates.extend(sorted(root.rglob("speech-index-stage6e1-*.json")))
     for path in candidates:
         data = _json_read(path, None)
-        if not isinstance(data, dict) or not isinstance(data.get("intervals"), list):
-            continue
-        if data.get("version") != speech_index.INDEX_VERSION or data.get("status") != "complete":
-            continue
-        if expected_metadata is not None and data.get("metadata") != expected_metadata:
-            continue
-        data_scope = str(data.get("search_scope") or "")
-        explicit_reference = bool(reference.get("path") and
-                                  Path(str(reference.get("path"))).resolve() == path.resolve())
-        if data_scope not in {"full_audio", "full_source", "full_source_vad"} and not explicit_reference:
-            continue
-        if data_scope in {"full_audio", "full_source", "full_source_vad"} or explicit_reference:
+        if speech_index.full_source_index_proof(data, expected_metadata=expected_metadata):
             return data, path
-    explicit_scope = str(options.get("_active_speaker_speech_index_scope") or "")
     explicit = options.get("_active_speaker_speech_index")
-    if isinstance(explicit, (dict, list)) and explicit_scope in {"full_audio", "full_source", "full_source_vad"}:
+    if isinstance(explicit, dict) and speech_index.full_source_index_proof(explicit):
         return explicit, None
     return None, None
 
@@ -5179,6 +5179,17 @@ def _extract_selected_words(source: Path, plan: dict, options: dict, job: dict, 
         return [], "disabled", warnings
     source_info = _probe(source)
     audio_track = _selected_audio_stream(source_info, options)
+    # A compatible complete source-wide index is immutable evidence.  It has
+    # priority over the bounded caption cache and is never rebuilt in place.
+    context = _speech_job_context(job, source=source, options=options, need_hash=True)
+    if context is not None:
+        _source_info, _track, _language, metadata = context
+        full_found = speech_index.load_full_source_index(Path(job.get("dir") or ""), metadata=metadata)
+        if full_found:
+            index_path, index_data = full_found
+            options["_speech_index_reference"] = _speech_index_reference(
+                index_path, index_data, index_data.get("search_scope") or "full_source")
+            return _canonical_words(index_data.get("words")), "cached_full_source_speech_index", warnings
     # A rebuild/resume with a source-bound speech index must not instantiate
     # the ASR model again merely because the current job did not carry the
     # in-memory reference from the original worker.  The persisted index is
@@ -5188,7 +5199,8 @@ def _extract_selected_words(source: Path, plan: dict, options: dict, job: dict, 
         context = _speech_job_context(job, source=source, options=options, need_hash=True)
         if context is not None:
             _source_info, track, _language, metadata = context
-            found = speech_index.load_matching_index(Path(job.get("dir") or ""), metadata)
+            found = (speech_index.load_full_source_index(Path(job.get("dir") or ""), metadata=metadata) or
+                     speech_index.load_matching_index(Path(job.get("dir") or ""), metadata))
             if found:
                 index_path, index_data = found
                 options["_speech_index_reference"] = {
@@ -5280,6 +5292,12 @@ def _extract_selected_words(source: Path, plan: dict, options: dict, job: dict, 
     context = _speech_job_context(job, source=source, options=options, need_hash=True)
     if context is not None:
         source_info, audio_track, language, metadata = context
+        full_found = speech_index.load_full_source_index(Path(job.get("dir") or ""), metadata=metadata)
+        if full_found:
+            index_path, index_data = full_found
+            options["_speech_index_reference"] = _speech_index_reference(
+                index_path, index_data, index_data.get("search_scope") or "full_source")
+            return _canonical_words(index_data.get("words")), "cached_full_source_speech_index", warnings
         hypotheses = _cache_hypotheses(cache_entries)
         has_new_words = any(hypothesis.get("words") for hypothesis in new_hypotheses)
         if not hypotheses and existing_words and not has_new_words:
@@ -5291,7 +5309,8 @@ def _extract_selected_words(source: Path, plan: dict, options: dict, job: dict, 
         full_search = _json_read(_job_file(job, "dialogue-search.json"), {})
         if (isinstance(full_search, dict) and full_search.get("version") == "cinematic-dialogue-search-2"
                 and full_search.get("metadata") == metadata):
-            prior = speech_index.load_matching_index(Path(job["dir"]), metadata)
+            prior = (speech_index.load_full_source_index(Path(job["dir"]), metadata=metadata) or
+                     speech_index.load_matching_index(Path(job["dir"]), metadata))
             if prior:
                 merged = {str(row["window_id"]): row for row in prior[1].get("hypotheses") or []
                           if isinstance(row, dict) and row.get("window_id")}
@@ -6589,7 +6608,8 @@ def _preplan_dialogue_context(source: Path, scenes: list[dict], options: dict, j
     found_index = None
     if context is not None:
         _source_info, _track, _language, metadata = context
-        found_index = speech_index.load_matching_index(Path(job.get("dir") or ""), metadata)
+        found_index = (speech_index.load_full_source_index(Path(job.get("dir") or ""), metadata=metadata) or
+                       speech_index.load_matching_index(Path(job.get("dir") or ""), metadata))
     if found_index:
         index_path, canonical_index = found_index
         refreshed = _canonical_words(canonical_index.get("words"))
@@ -6620,7 +6640,8 @@ def _preplan_dialogue_context(source: Path, scenes: list[dict], options: dict, j
     # closed instead of reusing an old activity map.
     if context is not None:
         source_info, track, _language, metadata = context
-        found_index = speech_index.load_matching_index(Path(job.get("dir") or ""), metadata)
+        found_index = (speech_index.load_full_source_index(Path(job.get("dir") or ""), metadata=metadata) or
+                       speech_index.load_matching_index(Path(job.get("dir") or ""), metadata))
         if found_index:
             index_path, canonical_index = found_index
             options.setdefault("_speech_index_reference", {

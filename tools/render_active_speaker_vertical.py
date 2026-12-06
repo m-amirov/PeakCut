@@ -20,7 +20,7 @@ REPO = Path(__file__).resolve().parents[1]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
-from studio import cinematic, cinematic_active_speaker, cinematic_stage6d, media  # noqa: E402
+from studio import cinematic, cinematic_active_speaker, cinematic_stage6d, media, speech_index  # noqa: E402
 
 
 def read_json(path: Path, default=None):
@@ -36,27 +36,11 @@ def write_json(path: Path, value):
 
 
 def select_full_source_speech_index(root: Path, source_hash: str) -> tuple[Path, dict]:
-    """Select only a complete source-wide index; bounded replay indexes are never a fallback."""
-    full_scopes = {"full_audio", "full_source", "full_source_vad", "full_timeline"}
-    candidates = []
-    for path in sorted(root.rglob("speech-index-stage6e1-*.json")):
-        candidate = read_json(path, {})
-        metadata = candidate.get("metadata") if isinstance(candidate, dict) else {}
-        if not (isinstance(candidate, dict) and candidate.get("status") == "complete" and
-                isinstance(candidate.get("intervals"), list) and
-                str(metadata.get("source_sha256") or "") == source_hash):
-            continue
-        scope = str(metadata.get("search_scope") or candidate.get("search_scope") or "").strip().lower()
-        relative = str(path.relative_to(root)).lower().replace("\\", "/")
-        full_marker = scope in full_scopes or "full-source" in relative or "full_source" in relative or "full-audio" in relative
-        if not full_marker:
-            continue
-        words = candidate.get("words") if isinstance(candidate.get("words"), list) else []
-        candidates.append((len(words), len(candidate.get("intervals") or []), path.stat().st_size, path, candidate))
-    if not candidates:
+    """Select a complete source-wide index by persisted provenance and coverage."""
+    found = speech_index.load_full_source_index(root, source_sha256=source_hash)
+    if not found:
         raise RuntimeError("A complete full-source canonical speech index for this source is missing; bounded replay is blocked.")
-    _words, _intervals, _bytes, path, candidate = max(candidates, key=lambda row: row[:3])
-    return path, candidate
+    return found
 
 
 def sha256(path: Path) -> str:

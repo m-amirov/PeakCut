@@ -366,7 +366,7 @@ class ActiveSpeakerContractTests(unittest.TestCase):
                           "audio_track_id": "ordinal=0|stream=1|language=eng|title=Original|codec=aac|channels=2"},
             "intervals": [{"source_start": 10, "source_end": 20, "status": "speech_detected"},
                           {"source_start": 7000, "source_end": 7010, "status": "speech_detected"}],
-            "words": [{"w": "late", "s": 7001, "e": 7002}],
+            "words": [{"w": "early", "s": 11, "e": 12}, {"w": "late", "s": 7001, "e": 7002}],
         }
         seen = []
 
@@ -380,7 +380,7 @@ class ActiveSpeakerContractTests(unittest.TestCase):
                                                     "audio_streams": _synthetic_audio_streams()},
                                     scenes=[], events=[{"id": "only-discovery-event", "start": 0, "end": 1}],
                                     speech_index=speech_index)
-        self.assertEqual(seen, [(10.0, 20.0), (7000.0, 7010.0)])
+        self.assertEqual(seen, [(10.65, 12.35), (7000.65, 7002.35)])
         self.assertEqual(result["analysis_scope"], "full_source_canonical_speech_index")
         self.assertFalse(result["event_pool_used_for_ranges"])
         self.assertEqual(result["speech_index_interval_count"], 2)

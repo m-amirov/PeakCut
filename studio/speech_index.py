@@ -21,6 +21,8 @@ INDEX_VERSION = "stage6e1-canonical-speech-index-1"
 ALGORITHM_VERSION = "stage6e1-overlap-align-v2"
 WORD_NORMALISATION_VERSION = "unicode-casefold-edge-punctuation-v1"
 INDEX_FILE_PREFIX = "speech-index-stage6e1-"
+FULL_SOURCE_SCOPES = frozenset({"full_audio", "full_source", "full_source_vad", "full_timeline"})
+FULL_SOURCE_TAIL_TOLERANCE_SECONDS = 2.5
 
 _WORD_RE = re.compile(r"\s+")
 _EDGE_PUNCTUATION = "\"'«»“”„‟.,!?;:()[]{}<>—–-"
@@ -109,6 +111,115 @@ def load_matching_index(root: Path, metadata: dict) -> tuple[Path, dict] | None:
         if data.get("metadata") == metadata:
             return path, data
     return None
+
+
+def _read_index(path: Path) -> dict | None:
+    try:
+        value = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def full_source_index_proof(index: dict, expected_metadata: dict | None = None,
+                            source_sha256: str = "") -> dict | None:
+    """Return source-wide coverage evidence, or ``None`` for an unsafe index.
+
+    A directory name, file size, or word count is not a completeness proof.
+    The producer must mark the search scope and persist a completed window
+    build whose source-time windows cover the source from start to finish.
+    """
+    if not isinstance(index, dict) or index.get("version") != INDEX_VERSION or index.get("status") != "complete":
+        return None
+    metadata = index.get("metadata") if isinstance(index.get("metadata"), dict) else {}
+    if expected_metadata is not None and metadata != expected_metadata:
+        return None
+    expected_hash = str(source_sha256 or (expected_metadata or {}).get("source_sha256") or "").lower()
+    if expected_hash and str(metadata.get("source_sha256") or "").lower() != expected_hash:
+        return None
+    if not metadata.get("source_sha256") or not metadata.get("audio_track_id") or not metadata.get("language"):
+        return None
+    if not isinstance(metadata.get("model"), dict) or not metadata["model"].get("model_id"):
+        return None
+    if not metadata.get("algorithm_version") or not metadata.get("word_normalisation_version"):
+        return None
+    scope = str(index.get("search_scope") or metadata.get("search_scope") or "").strip().lower()
+    if scope not in FULL_SOURCE_SCOPES:
+        return None
+    if not isinstance(index.get("hypotheses"), list) or not isinstance(index.get("intervals"), list) or \
+            not isinstance(index.get("words"), list):
+        return None
+    source = index.get("source") if isinstance(index.get("source"), dict) else {}
+    duration = _number(source.get("duration"), 0.0)
+    if duration <= 0 or index.get("timestamp_space") != "source" or index.get("timeline_mapping") != "not_present":
+        return None
+    build = index.get("build") if isinstance(index.get("build"), dict) else {}
+    try:
+        completed_windows = int(build.get("completed_windows"))
+        total_windows = int(build.get("total_windows"))
+    except (TypeError, ValueError):
+        return None
+    if build.get("status") != "complete" or total_windows <= 0 or completed_windows != total_windows:
+        return None
+    ranges = []
+    for row in index.get("hypotheses"):
+        if not isinstance(row, dict):
+            continue
+        start = _number(row.get("source_start"), -1.0)
+        end = _number(row.get("source_end"), -1.0)
+        if 0 <= start < end:
+            ranges.append((start, min(duration, end)))
+    merged = source_intervals(ranges, duration)
+    if len(merged) != 1:
+        return None
+    covered_start, covered_end = merged[0]
+    if covered_start > 0.01 or covered_end < duration - FULL_SOURCE_TAIL_TOLERANCE_SECONDS:
+        return None
+    stats = index.get("stats") if isinstance(index.get("stats"), dict) else {}
+    if stats.get("hypothesis_count") not in (None, len(index["hypotheses"])):
+        return None
+    if stats.get("interval_count") not in (None, len(index["intervals"])):
+        return None
+    if stats.get("word_count") not in (None, len(index["words"])):
+        return None
+    return {"scope": scope, "source_duration_seconds": duration,
+            "covered_start_seconds": covered_start, "covered_end_seconds": covered_end,
+            "covered_seconds": round(covered_end - covered_start, 3),
+            "completed_windows": completed_windows, "total_windows": total_windows}
+
+
+def load_full_source_index(root: Path, metadata: dict | None = None,
+                           source_sha256: str = "", preferred_path: Path | None = None) -> tuple[Path, dict] | None:
+    """Find a compatible complete source-wide index without using word count as proof."""
+    root = Path(root)
+    expected_hash = str(source_sha256 or (metadata or {}).get("source_sha256") or "")
+    paths = []
+    if preferred_path:
+        preferred = Path(preferred_path)
+        if preferred.is_file():
+            paths.append(preferred)
+    if root.is_dir():
+        paths.extend(sorted(root.rglob(f"{INDEX_FILE_PREFIX}*.json"), key=lambda path: str(path).lower()))
+    seen = set()
+    valid = []
+    for path in paths:
+        key = str(path.resolve())
+        if key in seen:
+            continue
+        seen.add(key)
+        index = _read_index(path)
+        if index is None:
+            continue
+        if full_source_index_proof(index, expected_metadata=metadata, source_sha256=expected_hash):
+            try:
+                modified_ns = path.stat().st_mtime_ns
+            except OSError:
+                modified_ns = 0
+            valid.append((modified_ns, str(path).lower(), path, index))
+    if not valid:
+        return None
+    _modified_ns, _path_key, path, index = max(valid, key=lambda row: (row[0], row[1]))
+    return path, index
 
 
 def load_compatible_index(root: Path, metadata: dict) -> tuple[Path, dict] | None:

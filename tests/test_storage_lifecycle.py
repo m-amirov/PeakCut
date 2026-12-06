@@ -14,7 +14,7 @@ os.environ["PEAKCUT_STORAGE_FILE"] = str(DATA / "storage.json")
 os.environ["DATABASE_URL"] = ""
 sys.path.insert(0, str(ROOT))
 
-from studio import cinematic, storage  # noqa: E402
+from studio import cinematic, speech_index, storage  # noqa: E402
 
 
 fails = []
@@ -75,6 +75,21 @@ check("hard-linked candidate has zero physical reclaim", linked_preview["physica
 storage.cleanup_temporary()
 check("hard-link target remains after candidate cleanup", (linked / "result.mp4").is_file())
 
+measured, _measured_job = make_job("cin-lifecycle-measured")
+(measured / "result.candidate-measured.mp4").write_bytes(b"m" * 10)
+real_disk_usage = storage.shutil.disk_usage
+usage = iter((SimpleNamespace(total=100, used=90, free=100),
+              SimpleNamespace(total=100, used=85, free=105)))
+storage.shutil.disk_usage = lambda _path: next(usage)
+try:
+    measured_cleanup = storage.cleanup_temporary()
+finally:
+    storage.shutil.disk_usage = real_disk_usage
+check("cleanup separates estimated deletion from measured free-space change",
+      measured_cleanup["estimated_reclaimed_bytes"] == 10 and
+      measured_cleanup["reclaimed_bytes"] == 5 and
+      measured_cleanup["free_space_change_bytes"] == 5)
+
 # The source-copy policy removes only PeakCut's internal link and then prunes
 # an unreferenced canonical source. The external original is untouched.
 source_job, source_job_data = make_job("cin-lifecycle-source")
@@ -119,19 +134,34 @@ finally:
     storage.shutil.disk_usage = real_disk_usage
 check("small-space admission fails closed", blocked)
 
-# A bounded 104-word index may coexist with the complete 9959-word source
-# index. The replay tool must choose the latter by provenance, not traversal order.
+# A bounded index may coexist with a complete source-wide index. The replay
+# tool must choose the latter by persisted scope and coverage, not word count
+# or a directory name.
 from tools.render_active_speaker_vertical import select_full_source_speech_index  # noqa: E402
 index_root = DATA / "users" / "u_local" / "cinematic" / "cin-index-selection"
 (index_root / "active-speaker-vertical-v1").mkdir(parents=True)
 (index_root / "active-speaker-vertical-full-source-v2").mkdir(parents=True)
 source_hash = "source-hash"
-for path, words in ((index_root / "active-speaker-vertical-v1" / "speech-index-stage6e1-x.json", 104),
-                    (index_root / "active-speaker-vertical-full-source-v2" / "speech-index-stage6e1-x.json", 9959)):
-    path.write_text(json.dumps({"status": "complete", "metadata": {"source_sha256": source_hash},
-                                "words": list(range(words)), "intervals": []}), encoding="utf-8")
+metadata = {"source_sha256": source_hash, "audio_track_id": "track", "language": "ru",
+            "model": {"model_id": "test-model"}, "algorithm_version": "test-algorithm",
+            "word_normalisation_version": "test-normalisation", "cache_key": "test-cache"}
+(index_root / "active-speaker-vertical-v1" / "speech-index-stage6e1-x.json").write_text(
+    json.dumps({"status": "complete", "metadata": metadata, "words": list(range(104)), "intervals": []}),
+    encoding="utf-8")
+full = {"version": speech_index.INDEX_VERSION, "metadata": metadata,
+        "source": {"name": "film.mkv", "duration": 10.0}, "timestamp_space": "source",
+        "timeline_mapping": "not_present", "status": "complete",
+        "hypotheses": [{"window_id": "full", "source_start": 0.0, "source_end": 10.0,
+                        "words": [{"w": "complete", "s": 1.0, "e": 2.0}], "status": "speech_detected"}],
+        "intervals": [{"source_start": 0.0, "source_end": 10.0, "status": "speech_detected"}],
+        "words": list(range(9959)), "stats": {"hypothesis_count": 1, "interval_count": 1, "word_count": 9959},
+        "build": {"status": "complete", "completed_windows": 1, "total_windows": 1, "failures": []},
+        "search_scope": "full_source"}
+(index_root / "active-speaker-vertical-full-source-v2" / "speech-index-stage6e1-x.json").write_text(
+    json.dumps(full), encoding="utf-8")
 selected_path, selected_index = select_full_source_speech_index(index_root, source_hash)
-check("full-source selector preserves the complete speech index", "full-source" in str(selected_path) and len(selected_index["words"]) == 9959)
+check("full-source selector preserves the complete speech index",
+      "full-source" in str(selected_path) and selected_index["search_scope"] == "full_source")
 
 shutil.rmtree(DATA, ignore_errors=True)
 sys.exit(1 if fails else 0)

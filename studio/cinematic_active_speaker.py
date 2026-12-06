@@ -115,23 +115,44 @@ def _run_pipe(command: list[str], timeout: int = 300) -> bytes:
 
 
 def _speech_ranges(speech_index: dict | list | None, source_duration: float) -> list[tuple[float, float]]:
-    rows = speech_index.get("intervals") if isinstance(speech_index, dict) else speech_index
-    ranges = []
-    for row in rows or []:
-        if not isinstance(row, dict):
-            continue
-        status = str(row.get("status") or "").lower()
-        if status in {"verified_no_speech", "no_speech", "unverified"}:
-            continue
-        try:
-            start = float(row.get("source_start", row.get("start")))
-            end = float(row.get("source_end", row.get("end")))
-        except (TypeError, ValueError):
-            continue
-        start = max(0.0, min(source_duration, start))
-        end = max(0.0, min(source_duration, end))
-        if end > start + 0.05:
-            ranges.append((start, end))
+    scope = str(speech_index.get("search_scope") or "").lower() if isinstance(speech_index, dict) else ""
+    words = speech_index.get("words") if isinstance(speech_index, dict) else None
+    if scope in {"full_audio", "full_source", "full_source_vad"} and isinstance(words, list) and words:
+        # Full-source ASR windows describe search coverage, not speaking time:
+        # overlapping 24-second windows would otherwise merge into the whole
+        # film.  Use canonical source word stamps with bounded context so ASD
+        # runs on the actual speech material while preserving short pauses.
+        ranges = []
+        for row in words:
+            if not isinstance(row, dict):
+                continue
+            try:
+                start = float(row.get("s", row.get("start")))
+                end = float(row.get("e", row.get("end")))
+            except (TypeError, ValueError):
+                continue
+            start = max(0.0, min(source_duration, start - 0.35))
+            end = max(0.0, min(source_duration, end + 0.35))
+            if end > start + 0.05:
+                ranges.append((start, end))
+    else:
+        rows = speech_index.get("intervals") if isinstance(speech_index, dict) else speech_index
+        ranges = []
+        for row in rows or []:
+            if not isinstance(row, dict):
+                continue
+            status = str(row.get("status") or "").lower()
+            if status in {"verified_no_speech", "no_speech", "unverified"}:
+                continue
+            try:
+                start = float(row.get("source_start", row.get("start")))
+                end = float(row.get("source_end", row.get("end")))
+            except (TypeError, ValueError):
+                continue
+            start = max(0.0, min(source_duration, start))
+            end = max(0.0, min(source_duration, end))
+            if end > start + 0.05:
+                ranges.append((start, end))
     merged = []
     for start, end in sorted(ranges):
         if merged and start <= merged[-1][1] + 0.35:
@@ -1060,7 +1081,7 @@ def analyze(source: Path, source_info: dict, scenes: list[dict], events: list[di
                     # full_audio became an explicit source-wide scope. The
                     # underlying ASD evidence and settings are unchanged.
                     cached["analysis_scope"] = expected_scope
-                    cached["speech_ranges_source"] = "canonical_speech_index.intervals"
+                    cached["speech_ranges_source"] = "canonical_speech_index.words" if speech_provenance["word_count"] else "canonical_speech_index.intervals"
                     cached["event_pool_used_for_ranges"] = False
                     cache_path.write_text(json.dumps(cached, ensure_ascii=False, indent=1), encoding="utf-8")
                 bounded_cached = _bound_eligible_intervals_to_face_observations(cached)
@@ -1091,7 +1112,7 @@ def analyze(source: Path, source_info: dict, scenes: list[dict], events: list[di
               "speech_index_source_duration_seconds": speech_provenance["source_duration_seconds"],
               "analysis_scope": "full_source_canonical_speech_index" if speech_provenance["scope"] in {
                   "full_audio", "full_source", "full_source_vad"} else "canonical_speech_index_scope_unproven",
-              "speech_ranges_source": "canonical_speech_index.intervals",
+              "speech_ranges_source": "canonical_speech_index.words" if speech_provenance["word_count"] else "canonical_speech_index.intervals",
               "event_pool_used_for_ranges": False}
     if audio_selection.get("status") == "BLOCKED":
         result = {"version": VERSION, "status": "BLOCKED_AUDIO_TRACK_ALIGNMENT", "settings": settings,

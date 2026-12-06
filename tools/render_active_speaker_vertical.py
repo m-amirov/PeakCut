@@ -143,6 +143,8 @@ def main() -> int:
     parser.add_argument("--user", default="u_local")
     parser.add_argument("--variant", default="active-speaker-vertical-full-source-v1",
                         help="Task-owned output directory name under the saved job")
+    parser.add_argument("--allow-near-draft", action="store_true",
+                        help="Allow a separate natural-duration comparison within three seconds of the target.")
     parser.add_argument("--resume-incomplete", action="store_true",
                         help="Resume evidence collection for this task-owned variant without overwriting its MP4.")
     parser.add_argument("--output-name", default="result-active-speaker-vertical-v1.mp4",
@@ -265,48 +267,25 @@ def main() -> int:
         "canonical_word_count": len(canonical_words),
         "active_speaker_index_version": (options["_active_speaker_index"] or {}).get("version"),
     })
-    story_candidates = ((preview.get("active_speaker_payload") or {}).get("candidates") or [])
-    by_block = {}
-    for candidate in story_candidates:
-        if not isinstance(candidate, dict) or candidate.get("vertical_capacity_status") != "PASS":
-            continue
-        block_id = str(candidate.get("semantic_block_id") or "")
-        if not block_id:
-            continue
-        current = by_block.get(block_id)
-        score = (len(candidate.get("renderable_complete_dialogue_unit_ids") or []),
-                 float(candidate.get("available_vertical_seconds") or 0))
-        if current is None or score > current[0]:
-            by_block[block_id] = (score, candidate)
-    if by_block:
-        selected_block_id, selected_candidate = max(by_block.items(), key=lambda item: item[1][0])
-        selected_unit_ids = list(selected_candidate[1].get("renderable_complete_dialogue_unit_ids") or [])
-        local_notes = {
-            "status": "fallback_local", "local_replay": True,
-            "active_speaker_payload_fingerprint": preview.get("active_speaker_payload_fingerprint"),
-            "active_speaker_payload": preview.get("active_speaker_payload"),
-            "semantic_blocks": semantic_blocks,
-            "director_response_status": "LOCAL_SOURCE_BOUND_NO_AI",
-            "director_sequence": {"status": "FALLBACK_LOCAL", "block_ids": [selected_block_id],
-                                   "rows": [{"block_id": selected_block_id, "phase": "conversation",
-                                             "required": True, "required_dialogue_unit_ids": selected_unit_ids,
-                                             "transition_reason": "single strongest source-bound connected dialogue block"}],
-                                   "transition_reasons": ["single strongest source-bound connected dialogue block"],
-                                   "errors": []},
-        }
-        notes = local_notes
-    else:
+    proof = cinematic._find_active_conversation(
+        source, source_info, scenes, events, options, active_index,
+        music=job.get("selected_music"), music_analysis=music_analysis,
+        allow_near=args.allow_near_draft)
+    if not proof:
         write_json(variant / "active-speaker-blocked.json", {
-            "status": "BLOCKED_NO_COMPLETE_VERTICAL_DIALOGUE_UNIT",
-            "reason": "Corrected Light-ASD and bounded dialogue refinement produced no complete source-bound vertical candidate.",
-            "active_speaker_index": active_index,
-            "source_bound_payload": preview_json,
-            "budget_preview": budget_preview,
-            "canonical_word_count": len(canonical_words),
-            "paid_ai_calls": 0, "additional_cost_usd": 0.0,
-            "forbidden_fallbacks_used": [],
-        })
-        raise RuntimeError("Corrected Light-ASD index produced no complete source-bound vertical dialogue candidate for local replay.")
+            "status": "NO_VERIFIED_CONNECTED_CONVERSATION", "requested_duration": 45,
+            "reason": "No consecutive complete-unit conversation passed the production planner.",
+            "budget_preview": budget_preview, "paid_ai_calls": 0})
+        raise RuntimeError("No verified connected conversation; no paid AI or unrelated fallback.")
+    notes = proof["notes"]
+    options["_active_speaker_preflight"] = True
+    if not proof["exact"]:
+        output = variant / "result.near-target.draft.mp4"
+        options["duration"] = proof["frames"] / cinematic.FPS
+    write_json(variant / "conversation-selection.json", {
+        **{key: value for key, value in proof.items() if key != "notes"},
+        "status": "EXACT_TARGET_PLAN" if proof["exact"] else "NEAR_TARGET_DRAFT_NOT_45",
+        "paid_ai_calls": 0})
     music = job.get("selected_music") if isinstance(job.get("selected_music"), dict) else None
     music_path = Path(str((music or {}).get("path") or "")) if music else None
     if music_path and not music_path.is_file():

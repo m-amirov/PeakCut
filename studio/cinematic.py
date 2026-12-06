@@ -3842,12 +3842,146 @@ def _active_speaker_index_input(options: dict) -> tuple[dict | list | None, Path
     return None, None
 
 
+def _active_conversation_unit_slices(index, block, unit, source_info):
+    """Partition overlapping evidence into an exact complete-unit source chain."""
+    coverage = _active_speaker_dialogue_coverage(index, block, unit)
+    start, end = coverage["source_start"], coverage["source_end"]
+    if not unit.get("complete") or end <= start or not coverage["covered"]:
+        return []
+    width, height = int(source_info.get("width") or 0), int(source_info.get("height") or 0)
+    scene_bounds = {str(item.get("source_id")): (float(item.get("start") or 0), float(item.get("end") or 0))
+                    for item in block.get("source_intervals") or []}
+    candidates = []
+    for row in coverage["intervals"]:
+        trajectory = row.get("crop_trajectory") or {}
+        points = trajectory.get("points") or []
+        if (trajectory.get("actual_safe_vertical") is not True or len(points) < 2 or
+                (row.get("active_speaker_evidence") or {}).get("status") != "CONFIRMED"):
+            continue
+        left = max(start, float(row["source_start"]), min(float(p["time"]) for p in points))
+        right = min(end, float(row["source_end"]), max(float(p["time"]) for p in points))
+        scene_id = str(row.get("scene_id") or "")
+        if scene_bounds:
+            if scene_id not in scene_bounds:
+                continue
+            a, b = scene_bounds[scene_id]
+            left, right = max(left, a), min(right, b)
+        if right > left:
+            candidates.append((round(left, 3), round(right, 3), row))
+    cursor, slices = start, []
+    while cursor < end - 0.0005:
+        available = sorted((item for item in candidates if item[0] <= cursor and item[1] > cursor),
+                           key=lambda item: (-item[1], item[0], str(item[2].get("face_track_id") or "")))
+        selected = None
+        for left, right, row in available:
+            points = cinematic_active_speaker.crop_points_for_interval(row, cursor, right)
+            if len(points) >= 2 and cinematic_contract.trajectory_crop_safe(points, width, height, 1080, 1920):
+                selected = (right, row)
+                break
+        if selected is None:
+            return []
+        right, row = selected
+        slices.append({"source_in": round(cursor, 3), "source_out": round(right, 3), "row": row})
+        cursor = right
+    return slices
+
+
+def _active_conversation_variants(index, blocks, sequence, source_info):
+    """Feed fixed whole-utterance variants into the existing semantic solver."""
+    by_block = {str(block.get("id")): block for block in blocks}
+    selected_blocks, approved_by_id, variants = [], {}, []
+    for seq_row in sequence.get("rows") or []:
+        block_id = str(seq_row.get("block_id") or "")
+        block = by_block.get(block_id) or {}
+        required = [str(value) for value in seq_row.get("required_dialogue_unit_ids") or []]
+        by_unit = {str(unit.get("id")): unit for unit in block.get("dialogue_units") or []}
+        if not required or any(value not in by_unit for value in required):
+            raise InsufficientSuitableFootage("Conversation has an unknown or empty required dialogue unit.")
+        units = [by_unit[value] for value in required]
+        intervals = []
+        for unit in units:
+            slices = _active_conversation_unit_slices(index, block, unit, source_info)
+            if not slices:
+                raise InsufficientSuitableFootage("Conversation lost source-bound coverage for " + str(unit.get("id")))
+            for item in slices:
+                row = dict(item["row"])
+                interval_id = "conversation-" + str(len(approved_by_id) + 1)
+                row.update({"id": interval_id, "source_id": interval_id,
+                            "parent_shot_id": str(row.get("scene_id") or interval_id),
+                            "semantic_block_id": block_id})
+                approved_by_id[interval_id] = row
+                intervals.append({"source_id": interval_id, "parent_shot_id": row["parent_shot_id"],
+                                  "source_in": item["source_in"], "source_out": item["source_out"],
+                                  "anchor_class": "active_speaker"})
+        duration = round(math.fsum(item["source_out"] - item["source_in"] for item in intervals), 3)
+        selected_blocks.append({**block, "dialogue_units": units, "dialogue_unit_ids": required,
+                                "required_dialogue_unit_ids": required})
+        variants.append({"block_id": block_id, "required_dialogue_unit_ids": required,
+                         "variants": [{"variant_id": block_id + ":conversation", "block_id": block_id,
+                                       "source_intervals": intervals, "duration": duration,
+                                       "duration_frames": int(round(duration * FPS)),
+                                       "required_dialogue_unit_ids": required,
+                                       "full_dialogue_text": [str(unit.get("text") or "") for unit in units],
+                                       "variant_kind": "dialogue_block", "eligible": True,
+                                       "anchor_classes": ["active_speaker"]}]})
+    return selected_blocks, approved_by_id, variants
+
+
+def _find_active_conversation(source, source_info, scenes, events, options, index,
+                              music=None, music_analysis=None, cancel=None, allow_near=False):
+    """Return local notes only after the actual production planner passes."""
+    blocks = options.get("_active_speaker_semantic_blocks") or []
+    target = float(options.get("duration") or 45.0)
+    covered_ids = set()
+    for block in blocks:
+        if cancel and cancel():
+            raise Cancelled()
+        for unit in block.get("dialogue_units") or []:
+            if unit.get("complete") and _active_conversation_unit_slices(index, block, unit, source_info):
+                covered_ids.add(str(unit.get("id")))
+    windows = cinematic_active_speaker.complete_conversation_windows(
+        blocks, covered_ids, target, fps=FPS, near_seconds=3.0 if allow_near else 0.0)
+    for window in windows:
+        if cancel and cancel():
+            raise Cancelled()
+        rows = [{"block_id": block_id, "phase": "conversation", "reason": "Complete source dialogue",
+                 "required_dialogue_unit_ids": window["required_by_block"][block_id],
+                 "transition_reason": "Next complete utterance in the same source-time run"}
+                for block_id in window["block_ids"]]
+        notes = {"status": "fallback_local", "director_response_status": "LOCAL_SOURCE_BOUND_CONVERSATION",
+                 "local_conversation_unit_ids": window["unit_ids"],
+                 "director_sequence": {"status": "PASS", "block_ids": window["block_ids"], "rows": rows}}
+        local_options = {**options, "_active_speaker_index": index, "_active_speaker_preflight": True,
+                         "duration": window["estimated_frames"] / FPS}
+        try:
+            plan = _make_active_speaker_plan(source, source_info, scenes, events, local_options,
+                                             music, music_analysis, "Local source-bound conversation", [], notes,
+                                             cancel=cancel)
+            if plan_only_gate(plan, float(source_info["duration"]))["status"] != "PASS":
+                continue
+            if validate_duration_contract(plan, float(music_analysis["duration"]) if music_analysis and
+                                          music_analysis.get("duration") else None):
+                continue
+        except (InsufficientSuitableFootage, ValueError):
+            continue
+        return {"notes": notes, "unit_ids": window["unit_ids"], "block_ids": window["block_ids"],
+                "source_start": window["source_start"], "source_end": window["source_end"],
+                "requested_duration": target, "actual_duration": plan["total_duration"],
+                "frames": plan["semantic_timeline"]["total_frames"],
+                "exact": plan["semantic_timeline"]["total_frames"] == int(round(target * FPS)),
+                "plan_gate": "PASS", "artistic_acceptance": "NOT_RUN"}
+    return None
+
+
 def _ensure_active_speaker_index(source: Path, source_info: dict, scenes: list[dict], events: list[dict],
                                   options: dict, cancel=None) -> dict:
     cached = options.get("_active_speaker_index")
+    if isinstance(cached, dict) and options.get("_active_speaker_preflight"):
+        return cached
     if (isinstance(cached, dict) and cached.get("version") == cinematic_active_speaker.VERSION and
-            (cached.get("checkpoint_schema") == "active-speaker-checkpoint-1" or
-             isinstance(cached.get("progressive_search"), dict))):
+            (cached.get("progressive_search") or {}).get("version") == "active-speaker-progressive-search-2" and
+            (cached.get("progressive_search") or {}).get("status") in {
+                "VERIFIED_CONVERSATION_READY", "EXHAUSTED_CANDIDATES_NO_VERIFIED_CONVERSATION"}):
         return cached
     speech_data, _speech_path = _active_speaker_index_input(options)
     cache_value = str(options.get("_active_speaker_index_path") or "").strip()
@@ -3862,7 +3996,9 @@ def _ensure_active_speaker_index(source: Path, source_info: dict, scenes: list[d
         result = cinematic_active_speaker.analyze_progressive(
             source, source_info, scenes, events, speech_data, semantic_blocks=semantic_blocks,
             target_duration=float(options.get("duration") or 45.0),
-            cache_path=cache_path if cache_path else None, cancel=cancel)
+            cache_path=cache_path if cache_path else None, cancel=cancel,
+            conversation_probe=lambda index: _find_active_conversation(
+                source, source_info, scenes, events, options, index, cancel=cancel))
     else:
         result = cinematic_active_speaker.analyze(source, source_info, scenes, events, speech_data,
                                                   cache_path=cache_path if cache_path else None, cancel=cancel)
@@ -3893,6 +4029,9 @@ def _make_active_speaker_plan(source: Path, source_info: dict, scenes: list[dict
         semantic_blocks = _semantic_blocks(semantic_notes, events, scenes)
     semantic_blocks = [dict(block) for block in semantic_blocks if isinstance(block, dict) and block.get("id")]
     sequence = _director_block_sequence(semantic_notes, semantic_blocks)
+    local_conversation = bool(isinstance(semantic_notes, dict) and
+                              semantic_notes.get("director_response_status") == "LOCAL_SOURCE_BOUND_CONVERSATION" and
+                              semantic_notes.get("local_conversation_unit_ids"))
     if not sequence.get("block_ids") or sequence.get("status") not in {"PASS", "FALLBACK_LOCAL"}:
         raise InsufficientSuitableFootage(
             "Active Speaker Montage is blocked: the saved Director sequence is unavailable or invalid.",
@@ -3905,7 +4044,7 @@ def _make_active_speaker_plan(source: Path, source_info: dict, scenes: list[dict
     # be rebound by assigning its roles to arbitrary intervals.
     if (isinstance(semantic_notes, dict) and semantic_notes.get("status") in {
             "available", "fallback_local"} and
-            not semantic_notes.get("active_speaker_payload_fingerprint")):
+            not semantic_notes.get("active_speaker_payload_fingerprint") and not local_conversation):
         raise InsufficientSuitableFootage(
             "Active Speaker Montage is blocked: the saved Director response predates the semantic vertical candidate payload.",
             diagnostics={"active_speaker_index": index, "semantic_blocks": semantic_blocks,
@@ -3913,131 +4052,144 @@ def _make_active_speaker_plan(source: Path, source_info: dict, scenes: list[dict
                          "director_response_status": semantic_notes.get("director_response_status"),
                          "required": "new_source_bound_active_speaker_director_response"})
 
-    block_by_event = _semantic_block_by_event(semantic_blocks)
+    if local_conversation:
+        selected_ids = [str(value) for value in semantic_notes["local_conversation_unit_ids"]]
+        sequence_ids = [str(value) for row in sequence["rows"]
+                        for value in row.get("required_dialogue_unit_ids") or []]
+        if selected_ids != sequence_ids or len(set(selected_ids)) != len(selected_ids):
+            raise InsufficientSuitableFootage("Local conversation sequence no longer matches its complete units.")
+        solver_blocks, approved_by_id, block_variants = _active_conversation_variants(
+            index, semantic_blocks, sequence, source_info)
+        approved_intervals = list(approved_by_id.values())
+        excluded = []
+        search_budget = cinematic_stage6d.SearchBudget(limits=_semantic_search_limits(), cancel=cancel)
+    else:
+        block_by_event = _semantic_block_by_event(semantic_blocks)
 
-    def block_for_active_interval(event_id, scene_id, start, end):
-        """Bind an eligible interval to the block whose utterance it covers.
+        def block_for_active_interval(event_id, scene_id, start, end):
+            """Bind an eligible interval to the block whose utterance it covers.
 
-        A semantic block can aggregate adjacent events.  The global event map
-        intentionally chooses one owner for generic editing, but that owner
-        can be the preceding block when an Active Speaker interval belongs to
-        a later, more specific utterance.  Active Speaker must use the
-        source-time overlap as the final discriminator.
-        """
-        event_id = str(event_id or "")
-        scene_id = str(scene_id or "")
-        ranked = []
-        for candidate in semantic_blocks:
-            candidate_id = str(candidate.get("id") or "")
-            source_event_ids = {str(value) for value in candidate.get("source_event_ids") or []}
-            if event_id and (event_id in source_event_ids or
-                             event_id == str(candidate.get("source_event_id") or "")):
-                event_match = 0
-            elif scene_id and scene_id in {str(value.get("source_id")) for value in
-                                           candidate.get("source_intervals") or []}:
-                event_match = 1
-            else:
+            A semantic block can aggregate adjacent events.  The global event map
+            intentionally chooses one owner for generic editing, but that owner
+            can be the preceding block when an Active Speaker interval belongs to
+            a later, more specific utterance.  Active Speaker must use the
+            source-time overlap as the final discriminator.
+            """
+            event_id = str(event_id or "")
+            scene_id = str(scene_id or "")
+            ranked = []
+            for candidate in semantic_blocks:
+                candidate_id = str(candidate.get("id") or "")
+                source_event_ids = {str(value) for value in candidate.get("source_event_ids") or []}
+                if event_id and (event_id in source_event_ids or
+                                 event_id == str(candidate.get("source_event_id") or "")):
+                    event_match = 0
+                elif scene_id and scene_id in {str(value.get("source_id")) for value in
+                                               candidate.get("source_intervals") or []}:
+                    event_match = 1
+                else:
+                    continue
+                overlap = 0.0
+                for unit in candidate.get("dialogue_units") or []:
+                    unit_interval = unit.get("source_interval") or {}
+                    unit_start = float(unit_interval.get("start", unit.get("start", 0)) or 0)
+                    unit_end = float(unit_interval.get("end", unit.get("end", unit_start)) or unit_start)
+                    overlap = max(overlap, max(0.0, min(end, unit_end) - max(start, unit_start)))
+                ranked.append((-overlap, event_match, float(candidate.get("source_start") or start), candidate_id,
+                               candidate))
+            if ranked:
+                ranked.sort(key=lambda item: item[:4])
+                return ranked[0][4]
+            return block_by_event.get(event_id)
+
+        approved_intervals, approved_by_id, excluded = [], {}, []
+        for ordinal, row in enumerate(eligible, 1):
+            try:
+                start = float(row.get("source_start"))
+                end = float(row.get("source_end"))
+            except (TypeError, ValueError):
+                excluded.append({**row, "reason": "invalid_source_bounds"})
                 continue
-            overlap = 0.0
-            for unit in candidate.get("dialogue_units") or []:
-                unit_interval = unit.get("source_interval") or {}
-                unit_start = float(unit_interval.get("start", unit.get("start", 0)) or 0)
-                unit_end = float(unit_interval.get("end", unit.get("end", unit_start)) or unit_start)
-                overlap = max(overlap, max(0.0, min(end, unit_end) - max(start, unit_start)))
-            ranked.append((-overlap, event_match, float(candidate.get("source_start") or start), candidate_id,
-                           candidate))
-        if ranked:
-            ranked.sort(key=lambda item: item[:4])
-            return ranked[0][4]
-        return block_by_event.get(event_id)
+            if end <= start + 0.001:
+                excluded.append({**row, "reason": "empty_source_interval"})
+                continue
+            event_id = str(row.get("event_id") or "")
+            block = block_for_active_interval(event_id, row.get("scene_id"), start, end)
+            if not block:
+                row_scene_id = str(row.get("scene_id") or "")
+                block = next((candidate for candidate in semantic_blocks
+                              if row_scene_id in {str(item.get("source_id")) for item in
+                                                  candidate.get("source_intervals") or []}), None)
+            if not block:
+                excluded.append({**row, "reason": "no_source_backed_semantic_block"})
+                continue
+            trajectory = row.get("crop_trajectory") or {}
+            crop_confirmed = trajectory.get("actual_safe_vertical") is True
+            interval_id = f"active-speaker-{ordinal:05d}-{start:.3f}-{end:.3f}"
+            approved = dict(row)
+            approved.update({
+                "id": interval_id, "source_id": interval_id, "parent_shot_id": str(row.get("scene_id") or interval_id),
+                "start": round(start, 3), "end": round(end, 3),
+                "source_in": round(start, 3), "source_out": round(end, 3),
+                "semantic_block_id": str(block.get("id")),
+                "_semantic_event_id": event_id, "anchor_class": "active_speaker",
+                "semantic_dialogue_unit_ids": [str(unit.get("id")) for unit in block.get("dialogue_units") or []
+                                                if unit.get("complete") and
+                                                min(end, float((unit.get("source_interval") or {}).get("end", unit.get("end", 0)) or 0)) -
+                                                max(start, float((unit.get("source_interval") or {}).get("start", unit.get("start", 0)) or 0)) > 0.001],
+                "crop_evidence": {"status": "confirmed" if crop_confirmed else "blocked",
+                                  "source": "active_speaker_index.crop_trajectory"},
+                "identity_evidence": {"status": "confirmed",
+                                      "source": "active_speaker_index.face_track"},
+                "dialogue_boundary_evidence": {
+                    "status": "confirmed", "source": "canonical_speech_index_and_dialogue_units"},
+            })
+            approved_intervals.append(approved)
+            approved_by_id[interval_id] = approved
 
-    approved_intervals, approved_by_id, excluded = [], {}, []
-    for ordinal, row in enumerate(eligible, 1):
-        try:
-            start = float(row.get("source_start"))
-            end = float(row.get("source_end"))
-        except (TypeError, ValueError):
-            excluded.append({**row, "reason": "invalid_source_bounds"})
-            continue
-        if end <= start + 0.001:
-            excluded.append({**row, "reason": "empty_source_interval"})
-            continue
-        event_id = str(row.get("event_id") or "")
-        block = block_for_active_interval(event_id, row.get("scene_id"), start, end)
-        if not block:
-            row_scene_id = str(row.get("scene_id") or "")
-            block = next((candidate for candidate in semantic_blocks
-                          if row_scene_id in {str(item.get("source_id")) for item in
-                                              candidate.get("source_intervals") or []}), None)
-        if not block:
-            excluded.append({**row, "reason": "no_source_backed_semantic_block"})
-            continue
-        trajectory = row.get("crop_trajectory") or {}
-        crop_confirmed = trajectory.get("actual_safe_vertical") is True
-        interval_id = f"active-speaker-{ordinal:05d}-{start:.3f}-{end:.3f}"
-        approved = dict(row)
-        approved.update({
-            "id": interval_id, "source_id": interval_id, "parent_shot_id": str(row.get("scene_id") or interval_id),
-            "start": round(start, 3), "end": round(end, 3),
-            "source_in": round(start, 3), "source_out": round(end, 3),
-            "semantic_block_id": str(block.get("id")),
-            "_semantic_event_id": event_id, "anchor_class": "active_speaker",
-            "semantic_dialogue_unit_ids": [str(unit.get("id")) for unit in block.get("dialogue_units") or []
-                                            if unit.get("complete") and
-                                            min(end, float((unit.get("source_interval") or {}).get("end", unit.get("end", 0)) or 0)) -
-                                            max(start, float((unit.get("source_interval") or {}).get("start", unit.get("start", 0)) or 0)) > 0.001],
-            "crop_evidence": {"status": "confirmed" if crop_confirmed else "blocked",
-                              "source": "active_speaker_index.crop_trajectory"},
-            "identity_evidence": {"status": "confirmed",
-                                  "source": "active_speaker_index.face_track"},
-            "dialogue_boundary_evidence": {
-                "status": "confirmed", "source": "canonical_speech_index_and_dialogue_units"},
-        })
-        approved_intervals.append(approved)
-        approved_by_id[interval_id] = approved
+        if not approved_intervals:
+            raise InsufficientSuitableFootage(
+                "Active Speaker Montage is blocked: no confirmed interval belongs to a Director-selected semantic block.",
+                diagnostics={"active_speaker_index": index, "semantic_blocks": semantic_blocks,
+                             "director_sequence": sequence, "excluded_intervals": excluded})
 
-    if not approved_intervals:
-        raise InsufficientSuitableFootage(
-            "Active Speaker Montage is blocked: no confirmed interval belongs to a Director-selected semantic block.",
-            diagnostics={"active_speaker_index": index, "semantic_blocks": semantic_blocks,
-                         "director_sequence": sequence, "excluded_intervals": excluded})
+        # The Director selects complete units, not necessarily every complete unit
+        # inside an aggregated semantic block.  Keep the solver source-bound by
+        # presenting only units covered by confirmed Active Speaker intervals.
+        requested_units_by_block = {}
+        for sequence_row in sequence.get("rows") or []:
+            block_id = str(sequence_row.get("block_id") or "")
+            requested_ids = sequence_row.get("required_dialogue_unit_ids")
+            if block_id and isinstance(requested_ids, list) and requested_ids:
+                requested_units_by_block.setdefault(block_id, set()).update(str(value) for value in requested_ids)
+        selected_units_by_block = {}
+        for row in approved_intervals:
+            block_id = str(row.get("semantic_block_id") or "")
+            covered = {str(value) for value in row.get("semantic_dialogue_unit_ids") or []}
+            requested_ids = requested_units_by_block.get(block_id)
+            selected_units_by_block.setdefault(block_id, set()).update(
+                covered & requested_ids if requested_ids else covered)
+        solver_blocks = []
+        for block in semantic_blocks:
+            block_id = str(block.get("id") or "")
+            selected_unit_ids = selected_units_by_block.get(block_id)
+            if not selected_unit_ids:
+                solver_blocks.append(block)
+                continue
+            solver_block = dict(block)
+            solver_block["dialogue_units"] = [dict(unit) for unit in block.get("dialogue_units") or []
+                                               if str(unit.get("id")) in selected_unit_ids]
+            solver_block["required_dialogue_unit_ids"] = [str(unit.get("id"))
+                                                           for unit in solver_block["dialogue_units"]
+                                                           if unit.get("complete")]
+            solver_blocks.append(solver_block)
 
-    # The Director selects complete units, not necessarily every complete unit
-    # inside an aggregated semantic block.  Keep the solver source-bound by
-    # presenting only units covered by confirmed Active Speaker intervals.
-    requested_units_by_block = {}
-    for sequence_row in sequence.get("rows") or []:
-        block_id = str(sequence_row.get("block_id") or "")
-        requested_ids = sequence_row.get("required_dialogue_unit_ids")
-        if block_id and isinstance(requested_ids, list) and requested_ids:
-            requested_units_by_block.setdefault(block_id, set()).update(str(value) for value in requested_ids)
-    selected_units_by_block = {}
-    for row in approved_intervals:
-        block_id = str(row.get("semantic_block_id") or "")
-        covered = {str(value) for value in row.get("semantic_dialogue_unit_ids") or []}
-        requested_ids = requested_units_by_block.get(block_id)
-        selected_units_by_block.setdefault(block_id, set()).update(
-            covered & requested_ids if requested_ids else covered)
-    solver_blocks = []
-    for block in semantic_blocks:
-        block_id = str(block.get("id") or "")
-        selected_unit_ids = selected_units_by_block.get(block_id)
-        if not selected_unit_ids:
-            solver_blocks.append(block)
-            continue
-        solver_block = dict(block)
-        solver_block["dialogue_units"] = [dict(unit) for unit in block.get("dialogue_units") or []
-                                           if str(unit.get("id")) in selected_unit_ids]
-        solver_block["required_dialogue_unit_ids"] = [str(unit.get("id"))
-                                                       for unit in solver_block["dialogue_units"]
-                                                       if unit.get("complete")]
-        solver_blocks.append(solver_block)
+        search_budget = cinematic_stage6d.SearchBudget(limits=_semantic_search_limits(), cancel=cancel)
+        block_variants = cinematic_stage6d.block_capacity_variants(
+            solver_blocks, scenes, approved_intervals, fps=FPS, budget=search_budget,
+            require_identity_evidence=False, require_crop_evidence=True,
+            allow_visual_frame_trims=False)
 
-    search_budget = cinematic_stage6d.SearchBudget(limits=_semantic_search_limits(), cancel=cancel)
-    block_variants = cinematic_stage6d.block_capacity_variants(
-        solver_blocks, scenes, approved_intervals, fps=FPS, budget=search_budget,
-        require_identity_evidence=False, require_crop_evidence=True,
-        allow_visual_frame_trims=False)
     timeline = cinematic_stage6d.solve_semantic_timeline(
         block_variants, sequence, int(round(requested * FPS)), fps=FPS,
         beam_width=512, budget=search_budget)
@@ -4123,7 +4275,7 @@ def _make_active_speaker_plan(source: Path, source_info: dict, scenes: list[dict
                 previous.get("event_id") == segment.get("event_id") and
                 previous.get("crop", {}).get("speaker_id") == speaker_id and
                 previous.get("crop", {}).get("face_track_id") == source_row.get("face_track_id") and
-                start <= float(previous.get("source_out") or 0) + 0.08):
+                abs(start - float(previous.get("source_out") or 0)) <= 0.001 and not local_conversation):
             previous_points = list((previous.get("crop", {}).get("crop_anchor") or {}).get("trajectory") or [])
             combined_points = sorted(previous_points + points, key=lambda point: float(point.get("time") or 0))
             if cinematic_contract.trajectory_crop_safe(
@@ -4160,7 +4312,7 @@ def _make_active_speaker_plan(source: Path, source_info: dict, scenes: list[dict
         "excluded_intervals": excluded, "forbidden_fallbacks": [],
         "source_bound_capacity_repair": False, "technical_interval_minimum_not_used_for_selection": True,
     }
-    director_applied = bool(sequence.get("block_ids")) and (
+    director_applied = not local_conversation and bool(sequence.get("block_ids")) and (
         not isinstance(semantic_notes, dict) or
         bool(semantic_notes.get("active_speaker_payload_fingerprint") or
              semantic_notes.get("director_sequence") or sequence.get("status") == "PASS"))
@@ -4183,7 +4335,8 @@ def _make_active_speaker_plan(source: Path, source_info: dict, scenes: list[dict
         "semantic_dialogue_units": [dict(unit) for block in plan_semantic_blocks
                                     for unit in (block.get("dialogue_units") or [])],
         "director_sequence": {**dict(sequence), "rows": effective_rows,
-                              "source": "validated_active_speaker_semantic_director"},
+                              "source": "local_source_bound_conversation" if local_conversation else
+                              "validated_active_speaker_semantic_director"},
         "director_sequence_original": {**dict(sequence), "rows": [dict(row) for row in sequence.get("rows") or []]},
         "director_capacity_diagnostics": diagnostics,
         "semantic_block_variants": block_variants, "semantic_timeline": timeline,
@@ -4191,7 +4344,8 @@ def _make_active_speaker_plan(source: Path, source_info: dict, scenes: list[dict
         "active_speaker_vertical_required": True, "strict_vertical_required": True,
         "allow_short_active_draft": False, "active_speaker_index": index,
         "active_speaker_diagnostics": diagnostics, "semantic_director_required": True,
-        "target_identity_status": "not_applicable", "semantic_status": "ai_semantic",
+        "target_identity_status": "not_applicable",
+        "semantic_status": "local_conversation" if local_conversation else "ai_semantic",
         "warnings": warnings, "segments": segments, "beat_sync": False,
         "sync_mode": "off", "rhythm_confidence": 0.0,
         "ai_scene_selector": bool(options.get("ai_scene_selector")),
@@ -9981,8 +10135,8 @@ def _build_compact_ai_payloads(job: dict, events: list[dict], options: dict,
                                            "end": float(unit.get("end") or 0)},
                     "text": _ai_safe_source_text(unit.get("text"), 220),
                     "complete": bool(unit.get("complete")),
-                    "context_before": _ai_safe_source_text(unit.get("context_before"), 32),
-                    "context_after": _ai_safe_source_text(unit.get("context_after"), 32),
+                    "context_before": _ai_safe_source_text(unit.get("context_before"), 160),
+                    "context_after": _ai_safe_source_text(unit.get("context_after"), 160),
                 } for unit in (block.get("dialogue_units") or [])[:12]],
                 "available_vertical_seconds": round(sum(
                     float(item.get("available_duration") or 0) for item in intervals), 3),
@@ -10006,6 +10160,9 @@ def _build_compact_ai_payloads(job: dict, events: list[dict], options: dict,
             "index_scope": active_index.get("analysis_scope"),
             "speech_index_fingerprint": active_index.get("speech_index_fingerprint"),
             "candidate_event_ids": [str(row.get("event_id")) for row in discovery_rows],
+            "verified_conversation": {key: value for key, value in
+                                      ((active_index.get("progressive_search") or {}).get("verified_conversation") or {}).items()
+                                      if key != "notes"},
             "candidates": [row.get("semantic_story_candidate") for row in discovery_rows],
         }
         active_payload_fingerprint = hashlib.sha256(json.dumps(
@@ -10260,6 +10417,10 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                                                        float(job.get("source", {}).get("duration") or 0),
                                                        output_dir=job_dir, cancel=cancel)
     if not options.get("ai_scene_selector"):
+        if _is_active_speaker_vertical_story(options):
+            proof = ((options.get("_active_speaker_index") or {}).get("progressive_search") or {}).get("verified_conversation")
+            if isinstance(proof, dict) and isinstance(proof.get("notes"), dict):
+                return dict(proof["notes"])
         if _is_character_edit(options) and user_reference:
             return {"status": "available" if global_report.get("status") == "ready" else "fallback_local",
                     "model": "local-global-retrieval", "discovery_model": "local-global-retrieval",
@@ -10280,6 +10441,15 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
         return {"status": "not_requested", "model": "", "discovery_model": primary_model, "director_model": director_model,
                 "calls": 0, "estimated_cost_usd": None,
                 "semantic": False}
+    active_index = options.get("_active_speaker_index") or {}
+    if (_is_active_speaker_vertical_story(options) and
+            active_index.get("version") == cinematic_active_speaker.VERSION and
+            not job.get("recovery_local_only")):
+        proof = (active_index.get("progressive_search") or {}).get("verified_conversation")
+        if not isinstance(proof, dict) or not proof.get("exact") or proof.get("plan_gate") != "PASS":
+            return {"status": "blocked", "calls": 0, "tokens": 0, "semantic": True,
+                    "failure_kind": "LOCAL_CONVERSATION_NOT_READY",
+                    "error": "No exact-duration connected conversation has passed the production planner; no AI request was made."}
     payloads = _build_compact_ai_payloads(job, events, options, music_analysis, music,
                                           semantic_blocks=semantic_blocks,
                                           candidate_limit=AI_DISCOVERY_MAX_EVENTS)
@@ -10413,7 +10583,7 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
         # must never turn an unavailable estimate into a free call.
         ranked_recommendations = [event_id for event_id, _ in sorted(recs.items(), key=lambda item: (-float(item[1].get("score") or 0), item[1].get("rank", 0)))]
         retrieved_events = list((global_report or {}).get("confirmed_event_ids") or [])
-        director_limit = 8 if _is_character_edit(options) else 4
+        director_limit = 8 if (_is_character_edit(options) or _is_active_speaker_vertical_story(options)) else 4
         candidate_priority = (retrieved_events + ranked_recommendations
                               if _is_character_edit(options) and retrieved_events
                               else ranked_recommendations + retrieved_events)

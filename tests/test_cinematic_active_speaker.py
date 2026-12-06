@@ -41,6 +41,25 @@ class ActiveSpeakerContractTests(unittest.TestCase):
                          "complete_canonical_dialogue_units_connected_by_source_time")
         self.assertLessEqual(ranked[0]["max_dialogue_gap_seconds"], 2.0)
 
+    def test_conversation_windows_do_not_combine_unrelated_or_uncovered_utterances(self):
+        def unit(i, start, end, complete=True):
+            return {"id": str(i), "start": start, "end": end, "complete": complete}
+        blocks = [{"id": "a", "dialogue_units": [unit(1, 0, 20), unit(2, 20, 25, False),
+                                                   unit(3, 25, 50)]},
+                  {"id": "b", "dialogue_units": [unit(4, 100, 145)]}]
+        self.assertEqual(active.complete_conversation_windows(blocks, {"1", "3"}, 45), [])
+        windows = active.complete_conversation_windows(blocks, {"1", "3", "4"}, 45)
+        self.assertEqual(windows[0]["unit_ids"], ["4"])
+        self.assertEqual(windows[0]["estimated_frames"], 1350)
+
+    def test_conversation_windows_keep_full_cross_block_units_and_source_order(self):
+        blocks = [{"id": "a", "dialogue_units": [{"id": "1", "start": 10, "end": 30, "complete": True}]},
+                  {"id": "b", "dialogue_units": [{"id": "2", "start": 31, "end": 56, "complete": True}]}]
+        windows = active.complete_conversation_windows(blocks, {"1", "2"}, 45)
+        self.assertEqual(windows[0]["unit_ids"], ["1", "2"])
+        self.assertEqual(windows[0]["required_by_block"], {"a": ["1"], "b": ["2"]})
+        self.assertEqual(windows[0]["estimated_frames"], 1350)
+
     def test_partial_checkpoint_resumes_remaining_source_range_and_stays_partial(self):
         speech_index = {
             "version": "stage6e1-canonical-speech-index-1", "status": "complete",

@@ -287,7 +287,7 @@ def rank_semantic_dialogue_candidates(semantic_blocks: list[dict] | None,
         # Use a compact connected run.  If a conversation is longer, retain
         # additional windows so the next candidate can extend the search
         # without imposing an event-count limit.
-        starts = [0] if len(units) <= 1 else list(range(min(len(units), 8)))
+        starts = range(len(units))
         group_candidates = []
         for start_index in starts:
             selected = []
@@ -331,11 +331,64 @@ def rank_semantic_dialogue_candidates(semantic_blocks: list[dict] | None,
         # Keep the strongest window from each connected conversation plus a
         # later window when the conversation provides materially more units.
         group_candidates.sort(key=lambda row: (-row["technical_pre_rank_score"], row["source_start"]))
-        candidates.extend(group_candidates[:2])
+        candidates.extend(group_candidates)
     candidates.sort(key=lambda row: (-row["technical_pre_rank_score"], row["source_start"], row["candidate_id"]))
     for index, row in enumerate(candidates, 1):
         row["rank"] = index
     return candidates
+
+
+def complete_conversation_windows(blocks, covered_unit_ids, target_duration, fps=30, near_seconds=0.0):
+    """Enumerate consecutive whole utterances; unknown or incomplete speech breaks a run."""
+    units = {}
+    for block in blocks or []:
+        block_id = str(block.get("id") or "")
+        for unit in block.get("dialogue_units") or []:
+            unit_id = str(unit.get("id") or "")
+            bounds = _dialogue_unit_bounds(unit)
+            if block_id and unit_id and bounds:
+                units.setdefault(unit_id, (bounds[0], bounds[1], block_id, unit_id, bool(unit.get("complete"))))
+    covered = {str(value) for value in covered_unit_ids}
+    target_frames = int(round(float(target_duration) * fps))
+    near_frames = max(0, int(round(float(near_seconds) * fps)))
+    runs, current = [], []
+    for row in sorted(units.values()):
+        start, end, block_id, unit_id, complete = row
+        usable = complete and unit_id in covered
+        if not usable or (current and (start < current[-1][1] - 0.001 or
+                                      start - current[-1][1] > PROGRESSIVE_MAX_DIALOGUE_GAP_SECONDS)):
+            if current:
+                runs.append(current)
+            current = []
+        if usable:
+            current.append(row)
+    if current:
+        runs.append(current)
+    windows = []
+    for run in runs:
+        for i in range(len(run)):
+            per_block, unit_ids, order = {}, [], []
+            for start, end, block_id, unit_id, _ in run[i:]:
+                if order and block_id != order[-1] and block_id in per_block:
+                    break
+                if block_id not in per_block:
+                    order.append(block_id)
+                    per_block[block_id] = []
+                per_block[block_id].append((start, end, unit_id))
+                unit_ids.append(unit_id)
+                frames = sum(int(round(round(math.fsum(b-a for a,b,_ in rows), 3) * fps))
+                             for rows in per_block.values())
+                if frames > target_frames + near_frames:
+                    break
+                if frames >= target_frames - near_frames:
+                    windows.append({"unit_ids": list(unit_ids), "block_ids": list(order),
+                                    "required_by_block": {key: [item[2] for item in rows]
+                                                          for key, rows in per_block.items()},
+                                    "source_start": run[i][0], "source_end": end,
+                                    "estimated_frames": frames, "target_frames": target_frames})
+    return sorted(windows, key=lambda row: (abs(row["estimated_frames"] - target_frames),
+                                             row["source_end"] - row["source_start"],
+                                             row["source_start"], tuple(row["unit_ids"])))
 
 
 def _speech_ranges(speech_index: dict | list | None, source_duration: float) -> list[tuple[float, float]]:
@@ -1272,15 +1325,10 @@ def refine_dialogue_units(source: Path, source_info: dict, scenes: list[dict], e
                        min(end, float(row.get("source_end") or 0))) for row in related]
             ranges = [(left, right) for left, right in ranges if right > left]
             overlap = sum(right - left for left, right in ranges)
-            if overlap <= 0 or overlap / (end - start) < 0.25:
+            if overlap <= 0:
                 continue
-            ordered = sorted(ranges)
-            gaps = [max(0.0, ordered[index][0] - ordered[index - 1][1])
-                    for index in range(1, len(ordered))]
-            edge_gaps = [max(0.0, ordered[0][0] - start), max(0.0, end - ordered[-1][1])]
-            if max(gaps + edge_gaps) > NATURAL_PAUSE_MAX_SECONDS:
-                continue
-            covered = cinematic_stage6d._union_covers(ranges, start, end)
+            # Recheck gaps rather than treating an incomplete preliminary pass as proof of impossibility.
+            covered = cinematic_stage6d._union_covers(ranges, start, end, tolerance=0.001)
             if not covered:
                 candidates.append({"block": block, "unit": unit, "overlap": overlap,
                                    "coverage_ratio": overlap / (end - start)})
@@ -1299,7 +1347,7 @@ def refine_dialogue_units(source: Path, source_info: dict, scenes: list[dict], e
                                       int(source_info.get("width") or 0), int(source_info.get("height") or 0),
                                       cancel=cancel, detection_fps=LOCAL_REFINEMENT_FACE_FPS)
         local_eligible, local_rejected, _switches = _build_eligibility(
-            source, source_info, [(start, end)], tracks, bars, scenes, events,
+            source, source_info, [(local_start, local_end)], tracks, bars, scenes, events,
             audio_ordinal=audio_ordinal, cancel=cancel, audio_time_offset=audio_time_offset)
         extended_rows = []
         for row in local_eligible:
@@ -1471,7 +1519,7 @@ def analyze(source: Path, source_info: dict, scenes: list[dict], events: list[di
         except (OSError, ValueError, TypeError):
             cached = None
     completed_keys = {(round(left, 3), round(right, 3)) for left, right in completed_ranges}
-    pending_ranges = [row for row in ranges if (round(row[0], 3), round(row[1], 3)) not in completed_keys]
+    pending_ranges = [row for row in ranges if not any(left <= row[0] + 0.001 and right >= row[1] - 0.001 for left, right in completed_ranges)]
     common = {"speech_index_scope": speech_provenance["scope"],
               "speech_index_status": speech_provenance["status"],
               "speech_index_fingerprint": speech_provenance["fingerprint"],
@@ -1517,6 +1565,9 @@ def analyze(source: Path, source_info: dict, scenes: list[dict], events: list[di
                   "audio_timestamp_alignment": timestamp_alignment,
                   "analysis_seconds": round(time.monotonic() - started, 3),
                   "cache_reused": cache_reused, **common}
+        if cached and isinstance(cached.get("progressive_search"), dict):
+            result["progressive_search"] = {**cached["progressive_search"],
+                                            "status": "SEARCHING", "verified_conversation": None}
         return _bound_eligible_intervals_to_face_observations(result)
 
     if audio_selection.get("status") == "BLOCKED":
@@ -1567,7 +1618,7 @@ def analyze(source: Path, source_info: dict, scenes: list[dict], events: list[di
                                   max(2, source_bars["sample_count"] * 0.65) else "NOT_DETECTED")
         completed_ranges.extend(batch)
         completed_keys = {(round(left, 3), round(right, 3)) for left, right in completed_ranges}
-        pending_ranges = [row for row in ranges if (round(row[0], 3), round(row[1], 3)) not in completed_keys]
+        pending_ranges = [row for row in ranges if not any(left <= row[0] + 0.001 and right >= row[1] - 0.001 for left, right in completed_ranges)]
         batch_count += 1
         partial = snapshot("PARTIAL")
         if cache_path:
@@ -1586,8 +1637,8 @@ def analyze(source: Path, source_info: dict, scenes: list[dict], events: list[di
 def analyze_progressive(source: Path, source_info: dict, scenes: list[dict], events: list[dict],
                         speech_index: dict | list | None, semantic_blocks: list[dict] | None,
                         target_duration: float = 45.0, cache_path: Path | None = None,
-                        cancel=None, progress=None) -> dict:
-    """Analyze ranked semantic dialogue candidates until a technical pool exists.
+                        cancel=None, progress=None, conversation_probe=None) -> dict:
+    """Analyze ranked dialogue candidates until the production planner proves a conversation.
 
     Each candidate is source-bound to the canonical speech index and is
     persisted through ``analyze`` after every small decode/inference batch.
@@ -1683,17 +1734,28 @@ def analyze_progressive(source: Path, source_info: dict, scenes: list[dict], eve
                                        if isinstance(row, dict)]
                 analyzed_ids = [str(value) for value in persisted_search.get("analyzed_candidate_ids") or []]
                 best_index = persisted
-                if persisted_search.get("status") == "SUFFICIENT_TECHNICAL_POOL":
-                    persisted_pool_seconds = active_index_pool_seconds(persisted)
-                    if persisted_pool_seconds is not None:
-                        persisted = dict(persisted)
-                        persisted_search = dict(persisted_search)
-                        persisted_search["connected_duration_seconds"] = persisted_pool_seconds
-                        persisted["progressive_search"] = persisted_search
-                        best_index = persisted
-                        if cache_path:
-                            _atomic_json_write(cache_path, persisted)
-                    return persisted
+                # Aggregate-pool readiness is not a renderable conversation.
+                settings = persisted.get("settings") or {}
+                if (persisted.get("version") != VERSION or
+                        settings.get("source_sha256") != _sha256(Path(source)) or
+                        settings.get("speech_index_fingerprint") != _speech_index_provenance(speech_index)["fingerprint"] or
+                        settings.get("model_sha256") != model_provenance().get("onnx_sha256")):
+                    candidate_summaries, analyzed_ids, best_index = [], [], None
+                else:
+                    ranked_by_id = {str(row.get("candidate_id")): row for row in ranked}
+                    candidate_summaries = [row for row in candidate_summaries
+                                           if str(row.get("candidate_id")) in ranked_by_id and
+                                           row.get("complete_dialogue_unit_ids") == ranked_by_id[str(row.get("candidate_id"))].get("complete_dialogue_unit_ids") and
+                                           _normalise_ranges(row.get("source_ranges")) ==
+                                           _normalise_ranges(ranked_by_id[str(row.get("candidate_id"))].get("source_ranges"))]
+                    analyzed_ids = [str(row["candidate_id"]) for row in candidate_summaries]
+                    proof = conversation_probe(persisted) if conversation_probe else None
+                    if proof:
+                        persisted["progressive_search"] = {**persisted_search,
+                            "version": "active-speaker-progressive-search-2",
+                            "status": "VERIFIED_CONVERSATION_READY", "verified_conversation": proof}
+                        _atomic_json_write(cache_path, persisted)
+                        return persisted
         except (OSError, ValueError, TypeError):
             pass
     for candidate in ranked:
@@ -1773,10 +1835,12 @@ def analyze_progressive(source: Path, source_info: dict, scenes: list[dict], eve
         persisted_pool_seconds = active_index_pool_seconds(index)
         if persisted_pool_seconds is not None:
             cumulative_connected_seconds = persisted_pool_seconds
+        proof = (conversation_probe(index) if conversation_probe and
+                 cumulative_connected_seconds >= float(target_duration) - 0.05 else None)
         progressive = {
-            "version": "active-speaker-progressive-search-1",
-            "status": "SUFFICIENT_TECHNICAL_POOL" if (
-                cumulative_connected_seconds >= requested_pool and len(covered_units) >= 3) else "SEARCHING",
+            "version": "active-speaker-progressive-search-2",
+            "status": "VERIFIED_CONVERSATION_READY" if proof else "SEARCHING",
+            "verified_conversation": proof,
             "technical_pre_ranking": "canonical_complete_dialogue_units_scene_analysis_semantic_blocks",
             "target_duration_seconds": round(float(target_duration or 45.0), 3),
             "required_pool_seconds": round(requested_pool, 3),
@@ -1786,7 +1850,7 @@ def analyze_progressive(source: Path, source_info: dict, scenes: list[dict], eve
             "analyzed_candidate_ids": analyzed_ids,
             "candidate_results": candidate_summaries,
             "confirmed_complete_dialogue_unit_count": len(covered_units),
-            "connected_duration_seconds": round(cumulative_connected_seconds, 3),
+            "aggregate_eligible_seconds": round(cumulative_connected_seconds, 3),
             "source_seconds_checked": round(sum(
                 max(0.0, float(row.get("source_end") or 0) - float(row.get("source_start") or 0))
                 for row in candidate_summaries), 3),
@@ -1800,15 +1864,17 @@ def analyze_progressive(source: Path, source_info: dict, scenes: list[dict], eve
         if cache_path:
             _atomic_json_write(cache_path, index)
         best_index = index
-        if progressive["status"] == "SUFFICIENT_TECHNICAL_POOL":
+        if progressive["status"] == "VERIFIED_CONVERSATION_READY":
             break
 
     if best_index is None:
         best_index = analyze(source, source_info, scenes, events, speech_index,
                              cache_path=cache_path, analysis_ranges=[], cancel=cancel, progress=progress)
     progressive = dict(best_index.get("progressive_search") or {})
-    if progressive.get("status") != "SUFFICIENT_TECHNICAL_POOL":
-        progressive["status"] = "EXHAUSTED_CANDIDATES"
+    if progressive.get("status") != "VERIFIED_CONVERSATION_READY":
+        progressive["status"] = "EXHAUSTED_CANDIDATES_NO_VERIFIED_CONVERSATION"
+        progressive["version"] = "active-speaker-progressive-search-2"
+        progressive.pop("verified_conversation", None)
         progressive["full_source_analysis_complete"] = False
         best_index = dict(best_index)
         best_index["progressive_search"] = progressive

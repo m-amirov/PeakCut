@@ -51,6 +51,7 @@ PROGRESSIVE_SEARCH_VERSION = "active-speaker-progressive-search-2"
 # checkpoint may have discarded an entire speaker group, so the affected
 # source ranges must be decoded again under the new partition contract.
 SPEAKER_PARTITION_VERSION = "lightasd-speaker-partition-2"
+PROGRESSIVE_REANALYSIS_MAX_CONVERSATIONS = 12
 # Keep this below the dialogue-unit split threshold (0.55s) while allowing a
 # frame/word boundary pause to be verified by the dense face-track pass.
 NATURAL_PAUSE_MAX_SECONDS = 0.50
@@ -448,6 +449,39 @@ def _checkpoint_reanalysis_ranges(persisted: dict | None, candidate_results: lis
                                  for left, right in ranges for start, end in refinement_ranges)
         if has_complete_proof or touches_refinement:
             selected[candidate_id] = ranges
+    # The old checkpoint may have no complete proof in a genuinely promising
+    # conversation because the previous partitioner discarded its speaker
+    # spans.  Add a small number of distinct, capacity-sized dialogue windows;
+    # do not fall through to the entire expanded ranking on replay.
+    target = float(progressive.get("target_duration_seconds") or 45.0)
+    capacity_scopes = []
+    capacity_candidate_ids = set()
+    for candidate_id, ranges in selected.items():
+        candidate = ranked_by_id.get(candidate_id) or {}
+        if float(candidate.get("dialogue_duration") or 0) >= target - 3.0:
+            capacity_scopes.extend(ranges)
+            capacity_candidate_ids.add(candidate_id)
+
+    def overlaps_capacity(ranges):
+        for left, right in ranges:
+            for existing_left, existing_right in capacity_scopes:
+                overlap = min(right, existing_right) - max(left, existing_left)
+                if overlap > 0.5 and overlap / max(0.001, min(right - left, existing_right - existing_left)) >= 0.25:
+                    return True
+        return False
+
+    for candidate in ranked:
+        if len(capacity_candidate_ids) >= PROGRESSIVE_REANALYSIS_MAX_CONVERSATIONS:
+            break
+        if float(candidate.get("dialogue_duration") or 0) < target - 3.0:
+            continue
+        candidate_id = str(candidate.get("candidate_id") or "")
+        ranges = _normalise_ranges(candidate.get("source_ranges"))
+        if not ranges or overlaps_capacity(ranges):
+            continue
+        selected[candidate_id] = ranges
+        capacity_scopes.extend(ranges)
+        capacity_candidate_ids.add(candidate_id)
     return selected
 
 
@@ -1780,6 +1814,7 @@ def analyze_progressive(source: Path, source_info: dict, scenes: list[dict], eve
     candidate_summaries = []
     analyzed_ids = []
     reanalysis_ranges_by_id = {}
+    checkpoint_repair_scope = set()
     best_index = None
     started = time.monotonic()
 
@@ -1878,6 +1913,7 @@ def analyze_progressive(source: Path, source_info: dict, scenes: list[dict], eve
                     analyzed_ids = [str(row["candidate_id"]) for row in candidate_summaries]
                     reanalysis_ranges_by_id = _checkpoint_reanalysis_ranges(
                         persisted, candidate_summaries, ranked)
+                    checkpoint_repair_scope = set(reanalysis_ranges_by_id)
                     proof = (conversation_probe(persisted) if conversation_probe and
                              not reanalysis_ranges_by_id else None)
                     if proof:
@@ -1897,6 +1933,8 @@ def analyze_progressive(source: Path, source_info: dict, scenes: list[dict], eve
             raise RuntimeError("active-speaker progressive analysis cancelled")
         candidate_id = str(candidate.get("candidate_id") or "")
         force_ranges = reanalysis_ranges_by_id.get(candidate_id)
+        if checkpoint_repair_scope and candidate_id not in checkpoint_repair_scope:
+            continue
         if candidate_id in analyzed_ids and not force_ranges:
             continue
         if progress:

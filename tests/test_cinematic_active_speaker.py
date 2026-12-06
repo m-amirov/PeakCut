@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import unittest
+import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import numpy as np
@@ -25,6 +27,73 @@ def _synthetic_audio_streams() -> list[dict]:
 
 
 class ActiveSpeakerContractTests(unittest.TestCase):
+    def test_progressive_ranking_keeps_complete_connected_units_without_event_cap(self):
+        blocks = [{
+            "id": "block-a", "source_event_id": "event-a",
+            "dialogue_units": [{"id": f"unit-{index}", "start": index * 2.0,
+                                 "end": index * 2.0 + 1.5, "complete": True,
+                                 "boundary_proof": "pause_after"} for index in range(40)],
+        }]
+        ranked = active.rank_semantic_dialogue_candidates(blocks, requested_duration=20.0)
+        self.assertTrue(ranked)
+        self.assertGreaterEqual(ranked[0]["complete_unit_count"], 10)
+        self.assertEqual(ranked[0]["ranking_method"],
+                         "complete_canonical_dialogue_units_connected_by_source_time")
+        self.assertLessEqual(ranked[0]["max_dialogue_gap_seconds"], 2.0)
+
+    def test_partial_checkpoint_resumes_remaining_source_range_and_stays_partial(self):
+        speech_index = {
+            "version": "stage6e1-canonical-speech-index-1", "status": "complete",
+            "search_scope": "full_source", "source": {"duration": 20},
+            "metadata": {"source_sha256": "source",
+                          "audio_track_id": "ordinal=0|stream=1|language=eng|title=Original|codec=aac|channels=2"},
+            "words": [{"w": "first", "s": 1.0, "e": 1.8},
+                      {"w": "second", "s": 10.0, "e": 10.8}],
+        }
+        detected_ranges = []
+        built_ranges = []
+
+        def fake_detect(_source, ranges, _width, _height, cancel=None):
+            detected_ranges.extend(ranges)
+            return [], {"status": "NOT_DETECTED", "sample_count": 0, "black_edge_sample_count": 0}
+
+        def fake_build(_source, _info, ranges, _tracks, _bars, _scenes, _events, **_kwargs):
+            built_ranges.extend(ranges)
+            return ([{"source_start": ranges[0][0], "source_end": ranges[0][1],
+                      "available_duration": ranges[0][1] - ranges[0][0],
+                      "status": "ELIGIBLE", "face_track_id": "face-1",
+                      "crop_trajectory": {"points": []}}], [], 0)
+
+        with TemporaryDirectory() as temporary:
+            cache = Path(temporary) / "active-speaker-index.json"
+            calls = {"count": 0}
+
+            def cancel_after_first_batch():
+                calls["count"] += 1
+                return calls["count"] > 1
+
+            with patch.object(active, "_sha256", return_value="source"), \
+                 patch.object(active, "_detect_tracks", side_effect=fake_detect), \
+                 patch.object(active, "_build_eligibility", side_effect=fake_build):
+                with self.assertRaises(RuntimeError):
+                    active.analyze("source.mkv", {"duration": 20, "width": 1920, "height": 1080,
+                                                   "audio_streams": _synthetic_audio_streams()},
+                                   scenes=[], events=[], speech_index=speech_index,
+                                   cache_path=cache, analysis_ranges=[(1.0, 2.0), (10.0, 11.0)],
+                                   cancel=cancel_after_first_batch)
+                checkpoint = json.loads(cache.read_text(encoding="utf-8"))
+                self.assertEqual(checkpoint["index_completeness"], "partial")
+                self.assertEqual(checkpoint["completed_source_ranges"], [{"start": 1.0, "end": 2.0}])
+                resumed = active.analyze("source.mkv", {"duration": 20, "width": 1920, "height": 1080,
+                                                         "audio_streams": _synthetic_audio_streams()},
+                                         scenes=[], events=[], speech_index=speech_index,
+                                         cache_path=cache, analysis_ranges=[(1.0, 2.0), (10.0, 11.0)])
+        self.assertEqual(detected_ranges, [(1.0, 2.0), (10.0, 11.0)])
+        self.assertEqual(built_ranges, [(1.0, 2.0), (10.0, 11.0)])
+        self.assertEqual(resumed["index_completeness"], "partial")
+        self.assertFalse(resumed["complete_index"])
+        self.assertEqual(resumed["settings"]["audio_content_alignment_status"], "NOT_RUN")
+
     def test_multi_event_dialogue_unit_uses_all_confirmed_source_intervals(self):
         scenes = [{"id": f"shot-{name}", "start": start, "end": start + 1.0, "duration": 1.0}
                   for name, start in (("a", 0.0), ("b", 1.0), ("c", 2.0))]

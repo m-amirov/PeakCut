@@ -192,7 +192,10 @@ def main() -> int:
     source_hash = sha256(source)
 
     copied = []
-    for pattern in ("speech-index-stage6e1-*.json", "dialogue-search.json", "scene-analysis.json",
+    # Keep the canonical full speech index in its existing source-analysis
+    # location.  The variant stores a provenance reference, never a second
+    # multi-megabyte copy of that immutable artifact.
+    for pattern in ("dialogue-search.json", "scene-analysis.json",
                     "event-analysis.json", "music-analysis.json"):
         for path in root.glob(pattern):
             destination = variant / path.name
@@ -215,6 +218,7 @@ def main() -> int:
     options = cinematic.normalize_options(saved_options)
     options.update({"ai_mode": "cached", "duration": 45, "reuse_cached_dialogue": True,
                     "_active_speaker_vertical_enforced": True,
+                    "_active_speaker_progressive": True,
                     "_active_speaker_source_root": str(variant.resolve()),
                     "_active_speaker_index_path": str((variant / "active-speaker-index.json").resolve())})
     source_info = cinematic.validate_video(source)

@@ -3845,7 +3845,9 @@ def _active_speaker_index_input(options: dict) -> tuple[dict | list | None, Path
 def _ensure_active_speaker_index(source: Path, source_info: dict, scenes: list[dict], events: list[dict],
                                   options: dict, cancel=None) -> dict:
     cached = options.get("_active_speaker_index")
-    if isinstance(cached, dict) and cached.get("version") == cinematic_active_speaker.VERSION:
+    if (isinstance(cached, dict) and cached.get("version") == cinematic_active_speaker.VERSION and
+            (cached.get("checkpoint_schema") == "active-speaker-checkpoint-1" or
+             isinstance(cached.get("progressive_search"), dict))):
         return cached
     speech_data, _speech_path = _active_speaker_index_input(options)
     cache_value = str(options.get("_active_speaker_index_path") or "").strip()
@@ -3854,8 +3856,16 @@ def _ensure_active_speaker_index(source: Path, source_info: dict, scenes: list[d
         root_value = str(options.get("_active_speaker_source_root") or "").strip()
         root = Path(root_value) if root_value else None
         cache_path = root / "active-speaker-index.json" if root is not None else None
-    result = cinematic_active_speaker.analyze(source, source_info, scenes, events, speech_data,
-                                              cache_path=cache_path if cache_path else None, cancel=cancel)
+    semantic_blocks = options.get("_active_speaker_semantic_blocks")
+    progressive = bool(options.get("_active_speaker_progressive", True))
+    if progressive and isinstance(semantic_blocks, list) and semantic_blocks:
+        result = cinematic_active_speaker.analyze_progressive(
+            source, source_info, scenes, events, speech_data, semantic_blocks=semantic_blocks,
+            target_duration=float(options.get("duration") or 45.0),
+            cache_path=cache_path if cache_path else None, cancel=cancel)
+    else:
+        result = cinematic_active_speaker.analyze(source, source_info, scenes, events, speech_data,
+                                                  cache_path=cache_path if cache_path else None, cancel=cancel)
     options["_active_speaker_index"] = result
     return result
 
@@ -9799,6 +9809,7 @@ def _build_compact_ai_payloads(job: dict, events: list[dict], options: dict,
     active_renderable_units = {}
     active_coverage_by_block = {}
     active_candidate_event_ids = set()
+    active_verified_blocks_by_event = {}
     if active_story and isinstance(active_index, dict):
         for block in blocks:
             block_id = str(block.get("id") or "")
@@ -9813,21 +9824,24 @@ def _build_compact_ai_payloads(job: dict, events: list[dict], options: dict,
             active_renderable_units[block_id] = covered_ids
             active_coverage_by_block[block_id] = coverage_rows
             if covered_ids:
-                active_candidate_event_ids.update(
-                    str(value) for value in (block.get("source_event_ids") or
-                                             [block.get("source_event_id")]) if value)
+                for value in (block.get("source_event_ids") or [block.get("source_event_id")]):
+                    if value:
+                        event_id = str(value)
+                        active_candidate_event_ids.add(event_id)
+                        active_verified_blocks_by_event.setdefault(event_id, []).append(block)
         # Discovery/Director must review only material that can be rendered in
         # the mandatory vertical contract.  It still receives semantic units,
         # not the technical intervals as independent story candidates.
         if active_story:
-            candidates = [event for event in candidates
-                          if str(event.get("id")) in active_candidate_event_ids and
-                          active_renderable_units.get(str(semantic_by_event.get(str(event.get("id")), {}).get("id") or ""))]
-            if not candidates:
-                candidates = sorted(
-                    [event for event in events if str(event.get("id")) in active_candidate_event_ids and
-                     active_renderable_units.get(str(semantic_by_event.get(str(event.get("id")), {}).get("id") or ""))],
-                    key=lambda row: float(row.get("local_discovery_score") or 0), reverse=True)[:candidate_limit]
+            # The normal event shortlist is useful for generic cinematic AI,
+            # but it can contain only one of several newly verified semantic
+            # blocks.  For Active Speaker, the source-bound verified pool is
+            # the admissible shortlist; keep all of it up to the transport
+            # limit so Director can choose a coherent multi-block sequence.
+            candidates = sorted(
+                [event for event in events if str(event.get("id")) in active_candidate_event_ids and
+                 active_verified_blocks_by_event.get(str(event.get("id")))],
+                key=lambda row: float(row.get("local_discovery_score") or 0), reverse=True)[:candidate_limit]
     event_frames = {str(event.get("id")): _ai_frame_candidates(job_dir, event) for event in candidates}
     # Timeline anchors plus local-scoring coverage keep the source diverse;
     # image count is bounded independently of event count.
@@ -9856,35 +9870,43 @@ def _build_compact_ai_payloads(job: dict, events: list[dict], options: dict,
         row = _compact_ai_event(event, scene_by_id, semantic_by_event,
                                 image_labels=discovery_labels.get(event_id, []))
         if active_story and isinstance(active_index, dict):
-            block = semantic_by_event.get(event_id) or {}
+            row["context"] = _ai_safe_source_text(row.get("context"), 0)
+            verified_blocks = active_verified_blocks_by_event.get(event_id) or []
+            block = (max(verified_blocks, key=lambda item: (
+                len(active_renderable_units.get(str(item.get("id") or "")) or []),
+                -float(item.get("source_start") or 0))) if verified_blocks else
+                     semantic_by_event.get(event_id) or {})
             block_id = str(block.get("id") or "")
             intervals = active_intervals_by_block.get(block_id) or []
+            compact_coverage = [{
+                "unit_id": str(item.get("unit_id") or ""),
+                "source_start": float(item.get("source_start") or 0),
+                "source_end": float(item.get("source_end") or 0),
+                "covered": bool(item.get("covered")),
+                "interval_count": len(item.get("intervals") or []),
+            } for item in active_coverage_by_block.get(block_id, [])]
             row["semantic_story_candidate"] = {
                 "semantic_block_id": block_id,
                 "source_event_ids": [str(value) for value in block.get("source_event_ids") or [event_id]],
                 "renderable_complete_dialogue_unit_ids": active_renderable_units.get(block_id, []),
                 "vertical_capacity_status": "PASS" if (
                     active_renderable_units.get(block_id) or not (block.get("dialogue_units") or [])) else "BLOCKED",
-                "dialogue_unit_coverage": active_coverage_by_block.get(block_id, []),
+                "dialogue_unit_coverage": [{
+                    "unit_id": item["unit_id"], "source_start": item["source_start"],
+                    "source_end": item["source_end"], "covered": item["covered"]
+                } for item in compact_coverage],
                 "dialogue_units": [{
                     "id": str(unit.get("id") or ""),
                     "source_timestamps": {"start": float(unit.get("start") or 0),
                                            "end": float(unit.get("end") or 0)},
-                    "text": _ai_safe_source_text(unit.get("text"), 360),
+                    "text": _ai_safe_source_text(unit.get("text"), 220),
                     "complete": bool(unit.get("complete")),
-                    "context_before": _ai_safe_source_text(unit.get("context_before"), 120),
-                    "context_after": _ai_safe_source_text(unit.get("context_after"), 120),
+                    "context_before": _ai_safe_source_text(unit.get("context_before"), 32),
+                    "context_after": _ai_safe_source_text(unit.get("context_after"), 32),
                 } for unit in (block.get("dialogue_units") or [])[:12]],
                 "available_vertical_seconds": round(sum(
                     float(item.get("available_duration") or 0) for item in intervals), 3),
-                "active_speaker_intervals": [{
-                    "source_timestamps": {"start": round(float(item.get("source_start") or 0), 3),
-                                           "end": round(float(item.get("source_end") or 0), 3)},
-                    "duration": round(float(item.get("available_duration") or 0), 3),
-                    "speaker_id": str(item.get("speaker_id") or ""),
-                    "face_track_id": str(item.get("face_track_id") or ""),
-                    "status": str((item.get("active_speaker_evidence") or {}).get("status") or ""),
-                } for item in intervals[:24]],
+                "active_speaker_interval_count": len(intervals),
                 "continuity": {
                     "status": "PASS" if intervals else "BLOCKED",
                     "source": "same_semantic_block_and_canonical_dialogue_unit_across_source_events",
@@ -9965,7 +9987,7 @@ def _build_compact_ai_payloads(job: dict, events: list[dict], options: dict,
         if active_story else "")
     director_prompt = (
         "You are Final Director for a source-backed cinematic edit. Use only the selected event rows and "
-        "their source-backed semantic anchors. Decide the theme, hook, build-up, climax, resolution and ordered "
+        "their source-backed semantic anchors and active_speaker_intervals evidence. Decide the theme, hook, build-up, climax, resolution and ordered "
         "sequence. Preserve complete supplied dialogue lines; do not invent events, dialogue, shots or IDs. "
         "Keep the ordered source-backed blocks as the story spine; use the first ranked visual hook when safe, "
         "mark optional visual_role as hook, build, escalation, climax, payoff or resolution when useful, and "

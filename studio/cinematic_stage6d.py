@@ -1182,8 +1182,6 @@ def _segment_belongs_to_block(segment, block):
         return False
     intervals = block.get("source_intervals") or []
     for interval in intervals:
-        if _base_source_id(interval.get("source_id")) != source_id:
-            continue
         try:
             left = float(segment.get("source_in") or 0)
             right = float(segment.get("source_out") or 0)
@@ -1191,7 +1189,9 @@ def _segment_belongs_to_block(segment, block):
             i_right = float(interval.get("end") or 0)
         except (TypeError, ValueError):
             return False
-        return left >= i_left - 0.06 and right <= i_right + 0.06 and right > left
+        source_matches = _base_source_id(interval.get("source_id")) == source_id
+        if (source_matches or event_id) and left >= i_left - 0.06 and right <= i_right + 0.06 and right > left:
+            return True
     return False
 
 

@@ -3914,6 +3914,43 @@ def _make_active_speaker_plan(source: Path, source_info: dict, scenes: list[dict
                          "required": "new_source_bound_active_speaker_director_response"})
 
     block_by_event = _semantic_block_by_event(semantic_blocks)
+
+    def block_for_active_interval(event_id, scene_id, start, end):
+        """Bind an eligible interval to the block whose utterance it covers.
+
+        A semantic block can aggregate adjacent events.  The global event map
+        intentionally chooses one owner for generic editing, but that owner
+        can be the preceding block when an Active Speaker interval belongs to
+        a later, more specific utterance.  Active Speaker must use the
+        source-time overlap as the final discriminator.
+        """
+        event_id = str(event_id or "")
+        scene_id = str(scene_id or "")
+        ranked = []
+        for candidate in semantic_blocks:
+            candidate_id = str(candidate.get("id") or "")
+            source_event_ids = {str(value) for value in candidate.get("source_event_ids") or []}
+            if event_id and (event_id in source_event_ids or
+                             event_id == str(candidate.get("source_event_id") or "")):
+                event_match = 0
+            elif scene_id and scene_id in {str(value.get("source_id")) for value in
+                                           candidate.get("source_intervals") or []}:
+                event_match = 1
+            else:
+                continue
+            overlap = 0.0
+            for unit in candidate.get("dialogue_units") or []:
+                unit_interval = unit.get("source_interval") or {}
+                unit_start = float(unit_interval.get("start", unit.get("start", 0)) or 0)
+                unit_end = float(unit_interval.get("end", unit.get("end", unit_start)) or unit_start)
+                overlap = max(overlap, max(0.0, min(end, unit_end) - max(start, unit_start)))
+            ranked.append((-overlap, event_match, float(candidate.get("source_start") or start), candidate_id,
+                           candidate))
+        if ranked:
+            ranked.sort(key=lambda item: item[:4])
+            return ranked[0][4]
+        return block_by_event.get(event_id)
+
     approved_intervals, approved_by_id, excluded = [], {}, []
     for ordinal, row in enumerate(eligible, 1):
         try:
@@ -3926,7 +3963,7 @@ def _make_active_speaker_plan(source: Path, source_info: dict, scenes: list[dict
             excluded.append({**row, "reason": "empty_source_interval"})
             continue
         event_id = str(row.get("event_id") or "")
-        block = block_by_event.get(event_id)
+        block = block_for_active_interval(event_id, row.get("scene_id"), start, end)
         if not block:
             row_scene_id = str(row.get("scene_id") or "")
             block = next((candidate for candidate in semantic_blocks
@@ -3965,9 +4002,40 @@ def _make_active_speaker_plan(source: Path, source_info: dict, scenes: list[dict
             diagnostics={"active_speaker_index": index, "semantic_blocks": semantic_blocks,
                          "director_sequence": sequence, "excluded_intervals": excluded})
 
+    # The Director selects complete units, not necessarily every complete unit
+    # inside an aggregated semantic block.  Keep the solver source-bound by
+    # presenting only units covered by confirmed Active Speaker intervals.
+    requested_units_by_block = {}
+    for sequence_row in sequence.get("rows") or []:
+        block_id = str(sequence_row.get("block_id") or "")
+        requested_ids = sequence_row.get("required_dialogue_unit_ids")
+        if block_id and isinstance(requested_ids, list) and requested_ids:
+            requested_units_by_block.setdefault(block_id, set()).update(str(value) for value in requested_ids)
+    selected_units_by_block = {}
+    for row in approved_intervals:
+        block_id = str(row.get("semantic_block_id") or "")
+        covered = {str(value) for value in row.get("semantic_dialogue_unit_ids") or []}
+        requested_ids = requested_units_by_block.get(block_id)
+        selected_units_by_block.setdefault(block_id, set()).update(
+            covered & requested_ids if requested_ids else covered)
+    solver_blocks = []
+    for block in semantic_blocks:
+        block_id = str(block.get("id") or "")
+        selected_unit_ids = selected_units_by_block.get(block_id)
+        if not selected_unit_ids:
+            solver_blocks.append(block)
+            continue
+        solver_block = dict(block)
+        solver_block["dialogue_units"] = [dict(unit) for unit in block.get("dialogue_units") or []
+                                           if str(unit.get("id")) in selected_unit_ids]
+        solver_block["required_dialogue_unit_ids"] = [str(unit.get("id"))
+                                                       for unit in solver_block["dialogue_units"]
+                                                       if unit.get("complete")]
+        solver_blocks.append(solver_block)
+
     search_budget = cinematic_stage6d.SearchBudget(limits=_semantic_search_limits(), cancel=cancel)
     block_variants = cinematic_stage6d.block_capacity_variants(
-        semantic_blocks, scenes, approved_intervals, fps=FPS, budget=search_budget,
+        solver_blocks, scenes, approved_intervals, fps=FPS, budget=search_budget,
         require_identity_evidence=False, require_crop_evidence=True,
         allow_visual_frame_trims=False)
     timeline = cinematic_stage6d.solve_semantic_timeline(
@@ -4096,6 +4164,7 @@ def _make_active_speaker_plan(source: Path, source_info: dict, scenes: list[dict
         not isinstance(semantic_notes, dict) or
         bool(semantic_notes.get("active_speaker_payload_fingerprint") or
              semantic_notes.get("director_sequence") or sequence.get("status") == "PASS"))
+    plan_semantic_blocks = solver_blocks
     plan = {
         "planner_version": PLANNER_VERSION, "semantic_version": SEMANTIC_VERSION, "source_name": source.name,
         "source_duration": round(float(source_info["duration"]), 3), "track_id": (music or {}).get("track_id", ""),
@@ -4110,8 +4179,8 @@ def _make_active_speaker_plan(source: Path, source_info: dict, scenes: list[dict
         "timeline_diagnostics": diagnostics, "edit_mode": "cinematic_story",
         "pacing_profile": PACING_PROFILES["cinematic_story"], "semantic_concept": (
             semantic_notes or {}).get("concept", "") if isinstance(semantic_notes, dict) else "",
-        "semantic_blocks": semantic_blocks,
-        "semantic_dialogue_units": [dict(unit) for block in semantic_blocks
+        "semantic_blocks": plan_semantic_blocks,
+        "semantic_dialogue_units": [dict(unit) for block in plan_semantic_blocks
                                     for unit in (block.get("dialogue_units") or [])],
         "director_sequence": {**dict(sequence), "rows": effective_rows,
                               "source": "validated_active_speaker_semantic_director"},
@@ -5189,6 +5258,17 @@ def _extract_selected_words(source: Path, plan: dict, options: dict, job: dict, 
         return [], "disabled", warnings
     source_info = _probe(source)
     audio_track = _selected_audio_stream(source_info, options)
+    # A replay may keep the immutable full-source index in the job's parent
+    # analysis directory instead of duplicating it inside a render variant.
+    # Honor that explicit provenance before looking for bounded caption caches
+    # in the variant directory.
+    reference = options.get("_speech_index_reference") if isinstance(options.get("_speech_index_reference"), dict) else {}
+    reference_path = Path(str(reference.get("path") or "")) if reference.get("path") else None
+    if reference_path and reference_path.is_file():
+        reference_data = _json_read(reference_path, None)
+        expected_metadata = reference.get("metadata") if isinstance(reference.get("metadata"), dict) else None
+        if speech_index.full_source_index_proof(reference_data, expected_metadata=expected_metadata):
+            return _canonical_words(reference_data.get("words") or []), "explicit_full_source_speech_index", warnings
     # A compatible complete source-wide index is immutable evidence.  It has
     # priority over the bounded caption cache and is never rebuilt in place.
     context = _speech_job_context(job, source=source, options=options, need_hash=True)

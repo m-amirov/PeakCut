@@ -307,6 +307,65 @@ class ActiveSpeakerContractTests(unittest.TestCase):
         self.assertFalse(cinematic._is_active_speaker_vertical_story({"edit_mode": "action_edit"}))
         self.assertFalse(cinematic._is_active_speaker_vertical_story({"edit_mode": "character_edit"}))
 
+    def test_active_story_binds_interval_to_overlapping_block_and_selected_unit(self):
+        scenes = [{"id": "shot-39", "start": 39.0, "end": 40.0, "duration": 1.0}]
+        blocks = [
+            {"id": "block-aggregate", "source_event_id": "event-39",
+             "source_event_ids": ["event-39"],
+             "source_intervals": [{"source_id": "shot-39", "start": 39.0, "end": 40.0}],
+             "dialogue_units": [{"id": "unit-before", "start": 38.0, "end": 39.0,
+                                 "source_interval": {"start": 38.0, "end": 39.0},
+                                 "complete": True, "text": "Previous line."}],
+             "required_dialogue_unit_ids": ["unit-before"]},
+            {"id": "block-specific", "source_event_id": "event-39",
+             "source_event_ids": ["event-39"],
+             "source_intervals": [{"source_id": "shot-39", "start": 39.0, "end": 40.0}],
+             "dialogue_units": [
+                 {"id": "unit-target", "start": 39.0, "end": 40.0,
+                  "source_interval": {"start": 39.0, "end": 40.0},
+                  "complete": True, "text": "The selected line."},
+                 {"id": "unit-unselected", "start": 50.0, "end": 51.0,
+                  "source_interval": {"start": 50.0, "end": 51.0},
+                  "complete": True, "text": "A different line."}],
+             "required_dialogue_unit_ids": ["unit-target", "unit-unselected"]},
+        ]
+        index = {"version": "test-active-index-specific-block", "status": "PASS",
+                 "eligible_intervals": [{
+                     "id": "active-39", "source_start": 39.0, "source_end": 40.0,
+                     "available_duration": 1.0, "event_id": "event-39", "scene_id": "shot-39",
+                     "speaker_id": "speaker-39", "face_track_id": "face-39", "status": "ELIGIBLE",
+                     "active_speaker_evidence": {"status": "CONFIRMED"},
+                     "crop_trajectory": {"points": [
+                         {"time": 39.0, "box": {"x": 0.4, "y": 0.2, "w": 0.1, "h": 0.2},
+                          "center_x": 0.45, "center_y": 0.3},
+                         {"time": 40.0, "box": {"x": 0.4, "y": 0.2, "w": 0.1, "h": 0.2},
+                          "center_x": 0.45, "center_y": 0.3}],
+                         "actual_safe_vertical": True},
+                     "source_bars": {"status": "NOT_DETECTED"},
+                 }], "rejected_intervals": [], "eligible_seconds": 1.0,
+                 "diarization_status": "NOT_AVAILABLE"}
+        notes = {"semantic_blocks": blocks,
+                 "director_sequence": {"status": "PASS", "block_ids": ["block-specific"],
+                                        "rows": [{"block_id": "block-specific", "phase": "hook",
+                                                  "required": True, "required_dialogue_unit_ids": ["unit-target"],
+                                                  "transition_reason": "specific source line"}]}}
+        options = {"duration": 1.0, "music_source": "original_audio", "music_start_offset": 0.0,
+                   "color_grading": "clean", "atmosphere": "dramatic", "effects_intensity": 0.0}
+        with patch.object(cinematic, "_ensure_active_speaker_index", return_value=index), \
+             patch.object(active, "crop_points_for_interval",
+                          side_effect=lambda row, start, end: row["crop_trajectory"]["points"]), \
+             patch.object(cinematic.cinematic_contract, "trajectory_crop_safe", return_value=True), \
+             patch.object(cinematic.cinematic_stage6d, "block_capacity_variants",
+                          wraps=cinematic.cinematic_stage6d.block_capacity_variants) as capacity_call:
+            plan = cinematic._make_active_speaker_plan(
+                Path("fixture.mkv"), {"duration": 100.0, "width": 1920, "height": 1080},
+                scenes, [], options, None, None, "test", [], notes)
+
+        self.assertEqual([row["semantic_block_id"] for row in plan["segments"]], ["block-specific"])
+        solver_block = next(block for block in capacity_call.call_args.args[0]
+                            if block["id"] == "block-specific")
+        self.assertEqual([unit["id"] for unit in solver_block["dialogue_units"]], ["unit-target"])
+
     def test_dubbed_canonical_speech_track_resolves_original_active_audio_by_metadata(self):
         streams = [
             {"audio_ordinal": 0, "index": 1, "language": "rus", "title": "Dub",

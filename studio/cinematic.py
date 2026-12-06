@@ -3957,6 +3957,10 @@ def _find_active_conversation(source, source_info, scenes, events, options, inde
             plan = _make_active_speaker_plan(source, source_info, scenes, events, local_options,
                                              music, music_analysis, "Local source-bound conversation", [], notes,
                                              cancel=cancel)
+            required_words = [word for unit in plan.get("semantic_dialogue_units") or []
+                              for word in unit.get("words") or []]
+            remapped = remap_caption_words(required_words, plan)
+            plan["retained_dialogue_timeline"] = {"words": remapped}
             if plan_only_gate(plan, float(source_info["duration"]))["status"] != "PASS":
                 continue
             if validate_duration_contract(plan, float(music_analysis["duration"]) if music_analysis and

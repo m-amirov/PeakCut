@@ -492,6 +492,28 @@ class ActiveSpeakerContractTests(unittest.TestCase):
         self.assertFalse(any(row.get("face_track_id") == "face-track-speaking" and row.get("status") == "REJECTED"
                              for row in rejected))
 
+    def test_overlapping_speaker_groups_preserve_uncontested_dialogue(self):
+        def group(track, start, end, score):
+            return {"face_track_id": track, "speaker_id": track,
+                    "source_start": start, "source_end": end,
+                    "windows": [{"source_start": start, "source_end": end, "score_logit": score}]}
+        accepted, rejected = active._partition_speaker_groups([
+            group("a", 0.0, 10.0, 0.0), group("b", 9.5, 15.0, 1.0)])
+        self.assertEqual([(r["face_track_id"], r["source_start"], r["source_end"])
+                          for r in accepted], [("a", 0.0, 9.5), ("b", 9.5, 15.0)])
+        self.assertEqual(rejected, [])
+
+    def test_ambiguous_speaker_overlap_rejects_only_intersection(self):
+        def group(track, start, end):
+            return {"face_track_id": track, "speaker_id": track,
+                    "source_start": start, "source_end": end,
+                    "windows": [{"source_start": start, "source_end": end, "score_logit": 1.0}]}
+        accepted, rejected = active._partition_speaker_groups([
+            group("a", 0.0, 10.0), group("b", 9.5, 15.0)])
+        self.assertEqual([(r["source_start"], r["source_end"]) for r in accepted],
+                         [(0.0, 9.5), (10.0, 15.0)])
+        self.assertEqual([(r["source_start"], r["source_end"]) for r in rejected], [(9.5, 10.0)])
+
     def test_source_bars_reject_interval_instead_of_letterboxing(self):
         tracks = [_track("face-track-1", 0.5)]
         bars = {"status": "DETECTED", "sample_count": 10, "black_edge_sample_count": 10}

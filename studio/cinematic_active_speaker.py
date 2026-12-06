@@ -920,6 +920,56 @@ def _score_window(audio: np.ndarray, frame_rows: list[dict], tracks: list[dict],
     return candidates
 
 
+def _partition_speaker_groups(groups):
+    """Preserve confirmed non-overlapping spans; resolve only actual conflicts.
+
+    A score from another part of a long utterance must never decide who spoke
+    during an overlap. Compare accepted windows covering the elementary span,
+    keeping the existing margin. Ambiguous spans are explicitly rejected.
+    """
+    boundaries = sorted({float(row[key]) for row in groups
+                         for key in ("source_start", "source_end")} |
+                        {float(window[key]) for group in groups for window in group.get("windows") or []
+                         for key in ("source_start", "source_end")})
+    accepted, rejected = [], []
+    for left, right in zip(boundaries, boundaries[1:]):
+        if right <= left:
+            continue
+        by_track = {}
+        for group in groups:
+            if float(group["source_start"]) > left or float(group["source_end"]) < right:
+                continue
+            windows = [row for row in group.get("windows") or []
+                       if float(row["source_start"]) <= left and float(row["source_end"]) >= right]
+            if not windows:
+                continue
+            track_id = str(group["face_track_id"])
+            by_track.setdefault(track_id, {"group": group, "windows": []})["windows"].extend(windows)
+        if not by_track:
+            continue
+        ranked = sorted(by_track.values(), key=lambda item: (
+            -max(float(row["score_logit"]) for row in item["windows"]),
+            str(item["group"]["face_track_id"])))
+        best = ranked[0]
+        score = max(float(row["score_logit"]) for row in best["windows"])
+        competing = max(float(row["score_logit"]) for row in ranked[1]["windows"]) if len(ranked) > 1 else None
+        if competing is not None and score - competing < MIN_MARGIN:
+            rejected.append({"source_start": left, "source_end": right, "status": "REJECTED",
+                             "reasons": ["overlapping_active_faces_ambiguous"],
+                             "competing_face_track_id": ranked[1]["group"]["face_track_id"]})
+            continue
+        group = best["group"]
+        if accepted and accepted[-1]["face_track_id"] == group["face_track_id"] and accepted[-1]["source_end"] == left:
+            accepted[-1]["source_end"] = right
+            for window in best["windows"]:
+                if window not in accepted[-1]["windows"]:
+                    accepted[-1]["windows"].append(window)
+        else:
+            accepted.append({**group, "source_start": left, "source_end": right,
+                             "windows": list(best["windows"])})
+    return accepted, rejected
+
+
 def _build_eligibility(source: Path, source_info: dict, speech_ranges: list[tuple[float, float]], tracks: list[dict], bars: dict,
                         scenes: list[dict], events: list[dict], audio_ordinal: int = 0, cancel=None,
                         audio_time_offset: float = 0.0) -> tuple[list[dict], list[dict], int]:
@@ -1063,44 +1113,14 @@ def _build_eligibility(source: Path, source_info: dict, speech_ranges: list[tupl
     groups = []
     for window in selected_windows:
         track_id = window["face_track_id"]
-        if groups and groups[-1]["face_track_id"] == track_id and float(window["source_start"]) <= float(groups[-1]["source_end"]) + 0.14:
+        if groups and groups[-1]["face_track_id"] == track_id and float(window["source_start"]) <= float(groups[-1]["source_end"]):
             groups[-1]["source_end"] = max(groups[-1]["source_end"], window["source_end"])
             groups[-1]["windows"].append(window)
         else:
             groups.append({"face_track_id": track_id, "speaker_id": window["speaker_id"],
                            "source_start": window["source_start"], "source_end": window["source_end"],
                            "windows": [window]})
-    # Two face tracks may receive overlapping positive windows in a
-    # multi-person shot.  A strict montage cannot claim both faces for the
-    # same source time, and it cannot resolve simultaneous speech by choosing
-    # the largest face.  Keep only the stronger audiovisual track for an
-    # overlapping interval and retain the discarded group as an explicit
-    # rejection diagnostic.
-    non_overlapping = []
-    overlap_rejections = []
-    for group in sorted(groups, key=lambda value: (float(value["source_start"]), float(value["source_end"]))):
-        conflicts = [item for item in non_overlapping
-                     if min(float(group["source_end"]), float(item["source_end"])) -
-                     max(float(group["source_start"]), float(item["source_start"])) > 0.05]
-        if not conflicts:
-            non_overlapping.append(group)
-            continue
-        group_score = float(np.mean([float(row.get("score_logit") or -999.0)
-                                     for row in group.get("windows") or []]))
-        competing_score = max(float(np.mean([float(row.get("score_logit") or -999.0)
-                                             for row in item.get("windows") or []])) for item in conflicts)
-        if group_score > competing_score + MIN_MARGIN:
-            for item in conflicts:
-                non_overlapping.remove(item)
-                overlap_rejections.append({"source_start": item["source_start"], "source_end": item["source_end"],
-                                           "status": "REJECTED", "reasons": ["overlapping_active_faces_ambiguous"],
-                                           "competing_face_track_id": group["face_track_id"]})
-            non_overlapping.append(group)
-        else:
-            overlap_rejections.append({"source_start": group["source_start"], "source_end": group["source_end"],
-                                       "status": "REJECTED", "reasons": ["overlapping_active_faces_ambiguous"],
-                                       "competing_face_track_id": conflicts[0]["face_track_id"]})
-    groups = sorted(non_overlapping, key=lambda value: float(value["source_start"]))
+    groups, overlap_rejections = _partition_speaker_groups(groups)
     rejected_windows.extend(overlap_rejections)
     by_event = []
     for group in groups:

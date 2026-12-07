@@ -1,0 +1,163 @@
+{
+  "schema": "peakcut-release-baseline-1",
+  "release_status": "RELEASE_CANDIDATE",
+  "release_tag": "v1.0.0-rc.1",
+  "release_tag_commit": "1889552451365de4cf705deaa04c7a868ff0794e",
+  "app_release": "2026-11-26",
+  "web_asset_version": "2026-11-26",
+  "artifact": {
+    "job_id": "cin-0a442562a03949",
+    "relative_path": "data/users/u_local/cinematic/cin-0a442562a03949/cinematic-story-production-v2/result-cinematic-story-production-v2.mp4",
+    "sha256": "7ad49a8d0bf9d6f616de95b9b453fdf61c7dbf0ecf27422759f9f0f05ccab906",
+    "size_bytes": 63823623,
+    "git_tracked": false
+  },
+  "source": {
+    "sha256": "0d0d95ab2cf8d533232b920526d406c980f2d2e6888ecb510edd81f8e17bdd41",
+    "duration_seconds": 9318.318,
+    "selected_audio": {
+      "ordinal": 0,
+      "stream_index": 1,
+      "language": "rus",
+      "title": "Дубляж Movie Dubbing",
+      "codec": "ac3",
+      "channels": 6
+    }
+  },
+  "models_and_algorithms": {
+    "asr": {
+      "recognizer": "sherpa-onnx-offline-transducer",
+      "model_id": "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8",
+      "model_archive_sha256": "1495e91b59d7fc53ddca91f3431758ec99f8fa253fdb0e1e851be0f72b14b0f9",
+      "provider": "cpu",
+      "algorithm_version": "stage6e1-overlap-align-v2",
+      "language": "ru"
+    },
+    "planner": "cinematic-planner-6d",
+    "semantic": "cinematic-semantic-5",
+    "timeline": "cinematic-timeline-1",
+    "dialogue": "cinematic-dialogue-2",
+    "audio": "cinematic-audio-6f1",
+    "caption_coverage": "cinematic-caption-coverage-6c5"
+  },
+  "render": {
+    "duration_seconds": 45.0,
+    "frames": 1350,
+    "fps": 30,
+    "width": 1080,
+    "height": 1920,
+    "pixel_format": "yuv420p",
+    "video_codec": "h264",
+    "audio_codec": "aac",
+    "audio_sample_rate_hz": 48000,
+    "audio_channels": 2,
+    "vertical_fullscreen": true,
+    "forbidden_fallbacks": [
+      "letterbox_safe",
+      "adaptive_foreground",
+      "blur_background",
+      "pad",
+      "horizontal_passthrough"
+    ]
+  },
+  "cinematic_story_options": {
+    "edit_mode": "cinematic_story",
+    "planning_mode": "stage6c5",
+    "duration": 45,
+    "smart_reframe": true,
+    "selection": "conversation-first complete source-bound semantic units",
+    "keep_original_dialogue": true,
+    "audio_mode": "dialogue_music",
+    "audio_language": "ru",
+    "audio_track_index": 0,
+    "music_source": "library",
+    "audio_ducking": true,
+    "ducking_depth_db": 6.0,
+    "ducking_attack_ms": 80,
+    "ducking_release_ms": 350,
+    "caption_mode": "all_dialogue",
+    "caption_style": "cinematic",
+    "caption_language": "ru",
+    "caption_size": 96,
+    "caption_position": "bottom",
+    "ai_mode": "enabled",
+    "new_paid_ai_calls": 0,
+    "segments": 17
+  },
+  "audio": {
+    "integrated_lufs": -15.3,
+    "true_peak_dbtp": -0.7,
+    "sample_clipping": false,
+    "speech_minus_music_db": 6.731,
+    "source_audio_preservation": "PASS",
+    "final_audio_verification": "PASS"
+  },
+  "technical_verification": {
+    "sha256": "PASS",
+    "ffprobe": "PASS",
+    "full_decode": "PASS",
+    "quality_gate": "PASS",
+    "quality_gate_artistic_acceptance": "NOT_RUN",
+    "quality_gate_listening_acceptance": "NOT_RUN",
+    "quality_gate_rights_acceptance": "SEPARATE_LICENSE_GATE",
+    "tests_run": "python tests/run.py",
+    "tests_result": "PASS",
+    "targeted_recovery_tests": "16/16 PASS"
+  },
+  "acceptance": {
+    "user_artistic_acceptance": "ACCEPTED_BY_USER",
+    "provenance": "User release request in the PeakCut RC task",
+    "automated_artistic_review": "NOT_RUN",
+    "human_listening_review": "NOT_RUN",
+    "owner_acceptance": "NOT_PROVIDED",
+    "publication": "PROPOSED_NOT_PUBLISHED"
+  },
+  "production_ui": {
+    "browser_observed": "http://127.0.0.1:8766/app/cinematic",
+    "cinematic_story_visible": true,
+    "character_edit_visible": true,
+    "strict_active_speaker_visible": false,
+    "full_upload_process_download_run": "NOT_RUN",
+    "defaults_observed": {
+      "duration": 30,
+      "caption_mode": "off",
+      "audio_mode": "music_only",
+      "smart_reframe": true,
+      "ai_mode": "disabled"
+    },
+    "default_profile_gap": "The accepted 45-second dialogue/caption profile must currently be selected explicitly in the UI."
+  },
+  "storage_and_recovery": {
+    "automatic_cleanup": true,
+    "minimal_storage": true,
+    "keep_source_for_editing": true,
+    "cleanup_dry_run_cleanable_files": 0,
+    "canonical_source_count": 2,
+    "source_reference_count": 7,
+    "deduplicated_reference_count": 5,
+    "paid_artifacts_and_ledger": "Protected by existing implementation and tests",
+    "interrupted_job_recovery": "Implementation/tests PASS; existing cin-47dd1c3f870648 lacks required persisted analyses and was not mutated"
+  },
+  "universality_matrix": {
+    "other_feature": "NOT_CONFIRMED",
+    "comedy": "NOT_CONFIRMED",
+    "thriller": "NOT_RUN",
+    "series": "NOT_RUN",
+    "action": "NOT_CONFIRMED",
+    "interview_or_podcast_strict_active_speaker": "NOT_RUN",
+    "evidence": "An existing independent local feature source has a persisted job ending in Insufficient suitable footage; no new source was downloaded and no successful independent artistic acceptance is claimed."
+  },
+  "storage_audit": {
+    "data_physical_bytes_after_audit": 35077337292,
+    "data_logical_bytes_after_audit": 98123691708,
+    "free_bytes_after_audit": 387953500160,
+    "audit_delta_bytes_from_precheck": 20600,
+    "audit_delta_note": "Small metadata/runtime delta; no new production MP4 or source copy was created by this audit."
+  },
+  "release_scope": {
+    "source_video_in_git": false,
+    "result_mp4_in_git": false,
+    "director_input_package_modified": false,
+    "new_paid_ai_calls": 0
+  }
+}

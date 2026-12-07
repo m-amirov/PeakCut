@@ -159,6 +159,9 @@ class CinematicAIPayloadTests(unittest.TestCase):
         self.assertIn("recommendations", brain.CINEMATIC_DISCOVERY_SCHEMA["required"])
         self.assertIn("event_id", brain.CINEMATIC_DISCOVERY_SCHEMA["properties"]["recommendations"]["items"]["required"])
         self.assertIn("score", brain.CINEMATIC_DIRECTOR_SCHEMA["properties"]["recommendations"]["items"]["required"])
+        discovery_items = brain.CINEMATIC_DISCOVERY_SCHEMA["properties"]["recommendations"]
+        self.assertEqual(discovery_items["maxItems"], 14)
+        self.assertEqual(discovery_items["items"]["required"], ["event_id", "score"])
 
     def test_director_transport_schema_is_smaller_and_does_not_duplicate_local_indexes(self):
         transport = brain.CINEMATIC_DIRECTOR_TRANSPORT_SCHEMA

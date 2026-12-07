@@ -62,6 +62,60 @@ class CinematicRecoveryTests(unittest.TestCase):
         self.assertEqual(local["new_paid_ai_calls"], 0)
         self.assertEqual(local["new_paid_ai_calls_usd"], 0.0)
 
+    def test_local_fallback_policy_covers_optional_modes_but_keeps_strict_gates(self):
+        for mode in ("cinematic_story", "action_edit", "emotional_edit", "phonk_aura"):
+            with self.subTest(mode=mode):
+                options = cinematic.normalize_options({"edit_mode": mode, "ai_mode": "enabled"})
+                self.assertTrue(cinematic._local_story_fallback_allowed(options))
+
+        required = cinematic.normalize_options({
+            "edit_mode": "action_edit", "ai_mode": "enabled", "semantic_director_only": True,
+        })
+        self.assertFalse(cinematic._local_story_fallback_allowed(required))
+        required["semantic_director_only"] = False
+        required["ai_director_required"] = True
+        self.assertFalse(cinematic._local_story_fallback_allowed(required))
+
+        active_speaker = cinematic.normalize_options({
+            "edit_mode": "cinematic_story", "ai_mode": "enabled",
+        })
+        active_speaker["_active_speaker_vertical_enforced"] = True
+        self.assertFalse(cinematic._local_story_fallback_allowed(active_speaker))
+
+        character = cinematic.normalize_options({
+            "edit_mode": "character_edit", "ai_mode": "enabled", "target_character": "Guy",
+        })
+        self.assertFalse(cinematic._local_story_fallback_allowed(character))
+        character_notes = {
+            "target_subject_reference": {"source_shot_ids": ["s1", "s2", "s3"]},
+            "global_discovery": {"status": "ready", "confirmed_candidate_count": 3,
+                                 "candidate_shot_ids": ["s1", "s2", "s3"]},
+            "identity_track_evidence": True,
+        }
+        self.assertTrue(cinematic._local_story_fallback_allowed(character, character_notes))
+
+        narrative = cinematic.normalize_options({
+            "edit_mode": "narrative_character_edit", "ai_mode": "enabled",
+            "planning_mode": "stage6c5", "target_character": "Guy",
+        })
+        self.assertFalse(cinematic._local_story_fallback_allowed(narrative))
+        self.assertTrue(cinematic._local_story_fallback_allowed(narrative, character_notes))
+
+    def test_truncated_discovery_is_classified_before_partial_rows_can_be_used(self):
+        events = [{"id": f"event-{index}"} for index in range(15)]
+        rows = [{"event_id": f"event-{index}", "score": 90 - index, "reason": "source-backed"}
+                for index in range(14)]
+        rows.append({"event_id": "event-14"})
+        validation = cinematic._event_recommendation_validation(
+            {"status": "available", "recommendations": rows}, events,
+            allowed_event_ids=[row["id"] for row in events], require_reason=True)
+        self.assertEqual(validation["status"], "FAIL")
+        self.assertEqual(validation["valid_recommendation_count"], 14)
+        self.assertEqual(len(validation["partial_recommendations"]), 14)
+        self.assertEqual(cinematic._validated_event_recommendations(
+            {"status": "available", "recommendations": rows}, events,
+            allowed_event_ids=[row["id"] for row in events], strict_event_id=True), {})
+
     def test_local_story_variant_must_cover_owned_complete_dialogue(self):
         block = {"dialogue_units": [{"complete": True, "start": 10.0, "end": 12.0}]}
         self.assertFalse(cinematic._story_variant_preserves_complete_units(
@@ -183,12 +237,20 @@ class CinematicRecoveryTests(unittest.TestCase):
             job = {"dir": str(root), "source": {"duration": 2.0}}
             fake_plan = {"status": "AVAILABLE", "max_expected_cost_usd": 0.01,
                          "requests": {"discovery": {"status": "AVAILABLE"}, "director": {"status": "AVAILABLE"}}}
+            def fake_discovery(*_args, **kwargs):
+                kwargs["audit"].update({"finish_reason": "length", "provider_request_id": "gen-test",
+                                         "input_tokens": 10, "output_tokens": 10})
+                return ({"recommendations": [{"event_id": "event-1", "score": 90},
+                                               {"event_id": "event-1"}]},
+                        "google/gemini-3.1-flash-lite", 20)
             with patch.object(cinematic, "_director_budget_plan", return_value=fake_plan), \
-                 patch.object(cinematic, "_ask_ai_with_budget", return_value=({}, "google/gemini-3.1-flash-lite", 5)):
+                 patch.object(cinematic, "_ask_ai_with_budget", side_effect=fake_discovery):
                 result = cinematic._ai_scene_notes(job, [event], options)
             self.assertEqual(result["status"], "blocked")
-            self.assertEqual(result["director_response_status"], "RESPONSE_VALIDATION_FAILED")
-            self.assertEqual(result["failure_kind"], "RESPONSE_VALIDATION")
+            self.assertEqual(result["director_response_status"], "RESPONSE_TRUNCATED")
+            self.assertEqual(result["failure_kind"], "RESPONSE_TRUNCATED")
+            self.assertEqual(result["discovery_generation_status"], "TRUNCATED")
+            self.assertEqual(result["provider_usage"]["finish_reason"], "length")
             self.assertNotEqual(result["status"], "fallback_local")
 
     def test_budget_report_uses_manifest_payload_and_provider_usage(self):
@@ -254,6 +316,36 @@ class CinematicRecoveryTests(unittest.TestCase):
                 self.assertEqual(json.loads(snapshots[0].read_text(encoding="utf-8"))["error"], "old provider failure")
             finally:
                 cinematic._jobs.pop(job["id"], None)
+
+    def test_action_rebuild_uses_saved_analysis_without_ai_resume(self):
+        with tempfile.TemporaryDirectory(prefix="peakcut-action-rebuild-") as tmp:
+            root = Path(tmp)
+            source = root / "source.mkv"
+            source.write_bytes(b"source")
+            for name, value in (("scene-analysis.json", {"scenes": [{"id": "s"}]}),
+                                ("event-analysis.json", {"version": cinematic.SEMANTIC_VERSION, "events": [{"id": "e"}]}),
+                                ("music-analysis.json", {"duration": 60}),
+                                ("ai-scene-selection.json", {
+                                    "status": "blocked", "failure_kind": "RESPONSE_VALIDATION",
+                                    "director_response_status": "RESPONSE_VALIDATION_FAILED",
+                                })):
+                (root / name).write_text(json.dumps(value), encoding="utf-8")
+            job = {"id": "cin-action-recovery-test", "user": "u_local", "dir": str(root),
+                   "source_path": str(source), "source_sha256": "sha", "status": "error",
+                   "options": {"edit_mode": "action_edit", "ai_mode": "enabled"},
+                   "effective_options": cinematic.normalize_options({
+                       "edit_mode": "action_edit", "ai_mode": "enabled",
+                   })}
+            with patch.object(cinematic, "get_job", return_value=job), \
+                 patch.object(cinematic, "_enqueue_saved_edit") as enqueue:
+                result = cinematic.rebuild("u_local", job["id"])
+            self.assertEqual(result["status"], "error")
+            kwargs = enqueue.call_args.kwargs
+            self.assertFalse(kwargs["resume_from_ai_stage"])
+            self.assertTrue(kwargs["rebuild_plan"])
+            recovery_plan = json.loads((root / "recovery-plan.json").read_text(encoding="utf-8"))
+            self.assertEqual(recovery_plan["resume_from"], "saved_analysis")
+            self.assertFalse(recovery_plan["new_paid_ai_call_made"])
 
     def test_ai_resume_rebuild_enters_live_ai_path(self):
         with tempfile.TemporaryDirectory(prefix="peakcut-ai-resume-") as tmp:

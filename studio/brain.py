@@ -44,16 +44,13 @@ CINEMATIC_DISCOVERY_SCHEMA = {
     "required": ["recommendations"],
     "properties": {
         "recommendations": {
-            "type": "array", "minItems": 1, "maxItems": 16,
+            "type": "array", "minItems": 1, "maxItems": 14,
             "items": {
                 "type": "object", "additionalProperties": False,
-                "required": ["event_id", "score", "story_score", "visual_score", "reason"],
+                "required": ["event_id", "score"],
                 "properties": {
                     "event_id": {"type": "string"},
                     "score": {"type": "number", "minimum": 0, "maximum": 100},
-                    "story_score": {"type": "number", "minimum": 0, "maximum": 100},
-                    "visual_score": {"type": "number", "minimum": 0, "maximum": 100},
-                    "reason": {"type": "string"},
                 },
             },
         },

@@ -54,6 +54,8 @@ check("Cinematic Story UI defaults to balanced music gain", 'id="ce_music_volume
 check("Cinematic Story UI defaults to Dialogue plus Music", 'value="dialogue_music" selected' in HTML)
 check("Cinematic Story UI defaults to all Russian dialogue captions", 'value="all_dialogue" selected' in HTML and 'value="ru" selected>Russian' in HTML)
 check("Cinematic Story UI defaults to retained original dialogue", 'id="ce_dialogue" type="checkbox" checked' in HTML)
+check("AI recovery UI promises the local no-call rebuild", "cinematic.reason_ai_director" in HTML and
+      "cinematic.local_plan_note" in HTML and "новых платных AI-запросов не выполнялось" in HTML)
 
 response = server._page("index.html")
 digest = hashlib.sha256((ROOT / "web" / "index.html").read_bytes()).hexdigest()

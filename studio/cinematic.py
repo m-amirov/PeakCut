@@ -230,12 +230,48 @@ def _local_story_fallback(ai_notes: dict | None) -> dict:
     return result
 
 
-def _local_story_fallback_allowed(options: dict) -> bool:
-    """Return true for ordinary Story, unless the caller explicitly requires AI."""
-    return bool(options.get("edit_mode") == "cinematic_story"
-                and not _is_active_speaker_vertical_story(options)
-                and not options.get("semantic_director_only")
-                and not options.get("ai_director_required"))
+def _generation_status(finish_reason) -> str:
+    """Normalize provider completion metadata before response validation."""
+    return "TRUNCATED" if str(finish_reason or "").strip().lower() in {
+        "length", "max_tokens", "incomplete"
+    } else "COMPLETE"
+
+
+def _local_character_identity_proof(options: dict | None, ai_notes: dict | None = None) -> bool:
+    """Require indexed multi-view target evidence before a Character fallback."""
+    options = options if isinstance(options, dict) else {}
+    notes = ai_notes if isinstance(ai_notes, dict) else {}
+    reference = notes.get("target_subject_reference") or options.get("_cached_target_subject_reference")
+    discovery = notes.get("global_discovery") or options.get("_cached_global_discovery")
+    if not isinstance(reference, dict) or not isinstance(discovery, dict):
+        return False
+    reference_shots = {str(value) for value in reference.get("source_shot_ids") or [] if str(value)}
+    candidate_shots = {str(value) for value in discovery.get("candidate_shot_ids") or [] if str(value)}
+    try:
+        confirmed_count = int(discovery.get("confirmed_candidate_count") or 0)
+    except (TypeError, ValueError):
+        confirmed_count = 0
+    return bool(
+        str(discovery.get("status") or "").lower() in {"ready", "available"}
+        and len(reference_shots) >= 3
+        and len(candidate_shots) >= 3
+        and confirmed_count >= 3
+        and notes.get("identity_track_evidence", True)
+    )
+
+
+def _local_story_fallback_allowed(options: dict, ai_notes: dict | None = None) -> bool:
+    """Return true when the mode has a safe local planner and AI is optional."""
+    if not isinstance(options, dict) or _is_active_speaker_vertical_story(options):
+        return False
+    if options.get("semantic_director_only") or options.get("ai_director_required"):
+        return False
+    mode = str(options.get("edit_mode") or "")
+    if mode in {"cinematic_story", "action_edit", "emotional_edit", "phonk_aura"}:
+        return True
+    if mode in {"character_edit", "narrative_character_edit"}:
+        return _local_character_identity_proof(options, ai_notes)
+    return False
 
 
 def _active_short_draft(plan: dict | None) -> bool:
@@ -1938,7 +1974,8 @@ def _event_recommendation_validation(notes: dict | None, events: list[dict], *,
     """Validate the complete recommendation list, failing closed on one bad row."""
     if not isinstance(notes, dict) or notes.get("status") != "available":
         return {"status": "FAIL", "errors": ["response_not_available"], "recommendations": [],
-                "recommendation_count": 0, "valid_recommendation_count": 0}
+                "partial_recommendations": [], "recommendation_count": 0,
+                "valid_recommendation_count": 0}
     known = {str(x.get("id")) for x in events if isinstance(x, dict) and x.get("id")}
     allowed = known if allowed_event_ids is None else {str(value) for value in allowed_event_ids}
     rows = notes.get("recommendations")
@@ -1972,12 +2009,12 @@ def _event_recommendation_validation(notes: dict | None, events: list[dict], *,
             errors.append(f"recommendation_{rank}:duplicate_event_id:{event_id}")
             continue
         score_value = item.get("score")
-        if isinstance(score_value, bool):
+        if isinstance(score_value, bool) or not isinstance(score_value, (int, float)):
             errors.append(f"recommendation_{rank}:score_not_number")
             continue
         try:
             score = float(score_value)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             errors.append(f"recommendation_{rank}:score_not_number")
             continue
         if not math.isfinite(score) or not 0 <= score <= 100:
@@ -1987,29 +2024,37 @@ def _event_recommendation_validation(notes: dict | None, events: list[dict], *,
         if require_reason and not reason:
             errors.append(f"recommendation_{rank}:reason_required")
             continue
-        row = {"score": score, "rank": rank, "phase": str(item.get("phase") or "")[:40],
+        row = {"event_id": event_id, "score": score, "rank": rank, "phase": str(item.get("phase") or "")[:40],
                "reason": reason[:240]}
+        row_valid = True
         for key in ("story_score", "visual_score"):
             if key in item:
                 value = item.get(key)
-                if isinstance(value, bool):
+                if isinstance(value, bool) or not isinstance(value, (int, float)):
                     errors.append(f"recommendation_{rank}:{key}_not_number")
+                    row_valid = False
                     continue
                 try:
                     value = float(value)
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
                     errors.append(f"recommendation_{rank}:{key}_not_number")
+                    row_valid = False
                     continue
                 if not math.isfinite(value) or not 0 <= value <= 100:
                     errors.append(f"recommendation_{rank}:{key}_out_of_range")
+                    row_valid = False
                     continue
                 row[key] = value
-        out[event_id] = row
-        seen.add(event_id)
+        if row_valid:
+            out[event_id] = row
+            seen.add(event_id)
+    partial = list(out.values())
     if errors:
         return {"status": "FAIL", "errors": errors[:40], "recommendations": [],
-                "recommendation_count": len(rows), "valid_recommendation_count": len(out)}
+                "partial_recommendations": partial, "recommendation_count": len(rows),
+                "valid_recommendation_count": len(out)}
     return {"status": "PASS", "errors": [], "recommendations": out,
+            "partial_recommendations": partial,
             "recommendation_count": len(rows), "valid_recommendation_count": len(out)}
 
 
@@ -5064,9 +5109,14 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
     strict_character_request = _is_character_edit(options) and (
         options.get("ai_scene_selector") or (isinstance(semantic_notes, dict) and
                                                (semantic_notes.get("target_subject_reference") or semantic_notes.get("global_discovery"))))
+    local_character_identity = bool(
+        isinstance(semantic_notes, dict)
+        and semantic_notes.get("plan_source") == "LOCAL_PLAN"
+        and _local_character_identity_proof(options, semantic_notes)
+    )
     if (strict_character_request and
             (not isinstance(semantic_notes, dict) or semantic_notes.get("status") != "available" or
-             semantic_notes.get("target_character_present") is not True or
+             (semantic_notes.get("target_character_present") is not True and not local_character_identity) or
              not target_identity_available)):
         raise InsufficientSuitableFootage(
             f"The requested character could not be confirmed by the bounded visual director: {target_character or 'target character'}. "
@@ -9895,7 +9945,7 @@ def rebuild(uid: str, jid: str) -> dict:
     saved_ai = _json_read(_job_file(job, "ai-scene-selection.json"), {})
     effective_options = job.get("effective_options") or job.get("options") or {}
     resume_ai = (str(effective_options.get("ai_mode") or "").lower() == "enabled" and
-                 not _local_story_fallback_allowed(effective_options) and
+                 not _local_story_fallback_allowed(effective_options, saved_ai) and
                  not _final_director_response_is_valid(
                      saved_ai,
                      allow_cached=bool(job.get("reuse_cached_director_notes") or
@@ -11083,8 +11133,9 @@ def _build_compact_ai_payloads(job: dict, events: list[dict], options: dict,
     mode_context = _ai_mode_context(options, music_analysis, music)
     discovery_prompt = (
         "You are Discovery AI for a source-backed cinematic edit. Evaluate the supplied events only. "
-        "Return candidate event_id, score 0-100, story_score, visual_score and one short reason. "
-        "Do not build an edit plan, order scenes, invent dialogue, or return IDs not in this request. "
+        "Return at most 14 compact recommendations. Each item must contain only event_id and numeric score 0-100. "
+        "Do not include reasons, sub-scores, explanations, an edit plan, an order, invented dialogue, "
+        "or IDs not in this request. Return JSON only. "
         "The event_id and source_timestamps are canonical source-space references.\n"
         "Edit mode and constraints:\n" + json.dumps(mode_context, ensure_ascii=False, separators=(",", ":")) +
         "\nDiscovery candidates:\n" + json.dumps(discovery_rows, ensure_ascii=False, separators=(",", ":")) +
@@ -11260,7 +11311,7 @@ def _cached_discovery_response_is_valid(job: dict, notes: dict | None, options: 
     allowed = notes.get("discovery_candidate_event_ids")
     validation = _event_recommendation_validation(
         notes, events, allowed_event_ids=allowed if isinstance(allowed, list) else None,
-        allow_legacy_source_id=False, require_reason=True)
+        allow_legacy_source_id=False, max_items=14, require_reason=False)
     return validation.get("status") == "PASS"
 
 
@@ -11418,6 +11469,7 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                     "budget_preflight": {**preflight, "remaining_usd": remaining}, "error": reason}
     try:
         audit = {}
+        discovery_generation_status = _generation_status(audit.get("finish_reason"))
         attempts = [{"stage": "discovery", "requested_model": primary_model, "input_event_ids": [x["event_id"] for x in discovery_rows],
                      "image_count": len(discovery_images), "status": "started"}]
         if not local_replay and (options.get("semantic_director_only") or options.get("_director_retry_only")):
@@ -11439,9 +11491,15 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                                                     images=discovery_images, audit=audit, model=primary_model,
                                                     output_token_limit=int(options.get("ai_discovery_output_token_limit") or 1024),
                                                     max_input_tokens=AI_DISCOVERY_MAX_TEXT_TOKENS)
-                attempts[-1].update(status="reused" if local_replay else "success", used_model=model,
-                                    input_tokens=audit.get("input_tokens", 0),
-                                    output_tokens=audit.get("output_tokens", 0))
+                discovery_generation_status = _generation_status(audit.get("finish_reason"))
+                attempts[-1].update(
+                    status=("truncated" if discovery_generation_status == "TRUNCATED"
+                            else "reused" if local_replay else "success"),
+                    used_model=model, input_tokens=audit.get("input_tokens", 0),
+                    output_tokens=audit.get("output_tokens", 0),
+                    generation_status=discovery_generation_status,
+                    finish_reason=audit.get("finish_reason"),
+                )
             except Exception as exc:
                 attempts[-1].update(status="failed", error=str(exc)[:240])
                 raise
@@ -11450,26 +11508,52 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
         discovery_validation = _event_recommendation_validation(
             {"status": "available", "recommendations": (answer or {}).get("recommendations")
              if isinstance(answer, dict) else []}, events,
-            allowed_event_ids=[row["event_id"] for row in discovery_rows],
-            allow_legacy_source_id=False, require_reason=True)
+            allowed_event_ids=[row["event_id"] for row in discovery_rows], max_items=14,
+            allow_legacy_source_id=False, require_reason=False)
         recs = discovery_validation["recommendations"]
-        if discovery_validation["status"] != "PASS":
+        provider_usage = {key: audit.get(key) for key in (
+            "input_tokens", "output_tokens", "tokens", "provider_cost_usd", "provider_request_id",
+            "provider_name", "finish_reason", "reasoning_tokens", "structured_output_mode",
+            "raw_response_sha256") if audit.get(key) is not None}
+        if discovery_generation_status == "TRUNCATED" or discovery_validation["status"] != "PASS":
                 raw_recommendations = (answer or {}).get("recommendations") if isinstance(answer, dict) else None
-                provider_usage = {key: audit.get(key) for key in (
-                    "input_tokens", "output_tokens", "tokens", "provider_cost_usd", "provider_request_id",
-                    "provider_name", "finish_reason", "reasoning_tokens", "structured_output_mode",
-                    "raw_response_sha256") if audit.get(key) is not None}
+                truncated = discovery_generation_status == "TRUNCATED"
+                local_identity_status = bool(
+                    _is_character_edit(options)
+                    and _local_character_identity_proof(options, {
+                        "target_subject_reference": user_reference,
+                        "global_discovery": global_report,
+                        "identity_track_evidence": bool(
+                            isinstance(global_report, dict)
+                            and str(global_report.get("status") or "").lower() in {"ready", "available"}),
+                    })
+                )
                 return {"status": "blocked", "model": model, "calls": len(attempts), "tokens": spent,
                         "attempts": attempts, "discovery_candidate_event_ids": [x["event_id"] for x in discovery_rows],
                         "estimated_cost_usd": None, "semantic": False,
-                        "failure_kind": "RESPONSE_VALIDATION", "director_response_status": "RESPONSE_VALIDATION_FAILED",
+                        "failure_kind": "RESPONSE_TRUNCATED" if truncated else "RESPONSE_VALIDATION",
+                        "director_response_status": "RESPONSE_TRUNCATED" if truncated else "RESPONSE_VALIDATION_FAILED",
+                        "discovery_generation_status": discovery_generation_status,
                         "provider": str(options.get("ai_provider") or "openrouter"),
                         "provider_usage": provider_usage,
+                        "target_subject_reference": user_reference,
+                        "global_discovery": global_report,
+                        "global_candidate_shot_ids": ((global_report or {}).get("candidate_shot_ids", [])
+                                                       if isinstance(global_report, dict) else []),
+                        "global_candidate_event_ids": ((global_report or {}).get("confirmed_event_ids", [])
+                                                        if isinstance(global_report, dict) else []),
+                        "target_character": target_character,
+                        "identity_track_evidence": local_identity_status,
+                        "identity_evidence_source": "local_global_discovery" if local_identity_status else "not_proven",
+                        "source_bound_partial_recommendations": discovery_validation.get("partial_recommendations", []),
+                        "partial_recommendation_policy": "NOT_APPLIED_TO_LOCAL_PLAN",
                         "response_summary": {"top_level_keys": sorted((answer or {}).keys()) if isinstance(answer, dict) else [],
                                              "recommendation_count": len(raw_recommendations) if isinstance(raw_recommendations, list) else 0,
                                              "valid_recommendation_count": discovery_validation["valid_recommendation_count"],
                                              "validation_errors": discovery_validation["errors"]},
-                        "error": "The AI response did not contain valid event IDs and scores."}
+                        "error": ("The AI Discovery response was truncated by the provider (finish_reason=length); "
+                                  "no Director plan or partial score set was accepted." if truncated else
+                                  "The AI response did not contain valid event IDs and scores.")}
         prices = getattr(brain, "VIEWER_TOKEN_PRICES", {})
         discovery_used_model = model
         def cost(audit_data, model_name):
@@ -12495,6 +12579,30 @@ def _run_job(job: dict):
                     ai_notes["global_discovery"] = rebuilt_discovery
                     ai_notes["global_candidate_shot_ids"] = rebuilt_discovery.get("candidate_shot_ids", [])
                     ai_notes["global_candidate_event_ids"] = rebuilt_discovery.get("confirmed_event_ids", [])
+            if (ai_mode == "enabled" and _local_story_fallback_allowed(options, ai_notes) and
+                    (str(ai_notes.get("status") or "").lower() != "available" or
+                     not _final_director_response_is_valid(
+                         ai_notes, allow_cached=bool(job.get("reuse_cached_director_notes") or
+                                                    _is_narrative_character_edit(options))))):
+                original_ai_notes = dict(ai_notes)
+                ai_notes = _local_story_fallback(original_ai_notes)
+                if options.get("edit_mode") == "cinematic_story":
+                    options["_cinematic_story_local_selection"] = True
+                report = _director_budget_report(job, options,
+                                                 status="LOCAL_PLAN_AFTER_REBUILD",
+                                                 source="ai-scene-selection")
+                report["usable_edit_plan_status"] = "LOCAL_PLAN"
+                report["director_validation_status"] = "FAIL"
+                report["fallback_paid_ai_calls"] = report.get("new_paid_ai_calls", 0)
+                report["fallback_paid_ai_cost_usd"] = report.get("new_paid_ai_calls_usd", 0.0)
+                _json_write(_job_file(job, "director-budget-report.json"), report)
+                _json_write(_job_file(job, "ai-scene-selection.json"), ai_notes)
+                _json_write(_job_file(job, "ai-failure-report.json"), {
+                    "version": "cinematic-ai-failure-local-plan-1",
+                    "plan_source": "LOCAL_PLAN", "ai_failure": original_ai_notes,
+                    "director_budget": report,
+                    "note": "The saved provider response remains authoritative evidence; the local production planner continued without another request.",
+                })
             # Keep the canonical index returned by _preplan_dialogue_context;
             # rereading the older bounded caption cache here would silently
             # discard the current Stage 6E.1 word set during a rebuild.
@@ -12733,7 +12841,7 @@ def _run_job(job: dict):
                 ai_notes = _ai_scene_notes(job, events, options, music_analysis=music_analysis, music=music,
                                            dialogue=dialogue, cancel=cancelled)
             local_plan_selected = False
-            if ai_mode == "enabled" and _local_story_fallback_allowed(options) and (
+            if ai_mode == "enabled" and _local_story_fallback_allowed(options, ai_notes) and (
                     str(ai_notes.get("status") or "").lower() != "available" or
                     not _final_director_response_is_valid(
                         ai_notes, allow_cached=bool(job.get("reuse_cached_director_notes") or
@@ -12743,7 +12851,8 @@ def _run_job(job: dict):
                     original_ai_notes.setdefault("failure_kind", "FINAL_DIRECTOR_REQUIRED")
                     original_ai_notes.setdefault("error", "Final Director did not return a valid source-bound response; Discovery cannot replace it.")
                 ai_notes = _local_story_fallback(original_ai_notes)
-                options["_cinematic_story_local_selection"] = True
+                if options.get("edit_mode") == "cinematic_story":
+                    options["_cinematic_story_local_selection"] = True
                 local_plan_selected = True
                 report = _director_budget_report(job, options,
                                                  status="LOCAL_PLAN_AFTER_DIRECTOR_FAILURE",
@@ -12773,7 +12882,7 @@ def _run_job(job: dict):
                 response_status = str(ai_notes.get("director_response_status") or "").upper()
                 block_status = ("BLOCKED_PENDING_PERMISSION" if not options.get("director_budget_permission") else
                                 "BLOCKED_BUDGET_CAPACITY" if "budget" in error_text.lower() else
-                                "RESPONSE_VALIDATION_FAILED" if failure_kind == "RESPONSE_VALIDATION" or
+                                "RESPONSE_VALIDATION_FAILED" if failure_kind in {"RESPONSE_VALIDATION", "RESPONSE_TRUNCATED"} or
                                 response_status == "RESPONSE_VALIDATION_FAILED" else
                                 "FINAL_DIRECTOR_REQUIRED" if failure_kind == "FINAL_DIRECTOR_REQUIRED" else "REQUEST_FAILED")
                 _json_write(_job_file(job, "ai-scene-selection.json"), ai_notes)

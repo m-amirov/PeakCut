@@ -37,11 +37,62 @@ class Stage6DTests(unittest.TestCase):
         self.assertEqual(evidence["status"], "NOT_CONFIRMED")
 
         role, evidence = cinematic._story_visual_subject_role(
-            {"face_detected": True}, 10.0, 11.0, True,
+            {"face_detected": True, "face_box": {"x": 0.25, "y": 0.2, "w": 0.2, "h": 0.35},
+             "subject_detections": [{"track_id": "subject-1", "x": 0.25, "y": 0.2, "w": 0.2, "h": 0.35}]},
+            10.0, 11.0, True,
             {"eligible_intervals": [{"status": "ELIGIBLE", "source_start": 10.0,
-                                      "source_end": 11.0, "face_track_id": "track-1"}]})
+                                      "source_end": 11.0, "face_track_id": "track-1",
+                                      "crop_trajectory": {"actual_safe_vertical": True, "points": [
+                                          {"time": 10.0, "box": {"x": 0.25, "y": 0.2, "w": 0.2, "h": 0.35}},
+                                          {"time": 11.0, "box": {"x": 0.25, "y": 0.2, "w": 0.2, "h": 0.35}}]}}]})
         self.assertEqual(role, "speaking_subject")
         self.assertEqual(evidence["status"], "CONFIRMED")
+        self.assertEqual(evidence["matched_subject_id"], "subject-1")
+        self.assertTrue(evidence["crop_anchor"]["actual_safe_vertical"])
+
+    def test_story_visual_roles_reject_asd_for_a_different_face(self):
+        role, evidence = cinematic._story_visual_subject_role(
+            {"face_detected": True, "face_box": {"x": 0.70, "y": 0.2, "w": 0.15, "h": 0.35},
+             "subject_detections": [{"track_id": "subject-right", "x": 0.70, "y": 0.2, "w": 0.15, "h": 0.35}]},
+            10.0, 11.0, True,
+            {"eligible_intervals": [{"status": "ELIGIBLE", "source_start": 10.0,
+                                      "source_end": 11.0, "face_track_id": "track-left",
+                                      "crop_trajectory": {"actual_safe_vertical": True, "points": [
+                                          {"time": 10.0, "box": {"x": 0.25, "y": 0.2, "w": 0.15, "h": 0.35}},
+                                          {"time": 11.0, "box": {"x": 0.25, "y": 0.2, "w": 0.15, "h": 0.35}}]}}]})
+        self.assertEqual(role, "listener_reaction")
+        self.assertEqual(evidence["status"], "NOT_CONFIRMED")
+        self.assertEqual(evidence["asd_match_status"], "asd_subject_match_not_unique")
+
+    def test_story_solver_candidates_do_not_claim_safe_composition(self):
+        candidates = cinematic._story_solver_candidates(
+            [{"id": "block-1", "source_event_id": "event-1",
+              "source_intervals": [{"source_id": "shot-1", "start": 0.0, "end": 1.0}],
+              "dialogue_units": []}],
+            [{"id": "shot-1", "start": 0.0, "end": 1.0, "reframe_center_x": 0.5,
+              "reframe_center_y": 0.5}])
+        self.assertEqual(len(candidates), 1)
+        self.assertFalse(candidates[0]["crop_anchor"]["actual_safe_vertical"])
+        self.assertEqual(candidates[0]["crop_anchor"]["composition_status"], "NOT_PROVEN")
+
+    def test_story_caption_recheck_replaces_only_bounded_source_words(self):
+        words = [
+            {"w": "What", "s": 10.0, "e": 10.3, "source_s": 10.0, "source_e": 10.3},
+            {"w": "you", "s": 10.3, "e": 10.5, "source_s": 10.3, "source_e": 10.5},
+            {"w": "need", "s": 10.5, "e": 11.0, "source_s": 10.5, "source_e": 11.0},
+            {"w": "keep", "s": 12.0, "e": 12.3, "source_s": 12.0, "source_e": 12.3},
+        ]
+        result, report = cinematic._apply_story_caption_recheck(
+            words,
+            {"segments": [{"source_id": "scene-1", "source_in": 9.0, "source_out": 11.5}]},
+            {"_story_caption_recheck": {"version": "test", "model": {"provider": "cpu"},
+                                         "source_sha256": "source", "canonical_index_sha256": "index",
+                                         "paid_ai_calls": 0, "replacements": [{
+                                             "source_start": 10.0, "source_end": 11.0,
+                                             "words": [{"w": "Очень", "source_s": 10.1, "source_e": 10.6}]}]}})
+        self.assertEqual(report["status"], "APPLIED")
+        self.assertEqual([row["w"] for row in result], ["Очень", "keep"])
+        self.assertEqual(result[0]["source_segment"], "scene-1")
 
     def test_story_local_variant_rejects_partial_complete_dialogue_unit(self):
         block = {"dialogue_units": [{"id": "unit-1", "start": 1.0, "end": 2.0,

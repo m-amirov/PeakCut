@@ -90,6 +90,8 @@ def main() -> int:
     parser.add_argument("--output-name", default="result-director-driven-v1.mp4")
     parser.add_argument("--story-local", action="store_true",
                         help="Use the local source-bound Cinematic Story conversation planner without Director AI.")
+    parser.add_argument("--story-caption-recheck", type=Path,
+                        help="Apply a bounded, local source-bound ASR recheck to Story captions only.")
     parser.add_argument("--resume-incomplete", action="store_true",
                         help="Reuse a prior task-owned variant only when its output MP4 does not exist.")
     args = parser.parse_args()
@@ -156,6 +158,19 @@ def main() -> int:
     # variant lets the caption code use its normal cache contract without
     # writing any file under the production job root.
     copied_speech_index = []
+    caption_recheck_data = None
+    copied_caption_recheck = None
+    if args.story_caption_recheck:
+        recheck_path = args.story_caption_recheck.resolve()
+        caption_recheck_data = read_json(recheck_path, None)
+        if not isinstance(caption_recheck_data, dict):
+            raise RuntimeError("Story caption recheck evidence is missing or invalid.")
+        if str(caption_recheck_data.get("source_sha256") or "") != source_hash:
+            raise RuntimeError("Story caption recheck source hash does not match the saved source.")
+        if canonical_path is not None and str(caption_recheck_data.get("canonical_index_sha256") or "") != sha256(canonical_path):
+            raise RuntimeError("Story caption recheck canonical-index hash does not match the selected full-source index.")
+        copied_caption_recheck = variant / "story-caption-recheck.json"
+        shutil.copy2(recheck_path, copied_caption_recheck)
     index_paths = [canonical_path] if canonical_path is not None else list(root.glob("speech-index-stage6e1-*.json"))
     for index_path in index_paths:
         destination = variant / index_path.name
@@ -168,6 +183,8 @@ def main() -> int:
     options["duration"] = 45
     options["reuse_cached_dialogue"] = True
     source_info = cinematic.validate_video(source)
+    if caption_recheck_data is not None:
+        options["_story_caption_recheck"] = caption_recheck_data
     music = job.get("selected_music") if isinstance(job.get("selected_music"), dict) else None
     music_path = Path(str((music or {}).get("path") or "")) if music else None
     if music_path and not music_path.is_file():
@@ -198,6 +215,11 @@ def main() -> int:
                                         "stats": canonical_data.get("stats") or {}},
             "active_speaker_index": {"path": str(asd_path), "sha256": sha256(asd_path) if asd_path.is_file() else None,
                                      "loaded": isinstance(asd, dict)},
+            "caption_source_bound_recheck": ({"path": str(copied_caption_recheck),
+                                               "sha256": sha256(copied_caption_recheck),
+                                               "model": caption_recheck_data.get("model"),
+                                               "replacement_count": len(caption_recheck_data.get("replacements") or [])}
+                                              if copied_caption_recheck and caption_recheck_data else None),
             "paid_ai_calls": 0, "director_required": False,
         })
 
@@ -262,7 +284,7 @@ def main() -> int:
                                 "listening_acceptance": "NOT_RUN",
                                 "rights_acceptance": "SEPARATE_LICENSE_GATE"},
         "technical_warning": technical_warning,
-        "copied_local_evidence": copied_speech_index,
+        "copied_local_evidence": copied_speech_index + ([copied_caption_recheck.name] if copied_caption_recheck else []),
     }
     cinematic._json_write(variant / ("cinematic-story-production-comparison.json" if args.story_local else "director-driven-comparison.json"), comparison)
     cinematic._json_write(variant / "billing-protection.json", {

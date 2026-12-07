@@ -489,7 +489,9 @@ def block_capacity_variants(blocks, scenes, approved_intervals=None, fps=30,
                          "cache_status": item.get("cache_status") or "fresh_checked",
                          "reframe_center_x": item.get("reframe_center_x"),
                          "reframe_center_y": item.get("reframe_center_y"), "face_box": item.get("face_box"),
-                         "target_subject_evidence": item.get("target_subject_evidence") or {}}
+                         "target_subject_evidence": item.get("target_subject_evidence") or {},
+                         "story_visual_quality": item.get("story_visual_quality") or {},
+                         "visual_group_id": item.get("visual_group_id")}
             rows.append(base_row)
             # A full approved shot may contain speech while its persisted VAD
             # evidence proves one or more silent sub-intervals.  Preserve the
@@ -606,6 +608,15 @@ def block_capacity_variants(blocks, scenes, approved_intervals=None, fps=30,
                     for row in group)
                 crop_ok = all(_interval_evidence_status(row, "crop_evidence") == "confirmed" for row in group)
                 boundary_ok = all(_interval_evidence_status(row, "dialogue_boundary_evidence") != "rejected" for row in group)
+                quality_rows = [row.get("story_visual_quality") or {} for row in group]
+                quality_duration = sum(max(0.0, float(row.get("source_out") or 0) -
+                                          float(row.get("source_in") or 0)) for row in group)
+                visual_quality = (sum(float(row.get("score") or 0.0) *
+                                      max(0.0, float(source.get("source_out") or 0) -
+                                          float(source.get("source_in") or 0))
+                                  for row, source in zip(quality_rows, group)) / quality_duration
+                                  if quality_duration > 0 else 0.0)
+                story_candidate = any(str(row.get("anchor_class") or "") == "story_visual_subject" for row in group)
                 variant = {
                     "variant_id": f"{block_id}:variant-{len(variants) + 1:03d}", "block_id": block_id,
                     "source_intervals": [dict(row) for row in group], "duration": duration,
@@ -622,7 +633,14 @@ def block_capacity_variants(blocks, scenes, approved_intervals=None, fps=30,
                     "crop_evidence": {"status": "PASS" if crop_ok else "NOT_CHECKED"},
                     "identity_evidence": {"status": "PASS" if identity_ok else "NOT_CHECKED"},
                     "anchor_classes": sorted(set(str(row.get("anchor_class") or "target_character") for row in group)),
-                    "identity_credited": not any(str(row.get("anchor_class") or "") == "context_face" for row in group),
+                    # Story visual-subject selection is deliberately not a
+                    # target-identity claim.  The concrete ASD-to-crop match
+                    # is resolved later per selected segment.
+                    "identity_credited": (not story_candidate and
+                                           not any(str(row.get("anchor_class") or "") == "context_face" for row in group)),
+                    "story_visual_quality": {"score": round(visual_quality, 4),
+                                             "rows": quality_rows,
+                                             "source": "source_scene_face_sharpness_ranking"},
                     "dialogue_boundary_evidence": {"status": "PASS" if boundary_ok else "BLOCKED"},
                     "allowed_edit_boundaries": sorted(set(
                         [float(value) for value in (block.get("allowed_edit_boundaries") or [])] +
@@ -1210,14 +1228,15 @@ def _word_key(word):
             round(float(word.get("source_e", word.get("e", 0)) or 0), 3))
 
 
-def _caption_word_present(unit_word, retained_words):
+def _caption_word_present(unit_word, retained_words, allow_source_bound_recheck=False):
     """Match saved semantic words to canonical speech evidence.
 
     A canonical speech index may clip a word at a recovered scene boundary or
     realign its end by a few frames.  That is still the same source-backed
     word; requiring the historical window ``word_id`` and exact endpoints
-    would reject valid legacy responses.  Text and a tight source-time match
-    remain mandatory, so this is not substring or speculative caption credit.
+    would reject valid legacy responses. Text and a tight source-time match
+    remain mandatory, except for an explicitly provenance-checked bounded
+    Story recheck word that overlaps the same source interval.
     """
     if _word_key(unit_word) in {_word_key(word) for word in retained_words}:
         return True
@@ -1230,6 +1249,15 @@ def _caption_word_present(unit_word, retained_words):
     except (TypeError, ValueError):
         return False
     for word in retained_words:
+        if allow_source_bound_recheck and word.get("source_bound_recheck"):
+            try:
+                other_start = float(word.get("source_s", word.get("s")))
+                other_end = float(word.get("source_e", word.get("e")))
+            except (TypeError, ValueError):
+                continue
+            overlap = min(end, other_end) - max(start, other_start)
+            if overlap > 0.02:
+                return True
         if str(word.get("w") or "").strip().lower() != text:
             continue
         try:
@@ -1320,6 +1348,7 @@ def semantic_quality_report(plan):
             checks["dialogue_boundary_integrity"] = False
             break
     timeline = plan.get("retained_dialogue_timeline") or {}
+    caption_recheck_active = ((plan.get("caption_source_bound_recheck") or {}).get("status") == "APPLIED")
     if timeline and any(block.get("required_dialogue_unit_ids") for block in known.values() if block.get("id") in selected):
         retained_words = list(timeline.get("words") or [])
         for block_id in selected:
@@ -1327,7 +1356,8 @@ def semantic_quality_report(plan):
                 if local_story and selected_unit_ids and str(unit_id) not in selected_unit_ids:
                     continue
                 unit = units.get(str(unit_id))
-                if unit and any(not _caption_word_present(word, retained_words) for word in unit.get("words") or []):
+                if unit and any(not _caption_word_present(word, retained_words, caption_recheck_active)
+                                for word in unit.get("words") or []):
                     checks["caption_coverage"] = False
     # A complete unit must be represented by complete source words even when
     # it was not marked required by the Director. Exact timestamp/word keys
@@ -1335,7 +1365,8 @@ def semantic_quality_report(plan):
     if timeline:
         retained_words = list(timeline.get("words") or [])
         for unit in units.values():
-            if unit.get("complete") and any(not _caption_word_present(word, retained_words) for word in unit.get("words") or []):
+            if unit.get("complete") and any(not _caption_word_present(word, retained_words, caption_recheck_active)
+                                             for word in unit.get("words") or []):
                 if any(min(float(row.get("source_out") or 0), float(unit.get("end") or 0)) -
                        max(float(row.get("source_in") or 0), float(unit.get("start") or 0)) > 0.05
                        for row in selected_segments):

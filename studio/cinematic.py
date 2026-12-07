@@ -2196,6 +2196,72 @@ def _story_complete_units(blocks: list[dict]) -> list[dict]:
     return out
 
 
+_STORY_DIALOGUE_CUES = {
+    "question": (re.compile(r"[?？]"), 0.55),
+    "surprise": (re.compile(r"[!！]|\b(?:ого|ой|вау|wow|не думал|не ожидал|серьезно|правда)\b", re.I), 0.45),
+    "conflict": (re.compile(r"\b(?:но|зато|нет|ошиб\w*|подвел\w*|не выигр\w*|не смож\w*|опасн\w*|против|не так|хотя|but|however)\b", re.I), 0.85),
+    "humor": (re.compile(r"\b(?:смешн\w*|шут\w*|сарказ\w*|прикол\w*|придур\w*|бред\w*|глуп\w*|идиот\w*|haha|lol)\b", re.I), 0.95),
+    "number_or_candidate": (re.compile(r"\b(?:\d+|один|два|три|четыре|пять|шесть|семь|восемь|девять|десять|перв\w*|втор\w*|трет\w*|четверт\w*|пят\w*|шест\w*|седьм\w*|восьм\w*|девят\w*|десят\w*)\b", re.I), 0.5),
+    "resolution": (re.compile(r"\b(?:решил\w*|решили\w*|получил\w*|получилось|в итоге|поэтому|удач\w*|побед\w*|готов\w*|все|закончил\w*|финал\w*|ответ\w*)\b", re.I), 0.6),
+}
+
+
+def _story_block_dialogue_text(block: dict) -> str:
+    """Use source-bound readable dialogue when canonical word text is lossy.
+
+    The canonical index remains the timestamp authority.  Some persisted
+    indexes contain replacement characters in ``dialogue_units.text`` while
+    Stage 6D's source-bound ``full_original_dialogue`` and context are still
+    readable.  This helper is for local editorial ranking only; it never
+    changes the words, timestamps, or caption source.
+    """
+    if not isinstance(block, dict):
+        return ""
+    original = [str(value) for value in (block.get("full_original_dialogue") or []) if value]
+    if original:
+        return " ".join(original)
+    units = [str(unit.get("text") or "") for unit in block.get("dialogue_units") or []
+             if isinstance(unit, dict) and unit.get("text")]
+    if units:
+        return " ".join(units)
+    context = []
+    for row in block.get("dialogue_context") or []:
+        if not isinstance(row, dict):
+            continue
+        context.extend([str(row.get("before") or ""), str(row.get("after") or "")])
+    return " ".join(value for value in context if value)
+
+
+def _story_conversation_content(blocks: list[dict], unit_block_ids: list[str], block_by_id: dict | None = None) -> dict:
+    block_by_id = block_by_id or {str(row.get("id")): row for row in blocks or [] if isinstance(row, dict)}
+    texts = []
+    for block_id in dict.fromkeys(str(value) for value in unit_block_ids if value):
+        block = block_by_id.get(block_id) or {}
+        text = _story_block_dialogue_text(block)
+        if text:
+            texts.append(text)
+    text = " ".join(texts)
+    counts = {name: min(8, len(pattern.findall(text))) for name, (pattern, _weight) in _STORY_DIALOGUE_CUES.items()}
+    active = [name for name, count in counts.items() if count]
+    score = sum(min(count, 4) * weight for name, count in counts.items()
+                for _pattern, weight in [_STORY_DIALOGUE_CUES[name]])
+    score += min(2.0, len(active) * 0.45)
+    replacement_count = text.count("\ufffd")
+    readable_ratio = ((len(text) - replacement_count) / len(text)) if text else 0.0
+    # Do not let punctuation in a lossy transcript outrank a readable,
+    # source-bound turn.  This is only an editorial ranking signal; the
+    # canonical word list and its provenance remain unchanged.
+    score -= min(3.0, replacement_count * 0.35)
+    if not text:
+        score -= 1.5
+    return {"score": round(score, 4), "features": counts,
+            "feature_types": active, "source": "canonical_complete_dialogue_text",
+            "text_length": len(text), "replacement_count": replacement_count,
+            "readable_ratio": round(readable_ratio, 4),
+            "text_quality": "readable" if text and replacement_count == 0 else
+            ("lossy" if text else "missing")}
+
+
 def _story_conversation_arc(events: list[dict], blocks: list[dict], duration: float) -> tuple[list[dict], dict]:
     """Choose one compact source conversation using canonical complete units.
 
@@ -2205,6 +2271,11 @@ def _story_conversation_arc(events: list[dict], blocks: list[dict], duration: fl
     """
     events = [event for event in events or [] if isinstance(event, dict) and event.get("id")]
     owner_by_event = _semantic_block_by_event(blocks)
+    block_by_id = {str(row.get("id")): row for row in blocks or [] if isinstance(row, dict) and row.get("id")}
+    unit_owner_by_id = {str(unit.get("id")): str(block.get("id") or "")
+                        for block in blocks or []
+                        for unit in block.get("dialogue_units") or []
+                        if unit.get("complete") and unit.get("id")}
     best = None
     target = max(1.0, float(duration or 0))
     for left in range(len(events)):
@@ -2225,27 +2296,34 @@ def _story_conversation_arc(events: list[dict], blocks: list[dict], duration: fl
             span = max(0.0, last - first)
             if span < target * 0.72:
                 continue
-            if span > target + 25.0 and speech >= target * 0.75:
-                # A long sparse window is a montage reservoir, not a compact
-                # conversation.  Prefer a neighboring source run with natural
-                # pauses over stretching the same words across unrelated shots.
+            if span > target + 45.0 and speech >= target * 0.75:
+                # A very long sparse window is a montage reservoir, not a
+                # compact conversation.  A moderately longer window is still
+                # useful when it contains a complete question/answer/turn and
+                # gives the Stage 6D solver enough source-bound alternatives.
                 continue
-            # A complete conversation near the requested length wins over a
-            # longer aggregate of unrelated dialogue.  The compactness term
-            # also makes the result deterministic when scores tie.
+            unit_block_ids = [unit_owner_by_id.get(str(unit_id), "") for unit_id in units_by_id]
+            content = _story_conversation_content(blocks, unit_block_ids, block_by_id)
+            # A complete conversation near the requested length still wins,
+            # but content cues now reward an actual turn, surprise, conflict,
+            # humor, numbers/candidates and a response instead of only speech
+            # seconds and unit count.  All cues come from the canonical,
+            # source-bound transcript; no dramatic phases are invented here.
             score = (min(speech, target) / target) * 4.0
             score -= abs(speech - target) / target * 2.2
             score -= max(0.0, span - target) / target * 1.5
             score += min(1.5, len(units) * 0.08)
+            score += content["score"]
             score -= max(0, right - left - 12) * 0.015
-            key = (round(score, 6), round(min(speech, target), 6), -round(span, 6), -left)
+            key = (round(score, 6), round(content["score"], 6), round(min(speech, target), 6),
+                   -round(span, 6), -left)
             if best is None or key > best[0]:
-                best = (key, left, right, units, speech, span)
-            if span >= target + 18.0 and speech >= target * 0.75:
+                best = (key, left, right, units, speech, span, content)
+            if span >= target + 45.0 and speech >= target * 0.75:
                 break
     if best is None:
         return [], {"status": "NOT_FOUND", "reason": "no compact complete dialogue window"}
-    _key, left, right, units, speech, span = best
+    _key, left, right, units, speech, span, content = best
     selected = events[left:right + 1]
     return selected, {"status": "PASS", "event_ids": [str(row.get("id")) for row in selected],
                       "source_start": round(float(selected[0].get("start") or 0), 3),
@@ -2253,7 +2331,9 @@ def _story_conversation_arc(events: list[dict], blocks: list[dict], duration: fl
                       "complete_unit_ids": [str(unit.get("id")) for unit in units],
                       "complete_unit_count": len(units),
                       "speech_seconds": round(speech, 3), "source_span_seconds": round(span, 3),
-                      "method": "contiguous_event_window_complete_canonical_units"}
+                      "content_score": content["score"], "content_features": content["features"],
+                      "content_feature_types": content["feature_types"],
+                      "method": "contiguous_event_window_complete_canonical_units_content_ranked"}
 
 
 def _story_solver_blocks(blocks: list[dict], events: list[dict], scenes: list[dict], arc: list[dict]) -> list[dict]:
@@ -2327,6 +2407,23 @@ def _story_solver_blocks(blocks: list[dict], events: list[dict], scenes: list[di
     return out
 
 
+def _story_scene_visual_quality(scene: dict) -> dict:
+    face_box = _story_box(scene.get("face_box"))
+    face_area = (face_box["w"] * face_box["h"]) if face_box else 0.0
+    sharpness = max(0.0, float(scene.get("sharpness") or 0.0))
+    # This is a ranking hint for source-backed variants, not an identity or
+    # artistic acceptance gate.  A visible, reasonably sharp face gets a
+    # preference; a reaction/context shot remains eligible when it is the
+    # only source-backed option.
+    score = (2.5 if face_box else 0.0) + min(1.0, face_area * 8.0)
+    score += min(0.8, sharpness / 260.0)
+    score += min(0.35, len(scene.get("subject_detections") or []) * 0.12)
+    return {"score": round(score, 4), "face_present": bool(face_box),
+            "face_area": round(face_area, 6), "sharpness": round(sharpness, 3),
+            "subject_count": len(scene.get("subject_detections") or []),
+            "source": "scene_face_sharpness_subject_selection"}
+
+
 def _story_solver_candidates(blocks: list[dict], scenes: list[dict]) -> list[dict]:
     by_id = {str(row.get("id")): row for row in scenes or [] if isinstance(row, dict)}
     candidates = []
@@ -2352,10 +2449,13 @@ def _story_solver_candidates(blocks: list[dict], scenes: list[dict]) -> list[dic
                          "crop_evidence": {"status": "not_required", "source": "existing_reframe_center"},
                          "dialogue_boundary_evidence": {"status": "pass", "source": "canonical_complete_units"},
                          "crop_anchor": {"anchor_class": "story_visual_subject",
-                                         "actual_safe_vertical": True,
+                                         "actual_safe_vertical": False,
                                          "crop_anchor_center": [float(scene.get("reframe_center_x") or 0.5),
                                                                  float(scene.get("reframe_center_y") or 0.5)],
-                                         "trajectory": [], "identity_status": "NOT_CONFIRMED"}})
+                                         "trajectory": [], "identity_status": "NOT_CONFIRMED",
+                                         "composition_status": "NOT_PROVEN",
+                                         "source": "existing_reframe_center_not_safe_proof"},
+                         "story_visual_quality": _story_scene_visual_quality(scene)})
             candidates.append(item)
     return candidates
 
@@ -2409,16 +2509,159 @@ def _story_active_speaker_evidence(active_index: dict | None, start: float, end:
     return rows
 
 
+def _story_box(value) -> dict | None:
+    if isinstance(value, dict):
+        try:
+            box = {key: float(value[key]) for key in ("x", "y", "w", "h")}
+        except (KeyError, TypeError, ValueError):
+            return None
+    elif isinstance(value, (list, tuple)) and len(value) >= 4:
+        try:
+            box = {key: float(item) for key, item in zip(("x", "y", "w", "h"), value[:4])}
+        except (TypeError, ValueError):
+            return None
+    else:
+        return None
+    if not all(math.isfinite(value) for value in box.values()) or box["w"] <= 0 or box["h"] <= 0:
+        return None
+    return box
+
+
+def _story_box_iou(left: dict | None, right: dict | None) -> float:
+    left = _story_box(left)
+    right = _story_box(right)
+    if not left or not right:
+        return 0.0
+    x1 = max(left["x"], right["x"])
+    y1 = max(left["y"], right["y"])
+    x2 = min(left["x"] + left["w"], right["x"] + right["w"])
+    y2 = min(left["y"] + left["h"], right["y"] + right["h"])
+    intersection = max(0.0, x2 - x1) * max(0.0, y2 - y1)
+    union = left["w"] * left["h"] + right["w"] * right["h"] - intersection
+    return intersection / union if union > 0 else 0.0
+
+
+def _story_box_center(box: dict | None) -> tuple[float, float] | None:
+    box = _story_box(box)
+    if not box:
+        return None
+    return box["x"] + box["w"] / 2.0, box["y"] + box["h"] / 2.0
+
+
+def _story_trajectory_points(row: dict, start: float, end: float) -> list[dict]:
+    trajectory = row.get("crop_trajectory") or {}
+    points = trajectory.get("points") if isinstance(trajectory, dict) else None
+    if not isinstance(points, list):
+        return []
+    selected = []
+    for point in points:
+        if not isinstance(point, dict):
+            continue
+        box = _story_box(point.get("box"))
+        if not box:
+            continue
+        try:
+            point_time = float(point.get("time"))
+        except (TypeError, ValueError):
+            point_time = None
+        if point_time is not None and not (point_time >= start - 0.001 and point_time <= end + 0.001):
+            continue
+        item = dict(point)
+        item["box"] = box
+        center = _story_box_center(box)
+        if center:
+            item.setdefault("center_x", center[0])
+            item.setdefault("center_y", center[1])
+        selected.append(item)
+    return selected
+
+
+def _story_subject_candidates(shot: dict) -> list[dict]:
+    rows = []
+    for index, detection in enumerate(shot.get("subject_detections") or []):
+        box = _story_box(detection)
+        if not box:
+            continue
+        rows.append({"id": str(detection.get("track_id") or f"subject-detection-{index}"),
+                     "box": box, "source": "subject_detections"})
+    if not rows:
+        box = _story_box(shot.get("face_box"))
+        if box:
+            rows.append({"id": "scene-face", "box": box, "source": "scene_face_box"})
+    return rows
+
+
+def _story_match_active_subject(shot: dict, start: float, end: float, asd: list[dict]) -> dict:
+    candidates = _story_subject_candidates(shot)
+    if not candidates or not asd:
+        return {"status": "NOT_CONFIRMED", "reason": "no_unique_subject_candidate"}
+    matches = []
+    for row in asd:
+        points = _story_trajectory_points(row, start, end)
+        if not points:
+            continue
+        best = None
+        for candidate in candidates:
+            scores = [_story_box_iou(point.get("box"), candidate["box"]) for point in points]
+            iou = max(scores, default=0.0)
+            center = _story_box_center(points[len(points) // 2].get("box"))
+            candidate_center = _story_box_center(candidate["box"])
+            distance = (math.hypot(center[0] - candidate_center[0], center[1] - candidate_center[1])
+                        if center and candidate_center else 1.0)
+            score = iou * 0.75 + max(0.0, 1.0 - min(1.0, distance / 0.5)) * 0.25
+            if best is None or score > best["score"]:
+                best = {"candidate": candidate, "score": score, "iou": iou, "points": points}
+        if best and (best["iou"] >= 0.20 or best["score"] >= 0.68):
+            matches.append({"row": row, **best})
+    by_subject = {}
+    for match in matches:
+        subject_id = match["candidate"]["id"]
+        previous = by_subject.get(subject_id)
+        if previous is None or match["score"] > previous["score"]:
+            by_subject[subject_id] = match
+    if len(by_subject) != 1:
+        return {"status": "NOT_CONFIRMED", "reason": "asd_subject_match_not_unique",
+                "matched_subject_count": len(by_subject),
+                "candidate_count": len(candidates),
+                "face_track_ids": sorted({str(row.get("face_track_id") or "") for row in asd if row.get("face_track_id")})}
+    match = next(iter(by_subject.values()))
+    trajectory = match["points"]
+    centers = [_story_box_center(point.get("box")) for point in trajectory]
+    centers = [center for center in centers if center]
+    center_x = sum(center[0] for center in centers) / len(centers) if centers else _story_box_center(match["candidate"]["box"])[0]
+    center_y = sum(center[1] for center in centers) / len(centers) if centers else _story_box_center(match["candidate"]["box"])[1]
+    crop = match["row"].get("crop_trajectory") or {}
+    composition_proven = bool(isinstance(crop, dict) and crop.get("actual_safe_vertical") is True and trajectory)
+    evidence = {"status": "CONFIRMED", "source": "active_speaker_index_subject_match",
+                "interval_count": len(asd),
+                "face_track_ids": sorted({str(row.get("face_track_id") or "") for row in asd if row.get("face_track_id")}),
+                "matched_subject_id": match["candidate"]["id"],
+                "matched_subject_source": match["candidate"]["source"],
+                "matched_iou": round(match["iou"], 4),
+                "composition_status": "PASS" if composition_proven else "NOT_PROVEN",
+                "selected_face_box": dict(match["candidate"]["box"]),
+                "crop_center": [round(center_x, 6), round(center_y, 6)],
+                "crop_anchor": {"anchor_class": "story_visual_subject",
+                                "actual_safe_vertical": composition_proven,
+                                "crop_anchor_center": [round(center_x, 6), round(center_y, 6)],
+                                "trajectory": trajectory,
+                                "identity_status": "CONFIRMED",
+                                "composition_status": "PASS" if composition_proven else "NOT_PROVEN",
+                                "source": "matched_asd_face_track_to_selected_subject"}}
+    return evidence
+
+
 def _story_visual_subject_role(shot: dict, start: float, end: float, dialogue_active: bool,
                                active_index: dict | None = None) -> tuple[str, dict]:
     asd = _story_active_speaker_evidence(active_index, start, end)
-    if asd and (shot.get("face_detected") or shot.get("face_box")):
-        return "speaking_subject", {"status": "CONFIRMED", "source": "active_speaker_index_overlap",
-                                     "interval_count": len(asd),
-                                     "face_track_ids": sorted({str(row.get("face_track_id") or "") for row in asd if row.get("face_track_id")})}
+    if asd:
+        evidence = _story_match_active_subject(shot, start, end, asd)
+        if evidence.get("status") == "CONFIRMED":
+            return "speaking_subject", evidence
     if shot.get("face_detected") or shot.get("face_box") or shot.get("subject_detections"):
         return "listener_reaction", {"status": "NOT_CONFIRMED", "source": "scene_visual_evidence_only",
-                                      "dialogue_active": bool(dialogue_active)}
+                                      "dialogue_active": bool(dialogue_active),
+                                      "asd_match_status": evidence.get("reason") if asd else "not_checked"}
     if dialogue_active:
         return "narrative_context", {"status": "NOT_CONFIRMED", "source": "scene_context_without_face",
                                       "dialogue_active": True}
@@ -4832,9 +5075,11 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
                     # units when multiple source-bound variants have the same
                     # frame count.  This changes ranking only for local Story;
                     # the existing solver and strict modes remain untouched.
+                    visual_quality = float((variant.get("story_visual_quality") or {}).get("score") or 0.0)
                     variant["semantic_score"] = round(
                         len(variant.get("required_dialogue_unit_ids") or []) * 4.0 +
-                        float(variant.get("duration") or 0) / max(1.0, duration), 6)
+                        float(variant.get("duration") or 0) / max(1.0, duration) +
+                        min(3.0, visual_quality) * 1.15, 6)
         semantic_timeline = cinematic_stage6d.solve_semantic_timeline(
             semantic_block_variants, director_sequence, int(round(duration * FPS)), fps=FPS,
             beam_width=512, budget=search_budget)
@@ -5239,20 +5484,38 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
         story_mode = options.get("edit_mode") == "cinematic_story" and not _is_active_speaker_vertical_story(options)
         visual_subject_role, visual_subject_evidence = _story_visual_subject_role(
             shot, source_in, source_out, bool(semantic_unit_ids), options.get("_active_speaker_index"))
+        if story_mode and isinstance(visual_subject_evidence, dict):
+            selected_face_box = _story_box(visual_subject_evidence.get("selected_face_box"))
+            selected_center = visual_subject_evidence.get("crop_center")
+            if selected_face_box:
+                # The crop subject is the matched ASD/scene subject, not the
+                # first face box persisted on the scene.  This prevents a
+                # speaking interval for the left subject from promoting an
+                # unrelated right-side face.
+                face_box = selected_face_box
+            if isinstance(selected_center, (list, tuple)) and len(selected_center) >= 2:
+                try:
+                    focus_x, focus_y = float(selected_center[0]), float(selected_center[1])
+                except (TypeError, ValueError):
+                    pass
         anchor_class = (visual_subject_role if story_mode else
                         str(shot.get("anchor_class") or semantic_interval.get("anchor_class") or
                             ("context_face" if shot.get("identity_credited") is False else "target_character")))
         crop_evidence = shot.get("crop_evidence") or {}
         crop_proven = str(crop_evidence.get("status") or "").lower() in {"confirmed", "pass", "accepted", "checked_accepted"}
         if story_mode:
-            anchor = dict(crop_anchor) if isinstance(crop_anchor, dict) else {}
-            anchor.setdefault("anchor_class", visual_subject_role)
-            anchor.setdefault("actual_safe_vertical", True)
-            anchor.setdefault("crop_anchor_center", [focus_x, focus_y])
-            anchor.setdefault("trajectory", [])
-            anchor.setdefault("identity_status", visual_subject_evidence.get("status"))
+            matched_anchor = visual_subject_evidence.get("crop_anchor") if isinstance(visual_subject_evidence, dict) else None
+            anchor = (dict(matched_anchor) if isinstance(matched_anchor, dict) and
+                      matched_anchor.get("actual_safe_vertical") is True else {})
+            anchor.update({"anchor_class": visual_subject_role,
+                           "actual_safe_vertical": bool(anchor.get("actual_safe_vertical")),
+                           "crop_anchor_center": anchor.get("crop_anchor_center") or [focus_x, focus_y],
+                           "trajectory": anchor.get("trajectory") or [],
+                           "identity_status": visual_subject_evidence.get("status"),
+                           "composition_status": visual_subject_evidence.get("composition_status", "NOT_PROVEN"),
+                           "source": anchor.get("source") or "existing_reframe_center_not_safe_proof"})
             crop_anchor = anchor
-            crop_mode = "crop_dynamic" if anchor.get("trajectory") else "crop_static"
+            crop_mode = "crop_dynamic" if anchor.get("actual_safe_vertical") and anchor.get("trajectory") else "crop_static"
         else:
             crop_mode = ("face_or_person" if (crop_proven and
                          (semantic_mode or (options["smart_reframe"] and (shot.get("face_detected") or face_box))))
@@ -5733,6 +5996,79 @@ def _normalise_timeline_words(rows: list[dict] | None) -> list[dict]:
     return sorted(out, key=lambda x: (x["s"], x["e"]))
 
 
+def _apply_story_caption_recheck(words: list[dict], plan: dict, options: dict) -> tuple[list[dict], dict]:
+    """Apply a bounded, source-bound ASR recheck to captions only.
+
+    The immutable full-source index remains the timestamp and provenance
+    authority for Story planning.  A local recheck may replace words inside
+    explicitly bounded source ranges when it carries the same source hash,
+    audio-track and local-model evidence.  It cannot add timestamps outside
+    the selected plan or alter semantic blocks.
+    """
+    evidence = options.get("_story_caption_recheck")
+    if not isinstance(evidence, dict):
+        return words, {"status": "NOT_REQUESTED"}
+    replacements = evidence.get("replacements") or []
+    if not isinstance(replacements, list):
+        return words, {"status": "REJECTED", "reason": "replacements_not_a_list"}
+    segments = list(plan.get("segments") or [])
+    output = []
+    applied = []
+    for replacement in replacements:
+        if not isinstance(replacement, dict):
+            continue
+        try:
+            left = float(replacement["source_start"])
+            right = float(replacement["source_end"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if right <= left:
+            continue
+        local_words = replacement.get("words") or []
+        if not isinstance(local_words, list) or not local_words:
+            continue
+        kept = []
+        for word in words:
+            word_left = float(word.get("source_s", word.get("s") or 0))
+            word_right = float(word.get("source_e", word.get("e") or 0))
+            if word_right <= left or word_left >= right:
+                kept.append(word)
+        words = kept
+        added = 0
+        for index, row in enumerate(local_words, 1):
+            if not isinstance(row, dict):
+                continue
+            try:
+                word_left = float(row.get("source_s", row.get("s")))
+                word_right = float(row.get("source_e", row.get("e")))
+            except (TypeError, ValueError):
+                continue
+            text = str(row.get("w") or "").strip()
+            if not text or word_right <= word_left or word_right <= left or word_left >= right:
+                continue
+            segment = next((segment for segment in segments
+                            if float(segment.get("source_out") or 0) > word_left and
+                            float(segment.get("source_in") or 0) < word_right), None)
+            item = {"w": text, "s": round(word_left, 3), "e": round(word_right, 3),
+                    "source_s": round(word_left, 3), "source_e": round(word_right, 3),
+                    "word_id": str(row.get("word_id") or f"story-recheck:{left:.3f}:{index:04d}"),
+                    "source_bound_recheck": True}
+            if segment:
+                item["source_segment"] = str(segment.get("source_id") or "")
+            output.append(item)
+            added += 1
+        applied.append({"source_start": round(left, 3), "source_end": round(right, 3),
+                        "word_count": added, "reason": replacement.get("reason") or "bounded_local_asr_recheck"})
+    output.extend(words)
+    output.sort(key=lambda word: (float(word.get("s") or 0), float(word.get("e") or 0), str(word.get("word_id") or "")))
+    report = {"status": "APPLIED" if applied else "NOT_APPLIED", "replacements": applied,
+              "evidence_version": evidence.get("version"),
+              "model": evidence.get("model"), "source_sha256": evidence.get("source_sha256"),
+              "canonical_index_sha256": evidence.get("canonical_index_sha256"),
+              "paid_ai_calls": int(evidence.get("paid_ai_calls") or 0)}
+    return output, report
+
+
 def _extract_selected_words(source: Path, plan: dict, options: dict, job: dict, existing_words: list[dict], cancel=None) -> tuple[list[dict], str, list[str]]:
     warnings = []
     if options.get("audio_mode") == "music_only":
@@ -5962,7 +6298,8 @@ def remap_caption_words(words: list[dict], plan: dict) -> list[dict]:
                          "context_end_proven": bool(word.get("context_end_proven")),
                          "context_end": word.get("context_end"),
                          "source_segment": source_segments[0], "source_segments": source_segments,
-                         "source_s": round(start, 3), "source_e": round(end, 3)})
+                         "source_s": round(start, 3), "source_e": round(end, 3),
+                         "source_bound_recheck": bool(word.get("source_bound_recheck"))})
     return sorted(remapped, key=lambda x: (x["s"], x["e"]))
 
 
@@ -6253,6 +6590,10 @@ def _write_captions_srt(path: Path, words: list[dict], phrases: list[dict] | Non
 
 def prepare_captions(job: dict, source: Path, plan: dict, options: dict, existing_words: list[dict] | None = None, cancel=None) -> dict:
     words, source_kind, warnings = _extract_selected_words(source, plan, options, job, existing_words or [], cancel=cancel)
+    words, recheck_report = _apply_story_caption_recheck(words, plan, options)
+    if recheck_report.get("status") == "APPLIED":
+        source_kind = f"{source_kind}+bounded_story_caption_recheck"
+    plan["caption_source_bound_recheck"] = recheck_report
     source_words = remap_caption_words(words, plan)
     dialogue = _dialogue_timeline(source_words, plan, options)
     dialogue = _attach_vad_audio_windows(source, plan, options, dialogue)
@@ -6274,7 +6615,9 @@ def prepare_captions(job: dict, source: Path, plan: dict, options: dict, existin
                                                             "source_words": source_words, "words": remapped,
                                                             "phrases": dialogue.get("phrases") or [],
                                                             "audio_windows": dialogue.get("audio_windows") or [],
-                                                            "retained_dialogue": dialogue, "warnings": warnings})
+                                                            "retained_dialogue": dialogue,
+                                                            "source_bound_recheck": recheck_report,
+                                                            "warnings": warnings})
     _json_write(_job_file(job, "captions-timeline-report.json"), {
         "version": "cinematic-captions-report-1",
         "phrase_count": len(dialogue.get("phrases") or []),
@@ -8082,7 +8425,7 @@ def _trajectory_for_render(points: list[dict], maximum: int = 4) -> list[dict]:
 
 
 def _sample_segment_crop(source: Path, segment: dict, info: dict, cancel=None, target_reference: dict | None = None,
-                         require_target: bool = False):
+                         require_target: bool = False, reference_box: dict | None = None):
     """Build a frequent, smoothed YuNet trajectory tied to the target reference."""
     if info.get("sample_aspect_ratio") not in ("1:1", "0:1", None, "N/A"):
         return None, "non-square-pixel source", [], {"sample_count": 0, "matched_count": 0, "coverage": 0.0}
@@ -8120,6 +8463,13 @@ def _sample_segment_crop(source: Path, segment: dict, info: dict, cancel=None, t
                 if target_reference:
                     if selected is not None:
                         observations.append({"time": round(point_time, 3), "detections": [selected], "match_reason": reason})
+                elif reference_box and detections:
+                    ranked = sorted(((
+                        _story_box_iou(detection, reference_box), detection)
+                        for detection in detections), key=lambda item: item[0], reverse=True)
+                    if ranked and (ranked[0][0] >= 0.10 or len(ranked) == 1):
+                        observations.append({"time": round(point_time, 3), "detections": [ranked[0][1]],
+                                             "match_reason": "scene_face_box_reference"})
                 else:
                     observations.append({"time": round(point_time, 3), "detections": detections})
             except Cancelled:
@@ -8316,7 +8666,7 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
         adaptive_foreground = False
         crop_details = {"sample_count": 0, "matched_count": 0, "coverage": 0.0,
                         "source_letterbox_detected": False, "target_reference_id": (target_reference or {}).get("id", "")}
-        if saved_anchor:
+        if saved_anchor and (external_anchor or crop_verified):
             saved_center = saved_anchor.get("crop_anchor_center") or [center_x, center_y]
             center_x, center_y = float(saved_center[0]), float(saved_center[1])
             trajectory = saved_anchor.get("trajectory") or []
@@ -8332,10 +8682,18 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
             sampled_center, crop_reason, trajectory, crop_details = _sample_segment_crop(
                 source, seg, source_info, cancel=cancel,
                 target_reference=None if context_anchor else target_reference,
-                require_target=require_target and not context_anchor)
+                require_target=require_target and not context_anchor,
+                reference_box=(crop_meta.get("face_box") if story_visual_contract and not context_anchor else None))
             if strict_vertical and sampled_center is None:
                 raise ValueError(f"Strict vertical crop unavailable for segment {seg.get('source_id')}: {crop_reason}")
-            safe_letterbox = sampled_center is None and not strict_vertical
+            safe_letterbox = sampled_center is None and not strict_vertical and not story_visual_contract
+            if sampled_center is None and story_visual_contract:
+                # Story remains a strict fullscreen 9:16 crop.  When the
+                # local face pass cannot prove a stable trajectory, retain
+                # the source scene's planned visual-subject center instead of
+                # inventing a letterbox/blurred fallback.
+                crop_reason = "source-backed visual subject center; local face refinement unavailable"
+                crop_details["composition_status"] = "NOT_PROVEN"
             if sampled_center is not None:
                 center_x, center_y = sampled_center
                 # The sampler has proved a named target track at frequent
@@ -8384,8 +8742,12 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
                                  "foreground_geometry": foreground_geometry,
                                  "target_subject": crop_meta.get("target_subject") or {},
                                  "anchor_class": anchor_class or "target_character",
-                                 "identity_status": (external_anchor or {}).get("identity_status", "NOT_MEASURED"),
-                                 "identity_credited": anchor_class != "context_face",
+                                 "identity_status": ((seg.get("visual_subject_evidence") or {}).get("status")
+                                                     if cinematic_story_plan else
+                                                     (external_anchor or {}).get("identity_status", "NOT_MEASURED")),
+                                 "identity_credited": ((seg.get("visual_subject_role") == "speaking_subject" and
+                                                        (seg.get("visual_subject_evidence") or {}).get("status") == "CONFIRMED")
+                                                       if cinematic_story_plan else anchor_class != "context_face"),
                                   "active_speaker_required": active_speaker_plan,
                                   "visual_subject_role": seg.get("visual_subject_role"),
                                   "visual_subject_evidence": seg.get("visual_subject_evidence"),

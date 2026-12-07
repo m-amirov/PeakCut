@@ -131,7 +131,8 @@ def cinematic_upload_video(video: UploadFile = File(...), options: str = Form("{
             raw = json.loads(options)
         except ValueError:
             raw = {}
-        return cinematic.create_job(ctx.uid(), path, video.filename or "source.mp4", raw if isinstance(raw, dict) else {})
+        return cinematic.create_job(ctx.uid(), path, video.filename or "source.mp4",
+                                    cinematic.story_product_options(raw))
     except ValueError as e:
         message = str(e)
         if "not enough room" in message.lower() or "almost full" in message.lower():
@@ -171,6 +172,10 @@ def cinematic_delete(jid: str):
 @router.post("/api/cinematic/jobs/{jid}/rebuild")
 def cinematic_rebuild(jid: str):
     try:
+        job = cinematic_or_404(jid)
+        options = job.get("effective_options") or job.get("options") or {}
+        if options.get("product_profile") != cinematic.STORY_PRODUCT_PROFILE:
+            raise ValueError("This is a historical edit. Import its source to create a new Cinematic Story.")
         return cinematic.rebuild(ctx.uid(), jid)
     except FileNotFoundError as e:
         raise HTTPException(404, str(e))
@@ -181,7 +186,14 @@ def cinematic_rebuild(jid: str):
 @router.post("/api/cinematic/jobs/{jid}/render")
 def cinematic_render_again(jid: str, body: dict = Body(default={})):
     try:
-        return cinematic.rerender(ctx.uid(), jid, body if isinstance(body, dict) else {})
+        job = cinematic_or_404(jid)
+        options = job.get("effective_options") or job.get("options") or {}
+        if options.get("product_profile") != cinematic.STORY_PRODUCT_PROFILE:
+            raise ValueError("This is a historical edit. Import its source to create a new Cinematic Story.")
+        changes = {key: body[key] for key in ("caption_style", "caption_size", "caption_position",
+                                             "caption_color", "caption_highlight_color", "visual_preset",
+                                             "effects_intensity_percent") if isinstance(body, dict) and key in body}
+        return cinematic.rerender(ctx.uid(), jid, changes)
     except FileNotFoundError as e:
         raise HTTPException(404, str(e))
     except ValueError as e:

@@ -78,7 +78,12 @@ def _semantic_search_limits() -> dict:
     }
 
 
+STORY_PRODUCT_PROFILE = "cinematic-story-v3"
+STORY_PRODUCT_PRESETS = {"natural_cinematic", "dark_cinematic", "film_look", "emotional", "phonk_aura"}
+
 DEFAULT_OPTIONS = {
+    "product_profile": "",
+    "mirror_video": False,
     "music_source": "auto",
     "music_track_id": "",
     "music_upload_id": "",
@@ -727,8 +732,47 @@ def _probe(path: Path) -> dict:
             "audio_streams": tracks}
 
 
+def story_product_options(options: dict | None) -> dict:
+    """Single public Story profile; historical jobs retain their settings."""
+    raw = options if isinstance(options, dict) else {}
+    preset = str(raw.get("visual_preset") or "natural_cinematic")
+    if preset not in STORY_PRODUCT_PRESETS:
+        preset = "natural_cinematic"
+    choice = {key: raw[key] for key in ("duration", "music_track_id",
+                                        "caption_style", "caption_color", "caption_highlight_color",
+                                        "caption_size", "caption_position", "effects_intensity_percent")
+              if key in raw}
+    choice.update({
+        "product_profile": STORY_PRODUCT_PROFILE, "mirror_video": True,
+        "edit_mode": "cinematic_story", "planning_mode": "stage6c5",
+        "semantic_director_v3": False, "semantic_director_only": False,
+        "ai_director_required": False, "ai_mode": "enabled", "ai_scene_selector": True,
+        "director_budget_usd": 0.20, "director_budget_permission": raw.get("director_budget_permission") is True,
+        "director_retry_attempts": 1, "edit_focus": "auto", "edit_focus_text": "",
+        "narrative_context_policy": "allow_dialogue_context",
+        # Existing neutral internal scoring profile. The conversation and AI
+        # choose content; the user does not choose a theme.
+        "atmosphere": "dramatic", "music_source": "library", "music_genre": "",
+        "music_start_offset": 0.0, "music_upload_id": "",
+        "visual_preset": preset, "beat_sync": True, "dynamic_zoom": True,
+        "color_grading": True, "smart_reframe": True, "smooth_transitions": True,
+        "transition_style": "auto", "speed_ramp": False,
+        "keep_original_dialogue": True, "audio_ducking": True,
+        "audio_mode": "dialogue_music", "audio_language": "ru", "audio_track_index": -1,
+        "speech_volume_db": 0.0, "music_volume_db": -5.5, "ducking_depth_db": 6.0,
+        "ducking_attack_ms": 80, "ducking_release_ms": 350,
+        "caption_mode": "all_dialogue", "caption_language": "ru",
+        "publication_metadata": {"enabled": True}, "export_metadata": {"language": "ru"},
+    })
+    return choice
+
+
 def normalize_options(options: dict | None) -> dict:
     raw = options if isinstance(options, dict) else {}
+    if raw.get("product_profile") == STORY_PRODUCT_PROFILE:
+        ordinal = raw.get("audio_track_index", -1)
+        raw = story_product_options(raw)
+        raw["audio_track_index"] = ordinal
     out = dict(DEFAULT_OPTIONS)
     out.update({k: raw[k] for k in DEFAULT_OPTIONS if k in raw})
     if out["music_source"] not in ("auto", "library", "upload", "original_audio"):
@@ -1040,6 +1084,18 @@ def validate_video(path: Path) -> dict:
 
 
 def _selected_audio_stream(source_info: dict, options: dict) -> dict | None:
+    if options.get("product_profile") == STORY_PRODUCT_PROFILE:
+        streams = source_info.get("audio_streams") or []
+        # ISO-639-2 'rus' is common in MKV. Never silently choose the first
+        # English/unknown track when Russian was requested.
+        russian = [row for row in streams if isinstance(row, dict) and
+                   (str(row.get("language") or "").lower().split("-")[0] in {"ru", "rus", "russian"} or
+                    (str(row.get("language") or "").lower() in {"", "und", "unknown"} and
+                     re.search(r"русск|\brussian\b|\brus\b",
+                               str(row.get("title") or ""), re.IGNORECASE)))]
+        if not russian:
+            raise ValueError("Russian audio track not found. Import a source with Russian audio or correct its track metadata.")
+        return dict(russian[0])
     return cinematic_stage6c.select_audio_stream(source_info.get("audio_streams") or [],
                                                   options.get("audio_track_index", -1),
                                                   options.get("audio_language", ""))
@@ -3338,6 +3394,18 @@ def choose_music(options: dict, duration: float, record_usage: bool = True) -> t
         if options["music_start_offset"] >= track["analysis"]["duration"]:
             options["music_start_offset"] = 0.0
             warnings.append("Music start offset exceeded the selected track; it was reset to 0 seconds.")
+        if options.get("product_profile") == STORY_PRODUCT_PROFILE:
+            if float(track["analysis"]["duration"]) + 0.05 < duration:
+                raise ValueError("The selected library track is shorter than the edit duration.")
+            if record_usage:
+                items = _library()
+                for item in items:
+                    if item.get("id") == track["id"]:
+                        item["use_count"] = int(item.get("use_count") or 0) + 1
+                        item["last_used"] = _now()
+                        item["analysis"] = track["analysis"]
+                        break
+                _save_library(items)
         return {"track_id": track["id"], "path": str(path), "title": track.get("title", path.stem), "license": track.get("license", {}),
                 "analysis": track["analysis"]}, "Manually selected from the local music library.", warnings
     tags = ATMOSPHERE_TAGS.get(options["atmosphere"], set())
@@ -5002,9 +5070,10 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
                                  bool(semantic_notes.get("recommendations") or
                                       semantic_notes.get("director_sequence") or
                                       semantic_notes.get("sequence")))
+    product_story = options.get("product_profile") == STORY_PRODUCT_PROFILE
     local_story = (options.get("edit_mode") == "cinematic_story" and
                    not _is_active_speaker_vertical_story(options) and
-                   (bool(options.get("_cinematic_story_local_selection")) or
+                   (product_story or bool(options.get("_cinematic_story_local_selection")) or
                     (str(options.get("ai_mode") or "disabled").lower() == "disabled" and
                      not options.get("semantic_director_only") and
                      not has_source_bound_ai_notes)))
@@ -5013,6 +5082,22 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
     story_semantic_source_blocks = semantic_blocks
     if local_story:
         conversation_candidates = _story_conversation_arc_candidates(events, semantic_blocks, duration, limit=12)
+        if product_story and _final_director_response_is_valid(semantic_notes, allow_cached=True):
+            # Validated AI may rank entire source-bound conversations, but
+            # never splice its disjoint recommendations into the timeline.
+            validation = _event_recommendation_validation(
+                semantic_notes, events, allowed_event_ids=semantic_notes.get("director_candidate_event_ids") or [],
+                allow_legacy_source_id=False)
+            if validation.get("status") == "PASS":
+                scores = validation["recommendations"]
+                for _arc, report in conversation_candidates:
+                    ids = report.get("event_ids") or []
+                    report["ai_conversation_score"] = round(sum(float(scores.get(value, {}).get("score", 0))
+                                                              for value in ids) / max(1, len(ids)), 4)
+                conversation_candidates.sort(key=lambda item: -item[1]["ai_conversation_score"])
+        if product_story and not conversation_candidates:
+            raise InsufficientSuitableFootage("Cinematic Story requires a complete Russian dialogue context.",
+                                              diagnostics={"reason": "no_complete_dialogue_conversation"})
         if not conversation_candidates:
             arc, conversation_report = [], {"status": "NOT_FOUND", "reason": "no compact complete dialogue window"}
             # A source with no objective speech is still eligible for a
@@ -5864,6 +5949,9 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
             "strict_vertical_required": bool(_is_character_edit(options) and target_reference),
             "timeline_version": TIMELINE_VERSION, "timeline_diagnostics": timeline_diagnostics,
             "edit_mode": options.get("edit_mode"), "pacing_profile": profile,
+            "product_profile": options.get("product_profile", ""),
+            "conversation_ai_score": (conversation_report.get("ai_conversation_score")
+                                      if product_story and local_story else None),
             "semantic_concept": concept, "target_character": target_character or ((semantic_notes or {}).get("target_character", "") if isinstance(semantic_notes, dict) else ""),
             "semantic_provenance": (semantic_notes or {}).get("semantic_provenance") if isinstance(semantic_notes, dict) else None,
             "director_version": (semantic_notes or {}).get("director_version") if isinstance(semantic_notes, dict) else None,
@@ -8822,6 +8910,7 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
     # plans carry dialogue/role provenance and are held to the no-fallback
     # composition contract below.
     story_visual_contract = cinematic_story_plan and (
+        options.get("product_profile") == STORY_PRODUCT_PROFILE or
         str(plan.get("semantic_status") or "") in {"local_conversation", "local_visual", "ai_semantic", "ai_character"} or
         any(bool(row.get("visual_subject_role")) for row in plan.get("segments") or []))
     external_plan = _is_narrative_character_edit(options) and bool(plan.get("external_director"))
@@ -8992,7 +9081,10 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
                          if adaptive_foreground else "(H-h)/2")
             filters.append(video_chain + f",split=2[bg{i}][fg{i}];[bg{i}]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=20:10,eq=brightness=-0.08[bgf{i}];[fg{i}]{foreground_scale},format=rgba[fgf{i}];[bgf{i}][fgf{i}]overlay=x='{overlay_x}':y='{overlay_y}',{eq},setsar=1[v{i}]")
         else:
-            filters.append(video_chain + f",{scale},{crop},{eq},{effect_graph},setsar=1[v{i}]")
+            # Mirror after source-space crop/tracking. Subtitles are burned
+            # in a separate pass and must never be mirrored.
+            mirror = ",hflip" if options.get("mirror_video") is True else ""
+            filters.append(video_chain + f",{scale},{crop},{eq},{effect_graph}{mirror},setsar=1[v{i}]")
         video_labels.append((f"v{i}", float(seg["timeline_out"]) - float(seg["timeline_in"])))
         retain_audio = options.get("audio_mode") in {"dialogue_intro_music", "music_key_dialogue", "dialogue_music", "original_audio"} or options["keep_original_dialogue"]
         if retain_audio and source_has_audio:
@@ -9139,6 +9231,8 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
     output.parent.mkdir(parents=True, exist_ok=True)
     render_contract = {"timeline_version": plan.get("timeline_version", TIMELINE_VERSION),
                        "fps": FPS, "planned_duration": round(planned_duration, 3),
+                       "mirror_video": bool(options.get("mirror_video")),
+                       "product_profile": options.get("product_profile", ""),
                        "transition_source": "edit-plan.json",
                        "strict_vertical_required": bool(strict_vertical),
                        "active_speaker_vertical_required": bool(active_speaker_plan),
@@ -9168,7 +9262,9 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
         "individual_effects": {key: bool(options.get(key)) for key in cinematic_finishing.EFFECT_KEYS.values()},
         "rows": effects_rows, "random_distortions": False, "subtitle_filter_isolated": True,
         "quality_policy": {"micro_zoom": "only_with_saved_or_measured_strict_crop",
-                            "no_mirroring": True, "no_letterbox_or_blur_for_narrative_character": bool(strict_vertical)},
+                            "no_mirroring": not bool(options.get("mirror_video")),
+                            "mirror_video": bool(options.get("mirror_video")),
+                            "no_letterbox_or_blur_for_narrative_character": bool(strict_vertical)},
     })
     # Render into a unique candidate and publish only after the complete
     # encode, caption pass and music fingerprint check succeed.  A repeat
@@ -9768,6 +9864,10 @@ def create_job(uid: str, source_path: Path, filename: str, options: dict | None 
     storage.ensure_capacity(source_path)
     info = validate_video(source_path)
     opts = normalize_options(options)
+    if opts.get("product_profile") == STORY_PRODUCT_PROFILE:
+        _selected_audio_stream(info, opts)
+        if not opts.get("music_track_id"):
+            raise ValueError("Choose a track from the local music library first.")
     music, reason, warnings = choose_music(opts, opts["duration"])
     selected = {}
     music_required = False
@@ -11425,6 +11525,10 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
             return {"status": "blocked", "calls": 0, "tokens": 0, "semantic": True,
                     "failure_kind": "LOCAL_CONVERSATION_NOT_READY",
                     "error": "No exact-duration connected conversation has passed the production planner; no AI request was made."}
+    if options.get("product_profile") == STORY_PRODUCT_PROFILE and not _story_conversation_arc_candidates(
+            events, semantic_blocks, float(options.get("duration") or 45), limit=1):
+        return {"status": "blocked", "calls": 0, "tokens": 0, "failure_kind": "NO_DIALOGUE_CONTEXT",
+                "error": "No complete source-bound conversation was found; no AI request was made."}
     payloads = _build_compact_ai_payloads(job, events, options, music_analysis, music,
                                           semantic_blocks=semantic_blocks,
                                           candidate_limit=AI_DISCOVERY_MAX_EVENTS)
@@ -11596,8 +11700,16 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
         retrieved_events = list((global_report or {}).get("confirmed_event_ids") or [])
         local_story_ids = []
         if options.get("edit_mode") == "cinematic_story" and not _is_active_speaker_vertical_story(options):
-            local_arc, _local_report = _story_conversation_arc(events, semantic_blocks,
-                                                               float(options.get("duration") or 30))
+            if options.get("product_profile") == STORY_PRODUCT_PROFILE:
+                arcs = _story_conversation_arc_candidates(events, semantic_blocks,
+                                                          float(options.get("duration") or 45), limit=12)
+                arcs.sort(key=lambda item: -sum(float(recs.get(value, {}).get("score", 0))
+                                               for value in item[1].get("event_ids") or []) /
+                          max(1, len(item[1].get("event_ids") or [])))
+                local_arc = arcs[0][0] if arcs else []
+            else:
+                local_arc, _local_report = _story_conversation_arc(events, semantic_blocks,
+                                                                   float(options.get("duration") or 30))
             local_story_ids = list(dict.fromkeys(str(row.get("id")) for row in local_arc
                                                  if row.get("id")))
         director_limit = 8 if (_is_character_edit(options) or _is_active_speaker_vertical_story(options)) else 4
@@ -12066,7 +12178,8 @@ def quality_gate(plan: dict, output: Path, captions_timeline: Path | None = None
     crop_valid = _crop_trajectory_valid(crop_rows)
     checks["crop_trajectory"] = crop_valid
     story_contract = (str(plan.get("edit_mode") or "") == "cinematic_story" and not active_speaker_required and
-                      (str(plan.get("semantic_status") or "") in {"local_conversation", "local_visual", "ai_semantic", "ai_character"} or
+                      (plan.get("product_profile") == STORY_PRODUCT_PROFILE or
+                       str(plan.get("semantic_status") or "") in {"local_conversation", "local_visual", "ai_semantic", "ai_character"} or
                        any(bool(row.get("visual_subject_role")) for row in plan.get("segments") or [])))
     if story_contract:
         modes = [str(row.get("mode") or "") for row in (crop_rows or [])]
@@ -12085,6 +12198,11 @@ def quality_gate(plan: dict, output: Path, captions_timeline: Path | None = None
             technical_errors.append("cinematic_story_visual_subject_role")
         if not checks["cinematic_story_filter_graph"]:
             technical_errors.append("cinematic_story_forbidden_filter_graph")
+        if plan.get("product_profile") == STORY_PRODUCT_PROFILE:
+            checks["cinematic_story_mirror"] = (render_contract.get("mirror_video") is True and
+                len(re.findall(r"(?<![A-Za-z])hflip(?=[,;\[])", filter_graph)) == len(plan.get("segments") or []))
+            if not checks["cinematic_story_mirror"]:
+                technical_errors.append("cinematic_story_mirror_not_applied")
     coverage = character_coverage_report(plan, crop_rows)
     if active_speaker_required:
         modes = [str(row.get("mode") or "") for row in (crop_rows or [])]

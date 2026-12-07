@@ -138,7 +138,7 @@ def cinematic_upload_video(video: UploadFile = File(...), options: str = Form("{
         if "not enough room" in message.lower() or "almost full" in message.lower():
             raise HTTPException(507, message)
         raise HTTPException(400, message)
-    except RuntimeError as e:
+    except (RuntimeError, FileNotFoundError) as e:
         raise HTTPException(400, str(e))
     finally:
         path.unlink(missing_ok=True)

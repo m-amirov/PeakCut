@@ -51,6 +51,7 @@ def main() -> int:
             return 1
         runs = [("permissions", ["tests/test_permissions.py", BASE, str(ROOT), sys.executable]),
                 ("cinematic edit engine: media, music, plan and decode", ["tests/test_cinematic.py"]),
+                ("cinematic single Russian Story product profile", ["tests/test_cinematic_story_product.py"]),
                 ("cinematic strict vertical active-speaker contract", ["tests/test_cinematic_active_speaker.py"]),
                 ("cinematic Stage 6B: director modes, pacing and caption remap", ["tests/test_cinematic_stage6b.py"]),
                 ("cinematic Stage 6B.4: duration capacity, timeline contract and fail-closed gate", ["tests/test_cinematic_duration.py"]),

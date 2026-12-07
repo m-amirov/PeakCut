@@ -1,6 +1,10 @@
 """Public single-profile contract; no provider calls or real media needed."""
 import unittest
-from studio import cinematic, cinematic_finishing
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+from fastapi import HTTPException
+from studio import cinematic, cinematic_api, cinematic_finishing
 
 
 class StoryProductTests(unittest.TestCase):
@@ -46,6 +50,36 @@ class StoryProductTests(unittest.TestCase):
         self.assertEqual(cinematic._selected_audio_stream({"audio_streams": streams}, o)["audio_ordinal"], 1)
         with self.assertRaises(ValueError):
             cinematic._selected_audio_stream({"audio_streams": streams[:1]}, o)
+
+    def test_public_upload_normalizes_legacy_modes_and_retains_consent(self):
+        with TemporaryDirectory() as tmp:
+            incoming = Path(tmp) / "incoming.mkv"
+            incoming.write_bytes(b"fixture")
+            from types import SimpleNamespace
+            with patch.object(cinematic_api, "_cinematic_upload", return_value=incoming), \
+                 patch.object(cinematic_api.ctx, "uid", return_value="u_local"), \
+                 patch.object(cinematic, "create_job", return_value={"id": "test"}) as create:
+                cinematic_api.cinematic_upload_video(SimpleNamespace(filename="film.mkv"),
+                    '{"edit_mode":"action_edit","audio_mode":"music_only","music_track_id":"trk-x","director_budget_permission":true}')
+                options = cinematic.normalize_options(create.call_args.args[3])
+                self.assertEqual(options["edit_mode"], "cinematic_story")
+                self.assertEqual(options["audio_mode"], "dialogue_music")
+                self.assertTrue(options["director_budget_permission"])
+                self.assertEqual(options["director_budget_usd"], 0.20)
+            self.assertFalse(incoming.exists())
+
+    def test_historical_edit_cannot_reenter_removed_public_mode(self):
+        with patch.object(cinematic_api, "cinematic_or_404", return_value={"options": {"edit_mode": "action_edit"}}), \
+             patch.object(cinematic, "rebuild") as rebuild:
+            with self.assertRaises(HTTPException) as err:
+                cinematic_api.cinematic_rebuild("cin-old")
+            self.assertEqual(err.exception.status_code, 409)
+            rebuild.assert_not_called()
+
+    def test_missing_events_cannot_fall_back_to_legacy_shot_planner(self):
+        options = cinematic.normalize_options(cinematic.story_product_options({"duration": 45}))
+        with self.assertRaises(cinematic.InsufficientSuitableFootage):
+            cinematic.make_plan(Path("film.mkv"), {"duration": 100}, [], options, None, None, "", [], events=[])
 
     def test_presets_have_distinct_render_grades_or_effects(self):
         grades = set()

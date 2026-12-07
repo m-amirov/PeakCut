@@ -3977,7 +3977,17 @@ function cePreviewCaption() {
     node.style.fontSize=preview ? `${Math.max(14, o.caption_size/4.5)}px` : "17px";
     node.style.webkitTextStroke=`${a.stroke/3}px #111`; node.style.paintOrder="stroke fill";
     node.style.textShadow="0 2px 3px #000";
-    const hi=node.querySelector("span"); if (hi) hi.style.color=key === "movie_original" ? `#${o.caption_color}` : `#${o.caption_highlight_color}`;
+    const hi=node.querySelector("span"); if (hi) {
+      hi.style.color=key === "movie_original" ? `#${o.caption_color}` : `#${o.caption_highlight_color}`;
+      hi.style.display="inline-block";
+      hi.style.transform=key==="aura_phonk"?"scale(1.10)":key==="dynamic"?"scale(1.08)":"none";
+      hi.style.textDecoration="none";
+      if(preview && typeof hi.animate==="function" && !window.matchMedia("(prefers-reduced-motion: reduce)").matches){
+        hi.getAnimations().forEach(a=>a.cancel());
+        if(key==="cinematic") hi.animate([{color:`#${o.caption_color}`},{color:`#${o.caption_highlight_color}`}],{duration:420});
+        if(key==="aura_phonk" || key==="dynamic") hi.animate([{transform:"scale(1)"},{transform:hi.style.transform},{transform:"scale(1)"}],{duration:340});
+      }
+    }
   };
   paint(p,o.caption_style,true); p.style.top=({top:"15%",middle:"49%",bottom:"77%"})[o.caption_position] || "77%";
   $$("#ce_style_cards [data-ce=caption-style]").forEach(b=>{const selected=b.dataset.id===o.caption_style; b.setAttribute("aria-pressed",String(selected)); b.style.borderColor=selected?"#16a34a":"var(--border)"; paint(b.querySelector(".ce-style-example"),b.dataset.id,false);});

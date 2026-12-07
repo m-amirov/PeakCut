@@ -989,6 +989,8 @@ def _ai_cache_key(options: dict | None) -> str:
         "music_source": value.get("music_source"), "music_track_id": value.get("music_track_id"),
         "music_start_offset": value.get("music_start_offset"),
     }
+    if value.get("product_profile") == STORY_PRODUCT_PROFILE:
+        payload["product_profile"] = STORY_PRODUCT_PROFILE
     return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")).hexdigest()
 
 
@@ -5952,6 +5954,8 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
             "product_profile": options.get("product_profile", ""),
             "conversation_ai_score": (conversation_report.get("ai_conversation_score")
                                       if product_story and local_story else None),
+            "ai_conversation_ranking_used": bool(product_story and local_story and
+                                                  (conversation_report.get("ai_conversation_score") or 0) > 0),
             "semantic_concept": concept, "target_character": target_character or ((semantic_notes or {}).get("target_character", "") if isinstance(semantic_notes, dict) else ""),
             "semantic_provenance": (semantic_notes or {}).get("semantic_provenance") if isinstance(semantic_notes, dict) else None,
             "director_version": (semantic_notes or {}).get("director_version") if isinstance(semantic_notes, dict) else None,
@@ -6014,6 +6018,9 @@ def make_plan(source: Path, source_info: dict, scenes: list[dict], options: dict
             f"Insufficient suitable footage for a {int(options['duration'])} second edit: the source is only "
             f"{float(source_info['duration']):.1f} seconds long. Choose a shorter edit or change the edit focus."
         )
+    if options.get("product_profile") == STORY_PRODUCT_PROFILE and not events:
+        raise InsufficientSuitableFootage("Cinematic Story requires a source-bound dialogue event index.",
+                                          diagnostics={"reason": "missing_event_index"})
     if events:
         return _make_semantic_plan(source, source_info, scenes, events, options, music, music_analysis, reason, warnings,
                                    ai_notes, cancel=cancel, progress=progress, search_limits=search_limits)
@@ -11099,6 +11106,17 @@ def _build_compact_ai_payloads(job: dict, events: list[dict], options: dict,
     blocks = semantic_blocks if isinstance(semantic_blocks, list) else cinematic_stage6d.build_semantic_blocks(events, scenes, [])
     semantic_by_event = _semantic_block_by_event(blocks)
     candidates = _event_candidates(events, candidate_limit)
+    if options.get("product_profile") == STORY_PRODUCT_PROFILE:
+        arcs = _story_conversation_arc_candidates(events, blocks, float(options.get("duration") or 45), limit=12)
+        chosen_ids = set()
+        for arc, _report in arcs:
+            ids = {str(event.get("id")) for event in arc}
+            # Preserve a complete candidate window; do not chop it to a
+            # transport limit and then present it as a connected conversation.
+            if len(chosen_ids | ids) <= candidate_limit:
+                chosen_ids.update(ids)
+        if chosen_ids:
+            candidates = [event for event in events if str(event.get("id")) in chosen_ids]
     active_story = _is_active_speaker_vertical_story(options)
     active_index = options.get("_active_speaker_index") if active_story else None
     active_intervals_by_block = {}

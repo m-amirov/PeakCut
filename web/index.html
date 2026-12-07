@@ -3818,110 +3818,53 @@ document.addEventListener("change", async e => {
 });
 
 function ceTrackLabel(t) { return `${t.title || t.file_name || "Untitled"}${t.artist ? ` · ${t.artist}` : ""}${t.license?.status !== "confirmed" ? ` · ${tr("cinematic.license_unknown", "Licence unknown — excluded from Auto")}` : ""}`; }
-function ceFormSnapshot() {
-  return CinematicUI.captureForm($("#cinematic"));
-}
+function ceFormSnapshot() { return CinematicUI.captureForm($("#cinematic")); }
 function ceRestoreFormSnapshot(state) {
-  if (!state) return;
-  CinematicUI.restoreForm($("#cinematic"), state);
-  const source = $("#ce_video")?.files?.[0];
-  if (source) cePreviewVideo(source);
-  const musicSource = $("#ce_music_source")?.value || "auto";
-  if ($("#ce_track_wrap")) $("#ce_track_wrap").hidden = musicSource !== "library";
-  if ($("#ce_upload_wrap")) $("#ce_upload_wrap").hidden = musicSource !== "upload";
-  if ($("#ce_save_wrap")) $("#ce_save_wrap").hidden = musicSource !== "upload";
-  if ($("#ce_focus_text_wrap")) $("#ce_focus_text_wrap").hidden = $("#ce_focus")?.value === "auto" && $("#ce_edit_mode")?.value !== "narrative_character_edit";
+  if (state) CinematicUI.restoreForm($("#cinematic"), state);
+  const source = $("#ce_video")?.files?.[0]; if (source) cePreviewVideo(source);
   cePreviewCaption();
 }
+function ceText(ru, en) { return UI_LOCALE === "ru" ? ru : en; }
 function drawCinematic(preserveForm = false) {
   const box = $("#cinematic"); if (!box) return;
-  const formState = preserveForm ? ceFormSnapshot() : null;
-  const ce = S.ce, tracks = ce.tracks || [], filters = ce.filters || {};
-  const source = $("#ce_music_source")?.value || "auto";
-  const query = $("#ce_lib_query")?.value || filters.q || "";
-  const trackOptions = tracks.map(t => `<option value="${esc(t.id)}">${esc(ceTrackLabel(t))}</option>`).join("");
+  const state = preserveForm ? ceFormSnapshot() : null;
+  const ce = S.ce, tracks = [...(ce.tracks || [])].sort((a,b) => Number(b.last_used || 0) - Number(a.last_used || 0));
+  const trackOptions = tracks.map(t => `<option value="${esc(t.id)}">${esc(t.title || t.file_name)}${t.duration ? ` · ${fmt(t.duration)}` : ""}</option>`).join("");
+  const styles = [["cinematic","Cinematic"],["aura_phonk","Aura / Phonk"],["dynamic",ceText("Динамичный","Dynamic")],["movie_original",ceText("Кино","Movie original")]];
   box.innerHTML = `<div class="cin-grid">
-    <section class="card cin-form"><h2>${tr("cinematic.title", "Cinematic Edit")}</h2><p class="cin-note">${tr("cinematic.note", "Upload one MP4, MKV or MOV. PeakCut keeps the source, detects scenes locally and writes a repeatable edit plan.")}</p>
+    <section class="card cin-form"><h2>Cinematic Story + AI</h2>
+      <p class="cin-note">${ceText("Связный сюжет, полноэкранный 9:16, русский диалог и субтитры, музыка из библиотеки. Зеркалирование включено.","Connected story, fullscreen 9:16, Russian dialogue and captions, library music. Mirroring enabled.")}</p>
       <div class="fields">
         <label class="wide">${tr("cinematic.source", "Source video")}<input id="ce_video" type="file" accept="video/mp4,video/quicktime,video/x-matroska,.mp4,.mov,.mkv"></label>
-        <label>${tr("cinematic.music_source", "Music source")}<select id="ce_music_source"><option value="auto">${tr("cinematic.auto", "Auto")} — ${tr("cinematic.confirmed_local", "confirmed local library only")}</option><option value="library">${tr("cinematic.library_choose", "Library — choose a track")}</option><option value="upload">${tr("cinematic.upload_music", "Upload — use this file for this edit")}</option><option value="original_audio">${tr("cinematic.original_audio", "Original Audio")} — ${tr("cinematic.no_music", "no music")}</option></select></label>
-        <label>${tr("cinematic.planning_mode", "Planning mode")}<select id="ce_planning_mode"><option value="stage6c5">${tr("cinematic.stage6c5_stable", "Stable Stage 6C.5")}</option><option value="semantic_director">${tr("cinematic.semantic_director_experimental", "Experimental Semantic Director (explicit opt-in)")}</option></select></label>
-        <label>${tr("cinematic.edit_mode", "Edit mode")}<select id="ce_edit_mode"><option value="cinematic_story">${tr("cinematic.story", "Cinematic Story")}</option><option value="character_edit">${tr("cinematic.character", "Character Edit")}</option><option value="narrative_character_edit">${tr("cinematic.narrative_character", "Narrative Character Edit")}</option><option value="action_edit">${tr("cinematic.action", "Action Edit")}</option><option value="emotional_edit">${tr("cinematic.emotional", "Emotional Edit")}</option><option value="phonk_aura">${tr("cinematic.phonk", "Phonk / Aura Edit")}</option></select></label>
-        <label>${tr("cinematic.context_policy", "Narrative context frames")}<select id="ce_context_policy"><option value="strict_target_only">${tr("cinematic.context_strict", "Target only")}</option><option value="allow_dialogue_context">${tr("cinematic.context_dialogue", "Allow dialogue context")}</option></select></label>
-        <label>${tr("cinematic.atmosphere", "Atmosphere")}<select id="ce_atmosphere"><option value="dramatic">${tr("cinematic.atmosphere_values", "Dramatic")}</option><option value="dark_cinematic">${tr("cinematic.dark_cinematic", "Dark Cinematic")}</option><option value="emotional">${tr("cinematic.emotional_value", "Emotional")}</option><option value="epic">${tr("cinematic.epic", "Epic")}</option><option value="natural_film">${tr("cinematic.natural_film", "Natural Film")}</option><option value="phonk">${tr("cinematic.phonk_value", "Phonk")}</option></select></label>
-        <label>${tr("cinematic.music_genre", "Music genre")}<select id="ce_genre"><option value="">${tr("cinematic.auto_atmosphere", "Auto by atmosphere")}</option><option>cinematic</option><option>epic</option><option>dramatic</option><option>dark</option><option>emotional</option><option>ambient</option><option>action</option><option>phonk</option></select></label>
-        <label id="ce_track_wrap">${tr("cinematic.music_track", "Music track")}<select id="ce_track">${trackOptions || `<option value="">${tr("cinematic.library_empty", "Library is empty")}</option>`}</select></label>
-        <label id="ce_upload_wrap" hidden>${tr("cinematic.music_file", "Music file")}<input id="ce_music_file" type="file" accept="audio/mpeg,audio/wav,audio/mp4,audio/flac,audio/ogg,.mp3,.wav,.m4a,.flac,.ogg"><span class="cin-note">${tr("cinematic.upload_note", "Upload is used only for this edit unless saved below.")}</span></label><label id="ce_save_wrap" hidden style="flex-direction:row;align-items:center;color:var(--text)"><input id="ce_save_upload" type="checkbox"> ${tr("cinematic.save_upload", "Also save this upload in Music Library")}</label>
+        <label>${tr("cinematic.music_track", "Music track")}<select id="ce_track">${trackOptions || `<option value="">${tr("cinematic.library_empty", "Library is empty")}</option>`}</select></label>
         <label>${tr("cinematic.duration", "Duration")}<select id="ce_duration"><option>15</option><option>30</option><option selected>45</option><option>60</option></select></label>
-        <label>${tr("cinematic.visual_preset", "Visual preset")}<select id="ce_visual_preset"><option value="off">${tr("cinematic.preset_off", "Off")}</option><option value="natural_cinematic" selected>${tr("cinematic.preset_natural", "Natural Cinematic")}</option><option value="dark_cinematic">${tr("cinematic.preset_dark", "Dark Cinematic")}</option><option value="emotional">${tr("cinematic.preset_emotional", "Emotional")}</option><option value="phonk_aura">${tr("cinematic.preset_phonk", "Phonk / Aura")}</option><option value="film_look">${tr("cinematic.preset_film", "Film Look")}</option></select></label>
-        <label>${tr("cinematic.intensity", "Effects intensity")} <input id="ce_effect_percent" type="range" min="0" max="100" step="1" value="25"><output id="ce_effect_percent_value">25%</output></label>
-        <label>${tr("cinematic.edit_focus", "Edit Focus")}<select id="ce_focus"><option value="auto">${tr("cinematic.auto", "Auto")}</option><option value="character">${tr("cinematic.character_description", "Character name or description")}</option><option value="event">${tr("cinematic.specific_event", "Specific event")}</option><option value="emotional">${tr("cinematic.emotional_moment", "Emotional moment")}</option><option value="action">${tr("cinematic.action_sequence", "Action sequence")}</option></select></label>
-        <label id="ce_focus_text_wrap" hidden>${tr("cinematic.focus_description", "Focus description")}<input id="ce_focus_text" type="text" maxlength="240" placeholder="e.g. Guy chooses to become a hero"></label>
-        <div id="ce_reference_wrap" class="wide" hidden><div>${tr("cinematic.reference_frames", "Character reference frames")}</div><p class="cin-note">${tr("cinematic.reference_note", "Choose 2–12 frames directly from the source video; clothing and colour are not identity proof.")}</p><div id="ce_reference_picker" class="cin-note"></div></div>
-        <label>${tr("cinematic.audio_language", "Audio language")}<select id="ce_audio_language"><option value="">${tr("cinematic.auto", "Auto")}</option><option value="ru">Русский</option><option value="en">English</option></select></label>
-        <label>${tr("cinematic.audio_track", "Audio track")}<select id="ce_audio_track"><option value="-1">${tr("cinematic.auto_track", "Auto by language")}</option><option value="0">${tr("cinematic.russian_track", "Track 0 · Russian / DUB")}</option><option value="1">${tr("cinematic.english_track", "Track 1 · English / Original")}</option></select></label>
-        <label>${tr("cinematic.music_offset", "Music start offset")}<input id="ce_offset" type="number" min="0" step="0.1" value="0"> ${tr("common.seconds", "seconds")}</label>
-        <label>${tr("cinematic.ai_mode", "AI Director mode")}<select id="ce_ai_mode"><option value="disabled">${tr("cinematic.ai_disabled", "AI Disabled · local planning")}</option><option value="enabled">${tr("cinematic.ai_enabled", "AI Enabled · Discovery + Director")}</option><option value="cached">${tr("cinematic.ai_cached", "Cached AI · compatible cache only")}</option></select></label>
-        <label>${tr("cinematic.discovery_model", "Discovery model")}<select id="ce_discovery_model"><option value="google/gemini-3.1-flash-lite" selected>Gemini 3.1 Flash Lite</option><option value="google/gemini-3-flash-preview">Gemini 3 Flash Preview</option></select></label>
-        <label>${tr("cinematic.director_model", "Director model")}<select id="ce_director_model"><option value="google/gemini-3.1-pro-preview" selected>Gemini 3.1 Pro Preview</option><option value="google/gemini-3-flash-preview">Gemini 3 Flash Preview</option><option value="google/gemini-3.5-flash">Gemini 3.5 Flash</option></select></label>
-        <label>${tr("cinematic.director_budget", "Budget per edit, USD")}<input id="ce_director_budget" type="number" min="0" max="0.20" step="0.01" value="0.20"></label>
-        <label>${tr("cinematic.audio_mode", "Audio mode")}<select id="ce_audio_mode"><option value="music_only">${tr("cinematic.music_only", "Music Only")}</option><option value="dialogue_music" selected>${tr("cinematic.dialogue_music", "Dialogue + Background Music")}</option><option value="dialogue_intro_music">${tr("cinematic.dialogue_intro", "Dialogue Intro + Music")}</option><option value="music_key_dialogue">${tr("cinematic.key_dialogue", "Music + Key Dialogue")}</option><option value="original_audio">${tr("cinematic.original_audio", "Original Audio")}</option></select></label>
-        <label>${tr("cinematic.voice_volume", "Original audio volume, dB")}<input id="ce_voice_volume" type="number" min="-12" max="6" step="0.5" value="0"></label>
-        <label>${tr("cinematic.music_volume", "Background music volume, dB")}<input id="ce_music_volume" type="number" min="-30" max="6" step="0.5" value="-5.5"></label>
-        <label>${tr("cinematic.ducking_depth", "Music ducking profile")}<select id="ce_ducking_depth"><option value="3">${tr("cinematic.ducking_light", "Light ducking · 3 dB")}</option><option value="6" selected>${tr("cinematic.ducking_balanced", "Balanced · 6 dB")}</option><option value="10">${tr("cinematic.ducking_voice", "Voice priority · 10 dB")}</option></select></label>
-        <label>${tr("cinematic.caption_mode", "Caption Mode")}<select id="ce_caption_mode"><option value="off">${tr("cinematic.off", "Off")}</option><option value="dialogue_only">${tr("cinematic.dialogue_only", "Dialogue only")}</option><option value="key_dialogue">${tr("cinematic.key_dialogue_value", "Key dialogue")}</option><option value="all_dialogue" selected>${tr("cinematic.all_dialogue", "All retained dialogue")}</option></select></label>
-        <label>${tr("cinematic.caption_style", "Caption Style")}<select id="ce_caption_style"><option value="cinematic">Cinematic</option><option value="aura_phonk">${tr("cinematic.aura_phonk", "Aura / Phonk")}</option><option value="dynamic">${tr("cinematic.dynamic", "Dynamic")}</option><option value="movie_original">${tr("cinematic.movie_original", "Movie Original")}</option></select></label>
-        <label>${tr("cinematic.caption_language", "Caption Language")}<select id="ce_caption_language"><option value="en">English</option><option value="ru" selected>Russian</option><option value="ar">Arabic</option></select></label>
+        <label>${tr("cinematic.visual_preset", "Visual preset")}<select id="ce_visual_preset"><option value="natural_cinematic">${tr("cinematic.preset_natural", "Natural Cinematic")}</option><option value="dark_cinematic">${tr("cinematic.preset_dark", "Dark Cinematic")}</option><option value="emotional">${tr("cinematic.preset_emotional", "Emotional")}</option><option value="phonk_aura">${tr("cinematic.preset_phonk", "Phonk / Aura")}</option><option value="film_look">${tr("cinematic.preset_film", "Film Look")}</option></select></label>
+        <label>${tr("cinematic.intensity", "Effects intensity")}<input id="ce_effect_percent" type="range" min="0" max="100" step="1" value="25"><output id="ce_effect_percent_value">25%</output></label>
         <label>${tr("cinematic.caption_size", "Caption size")}<input id="ce_caption_size" type="number" min="60" max="140" step="1" value="96"></label>
         <label>${tr("cinematic.caption_position", "Caption position")}<select id="ce_caption_position"><option value="bottom">${tr("cinematic.bottom_safe", "Bottom safe zone")}</option><option value="middle">${tr("cinematic.middle", "Middle")}</option><option value="top">${tr("cinematic.top_safe", "Top safe zone")}</option></select></label>
-        <label>${tr("cinematic.caption_color", "Caption colour")}<input id="ce_caption_color" type="text" value="FFF8EE" pattern="[0-9A-Fa-f]{6}" maxlength="6"></label>
-        <label>${tr("cinematic.highlight_color", "Highlight colour")}<input id="ce_caption_highlight" type="text" value="FFD27A" pattern="[0-9A-Fa-f]{6}" maxlength="6"></label>
-        <label>${tr("cinematic.metadata_title", "Export title")}<input id="ce_meta_title" type="text" maxlength="240"></label>
-        <label>${tr("cinematic.metadata_language", "Export language")}<input id="ce_meta_language" type="text" maxlength="16" placeholder="ru"></label>
-        <label>${tr("cinematic.metadata_author", "Author / channel")}<input id="ce_meta_author" type="text" maxlength="240"></label>
-        <label>${tr("cinematic.metadata_creation", "Actual creation time")}<input id="ce_meta_creation" type="datetime-local"></label>
-        <label class="wide">${tr("cinematic.metadata_description", "Export description")}<textarea id="ce_meta_description" maxlength="2000" rows="2"></textarea></label>
-        <label>${tr("cinematic.metadata_copyright", "Copyright")}<input id="ce_meta_copyright" type="text" maxlength="500"></label>
-        <label class="wide">${tr("cinematic.metadata_attribution", "Copyright / attribution")}<input id="ce_meta_attribution" type="text" maxlength="1000"></label>
+        <label>${tr("cinematic.caption_color", "Caption colour")}<input id="ce_caption_color" type="color" value="#fff8ee"></label>
+        <label>${tr("cinematic.highlight_color", "Highlight colour")}<input id="ce_caption_highlight" type="color" value="#ffd27a"></label>
       </div>
-      <div class="cin-checks">
-        <label><input id="ce_beat" type="checkbox" checked> ${tr("cinematic.beat_sync", "Beat Sync")}</label><label><input id="ce_zoom" type="checkbox" checked> ${tr("cinematic.dynamic_zoom", "Dynamic Zoom")}</label>
-        <label><input id="ce_grade" type="checkbox" checked> ${tr("cinematic.color", "Cinematic Color Grading")}</label><label><input id="ce_reframe" type="checkbox" checked> ${tr("cinematic.reframe", "Smart Reframe (saliency)")}</label>
-        <label><input id="ce_trans" type="checkbox" checked> ${tr("cinematic.transitions", "Selective Transitions")}</label><label><input id="ce_hard_cut" type="checkbox"> ${tr("cinematic.hard_cut", "Hard Cut Priority")}</label><label><input id="ce_speed" type="checkbox"> ${tr("cinematic.speed", "Gentle Speed Variation")}</label>
-        <label><input id="ce_effect_vignette" type="checkbox" checked> ${tr("cinematic.effect_vignette", "Soft vignette")}</label><label><input id="ce_effect_grain" type="checkbox"> ${tr("cinematic.effect_grain", "Delicate film grain")}</label><label><input id="ce_effect_accents" type="checkbox" checked> ${tr("cinematic.effect_accents", "Music accents")}</label>
-        <label><input id="ce_dialogue" type="checkbox" checked> ${tr("cinematic.keep_dialogue", "Keep Original Dialogue")}</label><label><input id="ce_duck" type="checkbox" checked> ${tr("cinematic.ducking", "Audio Ducking")}</label>
-        <label><input id="ce_director_permission" type="checkbox"> ${tr("cinematic.director_permission", "Allow paid AI requests within this budget")}</label>
-        <label><input id="ce_publication" type="checkbox" checked> ${tr("cinematic.publication_package", "Prepare publication package")}</label>
-      </div>
-      <div id="ce_caption_preview" class="cin-note" style="position:relative;margin-top:14px;min-height:180px;padding:18px 14px;background:#1B1512;color:#FFF8EE;border:2px solid #FFD27A;border-radius:10px;text-align:center;font-size:18px;display:grid;place-items:center;overflow:hidden"><video id="ce_caption_preview_video" muted playsinline controls hidden style="width:100%;max-height:360px;object-fit:contain"></video><span id="ce_caption_preview_text">${tr("cinematic.caption_preview_text", "Caption preview · The selected dialogue will appear here.")}</span></div>
-      <p id="ce_music_status" class="cin-note" style="margin-top:14px">${tr("cinematic.no_music_fallback", "Music selection is checked before rendering. Auto never falls back to Original Audio.")}</p>
-      <p class="cin-note">${tr("cinematic.plan_note", "Music is analyzed before the Director plan. Narrative Character Edit keeps strict vertical crops, credits target identity separately, and may use explicitly allowed dialogue context frames. Visual or metadata changes reuse the saved plan and do not rerun Discovery, ASR or AI Director.")}</p>
-      <div class="cin-actions"><button type="button" class="btn primary" data-ce="create">${tr("cinematic.create", "Create Cinematic Edit")}</button><button type="button" class="btn" data-ce="refresh">${tr("common.refresh", "Refresh")}</button></div>
+      <p class="cin-note">${tr("cinematic.caption_style", "Caption Style")}</p>
+      <input id="ce_caption_style" type="hidden" value="cinematic">
+      <div id="ce_style_cards" style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px">${styles.map(([key,label]) => `<button type="button" class="btn" data-ce="caption-style" data-id="${key}" aria-pressed="${key === "cinematic"}" style="display:grid;gap:6px;min-height:90px;background:#282c32;color:#fff;text-align:center"><span class="ce-style-example" data-style="${key}">${ceText("Это ","This is ")}<span>${ceText("история","a story")}</span></span><small>${esc(label)}</small></button>`).join("")}</div>
+      <div id="ce_caption_preview" style="position:relative;margin:14px auto;aspect-ratio:9/16;width:min(100%,240px);background:#262a30;overflow:hidden;border-radius:10px;display:grid;place-items:center"><video id="ce_caption_preview_video" muted playsinline hidden style="position:absolute;inset:0;width:100%;height:100%;object-fit:cover;transform:scaleX(-1)"></video><span id="ce_caption_preview_text" style="position:absolute;left:8%;right:8%;text-align:center;z-index:1">${ceText("Это наша ","This is our ")}<span>${ceText("история","story")}</span></span></div>
+      <audio id="ce_music_preview" controls preload="none" style="width:100%"></audio>
+      <p id="ce_music_status" class="cin-note"></p>
+      <p class="cin-note">${ceText("AI включён. Запуск разрешает расходы до $0.20 на это задание. При ошибке AI — локальный связный план без новых платных попыток.","AI enabled. Starting permits up to $0.20 for this job. On AI failure, a local connected plan is used without additional paid attempts.")}</p>
+      <div class="cin-actions"><button type="button" class="btn primary" data-ce="create">${ceText("Создать с AI · до $0.20","Create with AI · up to $0.20")}</button><button type="button" class="btn" data-ce="refresh">${tr("common.refresh", "Refresh")}</button></div>
     </section>
-    <section class="card cin-lib"><h2>${tr("cinematic.library", "Music Library")}</h2><p class="cin-note">${tr("cinematic.library_note", "Local only · YouTube Audio Library · Pixabay Music. A catalogue listing is not proof of commercial rights.")}</p>
-      <div class="fields"><label>${tr("cinematic.search_library", "Search library")}<input id="ce_lib_query" type="search" value="${esc(query)}" placeholder="${tr("cinematic.placeholder_title_artist", "Title, artist or source URL")}"></label><label>${tr("cinematic.genre_filter", "Genre filter")}<input id="ce_lib_genre" value="${esc(filters.genre || "")}" placeholder="${tr("cinematic.placeholder_genre", "cinematic")}"></label><label>${tr("cinematic.mood_filter", "Mood filter")}<input id="ce_lib_mood" value="${esc(filters.mood || "")}" placeholder="${tr("cinematic.placeholder_mood", "dramatic")}"></label><label>${tr("cinematic.min_bpm", "Min BPM")}<input id="ce_lib_min_bpm" type="number" min="0" value="${esc(filters.min_bpm || "")}"></label><label>${tr("cinematic.max_bpm", "Max BPM")}<input id="ce_lib_max_bpm" type="number" min="0" value="${esc(filters.max_bpm || "")}"></label><label>${tr("cinematic.min_seconds", "Min seconds")}<input id="ce_lib_min_duration" type="number" min="0" value="${esc(filters.min_duration || "")}"></label><label>${tr("cinematic.max_seconds", "Max seconds")}<input id="ce_lib_max_duration" type="number" min="0" value="${esc(filters.max_duration || "")}"></label><button type="button" class="btn sm" data-ce="search">${tr("cinematic.filter_library", "Filter library")}</button></div>
+    <section class="card cin-lib"><h2>${tr("cinematic.library", "Music Library")}</h2><p class="cin-note">${ceText("Загрузи трек один раз и выбирай его для следующих монтажей. Используй музыку, на которую у тебя есть права; импорт не подтверждает лицензию.","Upload a track once and reuse it for later edits. Use music you have rights to; importing does not confirm a licence.")}</p>
       <label>${tr("cinematic.import_composition", "Import permitted composition")}<input id="ce_lib_file" type="file" accept="audio/mpeg,audio/wav,audio/mp4,audio/flac,audio/ogg,.mp3,.wav,.m4a,.flac,.ogg"></label>
-      <div class="fields" style="margin-top:10px"><label>${tr("cinematic.genres", "Genres")}<input id="ce_lib_genres" type="text" placeholder="${tr("cinematic.placeholder_genres", "cinematic, orchestral")}"></label><label>${tr("cinematic.moods", "Moods")}<input id="ce_lib_moods" type="text" placeholder="${tr("cinematic.placeholder_mood", "dramatic")}"></label><label>${tr("cinematic.source_url", "Source URL")}<input id="ce_lib_source" type="text" placeholder="${tr("cinematic.placeholder_source", "Official source page")}"></label><label>${tr("cinematic.license_url", "License URL")}<input id="ce_lib_license" type="text" placeholder="${tr("cinematic.placeholder_license", "License page")}"></label><label>${tr("cinematic.license_type", "License type")}<input id="ce_lib_type" type="text" placeholder="${tr("cinematic.placeholder_verified", "Only if verified")}"></label><label>${tr("cinematic.attribution", "Attribution")}<input id="ce_lib_attribution" type="text" placeholder="${tr("cinematic.placeholder_attribution", "Required attribution, if any")}"></label><label>${tr("cinematic.allowed_platforms", "Allowed platforms")}<input id="ce_lib_platforms" type="text" placeholder="${tr("cinematic.placeholder_platforms", "youtube, instagram")}"></label><label>${tr("cinematic.content_id", "Content ID")}<select id="ce_lib_content_id"><option value="unknown">${tr("cinematic.filter_unknown", "Unknown")}</option><option value="known">${tr("cinematic.filter_known", "Known")}</option><option value="registered">${tr("cinematic.filter_registered", "Registered")}</option></select></label></div>
-      <label style="margin-top:10px;flex-direction:row;align-items:center;color:var(--text)"><input id="ce_lib_confirm" type="checkbox"> ${tr("cinematic.confirmed_permission", "I confirmed this track's permission for the intended use")}</label>
-      <button type="button" class="btn sm" data-ce="import">${tr("cinematic.import", "Import and analyze")}</button>
-      <div style="margin-top:12px">${tracks.length ? tracks.map(t => `<div class="cin-track"><div><b>${esc(t.title || t.file_name)}</b><br><small>${esc(t.artist || tr("cinematic.unknown_artist", "Unknown artist"))} · ${t.duration ? fmt(t.duration) : tr("cinematic.duration_unknown", "duration unknown")} · ${t.analysis?.bpm_estimate ? `${t.analysis.bpm_estimate} BPM` : tr("cinematic.bpm_fallback", "BPM fallback")}</small><br><small>${t.license?.status === "confirmed" ? tr("cinematic.permission_confirmed", "Permission confirmed by user") : tr("cinematic.license_unknown", "Licence unknown — excluded from Auto")}</small></div><div class="row"><button type="button" class="btn sm" data-ce="fav" data-id="${esc(t.id)}">${t.favorite ? tr("cinematic.unfavorite", "Unfavorite") : tr("cinematic.favorite", "Favorite")}</button><button type="button" class="btn sm ghost" data-ce="edit-track" data-id="${esc(t.id)}">${tr("cinematic.edit_tags", "Edit tags")}</button><button type="button" class="btn sm ghost" data-ce="reanalyze" data-id="${esc(t.id)}">${tr("cinematic.analyze", "Analyze")}</button><button type="button" class="btn sm danger" data-ce="delete-track" data-id="${esc(t.id)}">${tr("cinematic.delete", "Delete")}</button></div><audio controls preload="none" src="/media/music/${esc(t.id)}"></audio></div>`).join("") : `<p class="cin-note">${tr("cinematic.no_tracks", "No tracks yet. Import one permitted local composition to enable Auto selection.")}</p>`}</div>
+      <button type="button" class="btn primary" data-ce="import">${ceText("Загрузить трек","Upload track")}</button>
+      <div style="margin-top:12px">${tracks.map(t => `<div class="cin-track"><div><b>${esc(t.title || t.file_name)}</b><br><small>${t.duration ? fmt(t.duration) : ""}</small></div><button type="button" class="btn sm" data-ce="select-track" data-id="${esc(t.id)}">${ceText("Выбрать","Select")}</button><audio controls preload="none" src="/media/music/${esc(t.id)}"></audio></div>`).join("") || `<p class="cin-note">${ceText("Загрузи первый трек.","Upload your first track.")}</p>`}</div>
     </section>
   </div><section class="card" style="margin-top:18px"><h2>${tr("cinematic.jobs", "Your Cinematic Edits")}</h2><p id="ce_jobs_error" class="bad" hidden></p><div class="cin-jobs" id="ce_jobs">${ce.jobs.length ? ce.jobs.map(ceJobHtml).join("") : `<p class="cin-note">${tr("cinematic.no_jobs", "No cinematic edits yet.")}</p>`}</div></section>`;
-  const ceLabel = (id, key, fallback) => { const control = $(id), label = control?.closest("label"); if (!label) return; const node = [...label.childNodes].find(x => x.nodeType === Node.TEXT_NODE && x.textContent.trim()); if (node) node.textContent = tr(key, fallback) + " "; };
-  [["#ce_music_file", "cinematic.music_file", "Music file"], ["#ce_lib_query", "cinematic.search_library", "Search library"], ["#ce_lib_genre", "cinematic.genre_filter", "Genre filter"], ["#ce_lib_mood", "cinematic.mood_filter", "Mood filter"], ["#ce_lib_min_bpm", "cinematic.min_bpm", "Min BPM"], ["#ce_lib_max_bpm", "cinematic.max_bpm", "Max BPM"], ["#ce_lib_min_duration", "cinematic.min_seconds", "Min seconds"], ["#ce_lib_max_duration", "cinematic.max_seconds", "Max seconds"], ["#ce_lib_file", "cinematic.import_composition", "Import permitted composition"], ["#ce_lib_genres", "cinematic.genres", "Genres"], ["#ce_lib_moods", "cinematic.moods", "Moods"], ["#ce_lib_source", "cinematic.source_url", "Source URL"], ["#ce_lib_license", "cinematic.license_url", "License URL"], ["#ce_lib_type", "cinematic.license_type", "License type"], ["#ce_lib_attribution", "cinematic.attribution", "Attribution"], ["#ce_lib_platforms", "cinematic.allowed_platforms", "Allowed platforms"], ["#ce_lib_content_id", "cinematic.content_id", "Content ID"], ["#ce_lib_confirm", "cinematic.confirmed_permission", "I confirmed this track's permission for the intended use"]].forEach(([id, key, fallback]) => ceLabel(id, key, fallback));
-  $$("[data-ce='search']").forEach(x => x.textContent = tr("cinematic.filter_library", "Filter library"));
-  $$("[data-ce='import']").forEach(x => x.textContent = tr("cinematic.import", "Import and analyze"));
-  $("#ce_music_source").value = source;
-  $("#ce_genre").value = "";
-  $("#ce_lib_query").value = query;
-  $("#ce_track_wrap").hidden = source !== "library";
-  $("#ce_upload_wrap").hidden = source !== "upload";
-  $("#ce_save_wrap").hidden = source !== "upload";
-  $("#ce_focus_text_wrap").hidden = $("#ce_focus").value === "auto";
-  const effectRange = $("#ce_effect_percent"), effectValue = $("#ce_effect_percent_value");
-  if (effectRange && effectValue) effectRange.addEventListener("input", () => { effectValue.value = `${effectRange.value}%`; effectValue.textContent = `${effectRange.value}%`; });
-  cePreviewCaption();
-  ceRestoreFormSnapshot(formState);
+  ceRestoreFormSnapshot(state);
+  const range = $("#ce_effect_percent"), out = $("#ce_effect_percent_value");
+  const showIntensity = () => { out.value = `${range.value}%`; out.textContent = `${range.value}%`; };
+  range.addEventListener("input", showIntensity); showIntensity();
+  cePreviewMusic();
 }
 function ceMessage(value) {
   if (UI_LOCALE !== "ru" || typeof value !== "string") return value;
@@ -3987,11 +3930,12 @@ function ceJobHtml(j) {
   const concept = j.edit_concept || j.target_character || j.edit_mode ? `<p class="cin-note"><b>${esc(ceEditModeLabel(j.edit_mode))}</b>${j.target_character ? ` · ${tr("cinematic.focus_short", "focus")}: ${esc(j.target_character)}` : ""}${j.edit_concept ? `<br>${esc(ceMessage(j.edit_concept))}` : ""}</p>` : "";
   const diagnosticLinks = Object.entries(files).some(([key, value]) => value && key !== "video") ? `<a class="btn sm" href="${esc(files.plan || "#")}" target="_blank" rel="noopener"${files.plan ? "" : " style=\"display:none\""}>${tr("cinematic.open_plan", "Open plan")}</a>${files.director_report ? `<a class="btn sm" href="${esc(files.director_report)}" target="_blank" rel="noopener">${tr("cinematic.director_report", "Director report")}</a>` : ""}${files.director_response ? `<a class="btn sm" href="${esc(files.director_response)}" target="_blank" rel="noopener">${tr("cinematic.director_response", "Director response")}</a>` : ""}${files.director_budget_report ? `<a class="btn sm" href="${esc(files.director_budget_report)}" target="_blank" rel="noopener">${tr("cinematic.director_budget_report", "Director budget")}</a>` : ""}${files.recovery_plan ? `<a class="btn sm" href="${esc(files.recovery_plan)}" target="_blank" rel="noopener">${tr("cinematic.recovery_plan", "Recovery plan")}</a>` : ""}${files.narrative_candidates ? `<a class="btn sm" href="${esc(files.narrative_candidates)}" target="_blank" rel="noopener">${tr("cinematic.narrative_candidates", "Narrative candidates")}</a>` : ""}${files.semantic_timeline_report ? `<a class="btn sm" href="${esc(files.semantic_timeline_report)}" target="_blank" rel="noopener">${tr("cinematic.semantic_timeline", "Semantic timeline")}</a>` : ""}${files.global_discovery ? `<a class="btn sm" href="${esc(files.global_discovery)}" target="_blank" rel="noopener">${tr("cinematic.global_discovery", "Global discovery")}</a>` : ""}${files.quality_gate ? `<a class="btn sm" href="${esc(files.quality_gate)}" target="_blank" rel="noopener">${tr("cinematic.quality_gate", "Quality gate")}</a>` : ""}${files.metrics ? `<a class="btn sm" href="${esc(files.metrics)}" target="_blank" rel="noopener">${tr("cinematic.metrics", "Metrics")}</a>` : ""}${files.effects_report ? `<a class="btn sm" href="${esc(files.effects_report)}" target="_blank" rel="noopener">${tr("cinematic.effects_report", "Effects report")}</a>` : ""}${files.metadata_report ? `<a class="btn sm" href="${esc(files.metadata_report)}" target="_blank" rel="noopener">${tr("cinematic.metadata_report", "Metadata report")}</a>` : ""}${files.publication_metadata ? `<a class="btn sm" href="${esc(files.publication_metadata)}" target="_blank" rel="noopener">${tr("cinematic.publication_report", "Publication package")}</a>` : ""}${files.crop_diagnostics ? `<a class="btn sm" href="${esc(files.crop_diagnostics)}" target="_blank" rel="noopener">${tr("cinematic.crop_diagnostics", "Crop diagnostics")}</a>` : ""}${files.contact_sheet ? `<a class="btn sm" href="${esc(files.contact_sheet)}" target="_blank" rel="noopener">${tr("cinematic.contact_sheet", "Contact sheet")}</a>` : ""}${files.error ? `<a class="btn sm" href="${esc(files.error)}" target="_blank" rel="noopener">${tr("cinematic.diagnostics", "Diagnostics")}</a>` : ""}` : "";
   const audioPreview = files.final_mix || files.dialogue_component || files.music_component ? `<div class="cin-note">${tr("cinematic.audio_preview", "Mix preview and audio components")}${files.final_mix ? `<br>${tr("cinematic.mix_preview", "Final mix")}<br><audio controls preload="none" src="${esc(files.final_mix)}"></audio>` : ""}${files.dialogue_component ? `<br>${tr("cinematic.voice_volume", "Original audio")}<br><audio controls preload="none" src="${esc(files.dialogue_component)}"></audio>` : ""}${files.music_component ? `<br>${tr("cinematic.music_volume", "Background music")}<br><audio controls preload="none" src="${esc(files.music_component)}"></audio>` : ""}</div>` : "";
-  const rebuild = ["error", "failed", "interrupted"].includes(j.status) ? `<button type="button" class="btn sm primary" data-ce="rebuild" data-id="${esc(j.id)}">${tr("cinematic.rebuild", "Rebuild edit")}</button>` : "";
+  const currentProfile = (j.effective_options || j.options || {}).product_profile === "cinematic-story-v3";
+  const rebuild = currentProfile && ["error", "failed", "interrupted"].includes(j.status) ? `<button type="button" class="btn sm primary" data-ce="rebuild" data-id="${esc(j.id)}">${tr("cinematic.rebuild", "Rebuild edit")}</button>` : "";
   const draftAvailable = !running && !done && files.draft;
   const draftNote = draftAvailable ? `<p class="bad">${tr("cinematic.draft_warning", "Playable draft — quality checks failed; not ready for publication.")}</p>` : "";
   const draftDownload = draftAvailable ? `<a class="btn sm" href="${esc(files.draft)}?download=1">${tr("cinematic.download_draft", "Download draft MP4")}</a>` : "";
-  const renderAgain = done && files.video ? `<button type="button" class="btn sm" data-ce="rerender" data-id="${esc(j.id)}">${tr("cinematic.render_again", "Render again")}</button>` : "";
+  const renderAgain = currentProfile && done && files.video ? `<button type="button" class="btn sm" data-ce="rerender" data-id="${esc(j.id)}">${tr("cinematic.render_again", "Render again")}</button>` : "";
   const remove = running ? "" : `<button type="button" class="btn sm danger" data-ce="delete" data-id="${esc(j.id)}">${tr("settings.remove", "Remove")}</button>`;
   const failureDetails = failed && j.ai_failure ? `<p class="cin-note"><b>${tr("cinematic.ai_failure", "AI failure")}</b>: ${esc(j.ai_failure.status || j.ai_failure.kind || "")}${j.ai_failure.http_status ? ` · HTTP ${esc(j.ai_failure.http_status)}` : ""}${j.ai_failure.model ? ` · ${tr("cinematic.model", "model")}: ${esc(j.ai_failure.model)}` : ""}${j.ai_failure.actual_usage_status ? ` · ${tr("cinematic.usage", "usage")}: ${esc(j.ai_failure.actual_usage_status)}` : ""}${j.ai_failure.actual_cost_usd !== null && j.ai_failure.actual_cost_usd !== undefined ? ` · ${tr("cinematic.cost", "cost")}: $${Number(j.ai_failure.actual_cost_usd).toFixed(8)}` : ""}</p>` : "";
   const localPlan = j.ai_plan_source === "LOCAL_PLAN" ? `<p class="cin-note"><b>LOCAL_PLAN</b> · ${tr("cinematic.local_plan_note", "The local production planner was used; no additional paid AI request was made.")}</p>` : "";
@@ -4004,112 +3948,69 @@ function ceJobsConnectionError(message) {
   node.textContent = message || "";
 }
 async function loadCinematic() {
-  const v = id => $(id)?.value || "";
-  S.ce.filters = {q:v("#ce_lib_query"), genre:v("#ce_lib_genre"), mood:v("#ce_lib_mood"), min_bpm:v("#ce_lib_min_bpm"), max_bpm:v("#ce_lib_max_bpm"), min_duration:v("#ce_lib_min_duration"), max_duration:v("#ce_lib_max_duration")};
-  const p = new URLSearchParams(Object.entries(S.ce.filters).filter(([,x]) => x !== ""));
-  try { const [tracks, jobs] = await Promise.all([api("/api/music?" + p.toString()), api("/api/cinematic/jobs")]); S.ce.tracks = tracks.tracks || []; S.ce.categories = tracks.categories || []; S.ce.jobs = jobs || []; drawCinematic(Boolean($("#ce_edit_mode"))); ceJobsConnectionError(""); await cePreviewMusic(); }
-  catch (e) { if (S.view === "cinematic") { ceJobsConnectionError(tr("cinematic.connection_error", "Could not refresh cinematic edits. Showing the last valid state.")); toast(e.message, "bad"); } }
+  try {
+    const [tracks,jobs]=await Promise.all([api("/api/music"),api("/api/cinematic/jobs")]);
+    S.ce.tracks=tracks.tracks || []; S.ce.jobs=jobs || [];
+    drawCinematic(Boolean($("#ce_video"))); ceJobsConnectionError("");
+  } catch(e) { if(S.view==="cinematic"){ceJobsConnectionError(tr("cinematic.connection_error","Could not refresh cinematic edits. Showing the last valid state."));toast(e.message,"bad");} }
 }
 function ceFormOptions() {
   const val = id => $(id)?.value;
-  const edit_mode = val("#ce_edit_mode");
-  const planning_mode = edit_mode === "narrative_character_edit" ? "semantic_director" : (val("#ce_planning_mode") || "stage6c5");
-  const ai_mode = val("#ce_ai_mode") || "disabled";
-  const target_reference_times = [...document.querySelectorAll("#ce_reference_picker input[data-ref-time]:checked")].map(x => Number(x.dataset.refTime)).filter(Number.isFinite).slice(0, 12);
-  return {music_source: val("#ce_music_source"), music_track_id: val("#ce_track"), music_upload_id: S.ce.musicUpload?.id || "", music_genre: val("#ce_genre"), music_start_offset: Number(val("#ce_offset") || 0), atmosphere: val("#ce_atmosphere"),
-    duration: Number(val("#ce_duration")), effects_intensity: "medium", visual_preset: val("#ce_visual_preset") || "natural_cinematic", effects_intensity_percent: Number(val("#ce_effect_percent") || 25),
-    beat_sync: $("#ce_beat")?.checked, dynamic_zoom: $("#ce_zoom")?.checked, color_grading: $("#ce_grade")?.checked,
-    smart_reframe: $("#ce_reframe")?.checked, smooth_transitions: $("#ce_trans")?.checked, transition_style: $("#ce_hard_cut")?.checked ? "hard_cut" : "auto", speed_ramp: $("#ce_speed")?.checked,
-    keep_original_dialogue: $("#ce_dialogue")?.checked, audio_ducking: $("#ce_duck")?.checked, ai_mode, ai_scene_selector: ai_mode === "enabled" || planning_mode === "semantic_director",
-    effect_color_grading: $("#ce_grade")?.checked, effect_micro_zoom: $("#ce_zoom")?.checked, effect_vignette: $("#ce_effect_vignette")?.checked,
-    effect_film_grain: $("#ce_effect_grain")?.checked, effect_music_accents: $("#ce_effect_accents")?.checked, effect_transitions: $("#ce_trans")?.checked,
-    planning_mode, semantic_director_v3: planning_mode === "semantic_director", semantic_director_only: planning_mode === "semantic_director",
-    speech_activity_mode: planning_mode === "semantic_director" ? "speech_specific" : "legacy_energy",
-    edit_focus: val("#ce_focus"), edit_focus_text: val("#ce_focus_text"), edit_mode, narrative_context_policy: edit_mode === "narrative_character_edit" ? "allow_dialogue_context" : (val("#ce_context_policy") || "strict_target_only"),
-    discovery_model: val("#ce_discovery_model"), director_model: val("#ce_director_model"), ai_model: val("#ce_discovery_model"),
-    director_budget_usd: Number(val("#ce_director_budget") || 0), director_budget_permission: Boolean($("#ce_director_permission")?.checked),
-    audio_mode: val("#ce_audio_mode"), audio_language: val("#ce_audio_language"), audio_track_index: Number(val("#ce_audio_track") || -1),
-     speech_volume_db: Number(val("#ce_voice_volume") || 0), music_volume_db: Number(val("#ce_music_volume") || -5.5), ducking_depth_db: Number(val("#ce_ducking_depth") || 6),
-    target_character: (val("#ce_focus") === "character" || edit_mode === "narrative_character_edit") ? val("#ce_focus_text") : "", target_reference_times,
-    caption_mode: val("#ce_caption_mode"), caption_style: val("#ce_caption_style"), caption_language: val("#ce_caption_language"),
-    caption_size: Number(val("#ce_caption_size") || 96), caption_position: val("#ce_caption_position"),
-    caption_color: (val("#ce_caption_color") || "FFF8EE").replace(/^#/, ""), caption_highlight_color: (val("#ce_caption_highlight") || "FFD27A").replace(/^#/, ""),
-    export_metadata: {title: val("#ce_meta_title"), description: val("#ce_meta_description"), author: val("#ce_meta_author"),
-      language: val("#ce_meta_language"), creation_time: val("#ce_meta_creation"), copyright: val("#ce_meta_copyright"), attribution: val("#ce_meta_attribution")},
-    publication_metadata: {enabled: $("#ce_publication")?.checked !== false}};
+  return {product_profile: "cinematic-story-v3", edit_mode: "cinematic_story", planning_mode: "stage6c5",
+    ai_mode: "enabled", ai_scene_selector: true, director_budget_usd: 0.20, director_budget_permission: false,
+    music_source: "library", music_track_id: val("#ce_track") || "", duration: Number(val("#ce_duration") || 45),
+    edit_focus: "auto", narrative_context_policy: "allow_dialogue_context", mirror_video: true,
+    audio_mode: "dialogue_music", audio_language: "ru", audio_track_index: -1,
+    caption_mode: "all_dialogue", caption_language: "ru", speech_volume_db: 0, music_volume_db: -5.5, ducking_depth_db: 6,
+    visual_preset: val("#ce_visual_preset") || "natural_cinematic", effects_intensity_percent: Number(val("#ce_effect_percent") || 25),
+    caption_style: val("#ce_caption_style") || "cinematic", caption_size: Number(val("#ce_caption_size") || 96),
+    caption_position: val("#ce_caption_position") || "bottom",
+    caption_color: (val("#ce_caption_color") || "#fff8ee").replace(/^#/, ""),
+    caption_highlight_color: (val("#ce_caption_highlight") || "#ffd27a").replace(/^#/, "")};
 }
 function cePreviewCaption() {
-  const p = $("#ce_caption_preview"); if (!p) return;
-  const mode = $("#ce_caption_mode")?.value || "off", style = $("#ce_caption_style")?.value || "cinematic";
-  const text = $("#ce_caption_preview_text"); if (!text) return;
-  text.textContent = mode === "off" ? tr("cinematic.caption_off", "Captions off · no dialogue will be burned into the MP4.") : `${style.replace("_", " / ")} · «${tr("cinematic.caption_selected", "Selected dialogue appears on the retained shots.")}»`;
-  p.style.color = `#${($("#ce_caption_color")?.value || "FFF8EE").replace(/^#/, "")}`;
-  p.style.borderColor = `#${($("#ce_caption_highlight")?.value || "FFD27A").replace(/^#/, "")}`;
-  p.style.fontSize = `${Math.max(14, Math.min(28, Number($("#ce_caption_size")?.value || 96) / 5))}px`;
-}
-async function ceBuildReferencePicker(video) {
-  const wrap = $("#ce_reference_wrap"), picker = $("#ce_reference_picker");
-  if (!wrap || !picker || !video?.duration || !Number.isFinite(video.duration)) return;
-  const count = Math.min(12, Math.max(6, Math.ceil(video.duration / 180)));
-  const times = Array.from({length: count}, (_, i) => count === 1 ? 0 : (video.duration - 0.1) * i / (count - 1));
-  const canvas = document.createElement("canvas"); canvas.width = 240; canvas.height = 135;
-  const seek = at => new Promise(resolve => {
-    let finished = false;
-    const done = () => { if (finished) return; finished = true; video.removeEventListener("seeked", done); resolve(); };
-    video.addEventListener("seeked", done, {once:true}); video.currentTime = Math.max(0, Math.min(video.duration - 0.05, at));
-    setTimeout(done, 700);
-  });
-  picker.innerHTML = "";
-  for (const at of times) {
-    await seek(at);
-    const ctx = canvas.getContext("2d"); ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-    const label = document.createElement("label"); label.style.cssText = "display:inline-flex;flex-direction:column;gap:4px;width:31%;margin:4px;vertical-align:top;color:var(--text);font-size:12px";
-    label.innerHTML = `<img alt="Reference at ${at.toFixed(1)} seconds" src="${canvas.toDataURL("image/jpeg", .72)}" style="width:100%;aspect-ratio:16/9;object-fit:cover;border:1px solid var(--line)"><span><input type="checkbox" data-ref-time="${at.toFixed(3)}"> ${at.toFixed(1)} s</span>`;
-    picker.appendChild(label);
-  }
-  wrap.hidden = false;
+  const o = ceFormOptions(), p = $("#ce_caption_preview_text"); if (!p) return;
+  const appearance = {cinematic: {font:"Poppins ExtraBold, sans-serif",stroke:3,weight:800}, aura_phonk:{font:"Anton, Impact, sans-serif",stroke:6,weight:900}, dynamic:{font:"Poppins ExtraBold, sans-serif",stroke:5,weight:800}, movie_original:{font:"Poppins ExtraBold, sans-serif",stroke:3,weight:700}};
+  const paint = (node,key,preview) => {
+    const a=appearance[key] || appearance.cinematic;
+    node.style.color=`#${o.caption_color}`; node.style.fontFamily=a.font; node.style.fontWeight=a.weight;
+    node.style.fontSize=preview ? `${Math.max(14, o.caption_size/4.5)}px` : "17px";
+    node.style.webkitTextStroke=`${a.stroke/3}px #111`; node.style.paintOrder="stroke fill";
+    node.style.textShadow="0 2px 3px #000";
+    const hi=node.querySelector("span"); if (hi) hi.style.color=key === "movie_original" ? `#${o.caption_color}` : `#${o.caption_highlight_color}`;
+  };
+  paint(p,o.caption_style,true); p.style.top=({top:"15%",middle:"49%",bottom:"77%"})[o.caption_position] || "77%";
+  $$("#ce_style_cards [data-ce=caption-style]").forEach(b=>{const selected=b.dataset.id===o.caption_style; b.setAttribute("aria-pressed",String(selected)); b.style.borderColor=selected?"#16a34a":"var(--border)"; paint(b.querySelector(".ce-style-example"),b.dataset.id,false);});
 }
 function cePreviewVideo(file) {
   const video = $("#ce_caption_preview_video"); if (!video) return;
-  const previous = video.dataset.objectUrl; if (previous) URL.revokeObjectURL(previous);
-  const wrap = $("#ce_reference_wrap"), picker = $("#ce_reference_picker");
-  if (!file) { video.hidden = true; video.removeAttribute("src"); delete video.dataset.objectUrl; if (wrap) wrap.hidden = true; if (picker) picker.innerHTML = ""; return; }
-  const objectUrl = URL.createObjectURL(file); video.dataset.objectUrl = objectUrl; video.src = objectUrl; video.hidden = false;
-  video.onloadedmetadata = () => ceBuildReferencePicker(video);
+  if (video.dataset.objectUrl) URL.revokeObjectURL(video.dataset.objectUrl);
+  if (!file) { video.hidden=true; video.removeAttribute("src"); delete video.dataset.objectUrl; return; }
+  const url=URL.createObjectURL(file); video.dataset.objectUrl=url; video.src=url; video.hidden=false;
+  video.onloadedmetadata=()=>{try { video.currentTime=Math.min(10,video.duration/3); } catch (_) {} };
 }
 async function cePreviewMusic() {
-  const note = $("#ce_music_status"); if (!note) return;
-  try {
-    const p = await api("/api/cinematic/music-preview", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(ceFormOptions())});
-    if (p.status === "selected") note.innerHTML = `${tr("cinematic.selected_music", "Selected music")}: <b>${esc(p.title)}</b> · ${tr("cinematic.used", "used")} ${fmt(p.segment.start)}–${fmt(p.segment.end)} s ${tr("cinematic.before_rendering", "before rendering")}.`;
-    else if (p.status === "music_required") note.textContent = tr("cinematic.music_required_auto", "Music required: Auto found no confirmed local track long enough. Choose Library or Upload; Original Audio is explicit only.");
-    else note.textContent = tr("cinematic.original_audio_note", "Original Audio explicitly selected; no music track will be mixed.");
-  } catch (e) { note.textContent = tr("cinematic.preview_unavailable", "Music preview unavailable: {message}", {message:e.message}); }
+  const note=$("#ce_music_status"), player=$("#ce_music_preview"); if (!note || !player) return;
+  const track=(S.ce.tracks || []).find(t=>t.id===$("#ce_track")?.value);
+  if (!track) { player.hidden=true; player.removeAttribute("src"); note.textContent=ceText("Выбери или загрузи трек.","Select or upload a track."); return; }
+  player.hidden=false; const src=`/media/music/${encodeURIComponent(track.id)}`; if(player.getAttribute("src")!==src) player.src=src;
+  note.textContent=`${track.title || track.file_name} · ${fmt(track.duration || 0)}`;
 }
 async function ceCreate() {
-  const video = $("#ce_video")?.files?.[0]; if (!video) return toast(tr("cinematic.choose_video", "Choose a source video first."), "bad");
-  const opts = ceFormOptions();
-  if (opts.music_source === "library" && !opts.music_track_id) return toast(tr("cinematic.choose_library", "Choose a library track or use Auto/Original Audio."), "bad");
-  if (opts.music_source === "upload" && !S.ce.musicUpload) {
-    const file = $("#ce_music_file")?.files?.[0]; if (!file) return toast(tr("cinematic.choose_music_file", "Choose a music file for Upload source."), "bad");
-    const fd = new FormData(); fd.append("file", file); S.ce.musicUpload = await api("/api/music/upload", {method:"POST", body:fd});
-    opts.music_upload_id = S.ce.musicUpload.id;
-    if ($("#ce_save_upload")?.checked) {
-      const save = new FormData(); save.append("file", file); save.append("title", file.name.replace(/\.[^.]+$/, "")); save.append("genres", opts.music_genre || "");
-      await api("/api/music/import", {method:"POST", body:save});
-    }
-  }
-  const fd = new FormData(); fd.append("video", video); fd.append("options", JSON.stringify(opts));
-  const b = document.querySelector('[data-ce="create"]'); if (b) b.disabled = true;
-  try { const created = await api("/api/cinematic/upload", {method:"POST", body:fd}); S.ce.musicUpload = null; toast(created.status === "music_required" ? tr("cinematic.music_required_short", "Music required: choose a confirmed track or Upload music.") : tr("cinematic.queued", "Cinematic edit queued."), created.status === "music_required" ? "bad" : "ok"); await loadCinematic(); }
-  catch (e) { toast(e.message, "bad"); }
-  finally { if (b) b.disabled = false; }
+  const video=$("#ce_video")?.files?.[0]; if(!video) return toast(tr("cinematic.choose_video","Choose a source video first."),"bad");
+  const opts=ceFormOptions(); if(!opts.music_track_id) return toast(ceText("Выбери трек из библиотеки.","Choose a library track."),"bad");
+  if(!await ask(ceText("Создать Cinematic Story с AI?","Create Cinematic Story with AI?"),ceText("На это задание разрешаются платные AI-запросы суммарно до $0.20. Повторные запросы автоматически не выполняются.","This job permits up to $0.20 in paid AI requests. No automatic paid retries."),ceText("Создать","Create"))) return;
+  opts.director_budget_permission=true;
+  const fd=new FormData(); fd.append("video",video); fd.append("options",JSON.stringify(opts));
+  const b=document.querySelector('[data-ce="create"]'); if(b) b.disabled=true;
+  try { await api("/api/cinematic/upload",{method:"POST",body:fd}); toast(tr("cinematic.queued","Cinematic edit queued."),"ok"); await loadCinematic(); }
+  catch(e){toast(e.message,"bad");} finally {if(b)b.disabled=false;}
 }
 async function ceImport() {
-  const file = $("#ce_lib_file")?.files?.[0]; if (!file) return toast(tr("cinematic.choose_audio", "Choose an audio file to import."), "bad");
-  const fd = new FormData(); fd.append("file", file); fd.append("title", file.name.replace(/\.[^.]+$/, "")); fd.append("genres", $("#ce_lib_genres")?.value || ""); fd.append("moods", $("#ce_lib_moods")?.value || ""); fd.append("source_url", $("#ce_lib_source")?.value || ""); fd.append("license_url", $("#ce_lib_license")?.value || ""); fd.append("license_type", $("#ce_lib_type")?.value || ""); fd.append("attribution", $("#ce_lib_attribution")?.value || ""); fd.append("allowed_platforms", $("#ce_lib_platforms")?.value || ""); fd.append("content_id_status", $("#ce_lib_content_id")?.value || "unknown"); fd.append("license_confirmed", String($("#ce_lib_confirm")?.checked));
-  try { await api("/api/music/import", {method:"POST", body:fd}); toast(tr("cinematic.imported", "Track imported and analyzed."), "ok"); await loadCinematic(); }
-  catch (e) { toast(e.message, "bad"); }
+  const file=$("#ce_lib_file")?.files?.[0]; if(!file)return toast(tr("cinematic.choose_audio","Choose an audio file to import."),"bad");
+  const fd=new FormData(); fd.append("file",file); fd.append("title",file.name.replace(/\.[^.]+$/,""));
+  try {const track=await api("/api/music/import",{method:"POST",body:fd}); toast(tr("cinematic.imported","Track imported and analyzed."),"ok"); await loadCinematic(); if($("#ce_track") && track.id){$("#ce_track").value=track.id; cePreviewMusic();}}
+  catch(e){toast(e.message,"bad");}
 }
 async function refreshCinematicJobs() {
   if (S.view !== "cinematic" || !$("#ce_jobs")) return;
@@ -6889,30 +6790,19 @@ function loop() {
 /* ============================================================ actions */
 document.addEventListener("change", e => {
   if (e.target.id === "ce_video") return cePreviewVideo(e.target.files?.[0]);
-  if (e.target.id === "ce_music_source") {
-    $("#ce_track_wrap").hidden = e.target.value !== "library";
-    $("#ce_upload_wrap").hidden = e.target.value !== "upload";
-    $("#ce_save_wrap").hidden = e.target.value !== "upload";
-    return cePreviewMusic();
-  }
-  if (e.target.id === "ce_focus") {
-    $("#ce_focus_text_wrap").hidden = e.target.value === "auto" && $("#ce_edit_mode")?.value !== "narrative_character_edit";
-    return;
-  }
-  if (e.target.id === "ce_edit_mode") {
-    if (["character_edit", "action_edit", "phonk_aura"].includes(e.target.value)) $("#ce_hard_cut").checked = true;
-    if (e.target.value === "narrative_character_edit") $("#ce_planning_mode").value = "semantic_director";
-    const wrap = $("#ce_reference_wrap"); if (wrap) wrap.hidden = !["character_edit", "narrative_character_edit"].includes(e.target.value);
-    const focusWrap = $("#ce_focus_text_wrap"); if (focusWrap) focusWrap.hidden = e.target.value !== "narrative_character_edit" && $("#ce_focus").value === "auto";
-  }
-  if (["ce_caption_mode", "ce_caption_style", "ce_caption_language", "ce_caption_size", "ce_caption_position", "ce_caption_color", "ce_caption_highlight"].includes(e.target.id)) return cePreviewCaption();
-  if (["ce_track", "ce_atmosphere", "ce_genre", "ce_duration", "ce_offset"].includes(e.target.id)) return cePreviewMusic();
+  if (e.target.id === "ce_track") return cePreviewMusic();
+  if (["ce_caption_style","ce_caption_size","ce_caption_position","ce_caption_color","ce_caption_highlight"].includes(e.target.id)) cePreviewCaption();
+});
+document.addEventListener("input", e => {
+  if (["ce_caption_color","ce_caption_highlight","ce_caption_size"].includes(e.target.id)) cePreviewCaption();
 });
 document.addEventListener("click", async e => {
   const b = e.target.closest("[data-ce]"); if (!b) return;
   const a = b.dataset.ce, id = b.dataset.id;
   try {
     if (a === "create") return ceCreate();
+    if (a === "caption-style") { $("#ce_caption_style").value=id; return cePreviewCaption(); }
+    if (a === "select-track") { $("#ce_track").value=id; return cePreviewMusic(); }
     if (a === "import") return ceImport();
     if (a === "refresh") return loadCinematic();
     if (a === "search") return loadCinematic();

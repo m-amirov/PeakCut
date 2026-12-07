@@ -39,23 +39,29 @@ with ctx.as_user("u_local"):
         invalid_rejected = False
     check("unsupported locale values are rejected", invalid_rejected)
 
-required_controls = [
-    "ce_edit_mode", "ce_planning_mode", "ce_focus", "ce_discovery_model", "ce_director_model", "ce_audio_mode",
-    "ce_caption_mode", "ce_caption_style", "ce_caption_language", "ce_caption_preview", "ce_hard_cut",
-]
+required_controls = ["ce_video", "ce_track", "ce_duration", "ce_visual_preset", "ce_caption_style",
+                     "ce_caption_preview", "ce_caption_color", "ce_caption_highlight", "ce_lib_file"]
 for control in required_controls:
     check(f"Cinematic control is present: {control}", f'id="{control}"' in HTML)
+form = HTML.split("function drawCinematic(", 1)[1].split("function ceMessage(", 1)[0]
+for removed in ("ce_edit_mode", "ce_planning_mode", "ce_focus", "ce_ai_mode", "ce_audio_mode",
+                "ce_caption_mode", "ce_caption_language", "ce_hard_cut", "ce_genre", "ce_lib_genre"):
+    check(f"obsolete control removed: {removed}", f'id="{removed}"' not in form)
+check("no Cinematic checkboxes", 'type="checkbox"' not in form)
+check("interactive colour pickers", 'id="ce_caption_color" type="color"' in form and
+      'id="ce_caption_highlight" type="color"' in form)
+check("caption style cards", 'data-ce="caption-style"' in form and "aria-pressed" in form)
 check("translation helper has an English fallback", "UI_LOCALE === \"ru\"" in HTML and "fallback = key" in HTML)
-check("interface locale is separate from media language contracts", "ui_locale" in HTML and "ce_caption_language" in HTML and "o_lang" in HTML)
-check("Cinematic API enum values remain stable", 'value="cinematic_story"' in HTML and 'value="original_audio"' in HTML and 'value="google/gemini-3.1-flash-lite"' in HTML and 'value="google/gemini-3-flash-preview"' in HTML)
-check("stale Auto to Original Audio wording is absent", "Auto → Original Audio" not in HTML)
+check("interface locale is separate from media language contracts", "ui_locale" in HTML and 'caption_language: "ru"' in HTML and "o_lang" in HTML)
+check("single cinematic profile", 'edit_mode: "cinematic_story", planning_mode: "stage6c5"' in HTML and
+      'ai_mode: "enabled"' in HTML and 'music_source: "library"' in HTML)
 check("Cinematic Story UI defaults to the accepted V2 duration", 'id="ce_duration"><option>15</option><option>30</option><option selected>45</option>' in HTML)
-check("Cinematic Story UI defaults to balanced music gain", 'id="ce_music_volume"' in HTML and 'value="-5.5"' in HTML)
-check("Cinematic Story UI defaults to Dialogue plus Music", 'value="dialogue_music" selected' in HTML)
-check("Cinematic Story UI defaults to all Russian dialogue captions", 'value="all_dialogue" selected' in HTML and 'value="ru" selected>Russian' in HTML)
-check("Cinematic Story UI defaults to retained original dialogue", 'id="ce_dialogue" type="checkbox" checked' in HTML)
+check("Cinematic Story UI defaults to balanced music gain", 'music_volume_db: -5.5, ducking_depth_db: 6' in HTML)
+check("Russian dialogue and subtitles fixed", 'audio_mode: "dialogue_music", audio_language: "ru"' in HTML and
+      'caption_mode: "all_dialogue", caption_language: "ru"' in HTML)
+check("AI payment consent is explicit", "opts.director_budget_permission=true" in HTML and "await ask(" in HTML)
 check("AI recovery UI promises the local no-call rebuild", "cinematic.reason_ai_director" in HTML and
-      "cinematic.local_plan_note" in HTML and "новых платных AI-запросов не выполнялось" in HTML)
+      "cinematic.local_plan_note" in HTML)
 
 response = server._page("index.html")
 digest = hashlib.sha256((ROOT / "web" / "index.html").read_bytes()).hexdigest()

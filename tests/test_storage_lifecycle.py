@@ -39,7 +39,7 @@ def make_job(job_id, status="done"):
 
 done, job = make_job("cin-lifecycle-done")
 (done / "result.mp4").write_bytes(b"final")
-(done / "result.candidate-old.mp4").write_bytes(b"candidate")
+(done / "result.candidate-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.mp4").write_bytes(b"candidate")
 (done / "result.base.mp4").write_bytes(b"base")
 (done / "dialogue-component.wav").write_bytes(b"wav")
 (done / "speech-index-stage6e1-full.json").write_text(json.dumps({"status": "complete", "words": [1]}), encoding="utf-8")
@@ -47,36 +47,58 @@ done, job = make_job("cin-lifecycle-done")
 (done / "recovery-history").mkdir()
 (done / "recovery-history" / "checkpoint.json").write_text("keep", encoding="utf-8")
 (done / "source.mp4").write_bytes(b"source")
+protected = []
+for relative in ("result-cinematic-story-production-v2.mp4", "result.pre-review.mp4",
+                 "result.custom.base.mp4", "result.draft.mp4", "frames/final-review.mp4",
+                 "stage6e1-evidence/ai-request-director.json",
+                 "source-dialogue-excerpts/speech-index-stage6e1-full.json",
+                 "director-input-package/response.tmp"):
+    path = done / relative
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"preserve exactly")
+    os.utime(path, (1, 1))
+    protected.append(path)
+expired_frame = done / "frames" / "frame-0001.jpg"
+expired_frame.write_bytes(b"regenerable image")
+os.utime(expired_frame, (1, 1))
+unknown = DATA / "users" / "u_local" / "cinematic" / "cin-unknown"
+unknown.mkdir(parents=True)
+unknown_candidate = unknown / "result.candidate-eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee.mp4"
+unknown_candidate.write_bytes(b"unknown ownership/status")
 
 preview = storage.cleanup_temporary(dry_run=True)
 preview_paths = {Path(row["path"]).name for row in preview["candidates"]}
-check("preview includes reproducible candidate and stem", {"result.candidate-old.mp4", "dialogue-component.wav"} <= preview_paths)
+check("preview includes reproducible candidate and stem", {"result.candidate-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.mp4", "dialogue-component.wav"} <= preview_paths)
 check("preview excludes final, speech index, ledger and recovery", not ({"result.mp4", "speech-index-stage6e1-full.json", "ai-usage.json", "checkpoint.json"} & preview_paths))
 applied = storage.cleanup_temporary()
-check("apply removes reproducible files", not (done / "result.candidate-old.mp4").exists() and not (done / "dialogue-component.wav").exists())
+check("cleanup preserves custom finals, comparison videos, drafts and analysis evidence",
+      all(path.read_bytes() == b"preserve exactly" for path in protected))
+check("expired diagnostic image is still cleaned", not expired_frame.exists())
+check("missing job metadata prevents cleanup", unknown_candidate.exists())
+check("apply removes reproducible files", not (done / "result.candidate-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.mp4").exists() and not (done / "dialogue-component.wav").exists())
 check("apply preserves final and evidence", (done / "result.mp4").is_file() and (done / "speech-index-stage6e1-full.json").is_file() and
       (done / "ai-usage.json").is_file() and (done / "recovery-history" / "checkpoint.json").is_file())
 check("cleanup is idempotent", storage.cleanup_temporary()["files"] == 0)
 check("physical reclaim is reported separately from logical bytes", applied["physical_bytes"] <= applied["logical_bytes"])
 
 active, _active_job = make_job("cin-lifecycle-active", status="running")
-(active / "result.candidate-active.mp4").write_bytes(b"active")
-check("active job artifact is protected", not any(Path(row["path"]).name == "result.candidate-active.mp4"
+(active / "result.candidate-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.mp4").write_bytes(b"active")
+check("active job artifact is protected", not any(Path(row["path"]).name == "result.candidate-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.mp4"
                                                     for row in storage.cleanup_temporary(dry_run=True)["candidates"]))
 
 # A candidate hard-linked to a kept final has zero physical reclaim even though
 # its logical path is removable.
 linked, linked_job = make_job("cin-lifecycle-hardlink")
 (linked / "result.mp4").write_bytes(b"same inode")
-os.link(linked / "result.mp4", linked / "result.candidate-linked.mp4")
+os.link(linked / "result.mp4", linked / "result.candidate-cccccccccccccccccccccccccccccccc.mp4")
 linked_preview = storage.cleanup_temporary(dry_run=True)
-linked_row = next(row for row in linked_preview["candidates"] if Path(row["path"]).name == "result.candidate-linked.mp4")
+linked_row = next(row for row in linked_preview["candidates"] if Path(row["path"]).name == "result.candidate-cccccccccccccccccccccccccccccccc.mp4")
 check("hard-linked candidate has zero physical reclaim", linked_preview["physical_bytes"] < linked_preview["logical_bytes"] and linked_row["bytes"] > 0)
 storage.cleanup_temporary()
 check("hard-link target remains after candidate cleanup", (linked / "result.mp4").is_file())
 
 measured, _measured_job = make_job("cin-lifecycle-measured")
-(measured / "result.candidate-measured.mp4").write_bytes(b"m" * 10)
+(measured / "result.candidate-dddddddddddddddddddddddddddddddd.mp4").write_bytes(b"m" * 10)
 real_disk_usage = storage.shutil.disk_usage
 usage = iter((SimpleNamespace(total=100, used=90, free=100),
               SimpleNamespace(total=100, used=85, free=105)))
@@ -162,6 +184,18 @@ full = {"version": speech_index.INDEX_VERSION, "metadata": metadata,
 selected_path, selected_index = select_full_source_speech_index(index_root, source_hash)
 check("full-source selector preserves the complete speech index",
       "full-source" in str(selected_path) and selected_index["search_scope"] == "full_source")
+
+job_scratch = done / "result.candidate-ffffffffffffffffffffffffffffffff.mp4"
+job_scratch.write_bytes(b"scratch")
+storage.cleanup_job_artifacts(job, "success")
+check("per-job cleanup protects final variants and evidence",
+      not job_scratch.exists() and all(path.read_bytes() == b"preserve exactly" for path in protected))
+outside = DATA / "outside-job"
+outside.mkdir()
+outside_candidate = outside / job_scratch.name
+outside_candidate.write_bytes(b"outside")
+storage.cleanup_job_artifacts({"dir": str(outside), "status": "done"}, "success")
+check("per-job cleanup refuses unowned directories", outside_candidate.exists())
 
 shutil.rmtree(DATA, ignore_errors=True)
 sys.exit(1 if fails else 0)

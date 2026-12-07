@@ -12216,7 +12216,7 @@ def _retain_playable_draft(job: dict, candidate: Path, gate: dict) -> dict | Non
               "technical_errors": gate.get("technical_errors") or gate.get("errors") or [],
               "actual_duration": gate.get("actual_duration"), "file": destination.name,
               "bytes": candidate.stat().st_size, "created_at": _now()}
-    candidate.replace(destination)
+    cinematic_recovery.publish_render(candidate, destination)
     _json_write(_job_file(job, "draft-status.json"), report)
     return report
 
@@ -12847,7 +12847,9 @@ def _run_job(job: dict):
             render_candidate = None
             _storage_cleanup(job, "error")
             return
-        render_candidate.replace(_job_file(job, "result.mp4"))
+        previous_render = cinematic_recovery.publish_render(render_candidate, _job_file(job, "result.mp4"))
+        if previous_render is not None:
+            job["previous_render_path"] = previous_render.relative_to(Path(job["dir"])).as_posix()
         render_candidate = None
         _update(job, status="done", stage="Ready", progress=1.0, error="", repeat=False, finished_at=_now())
         _storage_cleanup(job, "success")

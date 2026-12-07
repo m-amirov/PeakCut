@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from studio import ai_budget, cinematic
+from studio import ai_budget, cinematic, cinematic_recovery
 
 
 class CinematicRecoveryTests(unittest.TestCase):
@@ -104,6 +104,41 @@ class CinematicRecoveryTests(unittest.TestCase):
             self.assertIsNone(cinematic._retain_playable_draft(job, candidate, gate))
             self.assertEqual((root / "result.draft.mp4").read_bytes(), b"candidate")
             self.assertEqual(final.read_bytes(), b"accepted final")
+
+    def test_publish_render_preserves_previous_version(self):
+        with tempfile.TemporaryDirectory(prefix="peakcut-render-history-") as tmp:
+            root = Path(tmp)
+            final, candidate = root / "result.mp4", root / "candidate.mp4"
+            final.write_bytes(b"accepted previous")
+            candidate.write_bytes(b"new accepted")
+            archive = cinematic_recovery.publish_render(candidate, final)
+            self.assertEqual(archive.read_bytes(), b"accepted previous")
+            self.assertEqual(final.read_bytes(), b"new accepted")
+            self.assertFalse(candidate.exists())
+            self.assertTrue(archive.is_relative_to(root / "recovery-history"))
+
+    def test_publish_render_copy_fallback_preserves_previous_version(self):
+        with tempfile.TemporaryDirectory(prefix="peakcut-render-copy-") as tmp:
+            root = Path(tmp)
+            final, candidate = root / "result.mp4", root / "candidate.mp4"
+            final.write_bytes(b"previous")
+            candidate.write_bytes(b"new")
+            with patch.object(cinematic_recovery.os, "link", side_effect=OSError("unsupported")):
+                archive = cinematic_recovery.publish_render(candidate, final)
+            self.assertEqual(archive.read_bytes(), b"previous")
+            self.assertEqual(final.read_bytes(), b"new")
+
+    def test_publish_render_preservation_failure_does_not_replace_final(self):
+        with tempfile.TemporaryDirectory(prefix="peakcut-render-failure-") as tmp:
+            root = Path(tmp)
+            final, candidate = root / "result.mp4", root / "candidate.mp4"
+            final.write_bytes(b"previous")
+            candidate.write_bytes(b"new")
+            with patch.object(cinematic_recovery.os, "link", side_effect=OSError("unsupported")), patch.object(cinematic_recovery.shutil, "copy2", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    cinematic_recovery.publish_render(candidate, final)
+            self.assertEqual(final.read_bytes(), b"previous")
+            self.assertEqual(candidate.read_bytes(), b"new")
 
     def test_story_reference_is_ignored_but_character_reference_is_kept(self):
         story = cinematic.normalize_options({"edit_mode": "cinematic_story", "target_reference_times": [5929.775],

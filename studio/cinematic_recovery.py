@@ -6,6 +6,7 @@ silently become a second pipeline.
 """
 from __future__ import annotations
 
+import os
 import shutil
 import time
 import uuid
@@ -34,6 +35,32 @@ def preserve_snapshot(job: dict, write_json: Callable[[Path, object], None], now
                                            "job_id": job.get("id"), "files": copied,
                                            "created_at": now()})
     return str(target.relative_to(root)).replace("\\", "/")
+
+
+def publish_render(candidate: Path, destination: Path) -> Path | None:
+    """Keep the previous output before atomically replacing it.
+
+    A hard link preserves the previous inode without duplicating its bytes.
+    Fall back to a copy if links are unavailable. Preservation failure leaves
+    the existing output untouched and propagates to the caller.
+    """
+    archive = None
+    if destination.exists() or destination.is_symlink():
+        if destination.is_symlink() or not destination.is_file():
+            raise ValueError("Existing render is not a regular file.")
+        folder = destination.parent / "recovery-history" / ("render-" + uuid.uuid4().hex)
+        folder.mkdir(parents=True, exist_ok=False)
+        archive = folder / destination.name
+        try:
+            os.link(destination, archive)
+        except OSError:
+            try:
+                shutil.copy2(destination, archive)
+            except OSError:
+                archive.unlink(missing_ok=True)
+                raise
+    candidate.replace(destination)
+    return archive
 
 
 def recovery_plan(job: dict, snapshot: str, *, resume_ai: bool,

@@ -7,6 +7,7 @@ and the next time PeakCut starts it moves what is there and carries on from the 
 is moved while PeakCut is running, when files are open)."""
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -82,6 +83,22 @@ def _cache_bytes() -> int:
 
 _ACTIVE_STATUSES = {"queued", "running", "live"}
 _SAFE_TEMP_SUFFIXES = {".part", ".tmp", ".ytdl", ".unpacking"}
+_CLEANABLE_JOB_STATUSES = {"done", "error", "failed", "cancelled", "interrupted"}
+# Only UUID-named scratch renders from the production worker are disposable.
+_CANDIDATE_RENDER = re.compile(r"result\.candidate-[0-9a-f]{32}(?:\.candidate-[0-9a-f]{32})?(?:\.base)?\.mp4\Z")
+_PROTECTED_JOB_DIRS = {"recovery-history", "director-input-package"}
+_DIAGNOSTIC_IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp"}
+
+
+def _owned_job_root(root: Path) -> bool:
+    try:
+        parts = root.absolute().relative_to(config.USERS_DIR.absolute()).parts
+        return (len(parts) == 3 and parts[1] == "cinematic" and parts[2].startswith("cin-")
+                and root.resolve() == config.USERS_DIR.resolve().joinpath(*parts))
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
 def _read_storage_file() -> dict:
     try:
         value = json.loads(config.STORAGE_FILE.read_text(encoding="utf-8"))
@@ -127,14 +144,14 @@ def _job_roots():
         if not root.is_dir():
             continue
         for job_root in root.iterdir():
-            if job_root.is_dir() and job_root.name != ".sources":
+            if job_root.is_dir() and _owned_job_root(job_root):
                 yield user.name, job_root
 
 
 def _job_status(root: Path) -> str:
     try:
         value = json.loads((root / "job.json").read_text(encoding="utf-8"))
-        return str(value.get("status") or "").lower()
+        return str(value.get("status") or "").lower() if isinstance(value, dict) else ""
     except (OSError, ValueError, TypeError):
         return ""
 
@@ -144,40 +161,47 @@ def _cinematic_active() -> bool:
         from . import cinematic
         return bool(cinematic.any_running())
     except Exception:  # noqa: BLE001 - storage cleanup must never stop startup
-        return False
+        return True  # Unknown activity is not evidence that shared scratch is idle.
 
 
 def _path_in_recovery(path: Path, root: Path) -> bool:
     try:
-        return "recovery-history" in path.relative_to(root).parts
-    except ValueError:
+        relative = path.relative_to(root)
+        return (bool(_PROTECTED_JOB_DIRS.intersection(part.lower() for part in relative.parts)) or
+                path.is_symlink() or path.resolve() != root.resolve() / relative)
+    except (OSError, RuntimeError, ValueError):
         return True
 
 
 def _job_candidate(path: Path, root: Path, status: str, now: float, outcome: str = "") -> str:
     """Return a reason only for a generated, reproducible artifact."""
-    if _path_in_recovery(path, root) or path.name in {"source.mkv", "source.mp4", "source.mov"}:
+    if status not in _CLEANABLE_JOB_STATUSES or _path_in_recovery(path, root):
         return ""
     name = path.name.lower()
-    if path.suffix.lower() in _SAFE_TEMP_SUFFIXES:
+    suffix = path.suffix.lower()
+    if name.startswith("source.") or name.startswith("music-source"):
+        return ""
+    if suffix == ".mp4":
+        # Neither the containing directory nor an arbitrary .pre-/.base.
+        # substring is proof that a video is temporary.
+        if _CANDIDATE_RENDER.fullmatch(name):
+            return "orphan candidate render"
+        if name == "result.base.mp4" and status == "done":
+            final = path.with_name("result.mp4")
+            if final.is_file() and not final.is_symlink() and final.stat().st_size > 0:
+                return "caption base render after final output"
+        return ""
+    if suffix in _SAFE_TEMP_SUFFIXES:
         return "unfinished staging file"
-    if name.startswith("result.candidate-") and path.suffix.lower() == ".mp4":
-        return "orphan candidate render"
-    if ".base." in name and path.suffix.lower() == ".mp4" and any(x.suffix.lower() == ".mp4" for x in path.parent.iterdir() if x != path):
-        return "caption base render after final output"
-    if ".pre-" in path.stem and path.suffix.lower() == ".mp4":
-        final_name = path.name.split(".pre-", 1)[0] + path.suffix
-        if (path.parent / final_name).is_file():
-            return "superseded render checkpoint"
-    if status == "done" and path.suffix.lower() == ".wav" and name not in {"music-source.wav"} \
-            and not name.startswith("music-source"):
+    if status == "done" and suffix == ".wav":
         return "regenerable audio stem after successful render"
-    rel = set(path.relative_to(root).parts)
-    if status not in _ACTIVE_STATUSES and ("frames" in rel or "stage6e1-evidence" in rel or "source-dialogue-excerpts" in rel) \
-            and now - path.stat().st_mtime >= config.STORAGE_DIAGNOSTICS_TTL_SECONDS:
+    rel = {part.lower() for part in path.relative_to(root).parts}
+    if (suffix in _DIAGNOSTIC_IMAGE_SUFFIXES and
+            ("frames" in rel or "stage6e1-evidence" in rel or "source-dialogue-excerpts" in rel) and
+            now - path.stat().st_mtime >= config.STORAGE_DIAGNOSTICS_TTL_SECONDS):
         return "expired regenerable diagnostic"
-    if status in {"error", "failed", "cancelled", "interrupted"} and path.suffix.lower() == ".wav" \
-            and now - path.stat().st_mtime >= config.STORAGE_FAILED_ARTIFACT_TTL_SECONDS:
+    if (status in {"error", "failed", "cancelled", "interrupted"} and suffix == ".wav" and
+            now - path.stat().st_mtime >= config.STORAGE_FAILED_ARTIFACT_TTL_SECONDS):
         return "failed-job temporary audio"
     return ""
 
@@ -219,7 +243,7 @@ def _cleanup_candidates(now: float | None = None, outcome: str = "") -> list[dic
     out = _tmp_candidates(now, active)
     for uid, root in _job_roots():
         status = _job_status(root)
-        if status in _ACTIVE_STATUSES:
+        if status not in _CLEANABLE_JOB_STATUSES:
             continue
         for path in root.rglob("*"):
             try:
@@ -275,10 +299,18 @@ def cleanup_temporary(now: float | None = None, *, dry_run: bool = False, automa
     for item in candidates:
         try:
             path = Path(item["path"])
+            if item.get("job_id"):
+                root = config.USERS_DIR / item["uid"] / "cinematic" / item["job_id"]
+                if (not _owned_job_root(root) or
+                        not _job_candidate(path, root, _job_status(root),
+                                           time.time() if now is None else float(now))):
+                    continue
+            elif path.is_symlink() or not path.resolve().is_relative_to(config.TMP_DIR.resolve()):
+                continue
             if path.is_file():
                 path.unlink()
                 removed += 1
-        except OSError:
+        except (OSError, RuntimeError, ValueError):
             pass
     # Empty directories are only the containers of the files just removed;
     # pruning them keeps the old upload/incoming layout from accumulating.
@@ -315,7 +347,9 @@ def cleanup_job_artifacts(job: dict, outcome: str) -> dict:
     if not policy["automatic_cleanup"]:
         return {"files": 0, "bytes": 0, "reclaimed_bytes": 0, "skipped": "automatic_cleanup_disabled"}
     root = Path(str(job.get("dir") or ""))
-    if not root.is_dir() or str(job.get("status") or "").lower() in _ACTIVE_STATUSES:
+    status = str(job.get("status") or "").lower()
+    if (not job.get("dir") or not root.is_dir() or not _owned_job_root(root) or
+            status not in _CLEANABLE_JOB_STATUSES or _job_status(root) != status):
         return {"files": 0, "bytes": 0, "reclaimed_bytes": 0}
     now = time.time()
     candidates = []
@@ -334,8 +368,10 @@ def cleanup_job_artifacts(job: dict, outcome: str) -> dict:
         before = shutil.disk_usage(config.DATA_DIR).free
         for item in candidates:
             try:
-                Path(item["path"]).unlink()
-            except OSError:
+                path = Path(item["path"])
+                if _job_candidate(path, root, _job_status(root), now, outcome):
+                    path.unlink()
+            except (OSError, RuntimeError, ValueError):
                 pass
         _used["at"] = 0
         _breakdown["at"] = 0
@@ -349,7 +385,8 @@ def cleanup_job_artifacts(job: dict, outcome: str) -> dict:
     if outcome == "success" and not policy["cinematic_keep_source"]:
         source = Path(str(job.get("source_path") or ""))
         try:
-            if source.is_file() and source.parent.resolve() == root.resolve() and source.name.startswith("source."):
+            if (_job_status(root) == "done" and source.is_file() and not source.is_symlink() and
+                    source.parent.resolve() == root.resolve() and source.name.startswith("source.")):
                 source.unlink()
                 from . import cinematic
                 cinematic._prune_source_store(str(job.get("user") or ""))

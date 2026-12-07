@@ -51,6 +51,7 @@
     "audio_codec": "aac",
     "audio_sample_rate_hz": 48000,
     "audio_channels": 2,
+    "processing_seconds": 196.047,
     "vertical_fullscreen": true,
     "forbidden_fallbacks": [
       "letterbox_safe",

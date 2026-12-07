@@ -1,0 +1,98 @@
+{
+  "schema": "peakcut-release-baseline-1",
+  "release_status": "RC2_CANDIDATE_WITH_KNOWN_RESTORE_ACTION",
+  "release_tag": "v1.0.0-rc.2",
+  "validated_against_commit": "719d4a8a4fdadd5c3fc3992ea8c308d3f3e30292",
+  "artifacts": [
+    {
+      "job_id": "cin-0a442562a03949",
+      "accepted_by_user": true,
+      "relative_path": "data/users/u_local/cinematic/cin-0a442562a03949/cinematic-story-production-v2/result-cinematic-story-production-v2.mp4",
+      "expected_sha256": "7ad49a8d0bf9d6f616de95b9b453fdf61c7dbf0ecf27422759f9f0f05ccab906",
+      "expected_size_bytes": 63823623,
+      "source_sha256": "0d0d95ab2cf8d533232b920526d406c980f2d2e6888ecb510edd81f8e17bdd41",
+      "source_file_present": true,
+      "selected_audio": {"ordinal": 0, "stream_index": 1, "language": "ru", "channels": 6},
+      "exact_copy_present": false,
+      "restore_status": "RESTORE_REQUIRED",
+      "preserved_nonmatching_variant": {
+        "relative_path": "data/users/u_local/cinematic/cin-0a442562a03949/result.mp4",
+        "sha256": "5f7e0bcce29ea6ee745f293c9f37338ea5af190b07ee17cf9339b4afa1fa57b2",
+        "size_bytes": 25137722
+      },
+      "technical_checks": {
+        "expected_artifact_sha256": "NOT_VERIFIED_EXACT_COPY_MISSING",
+        "current_variant_ffprobe": "PASS",
+        "current_variant_full_decode": "PASS"
+      }
+    },
+    {
+      "job_id": "cin-54909c86b5d744",
+      "source_name": "The.Beekeeper.2024.DUB.BDRip.x264.seleZen.mkv",
+      "accepted_by_user": true,
+      "relative_path": "data/users/u_local/cinematic/cin-54909c86b5d744/result.mp4",
+      "sha256": "7a73fd0c7942594ad5e284b7aaec13bc5ee5fb0ef7f892cf6d77d64d06ef76b3",
+      "size_bytes": 39475547,
+      "render": {
+        "duration_seconds": 45.0,
+        "frames": 1350,
+        "fps": 30,
+        "width": 1080,
+        "height": 1920,
+        "video_codec": "h264",
+        "audio_codec": "aac",
+        "segments": 18,
+        "source_sha256": "05d835a74150b0162dd922ab8f05a2849c883c4a36ce2f6147942dc983787e74",
+        "selected_audio": {"ordinal": 0, "stream_index": 1, "language": "ru"}
+      },
+      "technical_checks": {
+        "sha256": "PASS",
+        "ffprobe": "PASS",
+        "full_decode": "PASS",
+        "quality_gate": "PASS"
+      },
+      "formal_acceptance": {
+        "user_artistic_acceptance": "ACCEPTED_BY_USER",
+        "automated_artistic_review": "NOT_RUN",
+        "human_listening_review": "NOT_RUN",
+        "rights_or_license": "SEPARATE_GATE"
+      }
+    }
+  ],
+  "production": {
+    "ui_profile_observed": {
+      "duration": 45,
+      "resolution": "1080x1920",
+      "fps": 30,
+      "edit_mode": "cinematic_story",
+      "audio_mode": "dialogue_music",
+      "caption_mode": "all_dialogue",
+      "caption_style": "cinematic",
+      "caption_size": 96,
+      "caption_position": "bottom",
+      "smart_reframe": true,
+      "ai_mode": "disabled",
+      "paid_ai_permission": false
+    },
+    "new_paid_ai_calls": 0,
+    "historical_failure_cost_usd_preserved": 0.04317415,
+    "cleanup_dry_run": {"candidates": 0, "logical_bytes": 0, "physical_bytes": 0},
+    "storage_physical_bytes": 29685028674,
+    "storage_logical_bytes": 66967349890,
+    "disk_free_bytes": 393351782400
+  },
+  "verification": {
+    "storage_lifecycle": "PASS",
+    "cinematic_recovery": "19/19 PASS",
+    "full_tests_run": "PASS",
+    "compileall": "PASS",
+    "git_diff_check": "PASS",
+    "director_input_package_modified": false,
+    "rc1_manifest_modified": false,
+    "source_or_mp4_added_to_git": false
+  },
+  "known_limitations": [
+    "The exact RC.1 baseline copy is not present locally and must be restored from the user-provided copy without overwriting the nonmatching variant.",
+    "Minor subtitle defects were accepted by the user; formal human listening and rights gates remain separate."
+  ]
+}

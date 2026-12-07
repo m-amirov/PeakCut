@@ -2528,9 +2528,15 @@ def _story_solver_blocks(blocks: list[dict], events: list[dict], scenes: list[di
         if not block_id or block_id in seen:
             continue
         selected_unit_ids = {str(value) for value in (event.get("_story_unit_ids") or []) if value}
+        selected_unit_starts = [
+            _story_unit_bounds(unit)[0] for unit in (original.get("dialogue_units") or [])
+            if str(unit.get("id") or "") in selected_unit_ids and _story_unit_bounds(unit)[1] > 0
+        ]
+        selected_unit_floor = min(selected_unit_starts) if selected_unit_starts else None
         units = [dict(unit) for unit in (original.get("dialogue_units") or [])
                  if unit.get("complete") and str(unit.get("id") or "") not in seen_units and
-                 (not selected_unit_ids or str(unit.get("id") or "") in selected_unit_ids)]
+                 (not selected_unit_ids or selected_unit_floor is None or
+                  _story_unit_bounds(unit)[0] >= selected_unit_floor - 0.001)]
         if not units:
             continue
         seen_units.update(str(unit.get("id") or "") for unit in units if unit.get("id"))
@@ -2906,8 +2912,13 @@ def _story_variant_preserves_complete_units(variant: dict, block: dict) -> bool:
 def _story_local_sequence(blocks: list[dict], duration: float) -> dict:
     phases = [("hook", 0.0), ("build", 0.25), ("escalation", 0.5), ("climax", 0.75), ("resolution", 0.9)]
     rows = []
-    for index, block in enumerate(blocks or []):
-        phase = next((name for name, threshold in reversed(phases) if index / max(1, len(blocks) - 1) >= threshold), "build")
+    ordered_blocks = sorted(
+        (block for block in blocks or [] if isinstance(block, dict)),
+        key=lambda block: (float(block.get("source_start") or 0), str(block.get("id") or "")),
+    )
+    for index, block in enumerate(ordered_blocks):
+        phase = next((name for name, threshold in reversed(phases)
+                      if index / max(1, len(ordered_blocks) - 1) >= threshold), "build")
         unit_ids = [str(unit.get("id")) for unit in block.get("dialogue_units") or []
                     if unit.get("complete") and unit.get("id")]
         rows.append({"block_id": str(block.get("id")),
@@ -8247,6 +8258,14 @@ def _preplan_dialogue_context(source: Path, scenes: list[dict], options: dict, j
                 merged_ranges[-1] = (merged_ranges[-1][0], max(merged_ranges[-1][1], right))
             else:
                 merged_ranges.append((left, right))
+        if story_recovery and merged_ranges:
+            # A saved visual reserve can end during the pause immediately
+            # before the next complete utterance. Keep the local ASR/source
+            # rebind bounded, but allow one context tail to recover it rather
+            # than treating the old plan edge as a dialogue boundary.
+            reserve_tail = max(4.0, float(options.get("_dialogue_context_seconds") or 0.0))
+            left, right = merged_ranges[-1]
+            merged_ranges[-1] = (left, right + reserve_tail)
         options["_saved_story_source_ranges"] = [
             {"start": round(left, 3), "end": round(right, 3)}
             for left, right in merged_ranges

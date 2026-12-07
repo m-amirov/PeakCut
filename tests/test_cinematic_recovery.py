@@ -149,6 +149,22 @@ class CinematicRecoveryTests(unittest.TestCase):
         evidence = interlude[0]["source_intervals"][0]["dialogue_boundary_evidence"]
         self.assertEqual(evidence["safe_intervals"], [{"start": 11.3, "end": 12.2}])
 
+    def test_story_saved_unit_selection_keeps_following_complete_unit(self):
+        blocks = [{
+            "id": "block-a", "source_event_id": "event-a",
+            "dialogue_units": [
+                {"id": "u1", "start": 10.0, "end": 11.0, "complete": True},
+                {"id": "u2", "start": 11.6, "end": 12.4, "complete": True},
+            ],
+            "source_intervals": [{"source_id": "scene-a", "start": 10.0, "end": 13.0}],
+        }]
+        solved = cinematic._story_solver_blocks(
+            blocks, [{"id": "event-a", "start": 10.0, "end": 13.0}],
+            [{"id": "scene-a", "start": 10.0, "end": 13.0}],
+            [{"id": "event-a", "_story_block_id": "block-a", "_story_unit_ids": ["u1"]}],
+        )
+        self.assertEqual([u["id"] for row in solved for u in row["dialogue_units"]], ["u1", "u2"])
+
     def test_story_atomic_blocks_make_every_complete_unit_mandatory(self):
         unit = {"id": "u1", "start": 10.0, "end": 11.0, "complete": True,
                 "words": [{"w": "слово", "s": 10.0, "e": 10.4}]}
@@ -161,6 +177,16 @@ class CinematicRecoveryTests(unittest.TestCase):
         sequence = cinematic._story_local_sequence(atomic, 1.0)
         self.assertTrue(sequence["rows"][0]["required"])
         self.assertEqual(sequence["rows"][0]["required_dialogue_unit_ids"], ["u1"])
+
+    def test_story_local_sequence_keeps_source_chronology_for_vad_pauses(self):
+        sequence = cinematic._story_local_sequence([
+            {"id": "vad-gap", "source_start": 12.0, "source_end": 13.0,
+             "dialogue_units": [], "block_type": "visual_interlude"},
+            {"id": "dialogue", "source_start": 10.0, "source_end": 12.0,
+             "dialogue_units": [{"id": "u1", "complete": True}]},
+        ], 3.0)
+        self.assertEqual(sequence["block_ids"], ["dialogue", "vad-gap"])
+        self.assertEqual(sequence["rows"][1]["source"], "measured_source_pause")
 
     def test_story_solver_candidates_preserve_vad_interlude_kind(self):
         blocks = [{"id": "gap", "source_event_id": "gap", "dialogue_units": [],

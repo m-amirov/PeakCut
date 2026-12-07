@@ -54,7 +54,7 @@ class CinematicAIActivationTests(unittest.TestCase):
 
     def test_cache_key_changes_for_director_inputs(self):
         base = cinematic.normalize_options({"ai_mode": "cached"})
-        changed = cinematic.normalize_options({"ai_mode": "cached", "duration": 45})
+        changed = cinematic.normalize_options({"ai_mode": "cached", "duration": 30})
         self.assertNotEqual(cinematic._ai_cache_key(base), cinematic._ai_cache_key(changed))
 
 

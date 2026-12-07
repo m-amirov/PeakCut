@@ -535,6 +535,20 @@ class Stage6DTests(unittest.TestCase):
         self.assertFalse(report["checks"]["director_order_applied"])
         self.assertIn("director_order_applied", report["errors"])
 
+    def test_quality_report_allows_source_bound_local_story_subset_in_order(self):
+        blocks = stage6d.build_semantic_blocks(_events(), _scenes(), [])
+        plan = {
+            "semantic_status": "local_conversation",
+            "semantic_blocks": blocks,
+            "director_sequence": {"block_ids": [blocks[0]["id"], blocks[1]["id"]],
+                                   "transition_reasons": ["continue"]},
+            "segments": [
+                {"source_id": "s1", "semantic_block_id": blocks[0]["id"], "source_in": 0, "source_out": 1},
+            ],
+        }
+        report = stage6d.semantic_quality_report(plan)
+        self.assertTrue(report["checks"]["director_order_applied"])
+
     def test_quality_report_uses_caption_word_ids_not_substrings(self):
         words = [{"w": "hello", "s": 0.1, "e": 0.3, "word_id": "w1", "context_end_proven": True}]
         blocks = stage6d.build_semantic_blocks(_events(), _scenes(), words)

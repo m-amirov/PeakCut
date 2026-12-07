@@ -1300,17 +1300,26 @@ def semantic_quality_report(plan):
     transition_values = [str(value or "") for value in sequence.get("transition_reasons") or []]
     if not transition_values and sequence_rows:
         transition_values = [str(row.get("transition_reason") or "") for row in sequence_rows]
+    local_story = str(plan.get("semantic_status") or "") == "local_conversation"
+    local_sequence = local_story or str(plan.get("semantic_status") or "") == "local_visual"
+    if local_sequence:
+        director_order_applied = bool(sequence_ids) and all(block_id in sequence_ids for block_id in selected) and \
+            selected_sequence_order == selected and \
+            collapsed_segment_block_ids == list(dict.fromkeys(collapsed_segment_block_ids)) and \
+            all(left <= right for left, right in zip(actual_rank, actual_rank[1:]))
+    else:
+        director_order_applied = bool(sequence_ids) and all(block_id in sequence_ids for block_id in selected) and \
+            selected_sequence_order == selected and \
+            collapsed_segment_block_ids == list(dict.fromkeys(collapsed_segment_block_ids)) and \
+            all(left <= right for left, right in zip(actual_rank, actual_rank[1:])) and \
+            all(block_id in selected for block_id in required_sequence) and \
+            all(block_id in selected for block_id in original_sequence_ids)
     checks = {
         "semantic_blocks_present": bool(blocks),
         "source_intervals_connected": all(bool(block.get("source_connected")) and isinstance(block.get("source_intervals"), list)
                                            and all(float(row.get("end") or 0) > float(row.get("start") or 0)
                                                    for row in block.get("source_intervals") or []) for block in blocks),
-        "director_order_applied": bool(sequence_ids) and all(block_id in sequence_ids for block_id in selected) and
-                                  selected_sequence_order == selected and
-                                  collapsed_segment_block_ids == list(dict.fromkeys(collapsed_segment_block_ids)) and
-                                  all(left <= right for left, right in zip(actual_rank, actual_rank[1:])) and
-                                  all(block_id in selected for block_id in required_sequence) and
-                                  all(block_id in selected for block_id in original_sequence_ids),
+        "director_order_applied": director_order_applied,
         "transition_reasoning": len(collapsed_segment_block_ids) <= 1 or
                                len(transition_values) >= len(collapsed_segment_block_ids) - 1 and
                                all(value.strip() for value in transition_values[:len(collapsed_segment_block_ids) - 1]),
@@ -1322,7 +1331,6 @@ def semantic_quality_report(plan):
     selected_segments = plan.get("segments") or []
     semantic_timeline = plan.get("semantic_timeline") or {}
     selected_unit_ids = {str(unit_id) for unit_id in (semantic_timeline.get("required_dialogue_unit_ids") or [])}
-    local_story = str(plan.get("semantic_status") or "") == "local_conversation"
     for block_id in selected:
         block = known[block_id]
         for unit_id in block.get("required_dialogue_unit_ids") or []:

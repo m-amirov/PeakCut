@@ -85,7 +85,9 @@ DEFAULT_OPTIONS = {
     "music_genre": "",
     "music_start_offset": 0.0,
     "atmosphere": "dramatic",
-    "duration": 30,
+    # Accepted Cinematic Story V2 production profile. Explicit values from a
+    # saved job or the UI still win in normalize_options().
+    "duration": 45,
     "effects_intensity": "medium",
     "visual_preset": "natural_cinematic",
     "effects_intensity_percent": 25,
@@ -101,7 +103,7 @@ DEFAULT_OPTIONS = {
     "smart_reframe": True,
     "smooth_transitions": True,
     "speed_ramp": False,
-    "keep_original_dialogue": False,
+    "keep_original_dialogue": True,
     "audio_ducking": True,
     "target_platform": "local",
     # AI is opt-in.  ``cached`` is an explicit no-call mode and never falls
@@ -111,6 +113,7 @@ DEFAULT_OPTIONS = {
     "planning_mode": "stage6c5",
     "semantic_director_v3": False,
     "semantic_director_only": False,
+    "ai_director_required": False,
     "edit_focus": "auto",
     "edit_focus_text": "",
     "ai_model": "google/gemini-3.1-flash-lite",
@@ -128,19 +131,19 @@ DEFAULT_OPTIONS = {
     "ai_output_token_limit": 2048,
     "ai_discovery_output_token_limit": 1024,
     "ai_director_output_token_limit": 2048,
-    "caption_mode": "off",
+    "caption_mode": "all_dialogue",
     "caption_style": "cinematic",
-    "caption_language": "en",
+    "caption_language": "ru",
     "caption_size": 96,
     "caption_position": "bottom",
     "caption_color": "FFF8EE",
     "caption_highlight_color": "FFD27A",
-    "audio_mode": "music_only",
+    "audio_mode": "dialogue_music",
     "audio_language": "",
     "audio_track_index": -1,
     "speech_activity_mode": "legacy_energy",
     "speech_volume_db": 0.0,
-    "music_volume_db": -6.0,
+    "music_volume_db": -5.5,
     "ducking_depth_db": 6.0,
     "ducking_attack_ms": 80,
     "ducking_release_ms": 350,
@@ -189,6 +192,50 @@ def _is_active_speaker_vertical_story(value) -> bool:
     mode = value.get("edit_mode") if isinstance(value, dict) else value
     return str(mode or "") == "cinematic_story" and bool(
         value.get("_active_speaker_vertical_enforced") if isinstance(value, dict) else False)
+
+
+def _should_search_full_story_dialogue(options: dict, job: dict | None,
+                                       source_info: dict, dialogue: list[dict] | None,
+                                       *, full_story_search: bool = False) -> bool:
+    """Decide whether Story content analysis needs the canonical source speech.
+
+    Output audio and caption policy are deliberately absent from this gate.
+    ``music_only`` suppresses original sound in the render, but it does not
+    make the source semantically silent.
+    """
+    return bool(options.get("edit_mode") == "cinematic_story"
+                and not _is_active_speaker_vertical_story(options)
+                and source_info.get("has_audio")
+                and (full_story_search or not dialogue))
+
+
+def _local_story_fallback(ai_notes: dict | None) -> dict:
+    """Keep the AI outcome while explicitly switching the planner to LOCAL_PLAN."""
+    failure = dict(ai_notes) if isinstance(ai_notes, dict) else {
+        "status": "blocked", "error": "AI Director did not return a usable response."
+    }
+    result = dict(failure)
+    result.update({
+        "status": "available",
+        "plan_source": "LOCAL_PLAN",
+        "director_response_status": "LOCAL_PLAN",
+        "usable_edit_plan_status": "LOCAL_PLAN",
+        "ai_director_usable": False,
+        "ai_failure_or_unavailable": failure,
+        "paid_ai_calls": 0,
+        "new_paid_ai_calls": 0,
+        "new_paid_ai_calls_usd": 0.0,
+        "cost_note": "Local plan selected; no additional provider request was made.",
+    })
+    return result
+
+
+def _local_story_fallback_allowed(options: dict) -> bool:
+    """Return true for ordinary Story, unless the caller explicitly requires AI."""
+    return bool(options.get("edit_mode") == "cinematic_story"
+                and not _is_active_speaker_vertical_story(options)
+                and not options.get("semantic_director_only")
+                and not options.get("ai_director_required"))
 
 
 def _active_short_draft(plan: dict | None) -> bool:
@@ -666,7 +713,7 @@ def normalize_options(options: dict | None) -> dict:
         raise ValueError("Music start offset is not valid.")
     for k in ("beat_sync", "dynamic_zoom", "color_grading", "smart_reframe", "smooth_transitions", "speed_ramp",
               "keep_original_dialogue", "audio_ducking", "ai_scene_selector", "semantic_director_v3",
-              "semantic_director_only"):
+              "semantic_director_only", "ai_director_required"):
         out[k] = bool(out[k])
     requested_semantic_mode = bool(raw.get("semantic_director_v3") or raw.get("semantic_director_only"))
     # The experimental automatic Narrative profile is opt-in through the
@@ -856,6 +903,7 @@ def _ai_cache_key(options: dict | None) -> str:
         "target_character": value.get("target_character"),
         "duration": value.get("duration"), "atmosphere": value.get("atmosphere"),
         "discovery_model": value.get("discovery_model"), "director_model": value.get("director_model"),
+        "ai_director_required": bool(value.get("ai_director_required")),
         "audio_mode": value.get("audio_mode"), "audio_language": value.get("audio_language"),
         "audio_track_index": value.get("audio_track_index"), "speech_activity_mode": value.get("speech_activity_mode"),
         "music_source": value.get("music_source"), "music_track_id": value.get("music_track_id"),
@@ -2262,12 +2310,14 @@ def _story_conversation_content(blocks: list[dict], unit_block_ids: list[str], b
             ("lossy" if text else "missing")}
 
 
-def _story_conversation_arc(events: list[dict], blocks: list[dict], duration: float) -> tuple[list[dict], dict]:
-    """Choose one compact source conversation using canonical complete units.
+def _story_conversation_arc_candidates(events: list[dict], blocks: list[dict], duration: float,
+                                       limit: int = 12) -> list[tuple[list[dict], dict]]:
+    """Rank bounded contiguous conversations for the existing Stage 6D solver.
 
-    This is a local editorial search, not a second semantic solver.  It only
-    ranks contiguous event windows and hands the selected source-backed blocks
-    to the existing Stage 6D capacity solver.
+    This is a local editorial search, not a second semantic solver.  It ranks
+    source-bound windows made from complete canonical units.  The caller may
+    try a few already-ranked windows when the first one cannot reach the exact
+    requested frame count after visual/caption boundary constraints.
     """
     events = [event for event in events or [] if isinstance(event, dict) and event.get("id")]
     owner_by_event = _semantic_block_by_event(blocks)
@@ -2276,7 +2326,7 @@ def _story_conversation_arc(events: list[dict], blocks: list[dict], duration: fl
                         for block in blocks or []
                         for unit in block.get("dialogue_units") or []
                         if unit.get("complete") and unit.get("id")}
-    best = None
+    ranked = {}
     target = max(1.0, float(duration or 0))
     for left in range(len(events)):
         units_by_id = {}
@@ -2317,23 +2367,31 @@ def _story_conversation_arc(events: list[dict], blocks: list[dict], duration: fl
             score -= max(0, right - left - 12) * 0.015
             key = (round(score, 6), round(content["score"], 6), round(min(speech, target), 6),
                    -round(span, 6), -left)
-            if best is None or key > best[0]:
-                best = (key, left, right, units, speech, span, content)
+            ranked[(left, right)] = (key, left, right, units, speech, span, content)
             if span >= target + 45.0 and speech >= target * 0.75:
                 break
-    if best is None:
+    candidates = []
+    for _key, left, right, units, speech, span, content in sorted(
+            ranked.values(), key=lambda row: row[0], reverse=True)[:max(1, int(limit or 1))]:
+        selected = events[left:right + 1]
+        candidates.append((selected, {
+            "status": "PASS", "event_ids": [str(row.get("id")) for row in selected],
+            "source_start": round(float(selected[0].get("start") or 0), 3),
+            "source_end": round(float(selected[-1].get("end") or 0), 3),
+            "complete_unit_ids": [str(unit.get("id")) for unit in units],
+            "complete_unit_count": len(units),
+            "speech_seconds": round(speech, 3), "source_span_seconds": round(span, 3),
+            "content_score": content["score"], "content_features": content["features"],
+            "content_feature_types": content["feature_types"],
+            "method": "contiguous_event_window_complete_canonical_units_content_ranked"}))
+    return candidates
+
+
+def _story_conversation_arc(events: list[dict], blocks: list[dict], duration: float) -> tuple[list[dict], dict]:
+    candidates = _story_conversation_arc_candidates(events, blocks, duration, limit=1)
+    if not candidates:
         return [], {"status": "NOT_FOUND", "reason": "no compact complete dialogue window"}
-    _key, left, right, units, speech, span, content = best
-    selected = events[left:right + 1]
-    return selected, {"status": "PASS", "event_ids": [str(row.get("id")) for row in selected],
-                      "source_start": round(float(selected[0].get("start") or 0), 3),
-                      "source_end": round(float(selected[-1].get("end") or 0), 3),
-                      "complete_unit_ids": [str(unit.get("id")) for unit in units],
-                      "complete_unit_count": len(units),
-                      "speech_seconds": round(speech, 3), "source_span_seconds": round(span, 3),
-                      "content_score": content["score"], "content_features": content["features"],
-                      "content_feature_types": content["feature_types"],
-                      "method": "contiguous_event_window_complete_canonical_units_content_ranked"}
+    return candidates[0]
 
 
 def _story_solver_blocks(blocks: list[dict], events: list[dict], scenes: list[dict], arc: list[dict]) -> list[dict]:
@@ -2475,7 +2533,10 @@ def _story_variant_preserves_complete_units(variant: dict, block: dict) -> bool:
         start = float(unit.get("start") or 0)
         end = float(unit.get("end") or start)
         overlaps = [(left, right) for left, right in intervals if right > start and left < end]
-        if overlaps and not cinematic_stage6d._union_covers(overlaps, start, end, tolerance=0.0001):
+        # A local Story variant that merely sits before or after a required
+        # utterance is not a valid representative of that block. Requiring
+        # the complete unit here keeps source audio and captions aligned.
+        if not overlaps or not cinematic_stage6d._union_covers(overlaps, start, end, tolerance=0.0001):
             return False
     return True
 
@@ -4890,27 +4951,54 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
             raise cinematic_stage6d.SearchCancelled()
 
     check_absolute_memory()
-    local_story = bool(options.get("_cinematic_story_local_selection")) and options.get("edit_mode") == "cinematic_story"
+    has_source_bound_ai_notes = (isinstance(semantic_notes, dict) and
+                                 semantic_notes.get("status") == "available" and
+                                 semantic_notes.get("plan_source") != "LOCAL_PLAN" and
+                                 bool(semantic_notes.get("recommendations") or
+                                      semantic_notes.get("director_sequence") or
+                                      semantic_notes.get("sequence")))
+    local_story = (options.get("edit_mode") == "cinematic_story" and
+                   not _is_active_speaker_vertical_story(options) and
+                   (bool(options.get("_cinematic_story_local_selection")) or
+                    (str(options.get("ai_mode") or "disabled").lower() == "disabled" and
+                     not options.get("semantic_director_only") and
+                     not has_source_bound_ai_notes)))
+    local_visual_story = False
+    conversation_candidates = []
+    story_semantic_source_blocks = semantic_blocks
     if local_story:
-        arc, conversation_report = _story_conversation_arc(events, semantic_blocks, duration)
-        if not arc:
-            raise InsufficientSuitableFootage(
-                "Cinematic Story local conversation search found no source-bound sequence of complete dialogue units.",
-                diagnostics={"conversation_search": conversation_report})
-        semantic_blocks = _story_solver_blocks(semantic_blocks, events, scenes, arc)
-        if not semantic_blocks:
-            raise InsufficientSuitableFootage(
-                "Cinematic Story local conversation search found no source-bound scene partitions.",
-                diagnostics={"conversation_search": conversation_report})
-        local_sequence = _story_local_sequence(semantic_blocks, duration)
-        planning_notes = dict(semantic_notes) if isinstance(semantic_notes, dict) else {}
-        planning_notes.update({"status": "local_conversation", "semantic_blocks": semantic_blocks,
-                               "director_sequence": local_sequence,
-                               "concept": "Contiguous complete conversation selected locally from canonical speech."})
-        semantic_notes = planning_notes
-        director_sequence = _director_block_sequence(semantic_notes, semantic_blocks)
-        semantic_status = "local_conversation"
-        options["_story_conversation_report"] = conversation_report
+        conversation_candidates = _story_conversation_arc_candidates(events, semantic_blocks, duration, limit=12)
+        if not conversation_candidates:
+            arc, conversation_report = [], {"status": "NOT_FOUND", "reason": "no compact complete dialogue window"}
+            # A source with no objective speech is still eligible for a
+            # source-bound visual Story.  Do not fabricate dialogue or fail
+            # merely because the output audio policy requested Music Only.
+            local_story = False
+            local_visual_story = True
+            planning_notes = dict(semantic_notes) if isinstance(semantic_notes, dict) else {}
+            planning_notes.update({"status": "local_visual", "concept":
+                                   "Connected visual sequence selected locally; source speech was not available.",
+                                   "conversation_search": conversation_report})
+            semantic_notes = planning_notes
+            director_sequence = _director_block_sequence(semantic_notes, semantic_blocks)
+            semantic_status = "local_visual"
+            options["_story_conversation_report"] = conversation_report
+        else:
+            arc, conversation_report = conversation_candidates[0]
+            semantic_blocks = _story_solver_blocks(semantic_blocks, events, scenes, arc)
+            if not semantic_blocks:
+                raise InsufficientSuitableFootage(
+                    "Cinematic Story local conversation search found no source-bound scene partitions.",
+                    diagnostics={"conversation_search": conversation_report})
+            local_sequence = _story_local_sequence(semantic_blocks, duration)
+            planning_notes = dict(semantic_notes) if isinstance(semantic_notes, dict) else {}
+            planning_notes.update({"status": "local_conversation", "semantic_blocks": semantic_blocks,
+                                   "director_sequence": local_sequence,
+                                   "concept": "Contiguous complete conversation selected locally from canonical speech."})
+            semantic_notes = planning_notes
+            director_sequence = _director_block_sequence(semantic_notes, semantic_blocks)
+            semantic_status = "local_conversation"
+            options["_story_conversation_report"] = conversation_report
     else:
         director_sequence = _director_block_sequence(semantic_notes, semantic_blocks)
     block_by_event = {str(block.get("source_event_id")): block for block in semantic_blocks}
@@ -4990,6 +5078,9 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
     else:
         arc, concept, semantic_status = _select_event_arc(events, semantic_notes, duration, options,
                                                           semantic_blocks=semantic_blocks)
+        if local_visual_story:
+            semantic_status = "local_visual"
+            concept = "Connected visual sequence selected locally; source speech was not available."
     check_absolute_memory()
     # Promote every source event touched by a required utterance into the
     # owning Director block. Event grouping may split one sentence between
@@ -5031,6 +5122,36 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
     strict_vertical_preflight = None
     semantic_block_variants = []
     shots = []
+
+    def prepare_local_story_variants(current_blocks: list[dict], current_candidates: list[dict]) -> list[dict]:
+        variants = cinematic_stage6d.block_capacity_variants(
+            current_blocks, scenes, current_candidates, fps=FPS, budget=search_budget,
+            require_identity_evidence=False, require_crop_evidence=False,
+            allow_visual_frame_trims=True,
+            visual_trim_steps=(1, 2, 4, 8, 16, 30, 60, 90))
+        for block_variants in variants:
+            block = next((row for row in current_blocks
+                          if str(row.get("id")) == str(block_variants.get("block_id"))), {})
+            variants_before = len(block_variants.get("variants") or [])
+            block_variants["variants"] = [variant for variant in block_variants.get("variants") or []
+                                           if _story_variant_preserves_complete_units(variant, block)]
+            block_variants["variants_after_pruning"] = len(block_variants["variants"])
+            block_variants["local_complete_unit_filter"] = {
+                "status": "PASS", "removed_variant_count": variants_before - len(block_variants["variants"]),
+                "tolerance_seconds": 0.0001,
+            }
+            for variant in block_variants.get("variants") or []:
+                # Prefer exact states retaining more complete canonical units
+                # when multiple source-bound variants have the same frame
+                # count.  This changes ranking only for local Story; the
+                # existing solver and strict modes remain untouched.
+                visual_quality = float((variant.get("story_visual_quality") or {}).get("score") or 0.0)
+                variant["semantic_score"] = round(
+                    len(variant.get("required_dialogue_unit_ids") or []) * 4.0 +
+                    float(variant.get("duration") or 0) / max(1.0, duration) +
+                    min(3.0, visual_quality) * 1.15, 6)
+        return variants
+
     strict_semantic_request = (_is_character_edit(options) and options.get("semantic_director_v3") and
                                target_identity_available and isinstance(target_reference, dict))
     if director_sequence.get("block_ids") and not strict_semantic_request:
@@ -5053,36 +5174,67 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
         director_sequence = effective_sequence
         if director_capacity_diagnostics.get("extension_rows"):
             warnings.append("Director sequence was preserved; ranked source-backed capacity extensions were inserted before climax/resolution.")
-        semantic_block_variants = cinematic_stage6d.block_capacity_variants(
-            semantic_blocks, scenes, solver_candidates, fps=FPS, budget=search_budget,
-            require_identity_evidence=False, require_crop_evidence=False,
-            allow_visual_frame_trims=True,
-             visual_trim_steps=(1, 2, 4, 8, 16, 30, 60, 90))
         if local_story:
-            for block_variants in semantic_block_variants:
-                block = next((row for row in semantic_blocks
-                              if str(row.get("id")) == str(block_variants.get("block_id"))), {})
-                variants_before = len(block_variants.get("variants") or [])
-                block_variants["variants"] = [variant for variant in block_variants.get("variants") or []
-                                               if _story_variant_preserves_complete_units(variant, block)]
-                block_variants["variants_after_pruning"] = len(block_variants["variants"])
-                block_variants["local_complete_unit_filter"] = {
-                    "status": "PASS", "removed_variant_count": variants_before - len(block_variants["variants"]),
-                    "tolerance_seconds": 0.0001,
-                }
-                for variant in block_variants.get("variants") or []:
-                    # Prefer exact states retaining more complete canonical
-                    # units when multiple source-bound variants have the same
-                    # frame count.  This changes ranking only for local Story;
-                    # the existing solver and strict modes remain untouched.
-                    visual_quality = float((variant.get("story_visual_quality") or {}).get("score") or 0.0)
-                    variant["semantic_score"] = round(
-                        len(variant.get("required_dialogue_unit_ids") or []) * 4.0 +
-                        float(variant.get("duration") or 0) / max(1.0, duration) +
-                        min(3.0, visual_quality) * 1.15, 6)
+            semantic_block_variants = prepare_local_story_variants(semantic_blocks, solver_candidates)
+        else:
+            semantic_block_variants = cinematic_stage6d.block_capacity_variants(
+                semantic_blocks, scenes, solver_candidates, fps=FPS, budget=search_budget,
+                require_identity_evidence=False, require_crop_evidence=False,
+                allow_visual_frame_trims=True,
+                visual_trim_steps=(1, 2, 4, 8, 16, 30, 60, 90))
         semantic_timeline = cinematic_stage6d.solve_semantic_timeline(
             semantic_block_variants, director_sequence, int(round(duration * FPS)), fps=FPS,
             beam_width=512, budget=search_budget)
+        if semantic_timeline.get("status") != "PASS":
+            # A high-scoring conversation can still be impossible to trim to
+            # the exact target after complete-unit and scene-frame constraints
+            # are applied.  Reuse only the bounded, already-ranked local
+            # source candidates; this is not a new solver and never invokes
+            # Discovery or a provider.
+            for alternative_arc, alternative_report in conversation_candidates[1:]:
+                alternative_blocks = _story_solver_blocks(story_semantic_source_blocks, events, scenes, alternative_arc)
+                if not alternative_blocks:
+                    continue
+                alternative_sequence = _story_local_sequence(alternative_blocks, duration)
+                alternative_candidates = _story_solver_candidates(alternative_blocks, scenes)
+                alternative_variants = prepare_local_story_variants(alternative_blocks, alternative_candidates)
+                alternative_timeline = cinematic_stage6d.solve_semantic_timeline(
+                    alternative_variants, alternative_sequence, int(round(duration * FPS)), fps=FPS,
+                    beam_width=512, budget=search_budget)
+                if alternative_timeline.get("status") != "PASS":
+                    continue
+                semantic_blocks = alternative_blocks
+                solver_candidates = alternative_candidates
+                semantic_block_variants = alternative_variants
+                semantic_timeline = alternative_timeline
+                arc = alternative_arc
+                conversation_report = alternative_report
+                director_sequence = alternative_sequence
+                director_sequence_original = {
+                    **alternative_sequence,
+                    "rows": [dict(row) for row in alternative_sequence.get("rows") or []],
+                    "block_ids": [str(value) for value in alternative_sequence.get("block_ids") or []],
+                }
+                director_capacity_diagnostics = {
+                    "source": "local_conversation",
+                    "candidate_count": len(solver_candidates),
+                    "candidate_source_duration": round(sum(float(row.get("duration") or 0)
+                                                            for row in solver_candidates), 3),
+                    "extension_rows": [], "fallback_reason": "top_ranked_candidate_exact_target_unreachable",
+                    "selected_conversation_rank": next(
+                        (index for index, item in enumerate(conversation_candidates)
+                         if item[1].get("event_ids") == alternative_report.get("event_ids")), 1),
+                    "selected_conversation_event_ids": alternative_report.get("event_ids") or [],
+                }
+                if isinstance(semantic_notes, dict):
+                    semantic_notes["semantic_blocks"] = semantic_blocks
+                    semantic_notes["director_sequence"] = director_sequence
+                    semantic_notes["conversation_search"] = conversation_report
+                block_by_event = {str(block.get("source_event_id")): block for block in semantic_blocks}
+                for block in semantic_blocks:
+                    for event_id in block.get("source_event_ids") or []:
+                        block_by_event[str(event_id)] = block
+                break
         if semantic_timeline.get("status") != "PASS":
             diagnostics = {"semantic_block_variants": semantic_block_variants,
                            "semantic_timeline": semantic_timeline,
@@ -8620,7 +8772,7 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
     # plans carry dialogue/role provenance and are held to the no-fallback
     # composition contract below.
     story_visual_contract = cinematic_story_plan and (
-        str(plan.get("semantic_status") or "") in {"local_conversation", "ai_semantic", "ai_character"} or
+        str(plan.get("semantic_status") or "") in {"local_conversation", "local_visual", "ai_semantic", "ai_character"} or
         any(bool(row.get("visual_subject_role")) for row in plan.get("segments") or []))
     external_plan = _is_narrative_character_edit(options) and bool(plan.get("external_director"))
     target_reference = plan.get("target_subject_reference") if _is_character_edit(options) else None
@@ -9347,9 +9499,15 @@ def _duration_summary(job: dict, plan: dict | None = None, gate: dict | None = N
     technical = set(str(x) for x in (gate.get("technical_errors") or []))
     status = str(job.get("status") or "")
     error_kind = str(job.get("resource_status") or "")
+    error_text = str(job.get("error") or "").lower()
     if status in {"queued", "running"} and not plan:
         reason_key = "planning"
         recommendation_key = ""
+    elif status in {"error", "failed"} and ("ai director" in error_text or
+                                             "director response" in error_text or
+                                             ("provider" in error_text and "response" in error_text)):
+        reason_key = "ai_director_response"
+        recommendation_key = "rebuild_local_plan"
     elif status in {"interrupted", "cancelled"}:
         reason_key = "interrupted" if status == "interrupted" else "cancelled"
         recommendation_key = "rebuild_timeline" if status == "interrupted" else ""
@@ -9458,6 +9616,14 @@ def public_job(job: dict) -> dict:
     out["duration_summary"] = _duration_summary(job, plan, gate) if active_without_plan or not cached_summary else cached_summary
     failure = error_data.get("ai_failure") if isinstance(error_data, dict) and isinstance(error_data.get("ai_failure"), dict) else {}
     budget = error_data.get("director_budget") if isinstance(error_data, dict) and isinstance(error_data.get("director_budget"), dict) else {}
+    ai_selection = _json_read(_job_file(job, "ai-scene-selection.json"), {})
+    local_failure = _json_read(_job_file(job, "ai-failure-report.json"), {})
+    if isinstance(ai_selection, dict) and str(ai_selection.get("plan_source") or "").upper() == "LOCAL_PLAN":
+        out["ai_plan_source"] = "LOCAL_PLAN"
+        if not failure and isinstance(local_failure, dict):
+            failure = local_failure.get("ai_failure") if isinstance(local_failure.get("ai_failure"), dict) else {}
+        if not budget and isinstance(local_failure, dict):
+            budget = local_failure.get("director_budget") if isinstance(local_failure.get("director_budget"), dict) else {}
     if failure or budget:
         out["ai_failure"] = {
             "kind": error_data.get("failure_kind") or failure.get("failure_kind") or budget.get("failure_kind") or "",
@@ -9490,7 +9656,8 @@ def public_job(job: dict) -> dict:
                               ("license.json", "license"), ("metrics.json", "metrics"), ("captions-timeline.json", "captions_timeline"),
                               ("captions.ass", "captions_ass"), ("captions.srt", "captions_srt"), ("quality-gate.json", "quality_gate"),
                               ("error.json", "error"), ("render-contract.json", "render_contract"),
-                              ("director-report.json", "director_report"), ("crop-diagnostics.json", "crop_diagnostics"),
+                              ("director-report.json", "director_report"), ("ai-failure-report.json", "ai_failure_report"),
+                              ("crop-diagnostics.json", "crop_diagnostics"),
                               ("director-response.json", "director_response"), ("director-budget-report.json", "director_budget_report"),
                               ("ai-request-discovery.json", "ai_request_discovery"), ("ai-request-director.json", "ai_request_director"),
                               ("director-input-package.json", "director_input_package"), ("cache-reuse.json", "cache_reuse"),
@@ -9581,6 +9748,10 @@ def create_job(uid: str, source_path: Path, filename: str, options: dict | None 
         if effective.get("ai_mode") == "enabled":
             # A new AI request may reuse source-bound analysis, but never a
             # prior editorial answer whose options/provenance may differ.
+            _seed_source_analysis_cache(job)
+        elif effective.get("ai_mode") == "disabled":
+            # Local-only jobs still reuse exact same-source analysis and a
+            # complete canonical speech index when one already exists.
             _seed_source_analysis_cache(job)
         elif _is_narrative_character_edit(effective) or effective.get("ai_mode") == "cached":
             # Seed only source-backed indexes/response.  The new job always
@@ -9724,6 +9895,7 @@ def rebuild(uid: str, jid: str) -> dict:
     saved_ai = _json_read(_job_file(job, "ai-scene-selection.json"), {})
     effective_options = job.get("effective_options") or job.get("options") or {}
     resume_ai = (str(effective_options.get("ai_mode") or "").lower() == "enabled" and
+                 not _local_story_fallback_allowed(effective_options) and
                  not _final_director_response_is_valid(
                      saved_ai,
                      allow_cached=bool(job.get("reuse_cached_director_notes") or
@@ -9857,6 +10029,25 @@ def _source_bound_cache_job(job: dict) -> tuple[dict | None, str]:
     return selected, response_path
 
 
+def _compatible_source_speech_index(source_dir: Path, source_sha: str) -> Path | None:
+    """Return a completed same-source canonical index, including legacy proof."""
+    report = _json_read(source_dir / "dialogue-search.json", {})
+    if not isinstance(report, dict) or str(report.get("status") or "").lower() != "complete":
+        return None
+    scope = str(report.get("search_scope") or "").lower()
+    if scope not in {"full_source", "full_source_vad", "full_source_vad_asr"}:
+        return None
+    metadata = report.get("metadata") if isinstance(report.get("metadata"), dict) else None
+    for path in sorted(source_dir.glob("speech-index-stage6e1-*.json")):
+        index = _json_read(path, {})
+        index_metadata = index.get("metadata") if isinstance(index, dict) else None
+        if (isinstance(index, dict) and index.get("status") == "complete" and
+                isinstance(index_metadata, dict) and index_metadata == metadata and
+                str(index_metadata.get("source_sha256") or "") == str(source_sha or "")):
+            return path
+    return None
+
+
 def _source_analysis_cache_job(job: dict) -> dict | None:
     """Find the newest same-source job with reusable local analysis only."""
     source_sha = str(job.get("source_sha256") or "")
@@ -9875,8 +10066,13 @@ def _source_analysis_cache_job(job: dict) -> dict | None:
             other = Path(str(candidate.get("source_path") or ""))
             same = source_path.is_file() and other.is_file() and _same_file(source_path, other)
         if same:
-            found.append((float(candidate.get("created") or 0), candidate))
-    return max(found, key=lambda row: row[0])[1] if found else None
+            complete_speech = _compatible_source_speech_index(candidate_dir, source_sha) is not None
+            # Prefer a complete source-wide canonical index over a newer job
+            # that only has partial/in-progress speech evidence.  If no full
+            # index exists, ordinary scene/event reuse remains available and
+            # the worker will perform local analysis as needed.
+            found.append((1 if complete_speech else 0, float(candidate.get("created") or 0), candidate))
+    return max(found, key=lambda row: (row[0], row[1]))[2] if found else None
 
 
 def _hardlink_or_copy(source: Path, destination: Path):
@@ -10001,6 +10197,15 @@ def _seed_source_analysis_cache(job: dict) -> dict | None:
             _link_source_bound(source, _job_file(job, name))
             copied.append(name)
             artifact_refs.append(_source_artifact_reference(source, source_job, name))
+    speech_index_copied = False
+    source_speech_index = _compatible_source_speech_index(
+        source_dir, str(job.get("source_sha256") or source_job.get("source_sha256") or ""))
+    if source_speech_index:
+        source = source_speech_index
+        _link_source_bound(source, _job_file(job, source.name))
+        copied.append(source.name)
+        artifact_refs.append(_source_artifact_reference(source, source_job, source.name))
+        speech_index_copied = True
     frames = source_dir / "frames"
     if frames.is_dir():
         for source in frames.rglob("*"):
@@ -10009,6 +10214,7 @@ def _seed_source_analysis_cache(job: dict) -> dict | None:
         copied.append("frames/")
     job["reuse_cached_scene_analysis"] = "scene-analysis.json" in copied
     job["reuse_cached_event_analysis"] = "event-analysis.json" in copied
+    job["reuse_cached_dialogue"] = speech_index_copied
     source_hash = str(source_job.get("source_sha256") or job.get("source_sha256") or "")
     job["source_cache"] = {"status": "REUSED_ANALYSIS", "source_job_id": source_job.get("id"),
                             "source_sha256": source_hash, "files": copied, "new_paid_ai_calls": 0,
@@ -10887,10 +11093,16 @@ def _build_compact_ai_payloads(job: dict, events: list[dict], options: dict,
          if active_story else ""))
 
     requested_ids = [str(value) for value in (selected_event_ids or [])]
+    selected_scope = bool(requested_ids)
     if not requested_ids:
         ranked = sorted(candidates, key=lambda row: float(row.get("local_discovery_score") or 0), reverse=True)
         requested_ids = [str(row.get("id")) for row in ranked[:4]]
-    requested_ids = list(dict.fromkeys(requested_ids))[:8]
+    # An explicitly supplied local candidate is already bounded by the Story
+    # conversation/semantic-block search. Do not cut its complete dialogue
+    # run back to the historical four-event Director cap.
+    requested_ids = list(dict.fromkeys(requested_ids))
+    if not selected_scope:
+        requested_ids = requested_ids[:8]
     by_id = {str(event.get("id")): event for event in candidates}
     # A Director preview can be requested before Discovery has answered.  The
     # real path replaces this list with Discovery-approved IDs before calling.
@@ -10930,7 +11142,7 @@ def _build_compact_ai_payloads(job: dict, events: list[dict], options: dict,
         "Prefer one complete compelling conversation or a small number of causally connected scenes. "
         "Preserve question-answer relationships, speaker turns and complete thoughts. "
         "Never assemble unrelated dialogue merely to reach the requested duration.\n"
-        if active_story else "")
+        if active_story or options.get("edit_mode") == "cinematic_story" else "")
     director_prompt = (
         "You are Final Director for a source-backed cinematic edit. Use only the selected event rows and "
         "their source-backed semantic anchors and active_speaker_intervals evidence. Decide the theme, hook, build-up, climax, resolution and ordered "
@@ -11290,18 +11502,33 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
         director_response_status = "NOT_REQUESTED"
         final_validation = None
         final_source_validation = None
+        director_provider_status = "NOT_REQUESTED"
+        director_generation_status = "NOT_RUN"
+        director_provider_usage = {}
         # Discovery and Director reservations are made independently by the
         # persistent ledger. This guard only bounds the second request; it
         # must never turn an unavailable estimate into a free call.
         ranked_recommendations = [event_id for event_id, _ in sorted(recs.items(), key=lambda item: (-float(item[1].get("score") or 0), item[1].get("rank", 0)))]
         retrieved_events = list((global_report or {}).get("confirmed_event_ids") or [])
+        local_story_ids = []
+        if options.get("edit_mode") == "cinematic_story" and not _is_active_speaker_vertical_story(options):
+            local_arc, _local_report = _story_conversation_arc(events, semantic_blocks,
+                                                               float(options.get("duration") or 30))
+            local_story_ids = list(dict.fromkeys(str(row.get("id")) for row in local_arc
+                                                 if row.get("id")))
         director_limit = 8 if (_is_character_edit(options) or _is_active_speaker_vertical_story(options)) else 4
         candidate_priority = (retrieved_events + ranked_recommendations
                               if _is_character_edit(options) and retrieved_events
                               else ranked_recommendations + retrieved_events)
-        director_ids = list(dict.fromkeys(candidate_priority + [str(x["event_id"]) for x in discovery_rows]))[:director_limit]
-        if not director_ids:
-            director_ids = [str(x["event_id"]) for x in discovery_rows[:4]]
+        if local_story_ids:
+            # The local conversation is the bounded, source-checked Director
+            # candidate. Discovery may score it, but cannot replace parts of
+            # the connected run with unrelated events from the film.
+            director_ids = local_story_ids
+        else:
+            director_ids = list(dict.fromkeys(candidate_priority + [str(x["event_id"]) for x in discovery_rows]))[:director_limit]
+            if not director_ids:
+                director_ids = [str(x["event_id"]) for x in discovery_rows[:4]]
         director_payloads = _build_compact_ai_payloads(
             job, events, options, music_analysis, music, semantic_blocks=semantic_blocks,
             candidate_limit=AI_DISCOVERY_MAX_EVENTS, selected_event_ids=director_ids)
@@ -11356,6 +11583,17 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                                     input_tokens=final_audit.get("input_tokens", 0),
                                     output_tokens=final_audit.get("output_tokens", 0))
                 director_used_model = final_used
+                director_provider_status = "COMPLETED"
+                director_provider_usage = {key: final_audit.get(key) for key in (
+                    "input_tokens", "output_tokens", "tokens", "provider_cost_usd",
+                    "provider_request_id", "provider_name", "finish_reason", "reasoning_tokens",
+                    "structured_output_mode", "raw_response_sha256")
+                    if final_audit.get(key) is not None}
+                finish_reason = str(final_audit.get("finish_reason") or "").lower()
+                director_generation_status = "TRUNCATED" if finish_reason in {"length", "max_tokens", "incomplete"} else "COMPLETE"
+                if director_generation_status == "TRUNCATED":
+                    attempts[-1].update(status="truncated", provider_request_status="COMPLETED",
+                                        generation_status="TRUNCATED", finish_reason=finish_reason)
                 final_answer, transport_validation = _normalize_director_transport_response(
                     final_answer, director_rows, semantic_blocks, recs, options)
                 final_validation = _event_recommendation_validation(
@@ -11367,8 +11605,17 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                 final_recs = final_validation["recommendations"]
                 final_sequence = cinematic_stage6d.director_sequence(final_answer, semantic_blocks)
                 final_source_validation = transport_validation
+                if director_generation_status == "TRUNCATED":
+                    final_source_validation = {**(final_source_validation or {}),
+                                               "status": "FAIL",
+                                               "errors": list(dict.fromkeys(
+                                                   list((final_source_validation or {}).get("errors") or []) +
+                                                   ["provider_generation_truncated"]))}
+                    director_response_status = "RESPONSE_TRUNCATED"
+                    final_error = "Final semantic model output was truncated by the provider (finish_reason=length); no usable Director plan was accepted."
                 if (final_validation["status"] == "PASS" and final_sequence.get("status") == "PASS" and
-                        final_source_validation.get("status") == "PASS"):
+                        final_source_validation.get("status") == "PASS" and
+                        director_generation_status == "COMPLETE"):
                     director_response_status = "REUSED_SOURCE_BOUND" if local_replay else "LIVE_SOURCE_BOUND"
                     answer, recs, model, spent, concept = final_answer, final_recs, final_used, spent + final_spent, str(final_answer.get("concept") or concept)[:300]
                     estimated += cost(final_audit, final_used)
@@ -11382,6 +11629,8 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                                                      "source_bound": final_source_validation}
             except Exception as e:  # noqa: BLE001 - primary review remains usable
                 director_response_status = "REQUEST_FAILED"
+                director_provider_status = "FAILED"
+                director_generation_status = "NOT_AVAILABLE"
                 attempts[-1].update(status="failed", error=str(e)[:240])
                 final_error = f"Final semantic model unavailable: {str(e)[:180]}"
         budget_guard["estimated_total_usd"] = round(estimated, 8)
@@ -11420,7 +11669,7 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                   "input_tokens": audit.get("input_tokens", 0) + (final_audit.get("input_tokens", 0) if 'final_audit' in locals() else 0),
                   "output_tokens": audit.get("output_tokens", 0) + (final_audit.get("output_tokens", 0) if 'final_audit' in locals() else 0),
                   "estimated_cost_usd": round(estimated, 8),
-                  "cost_note": "Estimated text-token cost only; provider billing and image-token charges are unavailable.",
+                  "cost_note": "Provider usage is authoritative when persisted; local token pricing is preflight only.",
                   "budget_guard": budget_guard,
                   "attempts": attempts, "multimodal": bool(discovery_images),
                   "discovery_candidate_event_ids": [x["event_id"] for x in discovery_rows],
@@ -11435,7 +11684,13 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                   "global_candidate_event_ids": (global_report or {}).get("confirmed_event_ids", []),
                   "global_discovery": global_report,
                   "director_response_status": director_response_status,
-                  "director_validation": final_validation,
+                  "director_provider_status": director_provider_status,
+                  "director_generation_status": director_generation_status,
+                  "director_provider_usage": director_provider_usage,
+                  "usable_edit_plan_status": "PASS" if director_response_status in {"LIVE_SOURCE_BOUND", "REUSED_SOURCE_BOUND"} else "FAIL",
+                  "director_validation": _director_plan_validation(final_validation, final_sequence,
+                                                                    final_source_validation, final_error),
+                  "director_recommendation_validation": final_validation,
                   "director_transport_validation": final_source_validation,
                   "director_transport_mode": "json_object",
                   "director_transport_schema": {
@@ -11479,6 +11734,16 @@ def _final_director_response_is_valid(ai_notes: dict | None, allow_cached=False)
     if ai_notes.get("final_model_note"):
         return False
     response_status = str(ai_notes.get("director_response_status") or "").upper()
+    if response_status not in {"LIVE_SOURCE_BOUND", "REUSED_SOURCE_BOUND"}:
+        return False
+    if str(ai_notes.get("director_generation_status") or "").upper() in {"TRUNCATED", "NOT_AVAILABLE", "NOT_RUN"}:
+        return False
+    provider_usage = ai_notes.get("director_provider_usage")
+    if isinstance(provider_usage, dict) and str(provider_usage.get("finish_reason") or "").lower() in {
+            "length", "max_tokens", "incomplete"}:
+        return False
+    if str(ai_notes.get("plan_source") or "").upper() == "LOCAL_PLAN":
+        return False
     if ai_notes.get("local_replay") and response_status == "REUSED_SOURCE_BOUND":
         return all(isinstance(ai_notes.get(key), dict) and ai_notes[key].get("status") == "PASS"
                    for key in ("director_validation", "director_transport_validation", "director_sequence"))
@@ -11495,6 +11760,24 @@ def _final_director_response_is_valid(ai_notes: dict | None, allow_cached=False)
     return bool(director_attempts and
                 str(director_attempts[-1].get("status") or "").lower() == "success" and
                 str(ai_notes.get("director_model") or "").strip())
+
+
+def _director_plan_validation(recommendation: dict | None, sequence: dict | None,
+                              transport: dict | None, final_error: str = "") -> dict:
+    """Combine final Director checks into one truthful usable-plan status."""
+    errors = []
+    statuses = []
+    for row in (recommendation, sequence, transport):
+        if not isinstance(row, dict):
+            continue
+        statuses.append(str(row.get("status") or ""))
+        errors.extend(str(value) for value in (row.get("errors") or []) if value)
+    if final_error:
+        errors.append(str(final_error)[:300])
+    status = "PASS" if statuses and all(value == "PASS" for value in statuses) and not final_error else "FAIL"
+    return {"status": status, "errors": list(dict.fromkeys(errors)),
+            "checks": {"recommendation": recommendation or {}, "sequence": sequence or {},
+                       "transport": transport or {}, "usable_edit_plan": status == "PASS"}}
 
 
 def _snapshot_music(root: Path, music: dict) -> dict:
@@ -11699,7 +11982,7 @@ def quality_gate(plan: dict, output: Path, captions_timeline: Path | None = None
     crop_valid = _crop_trajectory_valid(crop_rows)
     checks["crop_trajectory"] = crop_valid
     story_contract = (str(plan.get("edit_mode") or "") == "cinematic_story" and not active_speaker_required and
-                      (str(plan.get("semantic_status") or "") in {"local_conversation", "ai_semantic", "ai_character"} or
+                      (str(plan.get("semantic_status") or "") in {"local_conversation", "local_visual", "ai_semantic", "ai_character"} or
                        any(bool(row.get("visual_subject_role")) for row in plan.get("segments") or [])))
     if story_contract:
         modes = [str(row.get("mode") or "") for row in (crop_rows or [])]
@@ -12134,7 +12417,9 @@ def _run_job(job: dict):
             options["_active_speaker_source_root"] = str(Path(job["dir"]).resolve())
             options["_active_speaker_index_path"] = str(_job_file(job, "active-speaker-index.json"))
         audio_track = _selected_audio_stream(source_info, options)
-        if options.get("audio_mode") != "music_only" and not audio_track and source_info.get("has_audio"):
+        # Track selection serves semantic speech analysis as well as output
+        # audio. Music Only changes the final mix, not the source index.
+        if not audio_track and source_info.get("has_audio"):
             raise ValueError("The requested audio language/track was not found in the source.")
         if audio_track:
             options["audio_track_index"] = int(audio_track["audio_ordinal"])
@@ -12184,9 +12469,18 @@ def _run_job(job: dict):
             if _is_narrative_character_edit(options) and isinstance(job.get("cached_director_notes"), dict):
                 ai_notes = dict(job["cached_director_notes"])
             narrative_report = {"status": "NOT_APPLICABLE", "candidates": []}
+            dialogue = _read_existing_dialogue(job)
+            dialogue = _preplan_dialogue_context(source, scenes, options, job, dialogue, cancel=cancelled)
+            if _should_search_full_story_dialogue(options, job, source_info, dialogue):
+                _update(job, stage="Finding complete dialogue", progress=0.34)
+                dialogue = _discover_full_source_dialogue(
+                    source, Path(job["dir"]), source_info, options, existing=dialogue,
+                    cancel=cancelled, progress=analysis_progress)
+                # Cached event analysis may have been produced before the
+                # canonical speech index existed; rebind events now.
+                events = analyze_events(scenes, Path(job["dir"]), dialogue=dialogue, cancel=cancelled,
+                                        progress=analysis_progress)
             if _is_character_edit(options):
-                dialogue = _read_existing_dialogue(job)
-                dialogue = _preplan_dialogue_context(source, scenes, options, job, dialogue, cancel=cancelled)
                 if not (job.get("reuse_cached_event_analysis") and _cached_event_analysis_is_current(events_data, job)):
                     events = analyze_events(scenes, Path(job["dir"]), dialogue=dialogue, cancel=cancelled,
                                             progress=analysis_progress)
@@ -12341,7 +12635,8 @@ def _run_job(job: dict):
                 and ai_mode != "cached"
                 and not any(_job_file(job, name).is_file()
                             for name in ("ai-request-discovery.json", "ai-request-director.json")))
-            if (full_story_search or not dialogue) and options.get("audio_mode") != "music_only" and source_info.get("has_audio"):
+            if _should_search_full_story_dialogue(options, job, source_info, dialogue,
+                                                  full_story_search=full_story_search):
                 _update(job, stage="Finding complete dialogue", progress=0.34)
                 dialogue = _discover_full_source_dialogue(
                     source, Path(job["dir"]), source_info, options, existing=dialogue,
@@ -12437,25 +12732,41 @@ def _run_job(job: dict):
             else:
                 ai_notes = _ai_scene_notes(job, events, options, music_analysis=music_analysis, music=music,
                                            dialogue=dialogue, cancel=cancelled)
-            if ai_mode == "enabled" and str(ai_notes.get("status") or "").lower() == "available" and \
+            local_plan_selected = False
+            if ai_mode == "enabled" and _local_story_fallback_allowed(options) and (
+                    str(ai_notes.get("status") or "").lower() != "available" or
                     not _final_director_response_is_valid(
                         ai_notes, allow_cached=bool(job.get("reuse_cached_director_notes") or
-                                                   _is_narrative_character_edit(options))):
-                ai_notes = dict(ai_notes)
-                ai_notes.update({
-                    "status": "blocked",
-                    "failure_kind": "FINAL_DIRECTOR_REQUIRED",
-                    "director_response_status": "FINAL_DIRECTOR_REQUIRED",
-                    "error": "Final Director did not return a valid source-bound response; Discovery cannot replace it.",
+                                                   _is_narrative_character_edit(options)))):
+                original_ai_notes = dict(ai_notes)
+                if str(original_ai_notes.get("status") or "").lower() == "available":
+                    original_ai_notes.setdefault("failure_kind", "FINAL_DIRECTOR_REQUIRED")
+                    original_ai_notes.setdefault("error", "Final Director did not return a valid source-bound response; Discovery cannot replace it.")
+                ai_notes = _local_story_fallback(original_ai_notes)
+                options["_cinematic_story_local_selection"] = True
+                local_plan_selected = True
+                report = _director_budget_report(job, options,
+                                                 status="LOCAL_PLAN_AFTER_DIRECTOR_FAILURE",
+                                                 source="ai-scene-selection")
+                report["usable_edit_plan_status"] = "LOCAL_PLAN"
+                report["director_validation_status"] = "FAIL"
+                report["fallback_paid_ai_calls"] = report.get("new_paid_ai_calls", 0)
+                report["fallback_paid_ai_cost_usd"] = report.get("new_paid_ai_calls_usd", 0.0)
+                _json_write(_job_file(job, "director-budget-report.json"), report)
+                _json_write(_job_file(job, "ai-failure-report.json"), {
+                    "version": "cinematic-ai-failure-local-plan-1",
+                    "plan_source": "LOCAL_PLAN", "ai_failure": original_ai_notes,
+                    "director_budget": report,
+                    "note": "The saved provider response remains authoritative evidence; the local production planner continued without another request.",
                 })
-            if (ai_mode == "enabled" and str(ai_notes.get("status") or "").lower() != "available"
+            if (ai_mode == "enabled" and not local_plan_selected and str(ai_notes.get("status") or "").lower() != "available"
                     and _is_active_speaker_vertical_story(options)):
                 proof = ((options.get("_active_speaker_index") or {}).get("progressive_search") or {}).get("verified_conversation")
                 if isinstance(proof, dict) and proof.get("exact") and isinstance(proof.get("notes"), dict):
                     # An already-proven local conversation remains usable if
                     # the provider fails. Preserve actual AI outcome separately.
                     ai_notes = {**proof["notes"], "ai_failure_or_unavailable": ai_notes}
-            if (ai_mode == "enabled" and str(ai_notes.get("status") or "").lower() != "available"
+            if (ai_mode == "enabled" and not local_plan_selected and str(ai_notes.get("status") or "").lower() != "available"
                     and ai_notes.get("director_response_status") != "LOCAL_SOURCE_BOUND_CONVERSATION"):
                 error_text = str(ai_notes.get("error") or "AI Director did not return a usable source-bound plan.")[:300]
                 failure_kind = str(ai_notes.get("failure_kind") or "").upper()

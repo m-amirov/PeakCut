@@ -12,6 +12,74 @@ from studio import ai_budget, cinematic
 
 
 class CinematicRecoveryTests(unittest.TestCase):
+    def test_new_cinematic_story_defaults_are_the_accepted_v2_profile(self):
+        options = cinematic.normalize_options({})
+        self.assertEqual(options["duration"], 45)
+        self.assertEqual(options["audio_mode"], "dialogue_music")
+        self.assertEqual(options["music_volume_db"], -5.5)
+        self.assertTrue(options["keep_original_dialogue"])
+        self.assertEqual(options["caption_mode"], "all_dialogue")
+        self.assertEqual(options["caption_language"], "ru")
+        self.assertEqual(options["caption_style"], "cinematic")
+        self.assertEqual(options["caption_size"], 96)
+        self.assertEqual(options["caption_position"], "bottom")
+        self.assertTrue(options["smart_reframe"])
+        self.assertTrue(options["audio_ducking"])
+        self.assertEqual(options["ducking_depth_db"], 6.0)
+        self.assertEqual(options["ai_mode"], "disabled")
+
+    def test_music_only_does_not_disable_full_story_speech_search(self):
+        options = cinematic.normalize_options({
+            "edit_mode": "cinematic_story", "audio_mode": "music_only",
+            "caption_mode": "off", "ai_mode": "disabled",
+        })
+        self.assertTrue(cinematic._should_search_full_story_dialogue(
+            options, {}, {"has_audio": True}, [], full_story_search=True))
+
+    def test_truncated_director_response_is_never_valid(self):
+        response = {
+            "status": "available", "director_model": "google/gemini-3.1-pro-preview",
+            "director_response_status": "RESPONSE_VALIDATION_FAILED",
+            "director_generation_status": "TRUNCATED",
+            "provider_usage": {"finish_reason": "length"},
+            "attempts": [{"stage": "director", "status": "truncated"}],
+        }
+        self.assertFalse(cinematic._final_director_response_is_valid(response))
+
+    def test_local_story_fallback_preserves_ai_failure_without_paid_calls(self):
+        failure = {
+            "status": "available", "director_response_status": "RESPONSE_TRUNCATED",
+            "director_generation_status": "TRUNCATED", "new_paid_ai_calls": 2,
+            "new_paid_ai_calls_usd": 0.04317415,
+            "attempts": [{"stage": "discovery", "status": "success"},
+                         {"stage": "director", "status": "truncated"}],
+        }
+        local = cinematic._local_story_fallback(failure)
+        self.assertEqual(local["status"], "available")
+        self.assertEqual(local["director_response_status"], "LOCAL_PLAN")
+        self.assertEqual(local["plan_source"], "LOCAL_PLAN")
+        self.assertEqual(local["ai_failure_or_unavailable"], failure)
+        self.assertEqual(local["new_paid_ai_calls"], 0)
+        self.assertEqual(local["new_paid_ai_calls_usd"], 0.0)
+
+    def test_local_story_variant_must_cover_owned_complete_dialogue(self):
+        block = {"dialogue_units": [{"complete": True, "start": 10.0, "end": 12.0}]}
+        self.assertFalse(cinematic._story_variant_preserves_complete_units(
+            {"source_intervals": [{"source_in": 0.0, "source_out": 1.0}]}, block))
+        self.assertFalse(cinematic._story_variant_preserves_complete_units(
+            {"source_intervals": [{"source_in": 10.0, "source_out": 11.5}]}, block))
+        self.assertTrue(cinematic._story_variant_preserves_complete_units(
+            {"source_intervals": [{"source_in": 10.0, "source_out": 12.0}]}, block))
+
+    def test_ai_director_error_is_not_reported_as_missing_footage(self):
+        summary = cinematic._duration_summary({
+            "status": "error",
+            "error": "AI Director blocked: invalid source-bound response",
+            "effective_options": {"duration": 30},
+        })
+        self.assertEqual(summary["reason_key"], "ai_director_response")
+        self.assertEqual(summary["recommendation_key"], "rebuild_local_plan")
+
     def test_failed_decodable_render_is_saved_as_draft_without_replacing_final(self):
         with tempfile.TemporaryDirectory(prefix="peakcut-draft-") as tmp:
             root = Path(tmp)
@@ -140,7 +208,7 @@ class CinematicRecoveryTests(unittest.TestCase):
             try:
                 with patch.object(cinematic._queue, "put"):
                     result = cinematic.rebuild("u_local", job["id"])
-                self.assertTrue(result["resume_from_ai_stage"])
+                self.assertFalse(result["resume_from_ai_stage"])
                 self.assertTrue(result["reuse_cached_event_analysis"])
                 self.assertTrue(job["recovery_local_only"])
                 recovery_plan = json.loads((root / "recovery-plan.json").read_text(encoding="utf-8"))
@@ -224,6 +292,7 @@ class CinematicRecoveryTests(unittest.TestCase):
         self.assertFalse(cinematic._final_director_response_is_valid(failed))
         self.assertTrue(cinematic._final_director_response_is_valid({
             **failed, "final_model_note": "",
+            "director_response_status": "LIVE_SOURCE_BOUND",
             "attempts": [{"stage": "discovery", "status": "success"},
                          {"stage": "director", "status": "success"}],
         }))

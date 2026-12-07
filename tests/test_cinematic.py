@@ -44,7 +44,9 @@ audio = 0.12 * np.sin(2 * np.pi * 110 * t) + 0.08 * np.sin(2 * np.pi * 220 * t)
 sf.write(music, audio, sr, subtype="PCM_16")
 
 
-opts = cinematic.normalize_options({"duration": 15, "atmosphere": "dramatic", "effects_intensity": "light"})
+opts = cinematic.normalize_options({"duration": 15, "atmosphere": "dramatic", "effects_intensity": "light",
+                                    "audio_mode": "music_only", "caption_mode": "off",
+                                    "keep_original_dialogue": False})
 check("options normalize to a supported cinematic contract", opts["duration"] == 15 and opts["music_source"] == "auto")
 try:
     cinematic.normalize_options({"duration": 12})
@@ -86,7 +88,8 @@ check("edit plan contains bounded segments and beat references", not cinematic.v
 known_beats = dict(analysis1, rhythm_confidence=1.0, beat_timestamps=[1.0, 6.0, 11.0, 16.0], strong_accents=[6.0, 11.0])
 beat_opts = cinematic.normalize_options({"duration": 15, "music_source": "library", "music_track_id": track["id"],
                                          "music_start_offset": 1.0, "beat_sync": True, "smooth_transitions": False,
-                                         "effects_intensity": "light"})
+                                         "effects_intensity": "light", "audio_mode": "music_only",
+                                         "caption_mode": "off", "keep_original_dialogue": False})
 beat_plan = cinematic.make_plan(source, cinematic.validate_video(source), scenes, beat_opts, selected, known_beats, reason, [])
 beat_cuts = [s for s in beat_plan["segments"] if s["music_beat_reference"] is not None]
 check("beat sync offset controls hard-cut timeline boundaries", not cinematic.validate_plan(beat_plan, cinematic.validate_video(source)["duration"]) and
@@ -182,7 +185,8 @@ check("beat-sync hard cut is visible in the rendered MP4", len(frame_pixels) >= 
       not np.array_equal(frame_pixels[29], frame_pixels[30]))
 
 mix_opts = cinematic.normalize_options({"duration": 15, "music_source": "library", "music_track_id": track["id"],
-                                        "keep_original_dialogue": True, "audio_ducking": True, "effects_intensity": "light"})
+                                        "keep_original_dialogue": True, "caption_mode": "off",
+                                        "audio_ducking": True, "effects_intensity": "light"})
 mix_plan = cinematic.make_plan(source, cinematic.validate_video(source), scenes, mix_opts, selected, analysis1, reason, [])
 mix_out = work / "dialogue-ducked.mp4"
 # This fixture contains synthetic tones, not speech. Supply explicit synthetic
@@ -254,7 +258,7 @@ check("Auto without an eligible track stops at Music required", fallback_record[
 # test does not require source speech/face evidence that its synthetic source
 # intentionally does not contain.
 explicit_opts = cinematic.normalize_options({"duration": 15, "atmosphere": "dramatic", "music_source": "original_audio",
-                                             "edit_mode": "action_edit"})
+                                             "edit_mode": "action_edit", "caption_mode": "off"})
 explicit_source = work / "explicit-source.mp4"
 # Give this isolated audio-fallback fixture enough source duration for the
 # normal capacity contract; the source itself remains synthetic and local.

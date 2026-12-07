@@ -31,6 +31,23 @@ def scene(scene_id="scene-1"):
 
 
 class CinematicAIPayloadTests(unittest.TestCase):
+    def test_director_payload_keeps_the_complete_local_story_candidate(self):
+        with tempfile.TemporaryDirectory(prefix="peakcut-story-payload-") as tmp:
+            root = Path(tmp)
+            (root / "frames").mkdir()
+            (root / "frames" / "frame.jpg").write_bytes(b"bounded-preview")
+            events = [event(f"event-{index}", f"scene-{index}", "frames/frame.jpg", float(index * 5 + 1))
+                      for index in range(1, 11)]
+            scenes = [scene(f"scene-{index}") for index in range(1, 11)]
+            (root / "scene-analysis.json").write_text(json.dumps({"scenes": scenes}), encoding="utf-8")
+            options = cinematic.normalize_options({"ai_mode": "enabled"})
+            selected = [row["id"] for row in events]
+            payload = cinematic._build_compact_ai_payloads(
+                {"dir": str(root)}, events, options, {}, {"title": "Test music"},
+                semantic_blocks=[], selected_event_ids=selected)
+            self.assertEqual(payload["director_event_ids"], selected)
+            self.assertEqual([row["event_id"] for row in payload["director_rows"]], selected)
+
     def test_active_story_payload_is_vertical_semantic_and_source_bound(self):
         with tempfile.TemporaryDirectory(prefix="peakcut-active-ai-") as tmp:
             root = Path(tmp)

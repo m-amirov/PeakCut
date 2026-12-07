@@ -117,7 +117,7 @@ transition_plan = {"planner_version": cinematic.PLANNER_VERSION, "source_duratio
 transition_output = media_dir / "transition.mp4"
 transition_metrics = cinematic.render_plan(caption_source, None, transition_plan,
                                            cinematic.normalize_options({"duration": 15, "music_source": "original_audio",
-                                                                        "audio_mode": "original_audio"}), transition_output)
+                                                                        "audio_mode": "original_audio", "caption_mode": "off"}), transition_output)
 transition_probe = json.loads(cinematic.media.run(["ffprobe", "-v", "error", "-print_format", "json",
                                                    "-show_format", str(transition_output)]))
 transition_contract = json.loads((media_dir / "render-contract.json").read_text(encoding="utf-8"))
@@ -134,7 +134,7 @@ speed_plan = {"planner_version": cinematic.PLANNER_VERSION, "source_duration": 2
 speed_output = media_dir / "speed.mp4"
 speed_metrics = cinematic.render_plan(caption_source, None, speed_plan,
                                       cinematic.normalize_options({"duration": 15, "music_source": "original_audio",
-                                                                   "audio_mode": "original_audio", "speed_ramp": True}), speed_output)
+                                                                   "audio_mode": "original_audio", "caption_mode": "off", "speed_ramp": True}), speed_output)
 speed_probe = json.loads(cinematic.media.run(["ffprobe", "-v", "error", "-print_format", "json",
                                                "-show_format", str(speed_output)]))
 speed_contract = json.loads((media_dir / "render-contract.json").read_text(encoding="utf-8"))
@@ -202,7 +202,8 @@ intro_music_early = float((cinematic._audio_samples(intro_music_output, 0.05, 0.
 intro_music_later = float((cinematic._audio_samples(intro_music_output, 1.20, 0.4) ** 2).mean() ** 0.5)
 check("Dialogue Intro delays music until the retained speech transition", dialogue_plan["retained_dialogue_timeline"]["music_start_after_intro"] > 0.9 and
       intro_music_later > max(1e-5, intro_music_early * 2.0))
-music_options = cinematic.normalize_options({"music_source": "library", "audio_mode": "music_only", "caption_mode": "all_dialogue"})
+music_options = cinematic.normalize_options({"music_source": "library", "audio_mode": "music_only", "caption_mode": "all_dialogue",
+                                             "keep_original_dialogue": False})
 music_job = {"dir": str(media_dir / "music")}
 (media_dir / "music").mkdir()
 music_caption = cinematic.prepare_captions(music_job, dialogue_source, dialogue_plan, music_options, existing_words=dialogue_words)

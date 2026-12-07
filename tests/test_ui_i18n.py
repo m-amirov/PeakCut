@@ -49,6 +49,11 @@ check("translation helper has an English fallback", "UI_LOCALE === \"ru\"" in HT
 check("interface locale is separate from media language contracts", "ui_locale" in HTML and "ce_caption_language" in HTML and "o_lang" in HTML)
 check("Cinematic API enum values remain stable", 'value="cinematic_story"' in HTML and 'value="original_audio"' in HTML and 'value="google/gemini-3.1-flash-lite"' in HTML and 'value="google/gemini-3-flash-preview"' in HTML)
 check("stale Auto to Original Audio wording is absent", "Auto → Original Audio" not in HTML)
+check("Cinematic Story UI defaults to the accepted V2 duration", 'id="ce_duration"><option>15</option><option>30</option><option selected>45</option>' in HTML)
+check("Cinematic Story UI defaults to balanced music gain", 'id="ce_music_volume"' in HTML and 'value="-5.5"' in HTML)
+check("Cinematic Story UI defaults to Dialogue plus Music", 'value="dialogue_music" selected' in HTML)
+check("Cinematic Story UI defaults to all Russian dialogue captions", 'value="all_dialogue" selected' in HTML and 'value="ru" selected>Russian' in HTML)
+check("Cinematic Story UI defaults to retained original dialogue", 'id="ce_dialogue" type="checkbox" checked' in HTML)
 
 response = server._page("index.html")
 digest = hashlib.sha256((ROOT / "web" / "index.html").read_bytes()).hexdigest()

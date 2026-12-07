@@ -99,6 +99,25 @@ class Stage6DBoundedSearchTests(unittest.TestCase):
         self.assertEqual(result["required_dialogue_unit_ids"], ["u1"])
         self.assertEqual(result["selected_variant_ids"][0], "dialogue-1")
 
+    def test_dialogue_terminal_trim_uses_source_backed_tail_only(self):
+        blocks = [{"id": "story", "source_intervals": [
+            {"source_id": "s1", "start": 0.0, "end": 1.0},
+            {"source_id": "s2", "start": 1.0, "end": 2.0},
+        ], "dialogue_units": [{"id": "u1", "start": 0.2, "end": 0.5, "complete": True}]}]
+        scenes = [{"id": "s1", "start": 0.0, "end": 1.0}, {"id": "s2", "start": 1.0, "end": 2.0}]
+        approved = [{"id": "s1", "source_in": 0.0, "source_out": 1.0,
+                     "dialogue_boundary_evidence": {"status": "pass"}},
+                    {"id": "s2", "source_in": 1.0, "source_out": 2.0,
+                     "dialogue_boundary_evidence": {"status": "pass"}}]
+        variants = stage6d.block_capacity_variants(
+            blocks, scenes, approved, require_identity_evidence=False,
+            require_crop_evidence=False, allow_visual_frame_trims=False,
+            allow_dialogue_terminal_frame_trims=True)
+        generated = variants[0]["variants"]
+        terminal = next(row for row in generated if row.get("duration_frames") == 45)
+        self.assertEqual(terminal["duration_variation"]["type"], "dialogue_terminal_source_frame_trim")
+        self.assertEqual(terminal["source_intervals"][-1]["source_out"], 1.5)
+
     def test_small_fixture_matches_exhaustive_frame_reachability(self):
         rows = [
             ("a", [_variant("a-2", 2, 0.0), _variant("a-3", 3, 1.0)]),

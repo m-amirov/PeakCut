@@ -74,10 +74,13 @@ def music_upload(file: UploadFile = File(...)):
 @router.post("/api/cinematic/music-preview")
 def cinematic_music_preview(body: dict = Body(...)):
     try:
-        options = cinematic.normalize_options(body if isinstance(body, dict) else {})
+        # The preview belongs to the current public product.  Normalize the
+        # same way as upload so stale clients cannot preview removed modes and
+        # mistake that response for a valid Story configuration.
+        options = cinematic.normalize_options(cinematic.story_product_options(body if isinstance(body, dict) else {}))
         music, reason, warnings = cinematic.choose_music(options, options["duration"], record_usage=False)
         if not music:
-            return {"status": "music_required" if options["music_source"] == "auto" else "original_audio",
+            return {"status": "original_audio" if options["music_source"] == "original_audio" else "music_required",
                     "title": "", "reason": reason, "warnings": warnings}
         decoded = cinematic.verify_music_decode(Path(music["path"]))
         return {"status": "selected", "title": music.get("title") or Path(music["path"]).stem,

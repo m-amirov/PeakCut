@@ -68,6 +68,22 @@ class StoryProductTests(unittest.TestCase):
                 self.assertEqual(options["director_budget_usd"], 0.20)
             self.assertFalse(incoming.exists())
 
+    def test_music_preview_cannot_use_removed_public_modes(self):
+        with patch.object(cinematic, "choose_music", return_value=(None, "", [])) as choose:
+            response = cinematic_api.cinematic_music_preview({
+                "music_source": "upload", "music_upload_id": "tmp-old",
+                "audio_mode": "music_only", "audio_language": "en",
+                "caption_mode": "off", "caption_language": "en",
+            })
+        self.assertEqual(response["status"], "music_required")
+        options = choose.call_args.args[0]
+        self.assertEqual(options["product_profile"], cinematic.STORY_PRODUCT_PROFILE)
+        self.assertEqual(options["music_source"], "library")
+        self.assertEqual(options["audio_mode"], "dialogue_music")
+        self.assertEqual(options["audio_language"], "ru")
+        self.assertEqual(options["caption_mode"], "all_dialogue")
+        self.assertEqual(options["caption_language"], "ru")
+
     def test_historical_edit_cannot_reenter_removed_public_mode(self):
         with patch.object(cinematic_api, "cinematic_or_404", return_value={"options": {"edit_mode": "action_edit"}}), \
              patch.object(cinematic, "rebuild") as rebuild:

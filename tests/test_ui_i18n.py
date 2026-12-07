@@ -50,7 +50,7 @@ for removed in ("ce_edit_mode", "ce_planning_mode", "ce_focus", "ce_ai_mode", "c
 check("no Cinematic checkboxes", 'type="checkbox"' not in form)
 check("interactive colour pickers", 'id="ce_caption_color" type="color"' in form and
       'id="ce_caption_highlight" type="color"' in form)
-check("caption style cards", 'data-ce="caption-style"' in form and "aria-pressed" in form)
+check("caption style cards", 'data-ce="caption-style"' in form and 'data-selected=' in form)
 check("translation helper has an English fallback", "UI_LOCALE === \"ru\"" in HTML and "fallback = key" in HTML)
 check("interface locale is separate from media language contracts", "ui_locale" in HTML and 'caption_language: "ru"' in HTML and "o_lang" in HTML)
 check("single cinematic profile", 'edit_mode: "cinematic_story", planning_mode: "stage6c5"' in HTML and

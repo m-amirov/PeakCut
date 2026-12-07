@@ -455,7 +455,8 @@ def _uncertain_speech_evidence(evidence):
 def block_capacity_variants(blocks, scenes, approved_intervals=None, fps=30,
                             budget=None, limits=None, cancel=None, progress=None,
                             require_identity_evidence=True, require_crop_evidence=True,
-                            allow_visual_frame_trims=True, visual_trim_steps=None):
+                            allow_visual_frame_trims=True, visual_trim_steps=None,
+                            allow_dialogue_terminal_frame_trims=False):
     """Build whole, source-backed semantic variants for the timeline solver."""
     budget = budget or SearchBudget(limits=limits, cancel=cancel, progress=progress)
     approved = [row for row in (approved_intervals or []) if isinstance(row, dict)]
@@ -657,6 +658,63 @@ def block_capacity_variants(blocks, scenes, approved_intervals=None, fps=30,
                 if not add_variant(variant):
                     generation_stopped = True
                     break
+                if allow_dialogue_terminal_frame_trims and variant_required and variant["eligible"]:
+                    # A dialogue block may end with a source-backed, dialogue-free
+                    # tail scene.  Expose frame-quantized terminal lengths for that
+                    # tail so an exact requested duration can be reached without
+                    # trimming a complete utterance or inventing material.
+                    last_dialogue_row = -1
+                    for row_index, row in enumerate(group):
+                        evidence = row.get("dialogue_boundary_evidence") or {}
+                        row_left, row_right = row["source_in"], row["source_out"]
+                        overlaps_unit = any(
+                            row_right > float(unit.get("start") or 0) and
+                            row_left < float(unit.get("end") or 0)
+                            for unit in (block.get("dialogue_units") or []))
+                        if (overlaps_unit or _speech_active_evidence(evidence) or
+                                _uncertain_speech_evidence(evidence)):
+                            last_dialogue_row = row_index
+                    terminal_rows = group[last_dialogue_row + 1:] if last_dialogue_row >= 0 else []
+                    terminal_proof = all(
+                        str((row.get("dialogue_boundary_evidence") or {}).get("status") or "").lower()
+                        in {"pass", "confirmed"} and
+                        not _speech_active_evidence(row.get("dialogue_boundary_evidence") or {}) and
+                        not _uncertain_speech_evidence(row.get("dialogue_boundary_evidence") or {})
+                        for row in terminal_rows)
+                    if terminal_rows and terminal_proof:
+                        final_row = terminal_rows[-1]
+                        final_full_frames = int(round(_interval_seconds(final_row) * float(fps)))
+                        if final_full_frames > 1:
+                            for final_frames in range(1, final_full_frames + 1):
+                                if not budget.tick(phase="variant_generation", fraction=left / max(1, len(rows))):
+                                    generation_stopped = True
+                                    break
+                                trim_frames = final_full_frames - final_frames
+                                if trim_frames <= 0:
+                                    continue
+                                trimmed = dict(variant)
+                                trimmed["variant_id"] = f"{block_id}:variant-{len(variants) + 1:03d}"
+                                trimmed_intervals = [dict(item) for item in variant["source_intervals"]]
+                                final_interval = trimmed_intervals[-1]
+                                final_interval["source_out"] = round(
+                                    float(final_interval["source_in"]) + final_frames / float(fps), 3)
+                                if final_interval["source_out"] <= float(final_interval["source_in"]):
+                                    continue
+                                trimmed["source_intervals"] = trimmed_intervals
+                                trimmed["duration_frames"] = variant["duration_frames"] - trim_frames
+                                trimmed["duration"] = round(trimmed["duration_frames"] / float(fps), 3)
+                                trimmed["allowed_edit_boundaries"] = sorted(set(
+                                    list(variant["allowed_edit_boundaries"]) + [final_interval["source_out"]]))
+                                trimmed["duration_variation"] = {
+                                    "status": "PASS", "type": "dialogue_terminal_source_frame_trim",
+                                    "trim_frames": trim_frames,
+                                    "source_dialogue_boundary_proof": "terminal_source_interval_without_active_or_uncertain_speech",
+                                }
+                                if not add_variant(trimmed):
+                                    generation_stopped = True
+                                    break
+                    if generation_stopped:
+                        break
                 if allow_visual_frame_trims and visual_only and variant["eligible"] and variant["duration_frames"] > 1:
                     # A silent visual interval may end on any frame inside its
                     # independently VAD-verified source range.  This is a

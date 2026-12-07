@@ -5265,7 +5265,8 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
             current_blocks, scenes, current_candidates, fps=FPS, budget=search_budget,
             require_identity_evidence=False, require_crop_evidence=False,
             allow_visual_frame_trims=True,
-            visual_trim_steps=(1, 2, 4, 8, 16, 30, 60, 90))
+            visual_trim_steps=(1, 2, 4, 8, 16, 30, 60, 90),
+            allow_dialogue_terminal_frame_trims=True)
         for block_variants in variants:
             block = next((row for row in current_blocks
                           if str(row.get("id")) == str(block_variants.get("block_id"))), {})
@@ -8992,6 +8993,10 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
                 # inventing a letterbox/blurred fallback.
                 crop_reason = "source-backed visual subject center; local face refinement unavailable"
                 crop_details["composition_status"] = "NOT_PROVEN"
+                # An unsuccessful sampler may still return partial detections.
+                # They are diagnostic evidence only; never hand an unproven or
+                # out-of-bounds trajectory to the Story renderer.
+                trajectory = []
             if sampled_center is not None:
                 center_x, center_y = sampled_center
                 # The sampler has proved a named target track at frequent

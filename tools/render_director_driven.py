@@ -87,13 +87,16 @@ def main() -> int:
     parser.add_argument("--job-id", required=True)
     parser.add_argument("--user", default="u_local")
     parser.add_argument("--variant", default="director-driven-v1")
+    parser.add_argument("--output-name", default="result-director-driven-v1.mp4")
+    parser.add_argument("--story-local", action="store_true",
+                        help="Use the local source-bound Cinematic Story conversation planner without Director AI.")
     parser.add_argument("--resume-incomplete", action="store_true",
                         help="Reuse a prior task-owned variant only when its output MP4 does not exist.")
     args = parser.parse_args()
 
     root = REPO / "data" / "users" / args.user / "cinematic" / args.job_id
     variant = root / args.variant
-    output = variant / "result-director-driven-v1.mp4"
+    output = variant / args.output_name
     if variant.exists():
         if not args.resume_incomplete or output.exists():
             if not args.resume_incomplete:
@@ -132,18 +135,36 @@ def main() -> int:
                     for name, path in prior_mp4s.items() if path.is_file()}
     source_hash = sha256(source)
 
+    canonical_path = None
+    canonical_data = {}
+    if args.story_local:
+        canonical_candidates = [path for path in root.rglob("speech-index-stage6e1-*.json")
+                                if len((read_json(path, {}) or {}).get("words") or []) > 1000]
+        canonical_path = max(
+            canonical_candidates,
+            key=lambda path: (
+                len((read_json(path, {}) or {}).get("words") or []),
+                "active-speaker-vertical-full-source-v2" in str(path),
+                "full-audio-previous" not in path.name,
+            ),
+            default=None,
+        )
+        if canonical_path is None or not canonical_path.is_file():
+            raise RuntimeError("Canonical full-source speech index is missing.")
+
     # The speech index is source-bound local evidence. Copying it into the
     # variant lets the caption code use its normal cache contract without
     # writing any file under the production job root.
     copied_speech_index = []
-    for index_path in root.glob("speech-index-stage6e1-*.json"):
+    index_paths = [canonical_path] if canonical_path is not None else list(root.glob("speech-index-stage6e1-*.json"))
+    for index_path in index_paths:
         destination = variant / index_path.name
         shutil.copy2(index_path, destination)
         copied_speech_index.append(destination.name)
 
     saved_options = job.get("effective_options") or job.get("options") or {}
     options = cinematic.normalize_options(saved_options)
-    options["ai_mode"] = "cached"
+    options["ai_mode"] = "disabled" if args.story_local else "cached"
     options["duration"] = 45
     options["reuse_cached_dialogue"] = True
     source_info = cinematic.validate_video(source)
@@ -152,9 +173,38 @@ def main() -> int:
     if music_path and not music_path.is_file():
         raise RuntimeError(f"Saved music source is missing: {music_path}")
 
+    if args.story_local:
+        canonical_data = read_json(canonical_path, {})
+        canonical_words = canonical_data.get("words") if isinstance(canonical_data, dict) else []
+        if not isinstance(canonical_words, list) or not canonical_words:
+            raise RuntimeError("Canonical speech index has no words.")
+        story_blocks = cinematic_stage6d.build_semantic_blocks(events, scenes, canonical_words)
+        options["_cinematic_story_semantic_blocks"] = story_blocks
+        options["_cinematic_story_local_selection"] = True
+        options["ai_scene_selector"] = False
+        options["_speech_index_reference"] = cinematic._speech_index_reference(
+            canonical_path, canonical_data, canonical_data.get("search_scope") or "full_source")
+        asd_path = root / "active-speaker-semantic-story-v3" / "active-speaker-index.json"
+        asd = read_json(asd_path, {})
+        if isinstance(asd, dict):
+            options["_active_speaker_index"] = asd
+        notes = {"status": "not_requested", "semantic_blocks": story_blocks,
+                 "concept": "Local source-bound Cinematic Story conversation; Director was not required."}
+        cinematic._json_write(variant / "story-input-evidence.json", {
+            "version": "cinematic-story-production-input-1",
+            "canonical_speech_index": {"path": str(canonical_path), "sha256": sha256(canonical_path),
+                                        "word_count": len(canonical_words),
+                                        "metadata": canonical_data.get("metadata") or {},
+                                        "stats": canonical_data.get("stats") or {}},
+            "active_speaker_index": {"path": str(asd_path), "sha256": sha256(asd_path) if asd_path.is_file() else None,
+                                     "loaded": isinstance(asd, dict)},
+            "paid_ai_calls": 0, "director_required": False,
+        })
+
     plan = cinematic.make_plan(
         source, source_info, scenes, options, music, music_analysis,
-        "saved Discovery/Director replay through Director-driven Timeline Solver",
+        ("local source-bound Cinematic Story conversation replay through existing Timeline Solver"
+         if args.story_local else "saved Discovery/Director replay through Director-driven Timeline Solver"),
         [], ai_notes=notes, events=events)
     plan["source_sha256"] = source_hash
     plan["license"] = (music or {}).get("license") if music else {}
@@ -191,7 +241,7 @@ def main() -> int:
                           for name, path in prior_mp4s.items() if path.is_file()}
     prior_unchanged = prior_hashes == final_prior_hashes
     comparison = {
-        "version": "director-driven-comparison-1", "job_id": args.job_id,
+        "version": "cinematic-story-production-comparison-1" if args.story_local else "director-driven-comparison-1", "job_id": args.job_id,
         "new_paid_ai_calls": 0, "paid_ai_artifacts_unchanged": paid_artifacts_unchanged,
         "ledger_unchanged": ledger_unchanged, "previous_mp4s_unchanged": prior_unchanged,
         "input_artifacts": input_hashes, "input_artifacts_after": after_hashes,
@@ -214,11 +264,12 @@ def main() -> int:
         "technical_warning": technical_warning,
         "copied_local_evidence": copied_speech_index,
     }
-    cinematic._json_write(variant / "director-driven-comparison.json", comparison)
+    cinematic._json_write(variant / ("cinematic-story-production-comparison.json" if args.story_local else "director-driven-comparison.json"), comparison)
     cinematic._json_write(variant / "billing-protection.json", {
         "new_paid_ai_calls": 0, "ledger_unchanged": ledger_unchanged,
         "paid_ai_artifacts_unchanged": paid_artifacts_unchanged,
-        "method": "no AI/provider function invoked; saved Discovery/Director response replay only",
+        "method": ("no AI/provider function invoked; local source-bound Cinematic Story replay"
+                   if args.story_local else "no AI/provider function invoked; saved Discovery/Director response replay only"),
     })
     if not (ledger_unchanged and paid_artifacts_unchanged and prior_unchanged):
         raise RuntimeError("Immutable billing or prior-output evidence changed unexpectedly.")

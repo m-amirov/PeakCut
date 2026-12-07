@@ -1292,9 +1292,14 @@ def semantic_quality_report(plan):
     }
     units = {str(unit.get("id")): unit for unit in plan.get("semantic_dialogue_units") or []}
     selected_segments = plan.get("segments") or []
+    semantic_timeline = plan.get("semantic_timeline") or {}
+    selected_unit_ids = {str(unit_id) for unit_id in (semantic_timeline.get("required_dialogue_unit_ids") or [])}
+    local_story = str(plan.get("semantic_status") or "") == "local_conversation"
     for block_id in selected:
         block = known[block_id]
         for unit_id in block.get("required_dialogue_unit_ids") or []:
+            if local_story and selected_unit_ids and str(unit_id) not in selected_unit_ids:
+                continue
             unit = units.get(str(unit_id))
             if not unit:
                 checks["dialogue_boundary_integrity"] = False
@@ -1319,6 +1324,8 @@ def semantic_quality_report(plan):
         retained_words = list(timeline.get("words") or [])
         for block_id in selected:
             for unit_id in known[block_id].get("required_dialogue_unit_ids") or []:
+                if local_story and selected_unit_ids and str(unit_id) not in selected_unit_ids:
+                    continue
                 unit = units.get(str(unit_id))
                 if unit and any(not _caption_word_present(word, retained_words) for word in unit.get("words") or []):
                     checks["caption_coverage"] = False

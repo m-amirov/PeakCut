@@ -153,6 +153,7 @@ ALLOWED_ATMOSPHERES = set(ATMOSPHERE_TAGS)
 ALLOWED_INTENSITY = set(INTENSITY)
 EDIT_FOCUS = {"auto", "character", "event", "emotional", "action"}
 EDIT_MODES = {"cinematic_story", "character_edit", "narrative_character_edit", "action_edit", "emotional_edit", "phonk_aura"}
+STORY_VISUAL_SUBJECT_ROLES = {"speaking_subject", "listener_reaction", "narrative_context", "action_or_object"}
 CAPTION_MODES = {"off", "dialogue_only", "key_dialogue", "all_dialogue"}
 CAPTION_STYLES = {"cinematic", "aura_phonk", "dynamic", "movie_original"}
 CAPTION_POSITIONS = {"top", "middle", "bottom"}
@@ -184,13 +185,7 @@ def _is_narrative_character_edit(value) -> bool:
 
 
 def _is_active_speaker_vertical_story(value) -> bool:
-    """Return the internal production enforcement for the Story contract.
-
-    The flag is assigned by the production job runner for every Cinematic
-    Story job; it is deliberately not a user-facing option.  Keeping the
-    internal marker explicit also preserves fixture/unit plans for the older
-    generic planner, while any production Story render remains strict.
-    """
+    """Return the explicit strict Active Speaker Story compatibility mode."""
     mode = value.get("edit_mode") if isinstance(value, dict) else value
     return str(mode or "") == "cinematic_story" and bool(
         value.get("_active_speaker_vertical_enforced") if isinstance(value, dict) else False)
@@ -2188,6 +2183,249 @@ def _semantic_blocks(notes: dict | None, events: list[dict], scenes: list[dict],
     return cinematic_stage6d.build_semantic_blocks(events, scenes, words or [])
 
 
+def _story_complete_units(blocks: list[dict]) -> list[dict]:
+    """Return canonical complete units once, in source order."""
+    out, seen = [], set()
+    for block in sorted(blocks or [], key=lambda row: float(row.get("source_start") or 0)):
+        for unit in sorted(block.get("dialogue_units") or [], key=lambda row: float(row.get("start") or 0)):
+            unit_id = str(unit.get("id") or "")
+            if not unit_id or not unit.get("complete") or unit_id in seen:
+                continue
+            seen.add(unit_id)
+            out.append(unit)
+    return out
+
+
+def _story_conversation_arc(events: list[dict], blocks: list[dict], duration: float) -> tuple[list[dict], dict]:
+    """Choose one compact source conversation using canonical complete units.
+
+    This is a local editorial search, not a second semantic solver.  It only
+    ranks contiguous event windows and hands the selected source-backed blocks
+    to the existing Stage 6D capacity solver.
+    """
+    events = [event for event in events or [] if isinstance(event, dict) and event.get("id")]
+    owner_by_event = _semantic_block_by_event(blocks)
+    best = None
+    target = max(1.0, float(duration or 0))
+    for left in range(len(events)):
+        units_by_id = {}
+        for right in range(left, min(len(events), left + 24)):
+            event = events[right]
+            block = owner_by_event.get(str(event.get("id"))) or {}
+            for unit in block.get("dialogue_units") or []:
+                if unit.get("complete") and unit.get("id"):
+                    units_by_id[str(unit["id"])] = unit
+            units = sorted(units_by_id.values(), key=lambda row: float(row.get("start") or 0))
+            if len(units) < 3:
+                continue
+            first = float(units[0].get("start") or 0)
+            last = float(units[-1].get("end") or first)
+            speech = sum(max(0.0, float(unit.get("end") or 0) - float(unit.get("start") or 0))
+                         for unit in units)
+            span = max(0.0, last - first)
+            if span < target * 0.72:
+                continue
+            if span > target + 25.0 and speech >= target * 0.75:
+                # A long sparse window is a montage reservoir, not a compact
+                # conversation.  Prefer a neighboring source run with natural
+                # pauses over stretching the same words across unrelated shots.
+                continue
+            # A complete conversation near the requested length wins over a
+            # longer aggregate of unrelated dialogue.  The compactness term
+            # also makes the result deterministic when scores tie.
+            score = (min(speech, target) / target) * 4.0
+            score -= abs(speech - target) / target * 2.2
+            score -= max(0.0, span - target) / target * 1.5
+            score += min(1.5, len(units) * 0.08)
+            score -= max(0, right - left - 12) * 0.015
+            key = (round(score, 6), round(min(speech, target), 6), -round(span, 6), -left)
+            if best is None or key > best[0]:
+                best = (key, left, right, units, speech, span)
+            if span >= target + 18.0 and speech >= target * 0.75:
+                break
+    if best is None:
+        return [], {"status": "NOT_FOUND", "reason": "no compact complete dialogue window"}
+    _key, left, right, units, speech, span = best
+    selected = events[left:right + 1]
+    return selected, {"status": "PASS", "event_ids": [str(row.get("id")) for row in selected],
+                      "source_start": round(float(selected[0].get("start") or 0), 3),
+                      "source_end": round(float(selected[-1].get("end") or 0), 3),
+                      "complete_unit_ids": [str(unit.get("id")) for unit in units],
+                      "complete_unit_count": len(units),
+                      "speech_seconds": round(speech, 3), "source_span_seconds": round(span, 3),
+                      "method": "contiguous_event_window_complete_canonical_units"}
+
+
+def _story_solver_blocks(blocks: list[dict], events: list[dict], scenes: list[dict], arc: list[dict]) -> list[dict]:
+    """Build non-overlapping source-bound solver blocks from canonical units.
+
+    The canonical index remains unchanged.  Each local block owns the complete
+    units of one source event and only the scene partitions spanning those unit
+    boundaries, which prevents overlapping event envelopes from looking like
+    duplicate montage capacity.
+    """
+    by_event = _semantic_block_by_event(blocks)
+    scenes = [row for row in scenes or [] if isinstance(row, dict) and not row.get("excluded")]
+    out, seen = [], set()
+    previous_right = float("-inf")
+    for event in arc or []:
+        event_id = str(event.get("id") or "")
+        original = by_event.get(event_id) or {}
+        block_id = str(original.get("id") or "")
+        if not block_id or block_id in seen:
+            continue
+        units = [dict(unit) for unit in (original.get("dialogue_units") or []) if unit.get("complete")]
+        if not units:
+            continue
+        unit_left = min(float(unit.get("start") or 0) for unit in units)
+        unit_right = max(float(unit.get("end") or unit_left) for unit in units)
+        # Keep the natural source lead/tail of the owning event.  These are
+        # source-bound pauses or reaction frames, never synthetic padding; the
+        # canonical words themselves remain atomic inside unit_left/unit_right.
+        event_left = float(event.get("start") or unit_left)
+        event_right = float(event.get("end") or unit_right)
+        left = min(unit_left, event_left)
+        right = max(unit_right, event_right)
+        left = max(left, previous_right)
+        if right <= left + 0.001:
+            continue
+        intervals = []
+        for scene in scenes:
+            scene_left = float(scene.get("start") or 0)
+            scene_right = float(scene.get("end") or scene_left)
+            clipped_left = max(left, scene_left)
+            clipped_right = min(right, scene_right)
+            if clipped_right <= clipped_left + 0.001:
+                continue
+            intervals.append({"source_id": str(scene.get("id")), "start": round(clipped_left, 3),
+                              "end": round(clipped_right, 3)})
+        if not intervals:
+            continue
+        # Scene analysis is frame-quantized while canonical word boundaries
+        # are retained in source seconds.  Preserve a tiny trailing source
+        # remainder when it is only a frame-boundary rounding difference;
+        # otherwise the last canonical word would be cut at a shot boundary.
+        trailing_gap = right - float(intervals[-1].get("end") or right)
+        if 0.0 < trailing_gap <= (2.0 / FPS) + 0.001:
+            intervals[-1]["end"] = round(right, 3)
+            intervals[-1]["source_boundary_extension"] = {
+                "status": "PASS", "seconds": round(trailing_gap, 6),
+                "reason": "canonical_complete_unit_end_within_scene_frame_rounding_tolerance",
+            }
+        item = dict(original)
+        item.update({"source_event_id": event_id, "source_event_ids": [event_id],
+                     "source_start": round(left, 3), "source_end": round(right, 3),
+                     "duration": round(right - left, 3), "source_intervals": intervals,
+                     "dialogue_units": units,
+                     "allowed_edit_boundaries": sorted(set(
+                         [round(left, 3), round(right, 3)] +
+                         [round(float(unit.get("start") or 0), 3) for unit in units] +
+                         [round(float(unit.get("end") or 0), 3) for unit in units]))})
+        out.append(item)
+        seen.add(block_id)
+        previous_right = right
+    return out
+
+
+def _story_solver_candidates(blocks: list[dict], scenes: list[dict]) -> list[dict]:
+    by_id = {str(row.get("id")): row for row in scenes or [] if isinstance(row, dict)}
+    candidates = []
+    for block in blocks or []:
+        block_id = str(block.get("id") or "")
+        for index, interval in enumerate(block.get("source_intervals") or []):
+            scene = by_id.get(str(interval.get("source_id")))
+            if not scene:
+                continue
+            left = float(interval.get("start") or scene.get("start") or 0)
+            right = float(interval.get("end") or scene.get("end") or left)
+            if right <= left:
+                continue
+            item = dict(scene)
+            item.update({"id": f"{scene.get('id')}::story-{block_id}-{index}",
+                         "start": round(left, 3), "end": round(right, 3),
+                         "duration": round(right - left, 3), "source_in": round(left, 3),
+                         "source_out": round(right, 3), "_semantic_block_id": block_id,
+                         "semantic_block_id": block_id, "_semantic_event_id": block.get("source_event_id"),
+                         "anchor_class": "story_visual_subject",
+                         "identity_evidence": {"status": "not_confirmed", "identity_credited": False,
+                                                "source": "cinematic_story_visual_role"},
+                         "crop_evidence": {"status": "not_required", "source": "existing_reframe_center"},
+                         "dialogue_boundary_evidence": {"status": "pass", "source": "canonical_complete_units"},
+                         "crop_anchor": {"anchor_class": "story_visual_subject",
+                                         "actual_safe_vertical": True,
+                                         "crop_anchor_center": [float(scene.get("reframe_center_x") or 0.5),
+                                                                 float(scene.get("reframe_center_y") or 0.5)],
+                                         "trajectory": [], "identity_status": "NOT_CONFIRMED"}})
+            candidates.append(item)
+    return candidates
+
+
+def _story_variant_preserves_complete_units(variant: dict, block: dict) -> bool:
+    """Reject local Story variants that clip a canonical complete unit.
+
+    Stage 6D normally tolerates a small timestamp discrepancy at cached shot
+    boundaries.  That tolerance is useful for legacy plans, but a local
+    Cinematic Story replay must not turn it into a clipped spoken word.
+    """
+    intervals = [(float(row.get("source_in") or 0), float(row.get("source_out") or 0))
+                 for row in variant.get("source_intervals") or []]
+    for unit in block.get("dialogue_units") or []:
+        if not unit.get("complete"):
+            continue
+        start = float(unit.get("start") or 0)
+        end = float(unit.get("end") or start)
+        overlaps = [(left, right) for left, right in intervals if right > start and left < end]
+        if overlaps and not cinematic_stage6d._union_covers(overlaps, start, end, tolerance=0.0001):
+            return False
+    return True
+
+
+def _story_local_sequence(blocks: list[dict], duration: float) -> dict:
+    phases = [("hook", 0.0), ("build", 0.25), ("escalation", 0.5), ("climax", 0.75), ("resolution", 0.9)]
+    rows = []
+    for index, block in enumerate(blocks or []):
+        phase = next((name for name, threshold in reversed(phases) if index / max(1, len(blocks) - 1) >= threshold), "build")
+        rows.append({"block_id": str(block.get("id")),
+                     "reason": "Local source-bound complete dialogue unit in one contiguous conversation.",
+                     "transition_reason": "Continue the same source conversation in chronological order.",
+                     "phase": phase, "visual_role": phase, "required_dialogue_unit_ids": [],
+                     "required": False, "director_required": False, "source": "local_conversation"})
+    return {"status": "LOCAL_CONVERSATION", "block_ids": [str(row.get("block_id")) for row in rows],
+            "rows": rows, "transition_reasons": [str(row.get("transition_reason")) for row in rows],
+            "errors": [], "source": "local_conversation_complete_units",
+            "requested_duration": round(float(duration or 0), 3)}
+
+
+def _story_active_speaker_evidence(active_index: dict | None, start: float, end: float) -> list[dict]:
+    if not isinstance(active_index, dict):
+        return []
+    rows = []
+    for row in active_index.get("eligible_intervals") or []:
+        if not isinstance(row, dict) or row.get("status") != "ELIGIBLE":
+            continue
+        left, right = float(row.get("source_start") or 0), float(row.get("source_end") or 0)
+        if right > start + 0.001 and left < end - 0.001:
+            rows.append(dict(row))
+    return rows
+
+
+def _story_visual_subject_role(shot: dict, start: float, end: float, dialogue_active: bool,
+                               active_index: dict | None = None) -> tuple[str, dict]:
+    asd = _story_active_speaker_evidence(active_index, start, end)
+    if asd and (shot.get("face_detected") or shot.get("face_box")):
+        return "speaking_subject", {"status": "CONFIRMED", "source": "active_speaker_index_overlap",
+                                     "interval_count": len(asd),
+                                     "face_track_ids": sorted({str(row.get("face_track_id") or "") for row in asd if row.get("face_track_id")})}
+    if shot.get("face_detected") or shot.get("face_box") or shot.get("subject_detections"):
+        return "listener_reaction", {"status": "NOT_CONFIRMED", "source": "scene_visual_evidence_only",
+                                      "dialogue_active": bool(dialogue_active)}
+    if dialogue_active:
+        return "narrative_context", {"status": "NOT_CONFIRMED", "source": "scene_context_without_face",
+                                      "dialogue_active": True}
+    return "action_or_object", {"status": "NOT_CONFIRMED", "source": "scene_motion_or_object_context",
+                                 "dialogue_active": False}
+
+
 def _semantic_notes_for_current_inputs(notes: dict | None, blocks: list[dict], provenance: dict,
                                        candidate_report: dict, options: dict,
                                        director_package: dict | None = None) -> dict:
@@ -3235,7 +3473,8 @@ def _select_paced_shots(events: list[dict], scenes: list[dict], arc: list[dict],
     return [shot for _event, shot in selected]
 
 
-def _select_event_arc(events: list[dict], notes: dict | None, duration: float, options: dict | None = None) -> tuple[list[dict], str, str]:
+def _select_event_arc(events: list[dict], notes: dict | None, duration: float, options: dict | None = None,
+                      semantic_blocks: list[dict] | None = None) -> tuple[list[dict], str, str]:
     options = options if isinstance(options, dict) else {}
     if not events:
         return [], "", "fallback_local"
@@ -3251,6 +3490,10 @@ def _select_event_arc(events: list[dict], notes: dict | None, duration: float, o
             if event_id:
                 semantic_event_order[str(event_id)] = rank
     mode = str(options.get("edit_mode") or "cinematic_story")
+    if mode == "cinematic_story" and options.get("_cinematic_story_local_selection"):
+        conversation, report = _story_conversation_arc(events, semantic_blocks or blocks, duration)
+        if conversation:
+            return conversation, "Contiguous complete conversation selected locally from canonical speech.", "local_conversation"
     if mode == "character_edit":
         max_target_events = 48 if options.get("_allow_local_semantic_capacity_extension") else 10
         target_events = max(3, min(max_target_events, int(math.ceil(duration / 4.0))))
@@ -4392,7 +4635,10 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
         )
     duration = requested_duration
     target_character = str(options.get("target_character") or options.get("edit_focus_text") or "").strip()
-    semantic_blocks = _semantic_blocks(semantic_notes, events, scenes)
+    semantic_blocks = (list(options.get("_cinematic_story_semantic_blocks") or [])
+                       if options.get("edit_mode") == "cinematic_story" and
+                       isinstance(options.get("_cinematic_story_semantic_blocks"), list)
+                       else _semantic_blocks(semantic_notes, events, scenes))
     def check_absolute_memory():
         limit = int(getattr(search_budget, "absolute_memory_limit_bytes", 0) or 0)
         current = cinematic_stage6d._private_memory_bytes()
@@ -4401,7 +4647,29 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
             raise cinematic_stage6d.SearchCancelled()
 
     check_absolute_memory()
-    director_sequence = _director_block_sequence(semantic_notes, semantic_blocks)
+    local_story = bool(options.get("_cinematic_story_local_selection")) and options.get("edit_mode") == "cinematic_story"
+    if local_story:
+        arc, conversation_report = _story_conversation_arc(events, semantic_blocks, duration)
+        if not arc:
+            raise InsufficientSuitableFootage(
+                "Cinematic Story local conversation search found no source-bound sequence of complete dialogue units.",
+                diagnostics={"conversation_search": conversation_report})
+        semantic_blocks = _story_solver_blocks(semantic_blocks, events, scenes, arc)
+        if not semantic_blocks:
+            raise InsufficientSuitableFootage(
+                "Cinematic Story local conversation search found no source-bound scene partitions.",
+                diagnostics={"conversation_search": conversation_report})
+        local_sequence = _story_local_sequence(semantic_blocks, duration)
+        planning_notes = dict(semantic_notes) if isinstance(semantic_notes, dict) else {}
+        planning_notes.update({"status": "local_conversation", "semantic_blocks": semantic_blocks,
+                               "director_sequence": local_sequence,
+                               "concept": "Contiguous complete conversation selected locally from canonical speech."})
+        semantic_notes = planning_notes
+        director_sequence = _director_block_sequence(semantic_notes, semantic_blocks)
+        semantic_status = "local_conversation"
+        options["_story_conversation_report"] = conversation_report
+    else:
+        director_sequence = _director_block_sequence(semantic_notes, semantic_blocks)
     block_by_event = {str(block.get("source_event_id")): block for block in semantic_blocks}
     for block in semantic_blocks:
         if len(block.get("source_event_ids") or []) > 1:
@@ -4474,7 +4742,11 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
             "Every selected shot needs a cross-event visual reference and a concrete temporal subject track; generic face detections are not accepted."
         )
     check_absolute_memory()
-    arc, concept, semantic_status = _select_event_arc(events, semantic_notes, duration, options)
+    if local_story:
+        concept = "Contiguous complete conversation selected locally from canonical speech."
+    else:
+        arc, concept, semantic_status = _select_event_arc(events, semantic_notes, duration, options,
+                                                          semantic_blocks=semantic_blocks)
     check_absolute_memory()
     # Promote every source event touched by a required utterance into the
     # owning Director block. Event grouping may split one sentence between
@@ -4523,8 +4795,18 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
         # contract as strict Character Edit.  The candidates remain local and
         # source-bound; only ranked Director recommendations may be admitted
         # as explicitly labelled capacity extensions.
-        solver_candidates, effective_sequence, director_capacity_diagnostics = _director_pool_for_solver(
-            semantic_notes, semantic_blocks, events, scenes)
+        if local_story:
+            solver_candidates = _story_solver_candidates(semantic_blocks, scenes)
+            effective_sequence = director_sequence
+            director_capacity_diagnostics = {
+                "source": "local_conversation",
+                "candidate_count": len(solver_candidates),
+                "candidate_source_duration": round(sum(float(row.get("duration") or 0) for row in solver_candidates), 3),
+                "extension_rows": [], "fallback_reason": "not_applicable",
+            }
+        else:
+            solver_candidates, effective_sequence, director_capacity_diagnostics = _director_pool_for_solver(
+                semantic_notes, semantic_blocks, events, scenes)
         director_sequence = effective_sequence
         if director_capacity_diagnostics.get("extension_rows"):
             warnings.append("Director sequence was preserved; ranked source-backed capacity extensions were inserted before climax/resolution.")
@@ -4532,7 +4814,27 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
             semantic_blocks, scenes, solver_candidates, fps=FPS, budget=search_budget,
             require_identity_evidence=False, require_crop_evidence=False,
             allow_visual_frame_trims=True,
-            visual_trim_steps=(1, 2, 4, 8, 16, 30, 60, 90))
+             visual_trim_steps=(1, 2, 4, 8, 16, 30, 60, 90))
+        if local_story:
+            for block_variants in semantic_block_variants:
+                block = next((row for row in semantic_blocks
+                              if str(row.get("id")) == str(block_variants.get("block_id"))), {})
+                variants_before = len(block_variants.get("variants") or [])
+                block_variants["variants"] = [variant for variant in block_variants.get("variants") or []
+                                               if _story_variant_preserves_complete_units(variant, block)]
+                block_variants["variants_after_pruning"] = len(block_variants["variants"])
+                block_variants["local_complete_unit_filter"] = {
+                    "status": "PASS", "removed_variant_count": variants_before - len(block_variants["variants"]),
+                    "tolerance_seconds": 0.0001,
+                }
+                for variant in block_variants.get("variants") or []:
+                    # Prefer exact states retaining more complete canonical
+                    # units when multiple source-bound variants have the same
+                    # frame count.  This changes ranking only for local Story;
+                    # the existing solver and strict modes remain untouched.
+                    variant["semantic_score"] = round(
+                        len(variant.get("required_dialogue_unit_ids") or []) * 4.0 +
+                        float(variant.get("duration") or 0) / max(1.0, duration), 6)
         semantic_timeline = cinematic_stage6d.solve_semantic_timeline(
             semantic_block_variants, director_sequence, int(round(duration * FPS)), fps=FPS,
             beam_width=512, budget=search_budget)
@@ -4934,18 +5236,34 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
         focus_y = float(shot["reframe_center_y"]) if shot.get("reframe_center_y") is not None else 0.5
         face_box = shot.get("face_box")
         crop_anchor = shot.get("crop_anchor") or semantic_interval.get("crop_anchor") or {}
-        anchor_class = str(shot.get("anchor_class") or semantic_interval.get("anchor_class") or
-                           ("context_face" if shot.get("identity_credited") is False else "target_character"))
+        story_mode = options.get("edit_mode") == "cinematic_story" and not _is_active_speaker_vertical_story(options)
+        visual_subject_role, visual_subject_evidence = _story_visual_subject_role(
+            shot, source_in, source_out, bool(semantic_unit_ids), options.get("_active_speaker_index"))
+        anchor_class = (visual_subject_role if story_mode else
+                        str(shot.get("anchor_class") or semantic_interval.get("anchor_class") or
+                            ("context_face" if shot.get("identity_credited") is False else "target_character")))
         crop_evidence = shot.get("crop_evidence") or {}
         crop_proven = str(crop_evidence.get("status") or "").lower() in {"confirmed", "pass", "accepted", "checked_accepted"}
-        crop_mode = ("face_or_person" if (crop_proven and
-                     (semantic_mode or (options["smart_reframe"] and (shot.get("face_detected") or face_box))))
-                     else "letterbox_safe")
+        if story_mode:
+            anchor = dict(crop_anchor) if isinstance(crop_anchor, dict) else {}
+            anchor.setdefault("anchor_class", visual_subject_role)
+            anchor.setdefault("actual_safe_vertical", True)
+            anchor.setdefault("crop_anchor_center", [focus_x, focus_y])
+            anchor.setdefault("trajectory", [])
+            anchor.setdefault("identity_status", visual_subject_evidence.get("status"))
+            crop_anchor = anchor
+            crop_mode = "crop_dynamic" if anchor.get("trajectory") else "crop_static"
+        else:
+            crop_mode = ("face_or_person" if (crop_proven and
+                         (semantic_mode or (options["smart_reframe"] and (shot.get("face_detected") or face_box))))
+                         else "letterbox_safe")
         ai_rec = recommendations.get(event_id, {}) if semantic_status in {"ai_semantic", "ai_character"} else {}
         target_evidence = shot.get("target_subject_evidence") or {}
         segments.append({"source_id": shot["id"], "event_id": event_id, "semantic_block_id": semantic_block.get("id", ""),
                          "director_sequence_rank": sequence_rank, "required_dialogue_unit_ids": semantic_unit_ids,
-                         "visual_role": visual_role, "director_required": bool(semantic_interval.get("director_required") or
+                         "visual_role": visual_role, "visual_subject_role": visual_subject_role if story_mode else None,
+                         "visual_subject_evidence": visual_subject_evidence if story_mode else None,
+                         "director_required": bool(semantic_interval.get("director_required") or
                                                                                    sequence_row.get("director_required") or
                                                                                    sequence_row.get("required")),
                          "capacity_fallback": bool(semantic_interval.get("capacity_fallback") or sequence_row.get("capacity_fallback")),
@@ -4954,13 +5272,16 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
                          "source_in": round(source_in, 3), "source_out": round(source_out, 3),
                          "approved_source_start": round(float(shot["start"]), 3), "approved_source_end": round(float(shot["end"]), 3),
                          "timeline_in": round(timeline_in, 3), "timeline_out": round(timeline_out, 3), "playback_speed": speed,
-                         "crop": {"mode": crop_mode, "smart_reframe": options["smart_reframe"],
-                                   "reframe_limit": "Smoothed face anchor when available; letterbox fallback when a safe crop is not proven",
+                          "crop": {"mode": crop_mode, "smart_reframe": options["smart_reframe"],
+                                    "reframe_limit": ("Existing YuNet/saliency reframe center; no speaker identity credit without ASD evidence"
+                                                      if story_mode else
+                                                      "Smoothed face anchor when available; letterbox fallback when a safe crop is not proven"),
                                    "center_x": round(max(0.12, min(0.88, focus_x)), 4), "center_y": round(max(0.12, min(0.88, focus_y)), 4),
                                    "face_box": face_box, "zoom": 1.05 if options["dynamic_zoom"] and crop_mode != "letterbox_safe" else 1.0,
-                                   "target_subject": target_evidence, "anchor_class": anchor_class,
-                                   "identity_credited": anchor_class != "context_face",
-                                   "crop_anchor": crop_anchor},
+                                    "target_subject": target_evidence, "anchor_class": anchor_class,
+                                    "identity_credited": (visual_subject_role == "speaking_subject" and
+                                                           visual_subject_evidence.get("status") == "CONFIRMED") if story_mode else anchor_class != "context_face",
+                                    "crop_anchor": crop_anchor},
                          "transition": {"type": "crossfade" if transition_in else "hard_cut", "duration": round(transition_in, 3)},
                          "effects": {"color_grading": options["color_grading"], "intensity": options["effects_intensity"],
                                      "dynamic_zoom": "time-varying-scale" if options["dynamic_zoom"] else "off",
@@ -7943,6 +8264,14 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
     effects_rows = []
     active_speaker_plan = bool(plan.get("active_speaker_vertical_required") or
                                _is_active_speaker_vertical_story(options))
+    cinematic_story_plan = options.get("edit_mode") == "cinematic_story" and not active_speaker_plan
+    # Keep the legacy shot-only renderer compatible with persisted/test plans
+    # that predate the source-bound Story visual contract.  New semantic Story
+    # plans carry dialogue/role provenance and are held to the no-fallback
+    # composition contract below.
+    story_visual_contract = cinematic_story_plan and (
+        str(plan.get("semantic_status") or "") in {"local_conversation", "ai_semantic", "ai_character"} or
+        any(bool(row.get("visual_subject_role")) for row in plan.get("segments") or []))
     external_plan = _is_narrative_character_edit(options) and bool(plan.get("external_director"))
     target_reference = plan.get("target_subject_reference") if _is_character_edit(options) else None
     require_target = _is_character_edit(options) and bool(target_reference)
@@ -7979,6 +8308,8 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
         center_y = float(crop_meta.get("center_y") or 0.5)
         if active_speaker_plan and str(crop_meta.get("mode") or "") in {"letterbox_safe", "adaptive_foreground"}:
             raise ValueError(f"Active Speaker Story rejected forbidden crop mode for segment {seg.get('source_id')}")
+        if story_visual_contract and str(crop_meta.get("mode") or "") in {"letterbox_safe", "adaptive_foreground"}:
+            raise ValueError(f"Cinematic Story rejected fallback crop mode for segment {seg.get('source_id')}")
         safe_letterbox = crop_meta.get("mode") == "letterbox_safe" and not strict_vertical
         crop_reason = "saved full-frame composition" if safe_letterbox else "manual crop"
         trajectory = []
@@ -8019,6 +8350,8 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
                 adaptive_foreground = True
         if strict_vertical and (safe_letterbox or adaptive_foreground):
             raise ValueError(f"Strict vertical composition rejected fallback for segment {seg.get('source_id')}")
+        if story_visual_contract and (safe_letterbox or adaptive_foreground):
+            raise ValueError(f"Cinematic Story rejected fallback composition for segment {seg.get('source_id')}")
         if safe_letterbox:
             scale = "scale=1080:1920:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos"
             crop = "pad=1080:1920:(ow-iw)/2:(oh-ih)/2:color=black"
@@ -8053,8 +8386,10 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
                                  "anchor_class": anchor_class or "target_character",
                                  "identity_status": (external_anchor or {}).get("identity_status", "NOT_MEASURED"),
                                  "identity_credited": anchor_class != "context_face",
-                                 "active_speaker_required": active_speaker_plan,
-                                 "speaker_id": crop_meta.get("speaker_id") or saved_anchor.get("speaker_id"),
+                                  "active_speaker_required": active_speaker_plan,
+                                  "visual_subject_role": seg.get("visual_subject_role"),
+                                  "visual_subject_evidence": seg.get("visual_subject_evidence"),
+                                  "speaker_id": crop_meta.get("speaker_id") or saved_anchor.get("speaker_id"),
                                  "face_track_id": crop_meta.get("face_track_id") or saved_anchor.get("face_track_id"),
                                  "active_speaker_evidence": crop_meta.get("active_speaker_evidence") or saved_anchor.get("active_speaker_evidence"),
                                  "source_bars": crop_meta.get("source_bars") or saved_anchor.get("source_bars")})
@@ -8244,7 +8579,8 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
                        "strict_vertical_required": bool(strict_vertical),
                        "active_speaker_vertical_required": bool(active_speaker_plan),
                        "forbidden_render_modes": (["letterbox_safe", "adaptive_foreground", "blur_background", "pad", "horizontal_passthrough"]
-                                                    if active_speaker_plan else []),
+                                                     if active_speaker_plan or cinematic_story_plan else []),
+                       "visual_subject_roles": sorted(STORY_VISUAL_SUBJECT_ROLES) if story_visual_contract else [],
                        "output_trim": round(planned_duration, 3),
                        "crop_diagnostics": crop_diagnostics,
                        "audio_selection": selected_audio,
@@ -11000,6 +11336,26 @@ def quality_gate(plan: dict, output: Path, captions_timeline: Path | None = None
     crop_rows = render_contract.get("crop_diagnostics") if isinstance(render_contract, dict) else None
     crop_valid = _crop_trajectory_valid(crop_rows)
     checks["crop_trajectory"] = crop_valid
+    story_contract = (str(plan.get("edit_mode") or "") == "cinematic_story" and not active_speaker_required and
+                      (str(plan.get("semantic_status") or "") in {"local_conversation", "ai_semantic", "ai_character"} or
+                       any(bool(row.get("visual_subject_role")) for row in plan.get("segments") or [])))
+    if story_contract:
+        modes = [str(row.get("mode") or "") for row in (crop_rows or [])]
+        forbidden_modes = {"letterbox_safe", "adaptive_foreground", "blur_background", "pad", "horizontal_passthrough"}
+        roles = [str(row.get("visual_subject_role") or "") for row in (crop_rows or [])]
+        checks["cinematic_story_crop_modes"] = bool(crop_rows) and not any(mode in forbidden_modes for mode in modes)
+        checks["cinematic_story_visual_roles"] = bool(roles) and all(role in STORY_VISUAL_SUBJECT_ROLES for role in roles)
+        filter_path = output.parent / "render-filter-graph.txt" if output else None
+        filter_graph = filter_path.read_text(encoding="utf-8", errors="replace") if filter_path and filter_path.is_file() else ""
+        forbidden_video_pad = bool(re.search(r"(?<![A-Za-z])pad=", filter_graph))
+        checks["cinematic_story_filter_graph"] = not forbidden_video_pad and not any(
+            token in filter_graph for token in ("boxblur", "force_original_aspect_ratio=decrease", "split=2"))
+        if not checks["cinematic_story_crop_modes"]:
+            technical_errors.append("cinematic_story_forbidden_crop_mode")
+        if not checks["cinematic_story_visual_roles"]:
+            technical_errors.append("cinematic_story_visual_subject_role")
+        if not checks["cinematic_story_filter_graph"]:
+            technical_errors.append("cinematic_story_forbidden_filter_graph")
     coverage = character_coverage_report(plan, crop_rows)
     if active_speaker_required:
         modes = [str(row.get("mode") or "") for row in (crop_rows or [])]
@@ -11301,8 +11657,6 @@ def _run_job(job: dict):
     uid = job["user"]
     source = Path(job["source_path"])
     options = normalize_options(job.get("effective_options") or job.get("options"))
-    if _is_active_speaker_vertical_story({**options, "_active_speaker_vertical_enforced": True}):
-        options["_active_speaker_vertical_enforced"] = True
     job.setdefault("stage_profile", [])
     job["_stage_started_at"] = time.time()
     ai_mode = str(options.get("ai_mode") or "disabled").lower()
@@ -11489,8 +11843,13 @@ def _run_job(job: dict):
             # rereading the older bounded caption cache here would silently
             # discard the current Stage 6E.1 word set during a rebuild.
             dialogue = dialogue if (_is_character_edit(options) or
-                                   _is_active_speaker_vertical_story(options)) else []
+                                   _is_active_speaker_vertical_story(options) or
+                                   options.get("edit_mode") == "cinematic_story") else []
             semantic_blocks = cinematic_stage6d.build_semantic_blocks(events, scenes, dialogue)
+            if options.get("edit_mode") == "cinematic_story" and not _is_active_speaker_vertical_story(options):
+                options["_cinematic_story_semantic_blocks"] = semantic_blocks
+                if ai_mode == "disabled" or not _director_block_sequence(ai_notes, semantic_blocks).get("block_ids"):
+                    options["_cinematic_story_local_selection"] = True
             if _is_active_speaker_vertical_story(options):
                 options["_active_speaker_semantic_blocks"] = semantic_blocks
                 options["_active_speaker_index"] = _ensure_active_speaker_index(
@@ -11633,6 +11992,10 @@ def _run_job(job: dict):
             if _is_character_edit(options) and options.get("_resolved_target_reference_shot_ids"):
                 _update(job, stage="Global Character Discovery: preparing reference frames", progress=0.36)
             semantic_blocks = cinematic_stage6d.build_semantic_blocks(events, scenes, dialogue)
+            if options.get("edit_mode") == "cinematic_story" and not _is_active_speaker_vertical_story(options):
+                options["_cinematic_story_semantic_blocks"] = semantic_blocks
+                if ai_mode == "disabled":
+                    options["_cinematic_story_local_selection"] = True
             if _is_active_speaker_vertical_story(options):
                 options["_active_speaker_semantic_blocks"] = semantic_blocks
                 options["_active_speaker_index"] = _ensure_active_speaker_index(

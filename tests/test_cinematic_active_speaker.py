@@ -420,6 +420,8 @@ class ActiveSpeakerContractTests(unittest.TestCase):
     def test_story_is_strict_but_other_edit_modes_keep_their_contract(self):
         self.assertTrue(cinematic._is_active_speaker_vertical_story(
             {"edit_mode": "cinematic_story", "_active_speaker_vertical_enforced": True}))
+        self.assertFalse(cinematic._is_active_speaker_vertical_story(
+            {"edit_mode": "cinematic_story"}))
         self.assertFalse(cinematic._is_active_speaker_vertical_story({"edit_mode": "action_edit"}))
         self.assertFalse(cinematic._is_active_speaker_vertical_story({"edit_mode": "character_edit"}))
 

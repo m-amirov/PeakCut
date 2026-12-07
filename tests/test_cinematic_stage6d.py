@@ -30,6 +30,52 @@ def _events():
 
 
 class Stage6DTests(unittest.TestCase):
+    def test_story_visual_roles_do_not_promote_listener_to_speaker(self):
+        role, evidence = cinematic._story_visual_subject_role(
+            {"face_detected": True}, 10.0, 11.0, True, None)
+        self.assertEqual(role, "listener_reaction")
+        self.assertEqual(evidence["status"], "NOT_CONFIRMED")
+
+        role, evidence = cinematic._story_visual_subject_role(
+            {"face_detected": True}, 10.0, 11.0, True,
+            {"eligible_intervals": [{"status": "ELIGIBLE", "source_start": 10.0,
+                                      "source_end": 11.0, "face_track_id": "track-1"}]})
+        self.assertEqual(role, "speaking_subject")
+        self.assertEqual(evidence["status"], "CONFIRMED")
+
+    def test_story_local_variant_rejects_partial_complete_dialogue_unit(self):
+        block = {"dialogue_units": [{"id": "unit-1", "start": 1.0, "end": 2.0,
+                                     "complete": True}]}
+        self.assertFalse(cinematic._story_variant_preserves_complete_units(
+            {"source_intervals": [{"source_in": 1.0, "source_out": 1.999}]}, block))
+        self.assertTrue(cinematic._story_variant_preserves_complete_units(
+            {"source_intervals": [{"source_in": 1.0, "source_out": 2.0}]}, block))
+
+    def test_local_story_quality_checks_only_selected_complete_units(self):
+        units = [
+            {"id": "unit-1", "start": 0.0, "end": 1.0, "complete": True,
+             "words": [{"word_id": "word-1", "w": "hello", "s": 0.1, "e": 0.3}]},
+            {"id": "unit-2", "start": 1.0, "end": 2.0, "complete": True,
+             "words": [{"word_id": "word-2", "w": "later", "s": 1.1, "e": 1.3}]},
+        ]
+        plan = {
+            "semantic_status": "local_conversation",
+            "semantic_blocks": [{"id": "block-1", "source_connected": True,
+                                  "source_event_id": "event-1", "source_event_ids": ["event-1"],
+                                  "source_intervals": [{"source_id": "shot-1", "start": 0.0, "end": 2.0}],
+                                  "required_dialogue_unit_ids": ["unit-1", "unit-2"]}],
+            "semantic_dialogue_units": units,
+            "semantic_timeline": {"required_dialogue_unit_ids": ["unit-1"]},
+            "director_sequence": {"block_ids": ["block-1"], "transition_reasons": []},
+            "segments": [{"source_id": "shot-1", "event_id": "event-1",
+                           "semantic_block_id": "block-1", "source_in": 0.0, "source_out": 1.0}],
+            "retained_dialogue_timeline": {"words": [units[0]["words"][0]]},
+        }
+        report = stage6d.semantic_quality_report(plan)
+        self.assertEqual(report["status"], "PASS")
+        self.assertTrue(report["checks"]["dialogue_boundary_integrity"])
+        self.assertTrue(report["checks"]["caption_coverage"])
+
     def test_search_budget_enforces_absolute_memory_limit(self):
         with patch.object(stage6d, "_private_memory_bytes", side_effect=[100, 201]):
             budget = stage6d.SearchBudget({"absolute_memory_limit_bytes": 200})

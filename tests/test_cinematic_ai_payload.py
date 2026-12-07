@@ -475,20 +475,67 @@ class CinematicAIPayloadTests(unittest.TestCase):
             index_path = Path(tmp) / "speech-index-stage6e1-test.json"
             index = {"version": "stage6e1-canonical-speech-index-1",
                      "metadata": {"source_sha256": "source"},
-                     "stats": {"word_count": 1},
+                     "status": "complete", "search_scope": "full_source",
+                     "timestamp_space": "source", "timeline_mapping": "not_present",
+                     "source": {"duration": 2.0},
+                     "build": {"status": "complete", "completed_windows": 1, "total_windows": 1},
+                     "hypotheses": [{"window_id": "w1", "source_start": 0.0, "source_end": 2.0}],
+                     "intervals": [], "stats": {"hypothesis_count": 1, "interval_count": 0, "word_count": 1},
                      "words": [{"w": "hello", "s": 1.0, "e": 1.4}]}
             job = {"dir": tmp, "source_path": str(source), "reuse_cached_dialogue": True}
             options = {"audio_mode": "dialogue_music", "caption_mode": "all_dialogue",
                        "caption_language": "en"}
+            index["metadata"].update({"audio_track_id": "track", "language": "en",
+                                      "model": {"model_id": "model"}, "algorithm_version": "algorithm",
+                                      "word_normalisation_version": "normalisation"})
             with patch.object(cinematic, "_probe", return_value={"duration": 2.0, "audio_streams": []}), \
                  patch.object(cinematic, "_speech_job_context", return_value=(
                      {"duration": 2.0}, {"audio_ordinal": 0}, "en", index["metadata"])), \
-                 patch.object(cinematic.speech_index, "load_matching_index", return_value=(index_path, index)), \
+                 patch.object(cinematic.speech_index, "load_full_source_index", return_value=(index_path, index)), \
                  patch("studio.transcribe.transcribe", side_effect=AssertionError("ASR must not load")):
                 words, source_kind, _warnings = cinematic._extract_selected_words(
                     source, {"segments": [{"source_in": 1.0, "source_out": 1.4}]}, options, job, [])
-            self.assertEqual(source_kind, "cached_canonical_source_speech_index")
+            self.assertEqual(source_kind, "cached_full_source_speech_index")
             self.assertEqual(words[0]["w"], "hello")
+
+    def test_partial_canonical_index_is_rechecked_locally_for_selected_dialogue(self):
+        with tempfile.TemporaryDirectory(prefix="peakcut-speech-partial-") as tmp:
+            source = Path(tmp) / "source.mkv"
+            source.write_bytes(b"source")
+            metadata = {"source_sha256": "source", "audio_track_id": "track", "language": "ru",
+                        "model": {"model_id": "model"}, "algorithm_version": "algorithm",
+                        "word_normalisation_version": "normalisation", "cache_key": "partial"}
+            job = {"dir": tmp, "source_path": str(source), "reuse_cached_dialogue": True}
+            options = {"audio_mode": "dialogue_music", "caption_mode": "all_dialogue",
+                       "caption_language": "ru", "audio_language": "ru"}
+            with patch.object(cinematic, "_probe", return_value={
+                         "duration": 2.0, "has_audio": True,
+                         "audio_streams": [{"audio_ordinal": 0, "language": "rus"}]}), \
+                 patch.object(cinematic, "_speech_job_context", return_value=(
+                     {"duration": 2.0}, {"audio_ordinal": 0}, "ru", metadata)), \
+                 patch.object(cinematic.speech_index, "load_full_source_index", return_value=None), \
+                 patch.object(cinematic.speech_index, "load_matching_index",
+                              side_effect=AssertionError("partial index must not be trusted")), \
+                 patch.object(cinematic.media, "run"), \
+                 patch.object(cinematic.media, "load_audio", return_value=b"pcm"), \
+                 patch("studio.transcribe.transcribe",
+                       return_value=[{"w": "новое", "s": 0.2, "e": 0.5}]) as asr:
+                words, source_kind, _warnings = cinematic._extract_selected_words(
+                    source, {"segments": [{"source_in": 0.8, "source_out": 1.2}]},
+                    options, job, [])
+            self.assertEqual(source_kind, "canonical_source_speech_index")
+            self.assertEqual([row["w"] for row in words], ["новое"])
+            asr.assert_called_once()
+
+    def test_story_rebuild_does_not_use_bounded_legacy_caption_words(self):
+        with tempfile.TemporaryDirectory(prefix="peakcut-story-legacy-words-") as tmp:
+            root = Path(tmp)
+            (root / "words.json").write_text(json.dumps({
+                "words": [{"w": "старое", "s": 1.0, "e": 1.4}]
+            }), encoding="utf-8")
+            job = {"dir": str(root), "options": {"edit_mode": "cinematic_story"}}
+            with patch.object(cinematic, "_speech_job_context", return_value=None):
+                self.assertEqual(cinematic._read_existing_dialogue(job), [])
 
     def test_local_recovery_replays_legacy_paid_response_without_reservation(self):
         with tempfile.TemporaryDirectory(prefix="peakcut-paid-replay-") as tmp:

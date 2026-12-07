@@ -346,7 +346,7 @@ class Stage6DTests(unittest.TestCase):
                 "id": "s1", "start": 0, "end": 3,
                 "target_subject_evidence": {"status": "confirmed"},
                 "crop_evidence": {"status": "confirmed"},
-                "dialogue_boundary_evidence": {"status": "PASS", "active_intervals": []},
+                "dialogue_boundary_evidence": {"status": "PASS", "safe_intervals": [{"start": 0, "end": 3}]},
             }])
         rows = variants[0]["variants"]
         self.assertTrue(any(row["duration_frames"] == 90 for row in rows))

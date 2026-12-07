@@ -150,6 +150,16 @@ def normalize_mp4_language(language: str) -> str:
 def production_export_metadata(raw: dict | None, plan: dict) -> dict:
     """Fill empty export fields with truthful, non-authorial production text."""
     metadata = normalize_export_metadata(raw)
+    if ((plan or {}).get("edit_mode") == "cinematic_story" or
+            (plan or {}).get("product_profile") == "cinematic-story-v3"):
+        metadata["title"] = metadata.get("title") or "PeakCut — Cinematic Story"
+        metadata["description"] = metadata.get("description") or (
+            "Source-backed vertical cinematic story edit; selected Russian dialogue and music are preserved."
+        )
+        metadata["comment"] = metadata.get("comment") or (
+            "PeakCut local Cinematic Story render. Artistic, listening, rights, owner and publication acceptance remain separate gates."
+        )
+        return metadata
     target = _text((plan or {}).get("target_character"), 120) or "Character"
     metadata["title"] = metadata.get("title") or f"PeakCut — Narrative Character Edit: {target}"
     metadata["description"] = metadata.get("description") or (

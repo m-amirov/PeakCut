@@ -1653,6 +1653,10 @@ def _cache_hypotheses(entries: dict) -> list[dict]:
 def _read_existing_dialogue(job: dict) -> list[dict]:
     """Read one canonical source-time index, migrating old windows in memory only."""
     root = Path(job.get("dir") or "")
+    effective_options = job.get("effective_options") if isinstance(job.get("effective_options"), dict) else {}
+    job_options = job.get("options") if isinstance(job.get("options"), dict) else {}
+    story_mode = (effective_options.get("edit_mode") == "cinematic_story" or
+                  job_options.get("edit_mode") == "cinematic_story")
     context = _speech_job_context(job, need_hash=False)
     if context is not None and list(root.rglob(f"{speech_index.INDEX_FILE_PREFIX}*.json")):
         # A cache file is trusted only after its full source/track/language/model
@@ -1661,10 +1665,15 @@ def _read_existing_dialogue(job: dict) -> list[dict]:
         context = _speech_job_context(job, source=Path(str(job.get("source_path") or "")), need_hash=True)
         if context is not None:
             _source_info, track, language, metadata = context
-            found = (speech_index.load_full_source_index(root, metadata=metadata) or
-                     speech_index.load_matching_index(root, metadata))
+            found = speech_index.load_full_source_index(root, metadata=metadata)
             if found:
                 return _canonical_words(found[1].get("words"))
+
+    # A legacy bounded caption cache is not a source-wide speech index.  Story
+    # recovery must refresh its saved source reserve locally instead of using
+    # those words to choose a different conversation arc.
+    if story_mode:
+        return []
 
     named_hypotheses = []
     for name in ("dialogue-search.json", "words.json", "transcript.json", "captions.json"):
@@ -2507,27 +2516,40 @@ def _story_solver_blocks(blocks: list[dict], events: list[dict], scenes: list[di
     """
     by_event = _semantic_block_by_event(blocks)
     scenes = [row for row in scenes or [] if isinstance(row, dict) and not row.get("excluded")]
-    out, seen = [], set()
+    out, seen, seen_units = [], set(), set()
     previous_right = float("-inf")
     for event in arc or []:
         event_id = str(event.get("id") or "")
-        original = by_event.get(event_id) or {}
+        preferred_block_id = str(event.get("_story_block_id") or "")
+        original = next((row for row in blocks or []
+                         if str(row.get("id") or "") == preferred_block_id), None)
+        original = original or by_event.get(event_id) or {}
         block_id = str(original.get("id") or "")
         if not block_id or block_id in seen:
             continue
-        units = [dict(unit) for unit in (original.get("dialogue_units") or []) if unit.get("complete")]
+        selected_unit_ids = {str(value) for value in (event.get("_story_unit_ids") or []) if value}
+        units = [dict(unit) for unit in (original.get("dialogue_units") or [])
+                 if unit.get("complete") and str(unit.get("id") or "") not in seen_units and
+                 (not selected_unit_ids or str(unit.get("id") or "") in selected_unit_ids)]
         if not units:
             continue
-        unit_left = min(float(unit.get("start") or 0) for unit in units)
-        unit_right = max(float(unit.get("end") or unit_left) for unit in units)
-        # Keep the natural source lead/tail of the owning event.  These are
-        # source-bound pauses or reaction frames, never synthetic padding; the
-        # canonical words themselves remain atomic inside unit_left/unit_right.
-        event_left = float(event.get("start") or unit_left)
-        event_right = float(event.get("end") or unit_right)
-        left = min(unit_left, event_left)
-        right = max(unit_right, event_right)
+        seen_units.update(str(unit.get("id") or "") for unit in units if unit.get("id"))
+        unit_bounds = [(left, right) for left, right in
+                       (_story_unit_bounds(unit) for unit in units)
+                       if right > left + 0.001]
+        if not unit_bounds:
+            continue
+        unit_left = min(left for left, right in unit_bounds)
+        unit_right = max(right for left, right in unit_bounds)
+        # Overlapping event envelopes are common around a visual cut. Their
+        # lead/tail cannot partition a Story sequence because that would either
+        # duplicate a source interval or cut a unit owned by the next event.
+        # Partition by complete units; source pauses inside that range remain
+        # available as natural audio context.
+        left, right = unit_left, unit_right
         left = max(left, previous_right)
+        if left > unit_left + 0.001:
+            left = unit_left
         if right <= left + 0.001:
             continue
         intervals = []
@@ -2557,6 +2579,7 @@ def _story_solver_blocks(blocks: list[dict], events: list[dict], scenes: list[di
         item.update({"source_event_id": event_id, "source_event_ids": [event_id],
                      "source_start": round(left, 3), "source_end": round(right, 3),
                      "duration": round(right - left, 3), "source_intervals": intervals,
+                     "source_connected": True,
                      "dialogue_units": units,
                      "allowed_edit_boundaries": sorted(set(
                          [round(left, 3), round(right, 3)] +
@@ -2566,6 +2589,239 @@ def _story_solver_blocks(blocks: list[dict], events: list[dict], scenes: list[di
         seen.add(block_id)
         previous_right = right
     return out
+
+
+def _story_unit_bounds(unit: dict) -> tuple[float, float]:
+    starts, ends = [], []
+    for key, values in (("start", starts), ("end", ends)):
+        try:
+            value = float(unit.get(key))
+        except (AttributeError, TypeError, ValueError):
+            continue
+        values.append(value)
+    for word in unit.get("words") or []:
+        try:
+            starts.append(float(word.get("s", word.get("source_s"))))
+            ends.append(float(word.get("e", word.get("source_e"))))
+        except (AttributeError, TypeError, ValueError):
+            continue
+    if not starts or not ends:
+        return 0.0, 0.0
+    left, right = min(starts), max(ends)
+    return left, max(left, right)
+
+
+def _story_reconcile_unit_word_bounds(blocks: list[dict], canonical_words: list[dict] | None) -> None:
+    """Align complete-unit boundaries with the current source ASR words."""
+    canonical = [word for word in canonical_words or [] if isinstance(word, dict)]
+    if not canonical:
+        return
+    for block in blocks or []:
+        for unit in block.get("dialogue_units") or []:
+            if not unit.get("complete"):
+                continue
+            for word in unit.get("words") or []:
+                try:
+                    start = float(word.get("s", word.get("source_s")))
+                    end = float(word.get("e", word.get("source_e")))
+                except (AttributeError, TypeError, ValueError):
+                    continue
+                text = speech_index.normalised_text(word.get("w"))
+                matches = []
+                for candidate in canonical:
+                    try:
+                        candidate_start = float(candidate.get("s", candidate.get("source_s")))
+                        candidate_end = float(candidate.get("e", candidate.get("source_e")))
+                    except (AttributeError, TypeError, ValueError):
+                        continue
+                    if speech_index.normalised_text(candidate.get("w")) != text:
+                        continue
+                    overlap = min(end, candidate_end) - max(start, candidate_start)
+                    if overlap > 0.02 or (abs(start - candidate_start) <= 0.12 and
+                                          abs(end - candidate_end) <= 0.20):
+                        matches.append((max(0.0, overlap), abs(start - candidate_start), candidate))
+                if not matches:
+                    continue
+                candidate = max(matches, key=lambda row: (row[0], -row[1]))[2]
+                merged_start = min(start, float(candidate.get("s", candidate.get("source_s"))))
+                merged_end = max(end, float(candidate.get("e", candidate.get("source_e"))))
+                word["s"], word["e"] = round(merged_start, 3), round(merged_end, 3)
+                word["source_s"], word["source_e"] = word["s"], word["e"]
+            bounds = [_story_unit_bounds(unit)]
+            if bounds[0][1] > bounds[0][0]:
+                unit["start"], unit["end"] = bounds[0]
+
+
+def _story_atomic_dialogue_blocks(blocks: list[dict], scenes: list[dict]) -> list[dict]:
+    """Split a local Story reserve at complete dialogue-unit boundaries."""
+    by_id = {str(scene.get("id")): scene for scene in scenes or [] if isinstance(scene, dict)}
+    atomic = []
+    for block in blocks or []:
+        parent_id = str(block.get("id") or "")
+        units = sorted((dict(unit) for unit in block.get("dialogue_units") or [] if unit.get("complete")),
+                       key=lambda unit: (_story_unit_bounds(unit)[0], str(unit.get("id") or "")))
+        for unit in units:
+            left, right = _story_unit_bounds(unit)
+            if right <= left + 0.001:
+                continue
+            intervals = []
+            for interval in block.get("source_intervals") or []:
+                interval_left = max(left, float(interval.get("start") or 0))
+                interval_right = min(right, float(interval.get("end") or interval_left))
+                if interval_right <= interval_left + 0.001:
+                    continue
+                interval_row = {"source_id": str(interval.get("source_id") or ""),
+                                "start": round(interval_left, 3), "end": round(interval_right, 3),
+                                "source_interval_kind": "complete_dialogue_unit"}
+                if interval.get("dialogue_boundary_evidence"):
+                    interval_row["dialogue_boundary_evidence"] = interval["dialogue_boundary_evidence"]
+                intervals.append(interval_row)
+            if not intervals:
+                continue
+            atomic.append({
+                "id": f"{parent_id}::unit-{str(unit.get('id') or len(atomic))}",
+                "source_event_id": str(block.get("source_event_id") or ""),
+                "source_event_ids": [str(value) for value in block.get("source_event_ids") or
+                                     [block.get("source_event_id")] if value],
+                "source_start": round(left, 3), "source_end": round(right, 3),
+                "duration": round(right - left, 3), "source_intervals": intervals,
+                "source_connected": True, "dialogue_units": [unit],
+                "required_dialogue_unit_ids": [str(unit.get("id"))],
+                "block_type": "dialogue_unit", "action_or_emotion": block.get("action_or_emotion"),
+                "dramaturgical_function": block.get("dramaturgical_function"),
+                "parent_semantic_block_id": parent_id,
+            })
+    return atomic
+
+
+def _story_safe_gap_blocks(source: Path | None, source_info: dict | None, scenes: list[dict],
+                           selected_blocks: list[dict], all_blocks: list[dict], options: dict) -> list[dict]:
+    """Create optional blocks only for measured pauses between atomic units."""
+    if not source or not isinstance(source_info, dict):
+        return []
+    ordered = sorted((row for row in selected_blocks or [] if row.get("dialogue_units")),
+                     key=lambda row: (float(row.get("source_start") or 0), str(row.get("id") or "")))
+    all_units = [unit for block in all_blocks or [] for unit in block.get("dialogue_units") or []]
+    scene_rows = sorted((scene for scene in scenes or [] if isinstance(scene, dict) and not scene.get("excluded")),
+                        key=lambda row: (float(row.get("start") or 0), str(row.get("id") or "")))
+    gaps = []
+    for current, following in zip(ordered, ordered[1:]):
+        left = float(current.get("source_end") or 0)
+        right = float(following.get("source_start") or left)
+        if right > left + 1.0 / FPS:
+            gaps.append((left, right))
+    if ordered:
+        left = float(ordered[-1].get("source_end") or 0)
+        following_units = sorted((_story_unit_bounds(unit) for unit in all_units if _story_unit_bounds(unit)[0] > left + 0.001),
+                                 key=lambda bounds: bounds[0])
+        right = following_units[0][0] if following_units else left
+        if right > left + 1.0 / FPS:
+            gaps.append((left, right))
+    output = []
+    for gap_index, (gap_left, gap_right) in enumerate(gaps):
+        for scene in scene_rows:
+            scene_left = max(gap_left, float(scene.get("start") or gap_left))
+            scene_right = min(gap_right, float(scene.get("end") or gap_right))
+            if scene_right <= scene_left + 1.0 / FPS:
+                continue
+            safe_ranges, evidence = _safe_visual_intervals_from_vad(
+                source, source_info, scene_left, scene_right, options=options)
+            for range_index, (safe_left, safe_right) in enumerate(safe_ranges or [], 1):
+                safe_left, safe_right = float(safe_left), float(safe_right)
+                if safe_right <= safe_left + 1.0 / FPS or any(
+                        safe_right > float(unit.get("start") or 0) and
+                        safe_left < float(unit.get("end") or unit.get("start") or 0)
+                        for unit in all_units):
+                    continue
+                interval_evidence = dict(evidence or {})
+                interval_evidence["safe_intervals"] = [{"start": round(safe_left, 3),
+                                                         "end": round(safe_right, 3)}]
+                block_id = f"story-vad-gap-{gap_index:03d}-{str(scene.get('id') or 'scene')}-{range_index:02d}"
+                output.append({
+                    "id": block_id, "source_event_id": block_id, "source_event_ids": [block_id],
+                    "source_start": round(safe_left, 3), "source_end": round(safe_right, 3),
+                    "duration": round(safe_right - safe_left, 3), "source_connected": True,
+                    "source_intervals": [{"source_id": str(scene.get("id")), "start": round(safe_left, 3),
+                                          "end": round(safe_right, 3),
+                                          "source_interval_kind": "vad_safe_visual_subinterval",
+                                          "dialogue_boundary_evidence": interval_evidence}],
+                    "dialogue_units": [], "required_dialogue_unit_ids": [],
+                    "block_type": "visual_interlude", "action_or_emotion": "measured source pause",
+                    "dramaturgical_function": "source-backed pause between complete dialogue units",
+                    "safe_interlude_evidence": interval_evidence,
+                })
+    return sorted(output, key=lambda row: (float(row.get("source_start") or 0), str(row.get("id") or "")))
+
+
+def _story_safe_interlude_blocks(source: Path | None, source_info: dict | None,
+                                 scenes: list[dict], selected_blocks: list[dict],
+                                 all_blocks: list[dict], options: dict) -> list[dict]:
+    """Expose only an explicitly measured source pause after a Story reserve.
+
+    A local Story plan may need a few frames beyond its complete dialogue
+    units.  The extension must come from the next source scene and an explicit
+    speech-free VAD interval; missing evidence never creates capacity here.
+    """
+    if not source or not isinstance(source_info, dict) or not selected_blocks:
+        return []
+    last_end = max(float(block.get("source_end") or 0) for block in selected_blocks)
+    if last_end <= 0:
+        return []
+    dialogue_units = [unit for block in all_blocks or []
+                      for unit in block.get("dialogue_units") or []]
+    ordered_scenes = sorted((scene for scene in scenes or []
+                             if isinstance(scene, dict) and not scene.get("excluded")),
+                            key=lambda row: (float(row.get("start") or 0), str(row.get("id") or "")))
+    candidates = [scene for scene in ordered_scenes
+                  if float(scene.get("end") or 0) > last_end + 0.001 and
+                  float(scene.get("start") or 0) <= last_end + 0.5]
+    for scene in candidates[:3]:
+        scene_start = max(last_end, float(scene.get("start") or last_end))
+        scene_end = min(float(scene.get("end") or scene_start), scene_start + 3.0)
+        if scene_end <= scene_start + 1.0 / FPS:
+            continue
+        safe_ranges, evidence = _safe_visual_intervals_from_vad(
+            source, source_info, scene_start, scene_end, options=options)
+        if not isinstance(evidence, dict) or not safe_ranges:
+            continue
+        safe_rows = []
+        for safe_start, safe_end in safe_ranges:
+            safe_start, safe_end = float(safe_start), float(safe_end)
+            if safe_end <= safe_start + 1.0 / FPS:
+                continue
+            if any(safe_end > float(unit.get("start") or 0) and
+                   safe_start < float(unit.get("end") or unit.get("start") or 0)
+                   for unit in dialogue_units):
+                continue
+            safe_rows.append((safe_start, safe_end))
+        if not safe_rows:
+            continue
+        rows = []
+        for index, (safe_start, safe_end) in enumerate(safe_rows, 1):
+            interval_evidence = dict(evidence)
+            interval_evidence["safe_intervals"] = [{"start": round(safe_start, 3),
+                                                     "end": round(safe_end, 3)}]
+            rows.append({
+                "source_id": str(scene.get("id")), "start": round(safe_start, 3),
+                "end": round(safe_end, 3), "source_interval_kind": "vad_safe_visual_subinterval",
+                "dialogue_boundary_evidence": interval_evidence,
+                "safe_interlude_ordinal": index,
+            })
+        return [{
+            "id": f"story-vad-interlude-{str(scene.get('id') or 'scene')}",
+            "source_event_id": f"story-vad-interlude-{str(scene.get('id') or 'scene')}",
+            "source_event_ids": [f"story-vad-interlude-{str(scene.get('id') or 'scene')}"],
+            "source_start": round(rows[0]["start"], 3),
+            "source_end": round(rows[-1]["end"], 3),
+            "duration": round(sum(row["end"] - row["start"] for row in rows), 3),
+            "source_intervals": rows,
+            "source_connected": True,
+            "dialogue_units": [], "required_dialogue_unit_ids": [],
+            "block_type": "visual_interlude", "action_or_emotion": "measured source pause",
+            "dramaturgical_function": "source-backed pause after complete dialogue",
+            "safe_interlude_evidence": evidence,
+        }]
+    return []
 
 
 def _story_scene_visual_quality(scene: dict) -> dict:
@@ -2602,13 +2858,16 @@ def _story_solver_candidates(blocks: list[dict], scenes: list[dict]) -> list[dic
             item.update({"id": f"{scene.get('id')}::story-{block_id}-{index}",
                          "start": round(left, 3), "end": round(right, 3),
                          "duration": round(right - left, 3), "source_in": round(left, 3),
-                         "source_out": round(right, 3), "_semantic_block_id": block_id,
+                         "source_out": round(right, 3),
+                         "source_interval_kind": interval.get("source_interval_kind"),
+                         "_semantic_block_id": block_id,
                          "semantic_block_id": block_id, "_semantic_event_id": block.get("source_event_id"),
                          "anchor_class": "story_visual_subject",
                          "identity_evidence": {"status": "not_confirmed", "identity_credited": False,
                                                 "source": "cinematic_story_visual_role"},
                          "crop_evidence": {"status": "not_required", "source": "existing_reframe_center"},
-                         "dialogue_boundary_evidence": {"status": "pass", "source": "canonical_complete_units"},
+                         "dialogue_boundary_evidence": interval.get("dialogue_boundary_evidence") or
+                                                       {"status": "not_checked", "source": "canonical_complete_units"},
                          "crop_anchor": {"anchor_class": "story_visual_subject",
                                          "actual_safe_vertical": False,
                                          "crop_anchor_center": [float(scene.get("reframe_center_x") or 0.5),
@@ -2649,11 +2908,14 @@ def _story_local_sequence(blocks: list[dict], duration: float) -> dict:
     rows = []
     for index, block in enumerate(blocks or []):
         phase = next((name for name, threshold in reversed(phases) if index / max(1, len(blocks) - 1) >= threshold), "build")
+        unit_ids = [str(unit.get("id")) for unit in block.get("dialogue_units") or []
+                    if unit.get("complete") and unit.get("id")]
         rows.append({"block_id": str(block.get("id")),
                      "reason": "Local source-bound complete dialogue unit in one contiguous conversation.",
                      "transition_reason": "Continue the same source conversation in chronological order.",
-                     "phase": phase, "visual_role": phase, "required_dialogue_unit_ids": [],
-                     "required": False, "director_required": False, "source": "local_conversation"})
+                     "phase": phase, "visual_role": phase, "required_dialogue_unit_ids": unit_ids,
+                     "required": bool(unit_ids), "director_required": bool(unit_ids),
+                     "source": "local_conversation" if unit_ids else "measured_source_pause"})
     return {"status": "LOCAL_CONVERSATION", "block_ids": [str(row.get("block_id")) for row in rows],
             "rows": rows, "transition_reasons": [str(row.get("transition_reason")) for row in rows],
             "errors": [], "source": "local_conversation_complete_units",
@@ -5079,11 +5341,76 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
                     (str(options.get("ai_mode") or "disabled").lower() == "disabled" and
                      not options.get("semantic_director_only") and
                      not has_source_bound_ai_notes)))
+    if local_story:
+        _story_reconcile_unit_word_bounds(
+            semantic_blocks, options.get("_cinematic_story_canonical_words"))
     local_visual_story = False
     conversation_candidates = []
     story_semantic_source_blocks = semantic_blocks
     if local_story:
         conversation_candidates = _story_conversation_arc_candidates(events, semantic_blocks, duration, limit=12)
+        saved_block_ids = [str(value) for value in (options.get("_saved_story_block_ids") or []) if value]
+        if saved_block_ids:
+            owner_by_event = _semantic_block_by_event(semantic_blocks)
+            block_by_id = {str(block.get("id") or ""): block for block in semantic_blocks
+                           if isinstance(block, dict) and block.get("id")}
+            event_by_id = {str(event.get("id") or ""): event for event in events
+                           if isinstance(event, dict) and event.get("id")}
+            saved_arc = []
+            saved_ranges = [(float(row.get("start") or 0), float(row.get("end") or 0))
+                            for row in (options.get("_saved_story_source_ranges") or [])
+                            if isinstance(row, dict) and float(row.get("end") or 0) > float(row.get("start") or 0)]
+            for block_id in saved_block_ids:
+                block = block_by_id.get(block_id) or {}
+                if not block:
+                    continue
+                matched_units = [unit for unit in block.get("dialogue_units") or []
+                                 if unit.get("complete") and (
+                                     not saved_ranges or any(
+                                         float(unit.get("end") or 0) > left and
+                                         float(unit.get("start") or 0) < right
+                                         for left, right in saved_ranges))]
+                if not matched_units:
+                    continue
+                event_ids = [str(block.get("source_event_id") or "")] + [
+                    str(value) for value in block.get("source_event_ids") or []]
+                event = next((event_by_id[event_id] for event_id in event_ids if event_id in event_by_id), None)
+                if event is not None:
+                    marked = dict(event)
+                    marked["_story_block_id"] = str(block.get("id") or block_id)
+                    marked["_story_unit_ids"] = [str(unit.get("id")) for unit in matched_units]
+                    saved_arc.append(marked)
+            if not saved_arc and saved_ranges:
+                # Atomic ids from an older plan may not survive local ASR
+                # unit renumbering. Rebind the saved source ranges by time.
+                for block in semantic_blocks:
+                    matched_units = [unit for unit in block.get("dialogue_units") or []
+                                     if unit.get("complete") and any(
+                                         float(unit.get("end") or 0) > left and
+                                         float(unit.get("start") or 0) < right
+                                         for left, right in saved_ranges)]
+                    if not matched_units:
+                        continue
+                    event_ids = [str(block.get("source_event_id") or "")] + [
+                        str(value) for value in block.get("source_event_ids") or []]
+                    event = next((event_by_id[event_id] for event_id in event_ids if event_id in event_by_id), None)
+                    if event is None:
+                        continue
+                    marked = dict(event)
+                    marked["_story_block_id"] = str(block.get("id") or "")
+                    marked["_story_unit_ids"] = [str(unit.get("id")) for unit in matched_units]
+                    saved_arc.append(marked)
+            saved_arc.sort(key=lambda event: (float(event.get("start") or 0), str(event.get("id") or "")))
+            if len(saved_arc) >= 3:
+                conversation_candidates.insert(0, (saved_arc, {
+                    "status": "PASS", "event_ids": [str(event.get("id")) for event in saved_arc],
+                    "source_start": round(float(saved_arc[0].get("start") or 0), 3),
+                    "source_end": round(float(saved_arc[-1].get("end") or 0), 3),
+                    "complete_unit_count": sum(
+                        1 for event in saved_arc
+                        for unit in (owner_by_event.get(str(event.get("id"))) or {}).get("dialogue_units") or []
+                        if unit.get("complete")),
+                    "method": "saved_source_bound_story_sequence_revalidated_with_current_dialogue"}))
         if product_story and _final_director_response_is_valid(semantic_notes, allow_cached=True):
             # Validated AI may rank entire source-bound conversations, but
             # never splice its disjoint recommendations into the timeline.
@@ -5117,10 +5444,17 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
             options["_story_conversation_report"] = conversation_report
         else:
             arc, conversation_report = conversation_candidates[0]
-            semantic_blocks = _story_solver_blocks(semantic_blocks, events, scenes, arc)
-            if not semantic_blocks:
+            source_bound_blocks = _story_solver_blocks(semantic_blocks, events, scenes, arc)
+            if not source_bound_blocks:
                 raise InsufficientSuitableFootage(
                     "Cinematic Story local conversation search found no source-bound scene partitions.",
+                    diagnostics={"conversation_search": conversation_report})
+            semantic_blocks = _story_atomic_dialogue_blocks(source_bound_blocks, scenes)
+            semantic_blocks.extend(_story_safe_gap_blocks(
+                source, source_info, scenes, semantic_blocks, story_semantic_source_blocks, options))
+            if not semantic_blocks:
+                raise InsufficientSuitableFootage(
+                    "Cinematic Story local conversation search found no complete source-bound dialogue units.",
                     diagnostics={"conversation_search": conversation_report})
             local_sequence = _story_local_sequence(semantic_blocks, duration)
             planning_notes = dict(semantic_notes) if isinstance(semantic_notes, dict) else {}
@@ -5265,7 +5599,7 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
             current_blocks, scenes, current_candidates, fps=FPS, budget=search_budget,
             require_identity_evidence=False, require_crop_evidence=False,
             allow_visual_frame_trims=True,
-            visual_trim_steps=(1, 2, 4, 8, 16, 30, 60, 90),
+            visual_trim_steps=None,
             allow_dialogue_terminal_frame_trims=True)
         for block_variants in variants:
             block = next((row for row in current_blocks
@@ -5333,6 +5667,9 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
                 alternative_blocks = _story_solver_blocks(story_semantic_source_blocks, events, scenes, alternative_arc)
                 if not alternative_blocks:
                     continue
+                alternative_blocks = _story_atomic_dialogue_blocks(alternative_blocks, scenes)
+                alternative_blocks.extend(_story_safe_gap_blocks(
+                    source, source_info, scenes, alternative_blocks, story_semantic_source_blocks, options))
                 alternative_sequence = _story_local_sequence(alternative_blocks, duration)
                 alternative_candidates = _story_solver_candidates(alternative_blocks, scenes)
                 alternative_variants = prepare_local_story_variants(alternative_blocks, alternative_candidates)
@@ -5750,7 +6087,9 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
         event_id = str(shot.get("_semantic_event_id") or next(
             (event["id"] for event in arc if shot["id"] in (event.get("shot_ids") or [])), ""))
         event = next((event for event in arc if event["id"] == event_id), {})
-        semantic_block = block_by_event.get(str(event_id)) or {}
+        semantic_block = next((block for block in semantic_blocks
+                               if str(block.get("id") or "") == str(shot.get("_semantic_block_id") or "")), None)
+        semantic_block = semantic_block or block_by_event.get(str(event_id)) or {}
         semantic_interval = shot.get("_semantic_interval") or {}
         semantic_unit_ids = [str(value) for value in ((shot.get("_semantic_interval") or {}).get("required_dialogue_unit_ids") or [])]
         if not semantic_unit_ids:
@@ -6406,8 +6745,7 @@ def _extract_selected_words(source: Path, plan: dict, options: dict, job: dict, 
         context = _speech_job_context(job, source=source, options=options, need_hash=True)
         if context is not None:
             _source_info, track, _language, metadata = context
-            found = (speech_index.load_full_source_index(Path(job.get("dir") or ""), metadata=metadata) or
-                     speech_index.load_matching_index(Path(job.get("dir") or ""), metadata))
+            found = speech_index.load_full_source_index(Path(job.get("dir") or ""), metadata=metadata)
             if found:
                 index_path, index_data = found
                 options["_speech_index_reference"] = {
@@ -6431,6 +6769,10 @@ def _extract_selected_words(source: Path, plan: dict, options: dict, job: dict, 
                      "language": options.get("audio_language") or options.get("caption_language") or "en",
                      "context_seconds": round(context_seconds, 3)}
     cache_valid = all(cache_meta.get(key) == value for key, value in expected_meta.items())
+    if options.get("_force_local_asr_recheck"):
+        cache_entries = {}
+        cache_valid = False
+        warnings.append("A non-source-wide Story cache was ignored; the saved source reserve was rechecked with local ASR.")
     if not cache_valid:
         cache_entries = {}
         warnings.append("The persisted ASR cache lacked matching source/track/language/context provenance; selected intervals were refreshed.")
@@ -6445,6 +6787,21 @@ def _extract_selected_words(source: Path, plan: dict, options: dict, job: dict, 
             b = min(float(source_info.get("duration") or segment_end), segment_end + context_seconds)
             key = f"{expected_meta['language']}:{expected_meta['audio_ordinal']}:{a:.3f}:{b:.3f}"
             cached = _normalise_words(cache_entries.get(key)) if cache_valid else []
+            if not cached and cache_valid:
+                # A bounded cache window may cover several visual cuts. Reuse
+                # it for a narrower selected interval only when the cached
+                # source range covers the complete requested context window.
+                covering = []
+                for cached_key, cached_rows in cache_entries.items():
+                    parts = str(cached_key).split(":")
+                    try:
+                        cached_start, cached_end = float(parts[-2]), float(parts[-1])
+                    except (TypeError, ValueError):
+                        continue
+                    if cached_start <= a + 0.001 and cached_end >= b - 0.001:
+                        covering.extend(_normalise_words(cached_rows))
+                cached = [row for row in _normalise_words(covering)
+                          if float(row.get("e") or 0) > a and float(row.get("s") or 0) < b]
             if cached:
                 continue
             wav = config.TMP_DIR / f"cinematic-caption-{uuid.uuid4().hex}.wav"
@@ -6516,8 +6873,7 @@ def _extract_selected_words(source: Path, plan: dict, options: dict, job: dict, 
         full_search = _json_read(_job_file(job, "dialogue-search.json"), {})
         if (isinstance(full_search, dict) and full_search.get("version") == "cinematic-dialogue-search-2"
                 and full_search.get("metadata") == metadata):
-            prior = (speech_index.load_full_source_index(Path(job["dir"]), metadata=metadata) or
-                     speech_index.load_matching_index(Path(job["dir"]), metadata))
+            prior = speech_index.load_full_source_index(Path(job["dir"]), metadata=metadata)
             if prior:
                 merged = {str(row["window_id"]): row for row in prior[1].get("hypotheses") or []
                           if isinstance(row, dict) and row.get("window_id")}
@@ -6547,7 +6903,12 @@ def remap_caption_words(words: list[dict], plan: dict) -> list[dict]:
         for first, segment in enumerate(segments):
             source_in = float(segment["source_in"])
             source_out = float(segment["source_out"])
-            if start < source_in - 0.01 or start >= source_out + 0.01:
+            # Word timestamps may lead or trail a frame-quantized montage
+            # boundary by a few hundredths.  Match on source overlap rather
+            # than word start alone; complete-unit planning extends the source
+            # interval to the canonical word bounds, while this keeps legacy
+            # plans from dropping a boundary word.
+            if end <= source_in + 0.001 or start >= source_out - 0.001:
                 continue
             covered = source_out
             last = first
@@ -6852,6 +7213,65 @@ def _attach_vad_audio_windows(source: Path, plan: dict, options: dict, dialogue:
     return dialogue
 
 
+def _story_caption_source_words(words: list[dict], plan: dict) -> list[dict]:
+    """Use the same complete-unit ASR words that drove Story planning.
+
+    Caption preparation may otherwise rebuild a bounded cache with a slightly
+    different overlap winner.  For Story, the selected complete source units
+    are the authoritative source-bound transcript; nearby current-index words
+    are retained only when they occupy an otherwise uncovered time span.
+    """
+    if str(plan.get("semantic_status") or "") != "local_conversation":
+        return words
+    unit_by_id = {str(unit.get("id")): unit for unit in plan.get("semantic_dialogue_units") or []
+                  if unit.get("complete") and unit.get("id")}
+    selected_ids = {str(value) for value in (plan.get("semantic_timeline") or {}).get("required_dialogue_unit_ids") or []}
+    if not selected_ids:
+        selected_ids = {str(value) for segment in plan.get("segments") or []
+                        for value in segment.get("required_dialogue_unit_ids") or []}
+    selected_units = [unit_by_id[unit_id] for unit_id in selected_ids if unit_id in unit_by_id]
+    if not selected_units:
+        return words
+    selected_words = []
+    selected_ranges = []
+    for unit in selected_units:
+        unit_words = [dict(word) for word in unit.get("words") or [] if isinstance(word, dict)]
+        selected_words.extend(unit_words)
+        try:
+            selected_ranges.append((float(unit.get("start")), float(unit.get("end"))))
+        except (TypeError, ValueError):
+            pass
+    def bounds(word):
+        try:
+            return float(word.get("s", word.get("source_s"))), float(word.get("e", word.get("source_e")))
+        except (AttributeError, TypeError, ValueError):
+            return None
+    extras = []
+    for word in words or []:
+        current = bounds(word)
+        if not current:
+            continue
+        inside_unit = any(current[1] > left + 0.001 and current[0] < right - 0.001
+                          for left, right in selected_ranges)
+        if not inside_unit:
+            extras.append(dict(word))
+            continue
+        overlaps_selected_word = any(
+            bounds(selected) and min(current[1], bounds(selected)[1]) - max(current[0], bounds(selected)[0]) > 0.02
+            for selected in selected_words)
+        if not overlaps_selected_word:
+            extras.append(dict(word))
+    unique = {}
+    for word in selected_words + extras:
+        current = bounds(word)
+        if not current:
+            continue
+        key = (speech_index.normalised_text(word.get("w")), round(current[0], 3), round(current[1], 3))
+        unique[key] = word
+    return sorted(unique.values(), key=lambda row: (float(row.get("s", row.get("source_s", 0)) or 0),
+                                                     float(row.get("e", row.get("source_e", 0)) or 0)))
+
+
 def _write_captions_srt(path: Path, words: list[dict], phrases: list[dict] | None = None):
     if phrases:
         def stamp(value):
@@ -6889,6 +7309,14 @@ def _write_captions_srt(path: Path, words: list[dict], phrases: list[dict] | Non
 def prepare_captions(job: dict, source: Path, plan: dict, options: dict, existing_words: list[dict] | None = None, cancel=None) -> dict:
     words, source_kind, warnings = _extract_selected_words(source, plan, options, job, existing_words or [], cancel=cancel)
     words, recheck_report = _apply_story_caption_recheck(words, plan, options)
+    if options.get("edit_mode") == "cinematic_story" and options.get("caption_mode") == "all_dialogue":
+        story_words = _story_caption_source_words(words, plan)
+        if len(story_words) != len(words) or any(
+                str(left.get("w")) != str(right.get("w")) or
+                abs(float(left.get("s") or 0) - float(right.get("s") or 0)) > 0.001
+                for left, right in zip(story_words, words)):
+            words = story_words
+            source_kind = f"{source_kind}+selected_complete_story_units"
     if recheck_report.get("status") == "APPLIED":
         source_kind = f"{source_kind}+bounded_story_caption_recheck"
     plan["caption_source_bound_recheck"] = recheck_report
@@ -7783,25 +8211,61 @@ def _ensure_stage6e2_activity_map(source: Path, source_info: dict, track: dict, 
 def _preplan_dialogue_context(source: Path, scenes: list[dict], options: dict, job: dict,
                               existing_words: list[dict], cancel=None) -> list[dict]:
     """Refresh bounded ASR context for the already-approved candidate reserve."""
-    if not (options.get("semantic_director_v3") and _is_character_edit(options)):
+    story_recovery = (options.get("edit_mode") == "cinematic_story" and
+                      bool(_json_read(_job_file(job, "edit-plan.json"), {}).get("segments")))
+    if not ((options.get("semantic_director_v3") and _is_character_edit(options)) or story_recovery):
         return existing_words
     # Never carry a map/index reference from a previous context expansion.
     # The final canonical index below is the only ASR authority for this run.
     for key in ("_speech_index_reference", "_speech_activity_map_reference", "_speech_vad_windows",
                 "_non_speech_audio_windows", "_speech_activity_words"):
         options.pop(key, None)
-    notes = job.get("cached_director_notes") if isinstance(job.get("cached_director_notes"), dict) else {}
-    ids = set(str(value) for value in (notes.get("approved_shot_ids") or []))
-    ids.update(str(value) for value in (notes.get("target_shot_ids") or []))
-    ids.update(str(value) for value in (notes.get("context_shot_ids") or []))
-    ids.update(str(value) for value in (notes.get("global_candidate_shot_ids") or []))
-    ids.update(str(value) for value in (options.get("target_reference_shot_ids") or []))
-    cached_vertical = options.get("_cached_strict_vertical_plan")
-    if isinstance(cached_vertical, dict):
-        ids.update(str(value) for value in (cached_vertical.get("accepted_shot_ids") or []))
-        ids.update(str(row.get("source_id")) for row in cached_vertical.get("segments") or [] if row.get("source_id"))
     by_id = {str(row.get("id")): row for row in scenes}
-    candidates = [by_id[shot_id] for shot_id in sorted(ids) if shot_id in by_id and not by_id[shot_id].get("excluded")]
+    if story_recovery:
+        # A saved Story plan is the narrowest source-bound reserve available on
+        # a rebuild. Merge contiguous selected ranges so local ASR sees
+        # complete phrases crossing visual cuts without transcribing the film.
+        saved = _json_read(_job_file(job, "edit-plan.json"), {})
+        saved_block_ids = list(dict.fromkeys(
+            str(segment.get("semantic_block_id"))
+            for segment in saved.get("segments") or []
+            if segment.get("semantic_block_id")))
+        if saved_block_ids:
+            options["_saved_story_block_ids"] = saved_block_ids
+        ranges = []
+        for segment in saved.get("segments") or []:
+            try:
+                left, right = float(segment["source_in"]), float(segment["source_out"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if right > left:
+                ranges.append((left, right))
+        ranges.sort()
+        merged_ranges = []
+        for left, right in ranges:
+            if merged_ranges and left <= merged_ranges[-1][1] + 0.05:
+                merged_ranges[-1] = (merged_ranges[-1][0], max(merged_ranges[-1][1], right))
+            else:
+                merged_ranges.append((left, right))
+        options["_saved_story_source_ranges"] = [
+            {"start": round(left, 3), "end": round(right, 3)}
+            for left, right in merged_ranges
+        ]
+        candidates = [{"id": f"story-recovery-{index:03d}", "start": left, "end": right,
+                       "duration": right - left, "excluded": False}
+                      for index, (left, right) in enumerate(merged_ranges)]
+    else:
+        notes = job.get("cached_director_notes") if isinstance(job.get("cached_director_notes"), dict) else {}
+        ids = set(str(value) for value in (notes.get("approved_shot_ids") or []))
+        ids.update(str(value) for value in (notes.get("target_shot_ids") or []))
+        ids.update(str(value) for value in (notes.get("context_shot_ids") or []))
+        ids.update(str(value) for value in (notes.get("global_candidate_shot_ids") or []))
+        ids.update(str(value) for value in (options.get("target_reference_shot_ids") or []))
+        cached_vertical = options.get("_cached_strict_vertical_plan")
+        if isinstance(cached_vertical, dict):
+            ids.update(str(value) for value in (cached_vertical.get("accepted_shot_ids") or []))
+            ids.update(str(row.get("source_id")) for row in cached_vertical.get("segments") or [] if row.get("source_id"))
+        candidates = [by_id[shot_id] for shot_id in sorted(ids) if shot_id in by_id and not by_id[shot_id].get("excluded")]
     if not candidates:
         return existing_words
     # The cap is deliberately bounded: this is local ASR/VAD preparation for
@@ -7822,8 +8286,7 @@ def _preplan_dialogue_context(source: Path, scenes: list[dict], options: dict, j
     found_index = None
     if context is not None:
         _source_info, _track, _language, metadata = context
-        found_index = (speech_index.load_full_source_index(Path(job.get("dir") or ""), metadata=metadata) or
-                       speech_index.load_matching_index(Path(job.get("dir") or ""), metadata))
+        found_index = speech_index.load_full_source_index(Path(job.get("dir") or ""), metadata=metadata)
     if found_index:
         index_path, canonical_index = found_index
         refreshed = _canonical_words(canonical_index.get("words"))
@@ -7835,12 +8298,17 @@ def _preplan_dialogue_context(source: Path, scenes: list[dict], options: dict, j
             "word_fingerprint": cinematic_stage6e.fingerprint(canonical_index.get("words") or []),
             "scene_index_version": "cinematic-scenes-6c",
         }
+        if story_recovery:
+            options["_story_dialogue_refreshed"] = True
     else:
-        for context_seconds in (initial_context, 8.0):
+        if story_recovery:
+            options["_force_local_asr_recheck"] = True
+        refresh_kinds = []
+        for context_seconds in (initial_context,):
             context_options = {**options, "_dialogue_context_seconds": min(8.0, context_seconds)}
             refreshed, _source_kind, _warnings = _extract_selected_words(
                 source, fake_plan, context_options, job, refreshed, cancel=cancel)
-            refreshed = _read_existing_dialogue(job)
+            refresh_kinds.append(_source_kind)
             units = cinematic_stage6d.build_dialogue_units(refreshed, scenes)
             candidate_ranges = [(float(row.get("start") or 0), float(row.get("end") or 0)) for row in candidates]
             unresolved = [unit for unit in units if not unit.get("complete") and any(
@@ -7848,14 +8316,15 @@ def _preplan_dialogue_context(source: Path, scenes: list[dict], options: dict, j
                 for left, right in candidate_ranges)]
             if not unresolved or context_seconds >= 8.0:
                 break
+        if story_recovery and refresh_kinds:
+            options["_story_dialogue_refreshed"] = True
 
     # Build/reuse Silero only after the final canonical ASR index is known.
     # Exact metadata matching makes a context-expanded ASR/VAD mismatch fail
     # closed instead of reusing an old activity map.
     if context is not None:
         source_info, track, _language, metadata = context
-        found_index = (speech_index.load_full_source_index(Path(job.get("dir") or ""), metadata=metadata) or
-                       speech_index.load_matching_index(Path(job.get("dir") or ""), metadata))
+        found_index = speech_index.load_full_source_index(Path(job.get("dir") or ""), metadata=metadata)
         if found_index:
             index_path, canonical_index = found_index
             options.setdefault("_speech_index_reference", {
@@ -8686,8 +9155,11 @@ def _render_dialogue_component(source: Path, plan: dict, options: dict, output: 
         else:
             filters.append(f"[{current}][{labels[i][0]}]concat=n=2:v=0:a=1[{out}]")
         current = out
-    filters.append(f"[{current}]volume={float(options.get('speech_volume_db', 0.0)):.2f}dB,"
-                   + cinematic_contract.speech_audio() + "[stem_out]")
+    final_audio = ("volume=" + f"{float(options.get('speech_volume_db', 0.0)):.2f}dB"
+                   if options.get("_raw_source_audio_component") else
+                   "volume=" + f"{float(options.get('speech_volume_db', 0.0)):.2f}dB," +
+                   cinematic_contract.speech_audio())
+    filters.append(f"[{current}]{final_audio}[stem_out]")
     cmd += ["-filter_complex", ";".join(filters), "-map", "[stem_out]", "-t", f"{float(plan.get('total_duration') or 0):.3f}",
             "-c:a", "pcm_s16le", str(output)]
     _ffmpeg_cancel(cmd, cancel=cancel)
@@ -9305,11 +9777,11 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
     began = time.monotonic()
     try:
         _ffmpeg_cancel(cmd, cancel=cancel)
-        if original_audio_component_label and (not graph_original_audio.is_file() or graph_original_audio.stat().st_size <= 0):
-            _render_dialogue_component(source, plan, {**options, "audio_mode": "original_audio"},
+        if original_audio_component_label:
+            _render_dialogue_component(source, plan, {**options, "audio_mode": "original_audio",
+                                                       "_raw_source_audio_component": True},
                                        graph_original_audio, cancel=cancel)
-        if music_only_reference_label and music_path and (
-                not graph_music_only_reference.is_file() or graph_music_only_reference.stat().st_size <= 0):
+        if music_only_reference_label and music_path:
             _render_music_component(music_path, plan, options, graph_music_only_reference, cancel=cancel)
         if render_output != candidate:
             ass_file = str(captions_ass.resolve()).replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
@@ -9333,16 +9805,14 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
         if voice_component_label:
             stem_path = graph_speech_stem
             try:
-                if not stem_path.is_file() or stem_path.stat().st_size <= 0:
-                    _render_dialogue_component(source, plan, options, stem_path, cancel=cancel)
+                _render_dialogue_component(source, plan, options, stem_path, cancel=cancel)
                 audio_stems["speech_component"] = {"file": stem_path.name, "graph": "same-final-filter-graph", **_audio_metrics(stem_path)}
             except Exception as exc:  # noqa: BLE001
                 stem_errors.append(f"speech_component: {str(exc)[:180]}")
         if music_component_label and music_path:
             stem_path = graph_music_stem
             try:
-                if not stem_path.is_file() or stem_path.stat().st_size <= 0:
-                    _render_music_component(music_path, plan, options, stem_path, cancel=cancel)
+                _render_music_component(music_path, plan, options, stem_path, cancel=cancel)
                 audio_stems["music_component"] = {"file": stem_path.name, "graph": "same-final-filter-graph", **_audio_metrics(stem_path)}
             except Exception as exc:  # noqa: BLE001
                 stem_errors.append(f"music_component: {str(exc)[:180]}")
@@ -12530,7 +13000,12 @@ def _run_job(job: dict):
     job.setdefault("stage_profile", [])
     job["_stage_started_at"] = time.time()
     ai_mode = str(options.get("ai_mode") or "disabled").lower()
-    options["_enforce_absolute_memory_guard"] = ai_mode == "enabled"
+    # A recovery explicitly marked local-only cannot make a provider call.
+    # Do not apply the paid-AI resident-model guard to that bounded replay:
+    # the local ASR/cache and parsed source analysis already account for their
+    # own bounded solver delta, while the public AI options remain unchanged.
+    options["_enforce_absolute_memory_guard"] = (ai_mode == "enabled" and
+                                                   not bool(job.get("recovery_local_only")))
     if ai_mode == "enabled":
         # A missing checkbox is a hard no-call state.  Keeping a zero ledger
         # here lets the worker prepare the exact request estimate and artifact
@@ -12696,6 +13171,11 @@ def _run_job(job: dict):
             narrative_report = {"status": "NOT_APPLICABLE", "candidates": []}
             dialogue = _read_existing_dialogue(job)
             dialogue = _preplan_dialogue_context(source, scenes, options, job, dialogue, cancel=cancelled)
+            if options.get("edit_mode") == "cinematic_story":
+                options["_cinematic_story_canonical_words"] = [dict(word) for word in dialogue if isinstance(word, dict)]
+            if options.pop("_story_dialogue_refreshed", False):
+                events = analyze_events(scenes, Path(job["dir"]), dialogue=dialogue, cancel=cancelled,
+                                        progress=analysis_progress)
             if _should_search_full_story_dialogue(options, job, source_info, dialogue):
                 _update(job, stage="Finding complete dialogue", progress=0.34)
                 dialogue = _discover_full_source_dialogue(
@@ -12794,6 +13274,14 @@ def _run_job(job: dict):
             _persist_plan_only_reports(job, plan, source_info["duration"])
             _ensure_renderable_plan(plan, source_info["duration"], music_path)
             _json_write(_job_file(job, "edit-plan.json"), plan)
+            if options.get("edit_mode") == "cinematic_story" and isinstance(plan.get("semantic_blocks"), list):
+                _json_write(_job_file(job, "semantic-blocks.json"), {
+                    "version": cinematic_stage6d.SEMANTIC_VERSION,
+                    "blocks": plan.get("semantic_blocks") or [],
+                    "dialogue_units": [unit for block in (plan.get("semantic_blocks") or [])
+                                       for unit in (block.get("dialogue_units") or [])],
+                    "semantic_provenance": plan.get("semantic_provenance"),
+                })
             license_meta = (music or {}).get("license") if music else {"status": "not_applicable", "reason": "Original Audio"}
             _json_write(_job_file(job, "license.json"), {"track_id": (music or {}).get("track_id", ""), "license": license_meta,
                                                              "attribution": (license_meta or {}).get("attribution", "")})
@@ -12866,9 +13354,16 @@ def _run_job(job: dict):
                 scenes = analyze_scenes(source, Path(job["dir"]), cancel=cancelled, progress=analysis_progress)
             dialogue = _read_existing_dialogue(job)
             dialogue = _preplan_dialogue_context(source, scenes, options, job, dialogue, cancel=cancelled)
+            if options.get("edit_mode") == "cinematic_story":
+                options["_cinematic_story_canonical_words"] = [dict(word) for word in dialogue if isinstance(word, dict)]
+            story_dialogue_refreshed = options.pop("_story_dialogue_refreshed", False)
+            if story_dialogue_refreshed:
+                events = analyze_events(scenes, Path(job["dir"]), dialogue=dialogue, cancel=cancelled,
+                                        progress=analysis_progress)
             cached_events_data = _json_read(_job_file(job, "event-analysis.json"), {})
             cached_events = cached_events_data.get("events") if isinstance(cached_events_data, dict) else None
-            if job.get("reuse_cached_event_analysis") and _cached_event_analysis_is_current(cached_events_data, job):
+            if (not story_dialogue_refreshed and job.get("reuse_cached_event_analysis") and
+                    _cached_event_analysis_is_current(cached_events_data, job)):
                 events = cached_events
                 _update(job, stage="Reusing cached YuNet/event analysis", progress=0.34)
             else:
@@ -13070,6 +13565,14 @@ def _run_job(job: dict):
             _persist_plan_only_reports(job, plan, source_info["duration"])
             _ensure_renderable_plan(plan, source_info["duration"], Path(music["path"]) if music else None)
             _json_write(_job_file(job, "edit-plan.json"), plan)
+            if options.get("edit_mode") == "cinematic_story" and isinstance(plan.get("semantic_blocks"), list):
+                _json_write(_job_file(job, "semantic-blocks.json"), {
+                    "version": cinematic_stage6d.SEMANTIC_VERSION,
+                    "blocks": plan.get("semantic_blocks") or [],
+                    "dialogue_units": [unit for block in (plan.get("semantic_blocks") or [])
+                                       for unit in (block.get("dialogue_units") or [])],
+                    "semantic_provenance": plan.get("semantic_provenance"),
+                })
             license_meta = (music or {}).get("license") if music else {"status": "not_applicable", "reason": "Original Audio"}
             _json_write(_job_file(job, "license.json"), {"track_id": (music or {}).get("track_id", ""), "license": license_meta,
                                                              "attribution": (license_meta or {}).get("attribution", "")})

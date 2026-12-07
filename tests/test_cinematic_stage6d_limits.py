@@ -99,7 +99,28 @@ class Stage6DBoundedSearchTests(unittest.TestCase):
         self.assertEqual(result["required_dialogue_unit_ids"], ["u1"])
         self.assertEqual(result["selected_variant_ids"][0], "dialogue-1")
 
-    def test_dialogue_terminal_trim_uses_source_backed_tail_only(self):
+    def test_dialogue_terminal_trim_requires_explicit_source_backed_tail_proof(self):
+        blocks = [{"id": "story", "source_intervals": [
+            {"source_id": "s1", "start": 0.0, "end": 1.0},
+            {"source_id": "s2", "start": 1.0, "end": 2.0},
+        ], "dialogue_units": [{"id": "u1", "start": 0.2, "end": 0.5, "complete": True}]}]
+        scenes = [{"id": "s1", "start": 0.0, "end": 1.0}, {"id": "s2", "start": 1.0, "end": 2.0}]
+        approved = [{"id": "s1", "source_in": 0.0, "source_out": 1.0,
+                     "dialogue_boundary_evidence": {"status": "confirmed",
+                                                     "safe_intervals": [{"start": 0.0, "end": 1.0}]}},
+                    {"id": "s2", "source_in": 1.0, "source_out": 2.0,
+                     "dialogue_boundary_evidence": {"status": "confirmed",
+                                                     "safe_intervals": [{"start": 1.0, "end": 2.0}]}}]
+        variants = stage6d.block_capacity_variants(
+            blocks, scenes, approved, require_identity_evidence=False,
+            require_crop_evidence=False, allow_visual_frame_trims=False,
+            allow_dialogue_terminal_frame_trims=True)
+        generated = variants[0]["variants"]
+        terminal = next(row for row in generated if row.get("duration_frames") == 45)
+        self.assertEqual(terminal["duration_variation"]["type"], "dialogue_terminal_source_frame_trim")
+        self.assertEqual(terminal["source_intervals"][-1]["source_out"], 1.5)
+
+    def test_dialogue_terminal_trim_does_not_treat_missing_evidence_as_silence(self):
         blocks = [{"id": "story", "source_intervals": [
             {"source_id": "s1", "start": 0.0, "end": 1.0},
             {"source_id": "s2", "start": 1.0, "end": 2.0},
@@ -112,11 +133,35 @@ class Stage6DBoundedSearchTests(unittest.TestCase):
         variants = stage6d.block_capacity_variants(
             blocks, scenes, approved, require_identity_evidence=False,
             require_crop_evidence=False, allow_visual_frame_trims=False,
-            allow_dialogue_terminal_frame_trims=True)
-        generated = variants[0]["variants"]
-        terminal = next(row for row in generated if row.get("duration_frames") == 45)
-        self.assertEqual(terminal["duration_variation"]["type"], "dialogue_terminal_source_frame_trim")
-        self.assertEqual(terminal["source_intervals"][-1]["source_out"], 1.5)
+            allow_dialogue_terminal_frame_trims=True)[0]["variants"]
+        self.assertFalse(any(row.get("duration_variation", {}).get("type") ==
+                             "dialogue_terminal_source_frame_trim" for row in variants))
+
+    def test_vad_visual_interlude_trim_keeps_a_renderable_minimum(self):
+        blocks = [{"id": "pause", "block_type": "visual_interlude", "source_intervals": [
+            {"source_id": "scene-1", "start": 0.0, "end": 1.0}], "dialogue_units": []}]
+        scenes = [{"id": "scene-1", "start": 0.0, "end": 1.0}]
+        approved = [{"id": "scene-1", "source_in": 0.0, "source_out": 1.0,
+                     "source_interval_kind": "vad_safe_visual_subinterval",
+                     "dialogue_boundary_evidence": {"status": "confirmed",
+                                                     "safe_intervals": [{"start": 0.0, "end": 1.0}]}}]
+        variants = stage6d.block_capacity_variants(
+            blocks, scenes, approved, require_identity_evidence=False,
+            require_crop_evidence=False, allow_visual_frame_trims=True,
+            visual_trim_steps=None)[0]["variants"]
+        self.assertGreaterEqual(min(row["duration_frames"] for row in variants), 15)
+
+    def test_story_block_does_not_admit_same_scene_candidate_from_another_block(self):
+        blocks = [{"id": "pause", "block_type": "visual_interlude", "source_intervals": [
+            {"source_id": "scene-1", "start": 0.0, "end": 1.0}], "dialogue_units": []}]
+        scenes = [{"id": "scene-1", "start": 0.0, "end": 1.0}]
+        approved = [{"id": "scene-1::story-dialogue", "semantic_block_id": "dialogue",
+                     "source_in": 0.0, "source_out": 1.0,
+                     "dialogue_boundary_evidence": {"status": "confirmed"}}]
+        variants = stage6d.block_capacity_variants(
+            blocks, scenes, approved, require_identity_evidence=False,
+            require_crop_evidence=False)
+        self.assertEqual(variants[0]["variants"], [])
 
     def test_small_fixture_matches_exhaustive_frame_reachability(self):
         rows = [

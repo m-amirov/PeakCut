@@ -452,6 +452,44 @@ def _uncertain_speech_evidence(evidence):
             if isinstance(row, dict) and row.get("state") == "uncertain"]
 
 
+def _speech_free_interval_proven(evidence, start, end):
+    """Return true only when an explicit source-bound silent range covers it.
+
+    A passing status, an empty active list, or missing activity evidence is not
+    a silence proof.  The range must be produced by the speech/VAD audit and
+    cover the complete interval that a trim would retain or remove.
+    """
+    if not isinstance(evidence, dict):
+        return False
+    status = str(evidence.get("status") or "").lower()
+    if status not in {"measured", "confirmed", "pass", "accepted", "checked_accepted"}:
+        return False
+    try:
+        left, right = float(start), float(end)
+    except (TypeError, ValueError):
+        return False
+    if right <= left:
+        return False
+    safe_ranges = evidence.get("safe_intervals")
+    if not isinstance(safe_ranges, list) or not safe_ranges:
+        return False
+    cursor = left
+    for row in sorted((row for row in safe_ranges if isinstance(row, dict)),
+                      key=lambda row: float(row.get("start") or 0)):
+        try:
+            safe_start, safe_end = float(row["start"]), float(row["end"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if safe_end <= cursor + 0.001:
+            continue
+        if safe_start > cursor + 0.001:
+            break
+        cursor = max(cursor, safe_end)
+        if cursor >= right - 0.001:
+            return True
+    return False
+
+
 def block_capacity_variants(blocks, scenes, approved_intervals=None, fps=30,
                             budget=None, limits=None, cancel=None, progress=None,
                             require_identity_evidence=True, require_crop_evidence=True,
@@ -469,7 +507,14 @@ def block_capacity_variants(blocks, scenes, approved_intervals=None, fps=30,
         for item in approved:
             source_id = _base_source_id(item.get("id") or item.get("source_id"))
             item_block_id = str(item.get("semantic_block_id") or item.get("_semantic_block_id") or "")
-            if source_id not in source_ids and item_block_id != block_id:
+            # Local Story candidates carry an exact semantic-block anchor.
+            # Parent scene identity alone is insufficient: a visual VAD gap
+            # and a dialogue unit may come from the same scene, but their
+            # source intervals must never cross-admit each other's variants.
+            if item_block_id:
+                if item_block_id != block_id:
+                    continue
+            elif source_id not in source_ids:
                 continue
             source_row = by_source.get(source_id, {})
             left = float(item.get("source_in", item.get("start", source_row.get("start", 0))) or 0)
@@ -491,6 +536,7 @@ def block_capacity_variants(blocks, scenes, approved_intervals=None, fps=30,
                          "reframe_center_x": item.get("reframe_center_x"),
                          "reframe_center_y": item.get("reframe_center_y"), "face_box": item.get("face_box"),
                          "target_subject_evidence": item.get("target_subject_evidence") or {},
+                         "source_interval_kind": item.get("source_interval_kind"),
                          "story_visual_quality": item.get("story_visual_quality") or {},
                          "visual_group_id": item.get("visual_group_id")}
             rows.append(base_row)
@@ -676,10 +722,9 @@ def block_capacity_variants(blocks, scenes, approved_intervals=None, fps=30,
                             last_dialogue_row = row_index
                     terminal_rows = group[last_dialogue_row + 1:] if last_dialogue_row >= 0 else []
                     terminal_proof = all(
-                        str((row.get("dialogue_boundary_evidence") or {}).get("status") or "").lower()
-                        in {"pass", "confirmed"} and
-                        not _speech_active_evidence(row.get("dialogue_boundary_evidence") or {}) and
-                        not _uncertain_speech_evidence(row.get("dialogue_boundary_evidence") or {})
+                        _speech_free_interval_proven(
+                            row.get("dialogue_boundary_evidence") or {},
+                            row["source_in"], row["source_out"])
                         for row in terminal_rows)
                     if terminal_rows and terminal_proof:
                         final_row = terminal_rows[-1]
@@ -722,16 +767,26 @@ def block_capacity_variants(blocks, scenes, approved_intervals=None, fps=30,
                     # frozen-frame filler.
                     final_row = group[-1]
                     boundary_evidence = final_row.get("dialogue_boundary_evidence") or {}
-                    safe_ranges = boundary_evidence.get("safe_intervals") if isinstance(boundary_evidence, dict) else None
-                    if not safe_ranges and isinstance(boundary_evidence, dict) and not (boundary_evidence.get("active_intervals") or []):
-                        safe_ranges = [{"start": final_row["source_in"], "end": final_row["source_out"]}]
+                    safe_ranges = (boundary_evidence.get("safe_intervals")
+                                   if isinstance(boundary_evidence, dict) else None)
+                    if not _speech_free_interval_proven(
+                            boundary_evidence, final_row["source_in"], final_row["source_out"]):
+                        safe_ranges = []
                     safe_end = max((min(float(row.get("end") or 0), final_row["source_out"])
                                     for row in (safe_ranges or [])
                                     if float(row.get("end") or 0) > final_row["source_in"]), default=0.0)
                     final_full_frames = int(round(_interval_seconds(final_row) * float(fps)))
                     max_final_frames = min(final_full_frames, int(math.floor((safe_end - final_row["source_in"]) * float(fps) + 1e-6)))
                     if visual_trim_steps is None:
-                        final_frame_values = range(1, max_final_frames + 1)
+                        minimum_final_frames = 1
+                        if final_row.get("source_interval_kind") == "vad_safe_visual_subinterval":
+                            # A one-frame source interval is not a meaningful
+                            # visual pause and cannot satisfy the existing
+                            # decoded-audio preservation measurement.  Keep
+                            # source-backed interludes at the same minimum as
+                            # ordinary renderable shots.
+                            minimum_final_frames = max(1, int(math.ceil(0.5 * float(fps))))
+                        final_frame_values = range(minimum_final_frames, max_final_frames + 1)
                     else:
                         trim_steps = {int(step) for step in visual_trim_steps if int(step) > 0}
                         final_frame_values = sorted({final_full_frames - step for step in trim_steps
@@ -1247,7 +1302,11 @@ def _selected_block_ids(plan):
 
 
 def _base_source_id(value):
-    return str(value or "").split("::sub-", 1)[0]
+    value = str(value or "").split("::sub-", 1)[0]
+    # Local Story candidates carry a deterministic unit suffix after the
+    # immutable scene id.  Conflict and membership checks must compare that
+    # parent scene, not mistake a planner-owned suffix for a new source shot.
+    return value.split("::story-", 1)[0]
 
 
 def _segment_belongs_to_block(segment, block):

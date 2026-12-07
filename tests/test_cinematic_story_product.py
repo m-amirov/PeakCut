@@ -51,6 +51,14 @@ class StoryProductTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             cinematic._selected_audio_stream({"audio_streams": streams[:1]}, o)
 
+    def test_story_metadata_does_not_use_character_edit_fallback(self):
+        metadata = cinematic_finishing.production_export_metadata({}, {
+            "edit_mode": "cinematic_story", "product_profile": cinematic.STORY_PRODUCT_PROFILE,
+        })
+        self.assertEqual(metadata["title"], "PeakCut — Cinematic Story")
+        self.assertNotIn("Narrative Character", metadata["title"])
+        self.assertNotIn("centered on Character", metadata["description"])
+
     def test_public_upload_normalizes_legacy_modes_and_retains_consent(self):
         with TemporaryDirectory() as tmp:
             incoming = Path(tmp) / "incoming.mkv"

@@ -125,6 +125,60 @@ class CinematicRecoveryTests(unittest.TestCase):
         self.assertTrue(cinematic._story_variant_preserves_complete_units(
             {"source_intervals": [{"source_in": 10.0, "source_out": 12.0}]}, block))
 
+    def test_story_solver_deduplicates_units_and_keeps_a_measured_pause_explicit(self):
+        unit = {"id": "u1", "start": 10.0, "end": 11.0, "complete": True}
+        blocks = [
+            {"id": "block-a", "source_event_id": "event-a", "dialogue_units": [unit],
+             "source_intervals": [{"source_id": "scene-a", "start": 10.0, "end": 11.0}]},
+            {"id": "block-b", "source_event_id": "event-b", "dialogue_units": [unit],
+             "source_intervals": [{"source_id": "scene-a", "start": 10.0, "end": 11.0}]},
+        ]
+        events = [{"id": "event-a"}, {"id": "event-b"}]
+        scenes = [{"id": "scene-a", "start": 10.0, "end": 11.0},
+                  {"id": "scene-tail", "start": 11.2, "end": 12.8}]
+        arc = [{"id": "event-a", "_story_block_id": "block-a"},
+               {"id": "event-b", "_story_block_id": "block-b"}]
+        solved = cinematic._story_solver_blocks(blocks, events, scenes, arc)
+        self.assertEqual([u["id"] for row in solved for u in row["dialogue_units"]], ["u1"])
+        with patch.object(cinematic, "_safe_visual_intervals_from_vad",
+                          return_value=([(11.3, 12.2)], {"status": "PASS", "method": "test_vad"})):
+            interlude = cinematic._story_safe_interlude_blocks(
+                Path("source.mkv"), {"audio_streams": [{}]}, scenes, solved, blocks,
+                {"audio_track_index": 0, "speech_activity_mode": "legacy_energy"})
+        self.assertEqual(len(interlude), 1)
+        evidence = interlude[0]["source_intervals"][0]["dialogue_boundary_evidence"]
+        self.assertEqual(evidence["safe_intervals"], [{"start": 11.3, "end": 12.2}])
+
+    def test_story_atomic_blocks_make_every_complete_unit_mandatory(self):
+        unit = {"id": "u1", "start": 10.0, "end": 11.0, "complete": True,
+                "words": [{"w": "слово", "s": 10.0, "e": 10.4}]}
+        source_block = {"id": "block-a", "source_event_id": "event-a",
+                        "dialogue_units": [unit], "source_intervals": [
+                            {"source_id": "scene-a", "start": 9.0, "end": 11.5}]}
+        atomic = cinematic._story_atomic_dialogue_blocks([source_block], [
+            {"id": "scene-a", "start": 9.0, "end": 11.5}])
+        self.assertEqual(len(atomic), 1)
+        sequence = cinematic._story_local_sequence(atomic, 1.0)
+        self.assertTrue(sequence["rows"][0]["required"])
+        self.assertEqual(sequence["rows"][0]["required_dialogue_unit_ids"], ["u1"])
+
+    def test_story_solver_candidates_preserve_vad_interlude_kind(self):
+        blocks = [{"id": "gap", "source_event_id": "gap", "dialogue_units": [],
+                   "source_intervals": [{"source_id": "scene-a", "start": 10.0, "end": 11.0,
+                                         "source_interval_kind": "vad_safe_visual_subinterval",
+                                         "dialogue_boundary_evidence": {"status": "confirmed"}}]}]
+        candidates = cinematic._story_solver_candidates(blocks, [{"id": "scene-a", "start": 10.0, "end": 11.0}])
+        self.assertEqual(candidates[0]["source_interval_kind"], "vad_safe_visual_subinterval")
+
+    def test_caption_remap_keeps_word_that_leads_a_quantized_segment_boundary(self):
+        remapped = cinematic.remap_caption_words(
+            [{"w": "слово", "s": 9.94, "e": 10.24}],
+            {"segments": [{"source_in": 10.0, "source_out": 11.0,
+                            "timeline_in": 0.0, "timeline_out": 1.0,
+                            "playback_speed": 1.0, "transition": {}}]},
+        )
+        self.assertEqual([row["w"] for row in remapped], ["слово"])
+
     def test_ai_director_error_is_not_reported_as_missing_footage(self):
         summary = cinematic._duration_summary({
             "status": "error",

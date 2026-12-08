@@ -3852,7 +3852,7 @@ function drawCinematic(preserveForm = false) {
         <label>${ceText("Количество роликов", "Number of videos")}<input id="ce_batch_count" list="ce_batch_presets" type="number" min="1" max="10" step="1" value="1" inputmode="numeric" aria-label="${ceText("Количество роликов", "Number of videos")}"><datalist id="ce_batch_presets"><option value="1"><option value="3"><option value="5"><option value="10"></datalist></label>
         <label>${tr("cinematic.visual_preset", "Visual preset")}<select id="ce_visual_preset"><option value="natural_cinematic">${tr("cinematic.preset_natural", "Natural Cinematic")}</option><option value="dark_cinematic">${tr("cinematic.preset_dark", "Dark Cinematic")}</option><option value="emotional">${tr("cinematic.preset_emotional", "Emotional")}</option><option value="phonk_aura">${tr("cinematic.preset_phonk", "Phonk / Aura")}</option><option value="film_look">${tr("cinematic.preset_film", "Film Look")}</option></select></label>
         <label>${tr("cinematic.intensity", "Effects intensity")}<input id="ce_effect_percent" type="range" min="0" max="100" step="1" value="25"><output id="ce_effect_percent_value">25%</output></label>
-        <label>${tr("cinematic.caption_size", "Caption size")}<input id="ce_caption_size" type="number" min="60" max="140" step="1" value="96"></label>
+        <label>${tr("cinematic.caption_size", "Caption size")}<input id="ce_caption_size" type="number" min="60" max="140" step="1" value="104"></label>
         <label>${tr("cinematic.caption_position", "Caption position")}<select id="ce_caption_position"><option value="bottom">${tr("cinematic.bottom_safe", "Bottom safe zone")}</option><option value="middle">${tr("cinematic.middle", "Middle")}</option><option value="top">${tr("cinematic.top_safe", "Top safe zone")}</option></select></label>
         <label>${tr("cinematic.caption_color", "Caption colour")}<input id="ce_caption_color" type="color" value="#fff8ee"></label>
         <label>${tr("cinematic.highlight_color", "Highlight colour")}<input id="ce_caption_highlight" type="color" value="#ffd27a"></label>
@@ -3993,7 +3993,7 @@ function ceFormOptions() {
     audio_mode: "dialogue_music", audio_language: "ru", audio_track_index: -1,
     caption_mode: "all_dialogue", caption_language: "ru", speech_volume_db: 0, music_volume_db: -5.5, ducking_depth_db: 6,
     visual_preset: val("#ce_visual_preset") || "natural_cinematic", effects_intensity_percent: Number(val("#ce_effect_percent") || 25),
-    caption_style: $("#ce_style_cards")?.dataset.selected || val("#ce_caption_style") || "cinematic", caption_size: Number(val("#ce_caption_size") || 96),
+    caption_style: $("#ce_style_cards")?.dataset.selected || val("#ce_caption_style") || "cinematic", caption_size: Number(val("#ce_caption_size") || 104),
     caption_position: val("#ce_caption_position") || "bottom",
     caption_color: (val("#ce_caption_color") || "#fff8ee").replace(/^#/, ""),
     caption_highlight_color: (val("#ce_caption_highlight") || "#ffd27a").replace(/^#/, "")};

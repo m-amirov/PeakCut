@@ -148,7 +148,7 @@ DEFAULT_OPTIONS = {
     "caption_mode": "all_dialogue",
     "caption_style": "cinematic",
     "caption_language": "ru",
-    "caption_size": 96,
+    "caption_size": 104,
     "caption_position": "bottom",
     "caption_color": "FFF8EE",
     "caption_highlight_color": "FFD27A",
@@ -926,7 +926,7 @@ def normalize_options(options: dict | None) -> dict:
     if out["caption_language"] not in CAPTION_LANGUAGES:
         raise ValueError("This caption language is not supported by the local ASR registry.")
     try:
-        out["caption_size"] = int(out.get("caption_size") or 96)
+        out["caption_size"] = int(out.get("caption_size") or 104)
     except (TypeError, ValueError):
         raise ValueError("Caption size must be a whole number.")
     out["caption_size"] = max(60, min(140, out["caption_size"]))
@@ -7674,8 +7674,8 @@ def prepare_captions(job: dict, source: Path, plan: dict, options: dict, existin
     dialogue = _dialogue_timeline(source_words, plan, options)
     dialogue = _attach_vad_audio_windows(source, plan, options, dialogue)
     plan["retained_dialogue_timeline"] = dialogue
-    remapped = caption_display.clean_words(_caption_words_for_mode(dialogue["words"], plan, options),
-                                           language=options.get("caption_language", ""))
+    raw_caption_words = _caption_words_for_mode(dialogue["words"], plan, options)
+    remapped = caption_display.clean_words(raw_caption_words, language=options.get("caption_language", ""))
     try:
         from . import render as caption_render
         caption_render.install_fonts()
@@ -7713,7 +7713,7 @@ def prepare_captions(job: dict, source: Path, plan: dict, options: dict, existin
         "note": "Mechanical phrase/timing report; readability and human listening acceptance remain separate gates.",
     })
     _write_captions_srt(_job_file(job, "captions.srt"), remapped)
-    return {"status": "ready" if remapped or options.get("caption_mode") == "off" else "not_available", "mode": options.get("caption_mode"),
+    return {"status": "ready" if remapped or (raw_caption_words and "[Events]" in ass) or options.get("caption_mode") == "off" else "not_available", "mode": options.get("caption_mode"),
             "style": options.get("caption_style"), "language": options.get("caption_language"), "source": source_kind,
             "word_count": len(remapped), "retained_dialogue_words": len(dialogue["words"]), "warnings": warnings,
             "timeline_file": "captions-timeline.json", "ass_file": "captions.ass",
@@ -9726,13 +9726,29 @@ def _sample_segment_crop(source: Path, segment: dict, info: dict, cancel=None, t
     return center, "YuNet target trajectory applied" if center else "subject trajectory exceeds safe crop", trajectory, details
 
 
+def _intentional_empty_caption_display(plan: dict, options: dict, caption_data: dict, captions_ass: Path | None) -> bool:
+    # Only the actual display filter may explain a missing ASS event; raw
+    # ASR/dialogue evidence and all existing audio checks remain mandatory.
+    if not isinstance(caption_data, dict) or caption_data.get("display_filter_version") != caption_display.VERSION:
+        return False
+    if caption_data.get("words") != [] or not captions_ass or not captions_ass.is_file():
+        return False
+    raw_words = _caption_words_for_mode((plan.get("retained_dialogue_timeline") or {}).get("words") or [],
+                                        plan, options)
+    return bool(raw_words and not caption_display.clean_words(raw_words, language=options.get("caption_language", ""))
+                and "[Events]" in captions_ass.read_text(encoding="utf-8")
+                and not cinematic_contract.ass_dialogue_count(captions_ass))
+
+
 def _require_dialogue_and_captions(plan: dict, options: dict, captions_ass: Path | None):
     mode = options.get("audio_mode")
     dialogue = plan.get("retained_dialogue_timeline") or {}
     if mode in {"dialogue_intro_music", "music_key_dialogue", "dialogue_music"} and (not dialogue.get("words") or not dialogue.get("windows")):
         raise ValueError("No retained dialogue was found. Choose another focus or explicitly select Music Only.")
     if mode != "music_only" and options.get("caption_mode") != "off":
-        if not dialogue.get("words") or not cinematic_contract.ass_dialogue_count(captions_ass):
+        caption_data = _json_read(captions_ass.with_name("captions-timeline.json"), {}) if captions_ass else {}
+        intentionally_empty = _intentional_empty_caption_display(plan, options, caption_data, captions_ass)
+        if not dialogue.get("words") or (not cinematic_contract.ass_dialogue_count(captions_ass) and not intentionally_empty):
             raise ValueError("Requested subtitles are missing: no recognized dialogue or ASS Dialogue events.")
 
 
@@ -9840,7 +9856,7 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
         context_anchor = anchor_class == "context_face"
         crop_verified = bool(saved_anchor and saved_anchor.get("actual_safe_vertical"))
         zoom = float(crop_meta.get("zoom") or 1.0) if not external_anchor else 1.0
-        if not crop_verified and strict_vertical:
+        if not crop_verified and (strict_vertical or story_visual_contract):
             zoom = 1.0
         clip_duration = max(0.25, float(seg["timeline_out"]) - float(seg["timeline_in"]))
         audio_duration = max(0.02, float(seg["timeline_out"]) - float(seg["timeline_in"]))
@@ -9902,6 +9918,15 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
                 # points; the renderer must use that trajectory, not only its
                 # first/middle/last static centre.
                 scale = "scale=1080:1920:force_original_aspect_ratio=increase:force_divisible_by=2:flags=lanczos"
+                if story_visual_contract and trajectory and not cinematic_contract.trajectory_crop_safe(
+                        trajectory, source_info["width"], source_info["height"]):
+                    # A proven static crop is safer than an unproven moving path.
+                    static_center = cinematic_contract.safe_face_center(
+                        [point.get("box") for point in trajectory], source_info["width"], source_info["height"])
+                    if static_center is not None:
+                        center_x, center_y = static_center
+                        trajectory = []
+                        crop_reason = "YuNet verified static face containment; unsafe moving path not applied"
             elif (require_target and trajectory and
                   not crop_details.get("source_letterbox_detected")):
                 # A partial target trajectory is still useful for a restrained
@@ -9916,8 +9941,10 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
             scale = "scale=1080:1920:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos"
             crop = "pad=1080:1920:(ow-iw)/2:(oh-ih)/2:color=black"
         else:
+            render_trajectory = (trajectory if story_visual_contract and len(trajectory) <= 24
+                                 else _trajectory_for_render(trajectory))
             crop = (cinematic_contract.crop_filter_trajectory(
-                _trajectory_for_render(trajectory), source_in=float(seg.get("source_in") or 0), playback_speed=speed)
+                render_trajectory, source_in=float(seg.get("source_in") or 0), playback_speed=speed)
                     if trajectory else cinematic_contract.crop_filter(center_x, center_y))
         crop_mode = ("speaker_vertical" if active_speaker_plan else
                      "adaptive_foreground" if adaptive_foreground else
@@ -13263,7 +13290,10 @@ def quality_gate(plan: dict, output: Path, captions_timeline: Path | None = None
     captions_disabled = (caption_meta.get("mode") in {None, "off"} and not has_timeline and not has_ass) or \
                         caption_meta.get("mode") == "off" or caption_meta.get("audio_mode") == "music_only"
     caption_data = _json_read(captions_timeline, {}) if has_timeline else {}
-    checks["caption_artifacts"] = captions_disabled or bool(has_timeline and has_ass and
+    intentionally_empty = _intentional_empty_caption_display(plan, {"caption_mode": caption_meta.get("mode"),
+        "audio_mode": caption_meta.get("audio_mode") or plan.get("audio_mode"),
+        "caption_language": caption_meta.get("language")}, caption_data, captions_ass)
+    checks["caption_artifacts"] = captions_disabled or intentionally_empty or bool(has_timeline and has_ass and
         isinstance(caption_data, dict) and caption_data.get("words") and cinematic_contract.ass_dialogue_count(captions_ass))
     render_contract = _json_read(output.parent / "render-contract.json", {}) if output else {}
     crop_rows = render_contract.get("crop_diagnostics") if isinstance(render_contract, dict) else None
@@ -13418,7 +13448,7 @@ def quality_gate(plan: dict, output: Path, captions_timeline: Path | None = None
         caption_pixel_check = _verify_caption_pixels(output, captions_timeline, str(caption_meta.get("position") or "bottom"))
     checks["caption_burned_pixels"] = caption_pixel_check.get("status") in {"PASS", "NOT_APPLICABLE"}
     caption_comparison = _json_read(output.parent / "caption-pixel-comparison.json", {}) if output else {}
-    checks["caption_frame_comparison"] = captions_disabled or caption_comparison.get("status") == "PASS"
+    checks["caption_frame_comparison"] = captions_disabled or intentionally_empty or caption_comparison.get("status") == "PASS"
     try:
         media.run(["ffmpeg", "-v", "error", "-i", str(output), "-f", "null", "-"], timeout=180)
         checks["full_decode"] = True
@@ -13908,8 +13938,26 @@ def _run_job(job: dict):
             plan = saved_plan
             caption_data = _json_read(_job_file(job, "captions-timeline.json"), {})
             stale_display = (options.get("caption_mode") != "off" and options.get("audio_mode") != "music_only" and
-                             caption_data.get("display_filter_version") != caption_display.VERSION)
-            if job.pop("rebuild_captions", False) or stale_display:
+                             (not isinstance(caption_data, dict) or caption_data.get("display_filter_version") != caption_display.VERSION))
+            rebuild_captions = job.pop("rebuild_captions", False)
+            saved_dialogue = plan.get("retained_dialogue_timeline") or {}
+            if stale_display and not rebuild_captions and isinstance(caption_data, dict) and saved_dialogue.get("words"):
+                # Refresh the display from the immutable saved words, not ASR.
+                from . import render as caption_render
+                caption_render.install_fonts()
+                display_words = caption_display.clean_words(_caption_words_for_mode(saved_dialogue["words"], plan, options),
+                                                            language=options.get("caption_language", ""))
+                ass = caption_render.build_ass(display_words, 0.0, float(plan.get("total_duration") or 0), "",
+                    _caption_style(options), [x["w"] for x in display_words if len(str(x["w"])) >= 6][:3],
+                    300, _caption_y(options.get("caption_position")), show_hook=False,
+                    script="ru" if options.get("caption_language") == "ru" else "")
+                _job_file(job, "captions.ass").write_text(ass, encoding="utf-8")
+                _write_captions_srt(_job_file(job, "captions.srt"), display_words)
+                caption_data.update(words=display_words, display_filter_version=caption_display.VERSION)
+                _json_write(_job_file(job, "captions-timeline.json"), caption_data)
+                plan.setdefault("captions", {}).update(word_count=len(display_words))
+                _json_write(_job_file(job, "edit-plan.json"), plan)
+            elif rebuild_captions or stale_display:
                 _update(job, stage="Preparing captions", progress=0.60)
                 caption_result = prepare_captions(job, source, plan, options, existing_words=[], cancel=cancelled)
                 plan["captions"] = caption_result

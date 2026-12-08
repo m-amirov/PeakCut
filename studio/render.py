@@ -225,7 +225,7 @@ def _key(word):
 def _groups(words, per, max_chars=16):
     out, cur = [], []
     for w in words:
-        if cur and (len(cur) >= per or sum(len(x["w"]) + 1 for x in cur) + len(w["w"]) > max_chars
+        if cur and (len(cur) >= per or sum(len(x["w"]) for x in cur) + len(w["w"]) > max_chars
                     or w["s"] - cur[-1]["e"] > 0.45 or cur[-1]["w"][-1:] in ".?!"):
             out.append(cur)
             cur = []

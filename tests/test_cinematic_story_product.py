@@ -37,6 +37,19 @@ class StoryProductTests(unittest.TestCase):
         self.assertTrue(o["effect_film_grain"])
         self.assertEqual(cinematic.normalize_options(o), o)
 
+    def test_story_caption_policy_is_explicit_and_legacy_options_stay_censored(self):
+        new_story = cinematic.normalize_options(cinematic.story_product_options({}))
+        self.assertEqual(new_story["caption_display_policy"], "story_preserve_profanity")
+        word = [{"w": "пиздец", "s": 0.0, "e": 0.5}]
+        self.assertEqual(cinematic._clean_caption_display_words(word, new_story)[0]["w"], "пиздец")
+        legacy = cinematic.normalize_options({
+            "product_profile": cinematic.STORY_PRODUCT_PROFILE,
+            "duration": 45,
+            "music_track_id": "trk-legacy",
+        })
+        self.assertEqual(legacy["caption_display_policy"], "legacy_censored")
+        self.assertEqual(cinematic._clean_caption_display_words(word, legacy)[0]["w"], "кошмар")
+
     def test_explicit_audio_controls_and_batch_contract_are_preserved(self):
         o = cinematic.normalize_options(cinematic.story_product_options({
             "music_volume_db": -2.75, "ducking_depth_db": 8,

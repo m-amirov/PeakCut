@@ -24,7 +24,7 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 
-from . import ai_budget, config, ctx, load, media
+from . import ai_budget, audience_discovery, config, ctx, load, media
 from . import (cinematic_contract, cinematic_stage6c, cinematic_stage6d, cinematic_stage6e,
                cinematic_ai, cinematic_audio, cinematic_recovery, cinematic_stage6f, cinematic_finishing,
                cinematic_active_speaker, speech_activity, speech_index, speech_vad, light_uniquization, caption_display)
@@ -155,6 +155,9 @@ DEFAULT_OPTIONS = {
     "batch_excluded_source_intervals": [],
     "batch_shared_ledger_path": "",
     "caption_mode": "all_dialogue",
+    # Internal display-policy marker.  New public Story options preserve the
+    # recognized profanity; historical saved options keep the old filter.
+    "caption_display_policy": "legacy_censored",
     "caption_style": "cinematic",
     "caption_language": "ru",
     "caption_size": 104,
@@ -236,6 +239,26 @@ def _story_candidate_search_args(options: dict) -> tuple[float | None, dict]:
         minimum, maximum = _story_duration_bounds(options)
         return None, {"min_duration": minimum, "max_duration": maximum}
     return float(options.get("duration") or 45), {}
+
+
+def _story_ai_candidate_search_args(options: dict, semantic_blocks: list[dict] | None = None) -> tuple[float | None, dict, float]:
+    """Map Story output bounds to source bounds used by Discovery/Director.
+
+    The local planner applies Light Uniquization before solving.  AI must see
+    the same source-time candidate scope, while the public adaptive contract
+    remains an output range of 30--60 seconds.
+    """
+    duration, bounds = _story_candidate_search_args(options)
+    speed = 1.0
+    if (options.get("product_profile") == STORY_PRODUCT_PROFILE and
+            options.get("edit_mode") == "cinematic_story"):
+        speed = light_uniquization.choose_story_speed(
+            semantic_blocks or [], batch_index=int(options.get("batch_index") or 0))
+        if duration is not None:
+            duration *= speed
+        else:
+            bounds = {key: float(value) * speed for key, value in bounds.items()}
+    return duration, bounds, speed
 
 
 def _should_search_full_story_dialogue(options: dict, job: dict | None,
@@ -783,6 +806,7 @@ def story_product_options(options: dict | None) -> dict:
                                         "batch_id", "batch_index", "batch_total",
                                         "batch_excluded_source_intervals", "batch_shared_ledger_path",
                                         "caption_style", "caption_color", "caption_highlight_color",
+                                        "caption_display_policy",
                                         "caption_size", "caption_position", "effects_intensity_percent",
                                         "audio_mode", "audio_track_index", "speech_volume_db", "music_volume_db",
                                         "ducking_depth_db", "ducking_attack_ms", "ducking_release_ms")
@@ -822,6 +846,7 @@ def story_product_options(options: dict | None) -> dict:
         "ducking_attack_ms": raw.get("ducking_attack_ms", 80),
         "ducking_release_ms": raw.get("ducking_release_ms", 350),
         "caption_mode": "all_dialogue", "caption_language": "ru",
+        "caption_display_policy": str(raw.get("caption_display_policy") or "story_preserve_profanity").strip().lower(),
         "publication_metadata": {"enabled": True}, "export_metadata": {"language": "ru"},
     })
     return choice
@@ -835,7 +860,12 @@ def normalize_options(options: dict | None) -> dict:
         # from story_product_options() before they reach this branch.
         legacy_story = "duration_mode" not in raw
         ordinal = raw.get("audio_track_index", -1)
-        raw = story_product_options({**raw, "duration_mode": "fixed" if legacy_story else raw.get("duration_mode")})
+        # A historical persisted Story record has no policy marker.  Keep its
+        # old display behavior; new public callers arrive through
+        # story_product_options() with the explicit preserve marker.
+        policy = raw.get("caption_display_policy") or "legacy_censored"
+        raw = story_product_options({**raw, "duration_mode": "fixed" if legacy_story else raw.get("duration_mode"),
+                                     "caption_display_policy": policy})
         raw["audio_track_index"] = ordinal
     out = dict(DEFAULT_OPTIONS)
     out.update({k: raw[k] for k in DEFAULT_OPTIONS if k in raw})
@@ -975,6 +1005,9 @@ def normalize_options(options: dict | None) -> dict:
     out["caption_mode"] = str(out.get("caption_mode") or "off").lower()
     if out["caption_mode"] not in CAPTION_MODES:
         raise ValueError("Choose a supported cinematic caption mode.")
+    out["caption_display_policy"] = str(out.get("caption_display_policy") or "legacy_censored").strip().lower()
+    if out["caption_display_policy"] not in {"legacy_censored", "story_preserve_profanity"}:
+        raise ValueError("Choose a supported caption display policy.")
     out["caption_style"] = str(out.get("caption_style") or "cinematic").lower()
     if out["caption_style"] not in CAPTION_STYLES:
         raise ValueError("Choose a supported cinematic caption style.")
@@ -1068,6 +1101,7 @@ def _ai_cache_key(options: dict | None) -> str:
     value = options if isinstance(options, dict) else {}
     payload = {
         "prompt_version": AI_DIRECTOR_PROMPT_VERSION,
+        "audience_discovery_version": audience_discovery.VERSION,
         "analyzer_version": ANALYZER_VERSION,
         "semantic_version": SEMANTIC_VERSION,
         "speech_index_version": getattr(speech_index, "INDEX_VERSION", ""),
@@ -1084,6 +1118,7 @@ def _ai_cache_key(options: dict | None) -> str:
         "audio_track_index": value.get("audio_track_index"), "speech_activity_mode": value.get("speech_activity_mode"),
         "music_source": value.get("music_source"), "music_track_id": value.get("music_track_id"),
         "music_start_offset": value.get("music_start_offset"),
+        "caption_display_policy": value.get("caption_display_policy"),
     }
     if value.get("product_profile") == STORY_PRODUCT_PROFILE:
         payload["product_profile"] = STORY_PRODUCT_PROFILE
@@ -2169,14 +2204,25 @@ def _event_candidates(events: list[dict], limit: int = 32) -> list[dict]:
     """Return a bounded but timeline-diverse view of the full event index."""
     if limit is None or len(events) <= limit:
         return list(events)
+    limit = max(1, int(limit))
     selected, seen = [], set()
     # Coverage is intentional: the AI sees the whole film's possible themes,
     # not only the sharpest or fastest frames.  The local index still scans
     # every event; this is only the bounded multimodal request payload.
-    coverage_slots = min(32, int(limit))
+    coverage_slots = min(32, max(1, (limit + 1) // 2))
     for n in range(coverage_slots):
         index = min(len(events) - 1, round((len(events) - 1) * n / max(1, coverage_slots - 1)))
         event = events[int(index)]
+        if event["id"] not in seen:
+            selected.append(event)
+            seen.add(event["id"])
+    # Reserve a bounded part of the shortlist for ordered audience cues while
+    # retaining a later visual/speech reserve.  Missing ASR therefore remains
+    # eligible through the coverage and legacy-score paths.
+    audience_target = min(limit, len(selected) + max(0, (limit - len(selected)) // 2))
+    for event in sorted(events, key=audience_discovery.event_rank, reverse=True):
+        if len(selected) >= audience_target:
+            break
         if event["id"] not in seen:
             selected.append(event)
             seen.add(event["id"])
@@ -2590,7 +2636,7 @@ def _story_conversation_arc_candidates(events: list[dict], blocks: list[dict], d
     requested frame count after visual/caption boundary constraints.
     """
     events = [event for event in events or [] if isinstance(event, dict) and event.get("id")]
-    owner_by_event = _semantic_block_by_event(blocks)
+    units_by_event = _story_complete_units_by_event(blocks)
     block_by_id = {str(row.get("id")): row for row in blocks or [] if isinstance(row, dict) and row.get("id")}
     unit_owner_by_id = {str(unit.get("id")): str(block.get("id") or "")
                         for block in blocks or []
@@ -2622,10 +2668,8 @@ def _story_conversation_arc_candidates(events: list[dict], blocks: list[dict], d
                 # interval exclusion is an editorial boundary, not merely a
                 # penalty applied after the candidate has been built.
                 break
-            block = owner_by_event.get(str(event.get("id"))) or {}
-            for unit in block.get("dialogue_units") or []:
-                if unit.get("complete") and unit.get("id"):
-                    units_by_id[str(unit["id"])] = unit
+            for unit in units_by_event.get(str(event.get("id")), []):
+                units_by_id[str(unit["id"])] = unit
             units = sorted(units_by_id.values(), key=lambda row: float(row.get("start") or 0))
             if len(units) < 3:
                 continue
@@ -2650,6 +2694,12 @@ def _story_conversation_arc_candidates(events: list[dict], blocks: list[dict], d
                 continue
             unit_block_ids = [unit_owner_by_id.get(str(unit_id), "") for unit_id in units_by_id]
             content = _story_conversation_content(blocks, unit_block_ids, block_by_id)
+            audience = audience_discovery.diagnostics(
+                (unit.get("text") for unit in units),
+                event_ids=[event.get("id") for event in events[left:right + 1]],
+                source_start=first,
+                source_end=last,
+            )
             # A complete conversation near the requested length still wins,
             # but content cues now reward an actual turn, surprise, conflict,
             # humor, numbers/candidates and a response instead of only speech
@@ -2660,16 +2710,19 @@ def _story_conversation_arc_candidates(events: list[dict], blocks: list[dict], d
                 score = min(3.0, speech_density * 3.0)
                 score += min(1.5, len(units) * 0.08)
                 score += content["score"]
+                score += min(2.5, audience["score"] * 0.5)
                 score -= max(0.0, span - lower_bound) * 0.012
             else:
                 score = (min(speech, target) / target) * 4.0
                 score -= abs(speech - target) / target * 2.2
                 score -= max(0.0, span - target) / target * 1.5
                 score += min(1.5, len(units) * 0.08)
-                score += content["score"]
+                score += min(3.0, max(-3.0, content["score"] * 0.25))
+                score += min(2.5, audience["score"] * 0.5)
                 score -= max(0, right - left - 12) * 0.015
             key = (round(score, 6), round(content["score"], 6), round(min(speech, target), 6),
-                   -round(span, 6), -left)
+                   round(audience["score"], 6), -round(span, 6), -left)
+            content["audience"] = audience
             ranked[(left, right)] = (key, left, right, units, speech, span, content)
             if ((not adaptive and span >= target + 45.0 and speech >= target * 0.75) or
                     (adaptive and span >= upper_bound)):
@@ -2687,6 +2740,7 @@ def _story_conversation_arc_candidates(events: list[dict], blocks: list[dict], d
             "speech_seconds": round(speech, 3), "source_span_seconds": round(span, 3),
             "content_score": content["score"], "content_features": content["features"],
             "content_feature_types": content["feature_types"],
+            "audience_discovery": content["audience"],
             "method": ("contiguous_event_window_complete_canonical_units_content_ranked_adaptive_natural_bounds"
                         if adaptive else
                         "contiguous_event_window_complete_canonical_units_content_ranked")}))
@@ -2696,14 +2750,15 @@ def _story_conversation_arc_candidates(events: list[dict], blocks: list[dict], d
 def _select_diverse_story_arcs(arcs: list[tuple[list[dict], dict]], limit: int = 12) -> list[tuple[list[dict], dict]]:
     """Keep high-scoring complete conversations while suppressing one local cluster.
 
-    The score remains the primary order.  A candidate is admitted when it
-    contributes a materially different source interval and event run; if the
-    source genuinely contains only one usable conversation, the remaining
-    top-ranked candidates are retained as a truthful fallback.
+    The score remains the primary order.  A candidate is admitted only when it
+    contributes a non-overlapping source interval and event run.  If the source
+    genuinely contains fewer usable conversations, return fewer candidates
+    instead of presenting overlapping windows as different story moments.
     """
-    ordered = list(arcs or [])[:max(1, int(limit or 1)) * 4]
+    # Callers already bound the candidate pool.  Scan that bounded pool in
+    # score order so one strong local cluster cannot hide later source arcs.
+    ordered = list(arcs or [])
     selected = []
-    deferred = []
     for candidate in ordered:
         _events, report = candidate
         event_ids = {str(value) for value in (report.get("event_ids") or []) if value}
@@ -2717,21 +2772,15 @@ def _select_diverse_story_arcs(arcs: list[tuple[list[dict], dict]], limit: int =
             chosen_end = float(chosen_report.get("source_end") or chosen_start)
             overlap = max(0.0, min(end, chosen_end) - max(start, chosen_start))
             event_overlap = len(event_ids & chosen_ids) / max(1, min(len(event_ids), len(chosen_ids)))
-            if overlap >= min(span, max(2.0, span * 0.30)) or event_overlap >= 0.50:
+            if overlap > 0.001 or event_overlap >= 0.50:
                 overlaps = True
                 break
         if overlaps:
-            deferred.append(candidate)
+            continue
         else:
             selected.append(candidate)
         if len(selected) >= max(1, int(limit or 1)):
             break
-    if len(selected) < max(1, int(limit or 1)):
-        for candidate in deferred:
-            if candidate not in selected:
-                selected.append(candidate)
-            if len(selected) >= max(1, int(limit or 1)):
-                break
     return selected
 
 
@@ -2763,6 +2812,7 @@ def _story_solver_blocks(blocks: list[dict], events: list[dict], scenes: list[di
     duplicate montage capacity.
     """
     by_event = _semantic_block_by_event(blocks)
+    blocks_by_event = _story_blocks_by_event(blocks)
     scenes = [row for row in scenes or [] if isinstance(row, dict) and not row.get("excluded")]
     out, seen, seen_units = [], set(), set()
     previous_right = float("-inf")
@@ -2771,6 +2821,35 @@ def _story_solver_blocks(blocks: list[dict], events: list[dict], scenes: list[di
         preferred_block_id = str(event.get("_story_block_id") or "")
         original = next((row for row in blocks or []
                          if str(row.get("id") or "") == preferred_block_id), None)
+        if original is None:
+            candidates = blocks_by_event.get(event_id) or []
+            if len(candidates) > 1:
+                original = dict(candidates[0])
+                original["id"] = f"story-aggregate::{event_id}"
+                units, intervals, seen_unit_ids, seen_intervals = [], [], set(), set()
+                for candidate in candidates:
+                    for unit in candidate.get("dialogue_units") or []:
+                        unit_id = str(unit.get("id") or "")
+                        if unit_id and unit_id not in seen_unit_ids:
+                            units.append(dict(unit))
+                            seen_unit_ids.add(unit_id)
+                    for interval in candidate.get("source_intervals") or []:
+                        signature = (str(interval.get("source_id") or ""),
+                                     round(float(interval.get("start") or 0), 3),
+                                     round(float(interval.get("end") or 0), 3))
+                        if signature not in seen_intervals:
+                            intervals.append(dict(interval))
+                            seen_intervals.add(signature)
+                units.sort(key=lambda unit: (float(unit.get("start") or 0), str(unit.get("id") or "")))
+                intervals.sort(key=lambda interval: (float(interval.get("start") or 0),
+                                                     float(interval.get("end") or 0)))
+                original["dialogue_units"] = units
+                original["source_intervals"] = intervals
+                if intervals:
+                    original["source_start"] = min(float(row.get("start") or 0) for row in intervals)
+                    original["source_end"] = max(float(row.get("end") or 0) for row in intervals)
+            elif candidates:
+                original = candidates[0]
         original = original or by_event.get(event_id) or {}
         block_id = str(original.get("id") or "")
         if not block_id or block_id in seen:
@@ -3524,6 +3603,51 @@ def _semantic_block_by_event(blocks: list[dict]) -> dict[str, dict]:
                     float(block.get("source_start") or 0) < float(current.get("source_start") or 0)):
                 by_event[event_id] = block
     return by_event
+
+
+def _story_blocks_by_event(blocks: list[dict]) -> dict[str, list[dict]]:
+    """Return every source-backed Story block for an event.
+
+    Older cached semantic indexes may split the complete units of one event
+    across several blocks.  The general semantic owner map intentionally keeps
+    one owner, but Story candidate and solver paths must retain all units.
+    """
+    by_event: dict[str, list[dict]] = {}
+    seen_by_event: dict[str, set[str]] = {}
+    for block in blocks or []:
+        if not isinstance(block, dict):
+            continue
+        units = [unit for unit in block.get("dialogue_units") or []
+                 if isinstance(unit, dict) and unit.get("complete") and unit.get("id")]
+        if not units:
+            continue
+        event_ids = [str(value) for value in (block.get("source_event_ids") or
+                                              [block.get("source_event_id")]) if value]
+        block_id = str(block.get("id") or "")
+        for event_id in event_ids:
+            if block_id in seen_by_event.setdefault(event_id, set()):
+                continue
+            by_event.setdefault(event_id, []).append(block)
+            seen_by_event[event_id].add(block_id)
+    for rows in by_event.values():
+        rows.sort(key=lambda row: (float(row.get("source_start") or 0), str(row.get("id") or "")))
+    return by_event
+
+
+def _story_complete_units_by_event(blocks: list[dict]) -> dict[str, list[dict]]:
+    """Aggregate complete canonical units without changing their source IDs."""
+    result: dict[str, list[dict]] = {}
+    seen_by_event: dict[str, set[str]] = {}
+    for event_id, rows in _story_blocks_by_event(blocks).items():
+        for block in rows:
+            for unit in block.get("dialogue_units") or []:
+                unit_id = str(unit.get("id") or "")
+                if not unit_id or unit_id in seen_by_event.setdefault(event_id, set()):
+                    continue
+                result.setdefault(event_id, []).append(unit)
+                seen_by_event[event_id].add(unit_id)
+        result[event_id].sort(key=lambda row: (float(row.get("start") or 0), str(row.get("id") or "")))
+    return result
 
 
 def _active_speaker_intervals_for_block(active_index: dict | None, block: dict) -> list[dict]:
@@ -5816,7 +5940,15 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
                     ids = report.get("event_ids") or []
                     report["ai_conversation_score"] = round(sum(float(scores.get(value, {}).get("score", 0))
                                                               for value in ids) / max(1, len(ids)), 4)
-                conversation_candidates.sort(key=lambda item: -item[1]["ai_conversation_score"])
+                # Validated AI scores remain the primary editorial ranking;
+                # local audience evidence is a bounded tie-breaker and never
+                # replaces source-bound duration or dialogue constraints.
+                conversation_candidates.sort(key=lambda item: (
+                    -float(item[1].get("ai_conversation_score") or 0),
+                    -float((item[1].get("audience_discovery") or {}).get("score") or 0),
+                    -float(item[1].get("content_score") or 0),
+                    float(item[1].get("source_start") or 0),
+                ))
         if product_story and not conversation_candidates:
             raise InsufficientSuitableFootage("Cinematic Story requires a complete Russian dialogue context.",
                                               diagnostics={"reason": "no_complete_dialogue_conversation"})
@@ -7590,6 +7722,27 @@ def _caption_words_for_mode(words: list[dict], plan: dict, options: dict) -> lis
     return [word for word in words if str(word.get("source_segment")) in key_ids]
 
 
+def _caption_display_preserves_profanity(options: dict | None) -> bool:
+    value = options if isinstance(options, dict) else {}
+    return bool(value.get("edit_mode") == "cinematic_story" and
+                value.get("product_profile") == STORY_PRODUCT_PROFILE and
+                value.get("caption_display_policy") == "story_preserve_profanity")
+
+
+def _caption_display_version(options: dict | None) -> str:
+    return caption_display.cache_version(
+        preserve_profanity=_caption_display_preserves_profanity(options))
+
+
+def _clean_caption_display_words(words: list[dict], options: dict | None) -> list[dict]:
+    value = options if isinstance(options, dict) else {}
+    return caption_display.clean_words(
+        words,
+        language=value.get("caption_language", ""),
+        preserve_profanity=_caption_display_preserves_profanity(value),
+    )
+
+
 def _retained_dialogue_words(words: list[dict], plan: dict, options: dict) -> tuple[list[dict], str]:
     """Return the one speech selection shared by audio mixing and captions.
 
@@ -7952,7 +8105,7 @@ def prepare_captions(job: dict, source: Path, plan: dict, options: dict, existin
     dialogue = _attach_vad_audio_windows(source, plan, options, dialogue)
     plan["retained_dialogue_timeline"] = dialogue
     raw_caption_words = _caption_words_for_mode(dialogue["words"], plan, options)
-    remapped = caption_display.clean_words(raw_caption_words, language=options.get("caption_language", ""))
+    remapped = _clean_caption_display_words(raw_caption_words, options)
     try:
         from . import render as caption_render
         caption_render.install_fonts()
@@ -7967,7 +8120,7 @@ def prepare_captions(job: dict, source: Path, plan: dict, options: dict, existin
                                                             "style": options.get("caption_style"), "language": options.get("caption_language"),
                                                             "audio_mode": options.get("audio_mode"), "source": source_kind,
                                                             "source_words": source_words, "words": remapped,
-                                                            "display_filter_version": caption_display.VERSION,
+                                                            "display_filter_version": _caption_display_version(options),
                                                             "phrases": dialogue.get("phrases") or [],
                                                             "audio_windows": dialogue.get("audio_windows") or [],
                                                             "retained_dialogue": dialogue,
@@ -10018,13 +10171,13 @@ def _sample_segment_crop(source: Path, segment: dict, info: dict, cancel=None, t
 def _intentional_empty_caption_display(plan: dict, options: dict, caption_data: dict, captions_ass: Path | None) -> bool:
     # Only the actual display filter may explain a missing ASS event; raw
     # ASR/dialogue evidence and all existing audio checks remain mandatory.
-    if not isinstance(caption_data, dict) or caption_data.get("display_filter_version") != caption_display.VERSION:
+    if not isinstance(caption_data, dict) or caption_data.get("display_filter_version") != _caption_display_version(options):
         return False
     if caption_data.get("words") != [] or not captions_ass or not captions_ass.is_file():
         return False
     raw_words = _caption_words_for_mode((plan.get("retained_dialogue_timeline") or {}).get("words") or [],
                                         plan, options)
-    return bool(raw_words and not caption_display.clean_words(raw_words, language=options.get("caption_language", ""))
+    return bool(raw_words and not _clean_caption_display_words(raw_words, options)
                 and "[Events]" in captions_ass.read_text(encoding="utf-8")
                 and not cinematic_contract.ass_dialogue_count(captions_ass))
 
@@ -11433,9 +11586,9 @@ def rerender(uid: str, jid: str, changes: dict | None = None) -> dict:
                     source_words = _normalise_timeline_words(timeline.get("words"))
                 dialogue = _dialogue_timeline(source_words, plan, job["effective_options"])
                 plan["retained_dialogue_timeline"] = dialogue
-                timeline_words = caption_display.clean_words(
+                timeline_words = _clean_caption_display_words(
                     _caption_words_for_mode(dialogue["words"], plan, job["effective_options"]),
-                    language=job["effective_options"].get("caption_language", ""))
+                    job["effective_options"])
                 from . import render as caption_render
                 caption_render.install_fonts()
                 ass = caption_render.build_ass(timeline_words, 0.0, float(plan.get("total_duration") or 0), "", _caption_style(job["effective_options"]),
@@ -11450,7 +11603,7 @@ def rerender(uid: str, jid: str, changes: dict | None = None) -> dict:
                 timeline["audio_mode"] = job["effective_options"].get("audio_mode")
                 timeline["source_words"] = source_words
                 timeline["words"] = timeline_words
-                timeline["display_filter_version"] = caption_display.VERSION
+                timeline["display_filter_version"] = _caption_display_version(job["effective_options"])
                 timeline["phrases"] = dialogue.get("phrases") or []
                 timeline["retained_dialogue"] = dialogue
                 _json_write(timeline_path, timeline)
@@ -12464,12 +12617,25 @@ def _compact_ai_event(event: dict, scene_by_id: dict[str, dict], semantic_by_eve
     tags = [value for value in tags if value]
     if tags:
         context_parts.append("themes=" + ", ".join(tags))
+    audience_hint = audience_discovery.diagnostics(
+        [event.get("dialogue")],
+        event_ids=[event_id],
+        source_start=event.get("start"),
+        source_end=event.get("end"),
+    )
     characteristics = {
         "focus_mode": _ai_safe_source_text(event.get("focus_mode"), 60),
         "visual_group": _ai_safe_source_text(event.get("dominant_visual_group"), 60),
         "shot_count": int(event.get("shot_count") or len(shots)),
         "face_shot_count": int(event.get("face_shot_count") or 0),
         "local_score": round(float(event.get("local_discovery_score") or 0), 4),
+        "audience_hint": {
+            "score": audience_hint["score"],
+            "status": audience_hint["status"],
+            "cues": audience_hint["cues"],
+            "patterns": audience_hint["patterns"],
+            "provenance": audience_hint["provenance"],
+        },
         **numeric,
     }
     row = {
@@ -12492,14 +12658,30 @@ def _compact_ai_event(event: dict, scene_by_id: dict[str, dict], semantic_by_eve
     return row
 
 
-def _ai_mode_context(options: dict, music_analysis: dict | None, music: dict | None) -> dict:
+def _ai_mode_context(options: dict, music_analysis: dict | None, music: dict | None,
+                     semantic_blocks: list[dict] | None = None) -> dict:
     analysis = music_analysis or {}
+    adaptive_story = _is_adaptive_story(options)
+    minimum, maximum = _story_duration_bounds(options)
+    _source_duration, source_bounds, speed = _story_ai_candidate_search_args(options, semantic_blocks)
     return {
         "edit_mode": str(options.get("edit_mode") or "cinematic_story"),
         "edit_focus": str(options.get("edit_focus") or "auto"),
         "edit_focus_text": _ai_safe_source_text(options.get("edit_focus_text"), 160),
         "atmosphere": str(options.get("atmosphere") or "dramatic"),
-        "target_duration_seconds": round(float(options.get("duration") or 0), 3),
+        # Adaptive Story has no hidden 45-second target.  Send the bounded
+        # range and let the local solver select the natural source span.
+        "duration_mode": str(options.get("duration_mode") or "fixed"),
+        "target_duration_seconds": (None if adaptive_story else round(float(options.get("duration") or 0), 3)),
+        "duration_range_seconds": ({"min": round(minimum, 3), "max": round(maximum, 3)}
+                                    if adaptive_story else None),
+        "light_uniquization_speed": round(speed, 3),
+        "source_candidate_duration_range_seconds": (
+            {"min": round(float(source_bounds["min_duration"]), 3),
+             "max": round(float(source_bounds["max_duration"]), 3)}
+            if adaptive_story else None),
+        "candidate_scope": ("complete_source_bound_conversation_windows_with_natural_30_60_second_bounds"
+                            if adaptive_story else "source_bound_candidates_for_legacy_fixed_duration"),
         "audio_mode": str(options.get("audio_mode") or "music_only"),
         "caption_language": str(options.get("caption_language") or "en"),
         "music": {
@@ -12545,7 +12727,7 @@ def _build_compact_ai_payloads(job: dict, events: list[dict], options: dict,
     semantic_by_event = _semantic_block_by_event(blocks)
     candidates = _event_candidates(events, candidate_limit)
     if options.get("product_profile") == STORY_PRODUCT_PROFILE:
-        candidate_duration, candidate_bounds = _story_candidate_search_args(options)
+        candidate_duration, candidate_bounds, _speed = _story_ai_candidate_search_args(options, blocks)
         arcs = _story_conversation_arc_candidates(
             events, blocks, candidate_duration, limit=48,
             excluded_intervals=options.get("batch_excluded_source_intervals") or [], **candidate_bounds)
@@ -12695,13 +12877,14 @@ def _build_compact_ai_payloads(job: dict, events: list[dict], options: dict,
         active_payload_fingerprint = hashlib.sha256(json.dumps(
             active_payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
         options["_active_speaker_payload_fingerprint"] = active_payload_fingerprint
-    mode_context = _ai_mode_context(options, music_analysis, music)
+    mode_context = _ai_mode_context(options, music_analysis, music, semantic_blocks=blocks)
     discovery_prompt = (
         "You are Discovery AI for a source-backed cinematic edit. Evaluate the supplied events only. "
         "Return at most 14 compact recommendations. Each item must contain only event_id and numeric score 0-100. "
         "Do not include reasons, sub-scores, explanations, an edit plan, an order, invented dialogue, "
         "or IDs not in this request. Return JSON only. "
         "The event_id and source_timestamps are canonical source-space references.\n"
+        + audience_discovery.DISCOVERY_INSTRUCTION + "\n"
         "Edit mode and constraints:\n" + json.dumps(mode_context, ensure_ascii=False, separators=(",", ":")) +
         "\nDiscovery candidates:\n" + json.dumps(discovery_rows, ensure_ascii=False, separators=(",", ":")) +
         ("\nLocally verified conversation (ordered complete unit IDs):\n" +
@@ -12989,7 +13172,7 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
             return {"status": "blocked", "calls": 0, "tokens": 0, "semantic": True,
                     "failure_kind": "LOCAL_CONVERSATION_NOT_READY",
                     "error": "No exact-duration connected conversation has passed the production planner; no AI request was made."}
-    candidate_duration, candidate_bounds = _story_candidate_search_args(options)
+    candidate_duration, candidate_bounds, _speed = _story_ai_candidate_search_args(options, semantic_blocks)
     if options.get("product_profile") == STORY_PRODUCT_PROFILE and not _story_conversation_arc_candidates(
             events, semantic_blocks, candidate_duration, limit=1, **candidate_bounds):
         return {"status": "blocked", "calls": 0, "tokens": 0, "failure_kind": "NO_DIALOGUE_CONTEXT",
@@ -13166,7 +13349,7 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
         local_story_ids = []
         if options.get("edit_mode") == "cinematic_story" and not _is_active_speaker_vertical_story(options):
             if options.get("product_profile") == STORY_PRODUCT_PROFILE:
-                candidate_duration, candidate_bounds = _story_candidate_search_args(options)
+                candidate_duration, candidate_bounds, _speed = _story_ai_candidate_search_args(options, semantic_blocks)
                 arcs = _story_conversation_arc_candidates(
                     events, semantic_blocks, candidate_duration, limit=48,
                     excluded_intervals=options.get("batch_excluded_source_intervals") or [], **candidate_bounds)
@@ -14348,22 +14531,23 @@ def _run_job(job: dict):
             plan = saved_plan
             caption_data = _json_read(_job_file(job, "captions-timeline.json"), {})
             stale_display = (options.get("caption_mode") != "off" and options.get("audio_mode") != "music_only" and
-                             (not isinstance(caption_data, dict) or caption_data.get("display_filter_version") != caption_display.VERSION))
+                             (not isinstance(caption_data, dict) or
+                              caption_data.get("display_filter_version") != _caption_display_version(options)))
             rebuild_captions = job.pop("rebuild_captions", False)
             saved_dialogue = plan.get("retained_dialogue_timeline") or {}
             if stale_display and not rebuild_captions and isinstance(caption_data, dict) and saved_dialogue.get("words"):
                 # Refresh the display from the immutable saved words, not ASR.
                 from . import render as caption_render
                 caption_render.install_fonts()
-                display_words = caption_display.clean_words(_caption_words_for_mode(saved_dialogue["words"], plan, options),
-                                                            language=options.get("caption_language", ""))
+                display_words = _clean_caption_display_words(
+                    _caption_words_for_mode(saved_dialogue["words"], plan, options), options)
                 ass = caption_render.build_ass(display_words, 0.0, float(plan.get("total_duration") or 0), "",
                     _caption_style(options), [x["w"] for x in display_words if len(str(x["w"])) >= 6][:3],
                     300, _caption_y(options.get("caption_position")), show_hook=False,
                     script="ru" if options.get("caption_language") == "ru" else "")
                 _job_file(job, "captions.ass").write_text(ass, encoding="utf-8")
                 _write_captions_srt(_job_file(job, "captions.srt"), display_words)
-                caption_data.update(words=display_words, display_filter_version=caption_display.VERSION)
+                caption_data.update(words=display_words, display_filter_version=_caption_display_version(options))
                 _json_write(_job_file(job, "captions-timeline.json"), caption_data)
                 plan.setdefault("captions", {}).update(word_count=len(display_words))
                 _json_write(_job_file(job, "edit-plan.json"), plan)

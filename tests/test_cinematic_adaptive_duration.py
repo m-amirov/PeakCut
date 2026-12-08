@@ -46,6 +46,39 @@ class AdaptiveDurationTests(unittest.TestCase):
         self.assertTrue(all(30.0 <= row[1]["source_span_seconds"] <= 60.0 for row in candidates))
         self.assertTrue(all(row[1]["method"].endswith("adaptive_natural_bounds") for row in candidates))
 
+    def test_story_candidates_retain_units_split_across_legacy_event_blocks(self):
+        event = {"id": "event-legacy", "start": 0.0, "end": 50.0,
+                 "dialogue": "complete source conversation", "local_discovery_score": 1.0}
+        blocks = [{
+            "id": f"block-legacy-{index}", "source_event_id": "event-legacy",
+            "source_start": start, "source_end": end,
+            "dialogue_units": [{"id": f"unit-{index}", "start": start, "end": end,
+                                 "complete": True, "text": f"turn {index}"}],
+        } for index, (start, end) in enumerate(((0.0, 10.0), (15.0, 25.0), (35.0, 45.0)))]
+
+        candidates = cinematic._story_conversation_arc_candidates(
+            [event], blocks, None, limit=4, min_duration=30.0, max_duration=60.0)
+        self.assertTrue(candidates)
+        self.assertEqual(candidates[0][1]["complete_unit_count"], 3)
+        self.assertEqual(candidates[0][1]["complete_unit_ids"], ["unit-0", "unit-1", "unit-2"])
+
+    def test_story_solver_aggregates_legacy_event_blocks_without_losing_units(self):
+        event = {"id": "event-legacy", "start": 0.0, "end": 50.0}
+        blocks = [{
+            "id": f"block-legacy-{index}", "source_event_id": "event-legacy",
+            "source_start": start, "source_end": end,
+            "source_intervals": [{"source_id": f"scene-{index}", "start": start, "end": end}],
+            "dialogue_units": [{"id": f"unit-{index}", "start": start, "end": end,
+                                 "complete": True, "text": f"turn {index}"}],
+        } for index, (start, end) in enumerate(((0.0, 10.0), (15.0, 25.0), (35.0, 45.0)))]
+        scenes = [{"id": f"scene-{index}", "start": start, "end": end}
+                  for index, (start, end) in enumerate(((0.0, 10.0), (15.0, 25.0), (35.0, 45.0)))]
+
+        solved = cinematic._story_solver_blocks(blocks, [event], scenes, [event])
+        self.assertEqual(len(solved), 1)
+        self.assertEqual([unit["id"] for unit in solved[0]["dialogue_units"]],
+                         ["unit-0", "unit-1", "unit-2"])
+
     def test_comma_pause_does_not_close_a_canonical_dialogue_unit(self):
         units = cinematic_stage6d.build_dialogue_units([
             {"w": "Большинство,", "s": 0.0, "e": 0.6},

@@ -31,6 +31,33 @@ def scene(scene_id="scene-1"):
 
 
 class CinematicAIPayloadTests(unittest.TestCase):
+    def test_audience_shortlist_preserves_coverage_and_visual_reserve(self):
+        events = [event(f"event-{i}", start=float(i * 5)) for i in range(40)]
+        for row in events:
+            row["dialogue"] = ""
+            row["local_discovery_score"] = 0.1
+        events[17]["dialogue"] = "Почему? Вот почему. Не может быть!"
+        events[31]["local_discovery_score"] = 0.99
+        shortlist = cinematic._event_candidates(events, 8)
+        ids = [row["id"] for row in shortlist]
+        self.assertEqual(len(ids), 8)
+        self.assertEqual(len(set(ids)), 8)
+        for i in (0, 17, 31, 39):
+            self.assertIn(f"event-{i}", ids)
+        self.assertEqual(shortlist, sorted(shortlist, key=lambda row: row["start"]))
+
+    def test_adaptive_ai_context_has_range_and_no_hidden_midpoint(self):
+        options = cinematic.normalize_options(cinematic.story_product_options({"duration": 45}))
+        blocks = [{"id": "block-1", "dialogue_units": [{"id": "unit-1", "start": 0.0,
+                                                            "end": 8.0, "complete": True}]}]
+        context = cinematic._ai_mode_context(options, {}, {}, semantic_blocks=blocks)
+        self.assertIsNone(context["target_duration_seconds"])
+        self.assertEqual(context["duration_range_seconds"], {"min": 30.0, "max": 60.0})
+        self.assertEqual(context["light_uniquization_speed"], 1.1)
+        self.assertEqual(context["source_candidate_duration_range_seconds"], {"min": 33.0, "max": 66.0})
+        self.assertEqual(context["candidate_scope"],
+                         "complete_source_bound_conversation_windows_with_natural_30_60_second_bounds")
+
     def test_director_payload_keeps_the_complete_local_story_candidate(self):
         with tempfile.TemporaryDirectory(prefix="peakcut-story-payload-") as tmp:
             root = Path(tmp)
@@ -110,6 +137,8 @@ class CinematicAIPayloadTests(unittest.TestCase):
             self.assertLessEqual(len(discovery["prompt"].encode("utf-8")), 12_000 * 3)
             self.assertLessEqual(len(director["prompt"].encode("utf-8")), 20_000 * 3)
             self.assertIn('"event_id"', discovery["prompt"])
+            self.assertIn("Meme & Comedy", discovery["prompt"])
+            self.assertIn("duration_range_seconds", discovery["prompt"])
             self.assertIn('"source_timestamps"', discovery["prompt"])
             self.assertIn('"source_shot_ids"', director["prompt"])
             self.assertIn('"semantic_anchor"', director["prompt"])

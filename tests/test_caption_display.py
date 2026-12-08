@@ -36,6 +36,13 @@ class CaptionDisplayTests(unittest.TestCase):
         self.assertEqual(self.clean("Блядь,", "что", "происходит?"), ["что", "происходит?"])
         self.assertEqual(self.clean("ебонатов"), ["идиотов"])
 
+    def test_story_policy_preserves_profanity_but_removes_technical_markers(self):
+        rows = [{"w": value, "s": index, "e": index + .5}
+                for index, value in enumerate(("Блядь,", "<unk>", "пиздец!", "[noise]", "Ууу!", "Привет!"))]
+        result = captions.clean_words(rows, language="ru", preserve_profanity=True)
+        self.assertEqual([row["w"] for row in result], ["Блядь,", "пиздец!", "Привет!"])
+        self.assertNotEqual(captions.cache_version(), captions.cache_version(preserve_profanity=True))
+
 
 if __name__ == "__main__":
     unittest.main()

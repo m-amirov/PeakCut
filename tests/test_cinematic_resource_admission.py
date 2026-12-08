@@ -52,6 +52,19 @@ class CinematicResourceAdmissionTests(unittest.TestCase):
         ], limit=3)
         self.assertEqual([row[1]["source_start"] for row in selected], [100, 900, 1800])
 
+    def test_story_arc_selection_does_not_fill_with_overlapping_variants(self):
+        def arc(start, end, ids):
+            return ([{"id": value} for value in ids], {
+                "event_ids": ids, "source_start": start, "source_end": end,
+            })
+
+        selected = cinematic._select_diverse_story_arcs([
+            arc(100, 145, ["e1", "e2", "e3"]),
+            arc(112, 150, ["e2", "e3", "e4"]),
+            arc(130, 170, ["e3", "e4", "e5"]),
+        ], limit=3)
+        self.assertEqual([row[1]["source_start"] for row in selected], [100])
+
     def test_batch_exclusions_use_completed_child_source_union(self):
         with tempfile.TemporaryDirectory() as root:
             child_dir = Path(root) / "child"

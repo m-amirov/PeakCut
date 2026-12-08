@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 
-VERSION = "caption-display-v2"
+VERSION = "caption-display-v3"
 _MARKERS = re.compile(r"<\s*(?:unk|s|/s|pad|blank|noise|silence|music|laugh| laughter)\s*>|\[(?:unk|inaudible|noise|silence|music)\]", re.I)
 _TOKEN = re.compile(r"[А-Яа-яЁё]+")
 # Whole words or deliberately bounded inflections. Do not match arbitrary
@@ -61,7 +61,12 @@ def _replacement(match: re.Match) -> str:
     return replacement
 
 
-def clean_words(words: list[dict], *, language: str = "") -> list[dict]:
+def cache_version(*, preserve_profanity: bool = False) -> str:
+    """Return a policy-specific cache marker so old display text cannot leak."""
+    return f"{VERSION}:story-preserve-profanity" if preserve_profanity else f"{VERSION}:legacy-censored"
+
+
+def clean_words(words: list[dict], *, language: str = "", preserve_profanity: bool = False) -> list[dict]:
     """Copy display words, preserving the timestamps of surviving rows."""
     cleaned = []
     russian = str(language or "").lower().split("-")[0] in {"ru", "rus"}
@@ -70,7 +75,8 @@ def clean_words(words: list[dict], *, language: str = "") -> list[dict]:
         value = _MARKERS.sub("", raw).strip()
         if russian and _FILLER.fullmatch(value):
             continue
-        value = _TOKEN.sub(_replacement, value)
+        if not preserve_profanity:
+            value = _TOKEN.sub(_replacement, value)
         value = re.sub(r"\s+", " ", value).strip()
         value = re.sub(r"\s+([,.!?;:…])", r"\1", value)
         if not any(char.isalnum() for char in value):

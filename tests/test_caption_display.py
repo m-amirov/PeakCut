@@ -21,7 +21,7 @@ class CaptionDisplayTests(unittest.TestCase):
         self.assertEqual(self.clean("Он", "ебанутый?", "ОХУЕЛ"), ["Он", "чокнутый?", "ОБАЛДЕЛ"])
 
     def test_markers_and_fillers(self):
-        self.assertEqual(self.clean("<unk>", "Uh", "[noise]", "Привет!"), ["Привет!"])
+        self.assertEqual(self.clean("<unk>", "Uh", "Ууу!", "[noise]", "Привет!"), ["Привет!"])
         self.assertEqual(self.clean("uh", language="en"), ["uh"])
 
     def test_do_not_censor_substrings(self):

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 
-VERSION = "caption-display-v1"
+VERSION = "caption-display-v2"
 _MARKERS = re.compile(r"<\s*(?:unk|s|/s|pad|blank|noise|silence|music|laugh| laughter)\s*>|\[(?:unk|inaudible|noise|silence|music)\]", re.I)
 _TOKEN = re.compile(r"[А-Яа-яЁё]+")
 # Whole words or deliberately bounded inflections. Do not match arbitrary
@@ -40,7 +40,9 @@ _DROP = re.compile(
     r"|(?:за|вы|по|на|от|пере|про|у|раз|об|под|с)?еб(?:ать(?:ся)?|ал(?:а|и|ся|ась|ись)?|ан(?:ый|ая|ое|ые|ого|ой|ых|утый|утая|утые|уться)|ет|ешь|утся|ут)"
     r"|долбоеб(?:а|ы|у|ом|ов)?|мудак(?:а|и|у|ом|ов)?|уебок|уебки)"
 )
-_FILLER = re.compile(r"^\s*(?:uh|um|erm|hmm|ah)[.!?,…]*\s*$", re.I)
+# Russian ASR sometimes transliterates a non-lexical ``Uh`` as ``Ууу``.
+# Match only a standalone interjection, never a word containing ``у``.
+_FILLER = re.compile(r"^\s*(?:uh|um|erm|hmm|ah|у{2,})[.!?,…]*\s*$", re.I)
 
 
 def _replacement(match: re.Match) -> str:

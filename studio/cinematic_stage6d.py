@@ -186,6 +186,11 @@ def _ends_sentence(text):
     return str(text or "").rstrip().endswith(tuple(_PUNCTUATION))
 
 
+def _ends_non_terminal_phrase(text):
+    """Return true for punctuation that cannot close a spoken thought."""
+    return str(text or "").rstrip().endswith((",", "，", ":", "：", ";", "；", "—", "-"))
+
+
 def build_dialogue_units(words, scenes=None, gap=0.55, punctuation_pause=0.18,
                          max_words=24, max_duration=8.0, vad_windows=None,
                          context_complete=False):
@@ -207,7 +212,10 @@ def build_dialogue_units(words, scenes=None, gap=0.55, punctuation_pause=0.18,
             pause = float(word["s"]) - float(previous["e"])
             split = False
             if pause > float(gap):
-                split = True
+                # A pause after a comma/colon is not a safe editorial end.
+                # Keep the following words in the same canonical unit so a
+                # fixed-duration plan cannot expose a dangling fragment.
+                split = not _ends_non_terminal_phrase(previous["w"])
             elif _ends_sentence(previous["w"]) and pause >= float(punctuation_pause):
                 split = True
             if split:
@@ -922,7 +930,8 @@ def _scaled_variant_frames(variant, scale, fps):
 
 def solve_semantic_timeline(block_variants, director_sequence, target_frames, fps=30, beam_width=8,
                             max_context_frames=None, budget=None, limits=None, cancel=None, progress=None,
-                            duration_scale=1.0):
+                            duration_scale=1.0, preferred_target_frames=None,
+                            min_target_frames=None, max_target_frames=None):
     """Choose whole verified block variants with deterministic, bounded frame DP.
 
     The solver keeps only compact conflict footprints.  Visual combinations are
@@ -931,6 +940,10 @@ def solve_semantic_timeline(block_variants, director_sequence, target_frames, fp
     unbounded power set. Context variants never receive target identity credit.
     """
     target_frames = max(1, int(target_frames))
+    preferred_target_frames = max(1, int(preferred_target_frames or target_frames))
+    min_target_frames = max(1, int(min_target_frames if min_target_frames is not None else target_frames))
+    max_target_frames = max(min_target_frames,
+                            int(max_target_frames if max_target_frames is not None else target_frames))
     duration_scale = max(0.01, float(duration_scale or 1.0))
     context_limit = (max(0, int(max_context_frames)) if max_context_frames is not None else None)
     budget = budget or SearchBudget(limits=limits, cancel=cancel, progress=progress)
@@ -1048,7 +1061,7 @@ def solve_semantic_timeline(block_variants, director_sequence, target_frames, fp
                 search_limit_reached = True
                 break
             duration = _scaled_variant_frames(variant, duration_scale, fps)
-            if duration <= 0 or duration > target_frames:
+            if duration <= 0 or duration > max_target_frames:
                 continue
             if context_limit is not None:
                 partition = accounting(variant)
@@ -1094,14 +1107,14 @@ def solve_semantic_timeline(block_variants, director_sequence, target_frames, fp
                         continue
                     new_frames = option["frames"] + duration
                     new_context = option.get("context_frames", 0) + context_frames([variant])
-                    if new_frames > target_frames or (context_limit is not None and new_context > context_limit):
+                    if new_frames > max_target_frames or (context_limit is not None and new_context > context_limit):
                         continue
                     used = list(option["used"]) + keys
                     conflict_used = list(option["conflict_used"]) + conflict_keys
                     candidate = {"frames": new_frames, "context_frames": new_context,
                                  "variants": option["variants"] + [variant], "used": used,
                                  "conflict_used": conflict_used,
-                                 "score": option["score"] + float(variant.get("semantic_score") or 0.0) + duration / target_frames}
+                                 "score": option["score"] + float(variant.get("semantic_score") or 0.0) + duration / preferred_target_frames}
                     # The complete source footprint is retained on the option
                     # for the final plan and for within-block overlap checks.
                     # Only the cross-block conflict footprint affects future
@@ -1126,11 +1139,11 @@ def solve_semantic_timeline(block_variants, director_sequence, target_frames, fp
                     search_limit_reached = True
                     break
                 context = context_frames([variant])
-                if duration > target_frames or (context_limit is not None and context > context_limit):
+                if duration > max_target_frames or (context_limit is not None and context > context_limit):
                     continue
                 block_options.append({"frames": duration, "context_frames": context, "variants": [variant], "used": keys,
                                       "conflict_used": conflict_keys,
-                                      "score": float(variant.get("semantic_score") or 0.0) + duration / target_frames})
+                                      "score": float(variant.get("semantic_score") or 0.0) + duration / preferred_target_frames})
                 if len(block_options) > budget.max_block_options:
                     budget._limit("max_block_options")
                     search_limit_reached = True
@@ -1155,7 +1168,7 @@ def solve_semantic_timeline(block_variants, director_sequence, target_frames, fp
                     break
                 new_frames = state["frames"] + option["frames"]
                 new_context_frames = state.get("context_frames", 0) + option.get("context_frames", 0)
-                if (new_frames > target_frames or
+                if (new_frames > max_target_frames or
                         (context_limit is not None and new_context_frames > context_limit) or
                         _interval_sets_overlap(option.get("conflict_used") or [], state["used"])):
                     continue
@@ -1180,7 +1193,8 @@ def solve_semantic_timeline(block_variants, director_sequence, target_frames, fp
             break
         ordered = sorted(next_states.values(), key=rank)
         max_reachable_frames = max(max_reachable_frames, max((state["frames"] for state in ordered), default=0))
-        exact = [state for state in ordered if state["frames"] == target_frames]
+        exact = [state for state in ordered
+                 if min_target_frames <= state["frames"] <= max_target_frames]
         states = {(_state["frames"], _state.get("context_frames", 0), _interval_signature(_state["used"])): _state
                   for _state in exact}
         remaining = max(0, max(1, int(beam_width)) - len(states))
@@ -1193,7 +1207,11 @@ def solve_semantic_timeline(block_variants, director_sequence, target_frames, fp
             states[key] = state
             remaining -= 1
     search_limit_reached = bool(search_limit_reached or budget.limit_reached)
-    best = next((state for state in states.values() if state["frames"] == target_frames), None)
+    acceptable = [state for state in states.values()
+                  if min_target_frames <= state["frames"] <= max_target_frames]
+    best = max(acceptable, key=lambda item: (item["score"],
+                                              -abs(item["frames"] - preferred_target_frames),
+                                              item["frames"])) if acceptable else None
     if best is None:
         best = max(states.values(), key=lambda item: (item["frames"], item["score"])) if states else None
     variant_counts = {"before_pruning": sum(int(row.get("variants_before_pruning") or 0)
@@ -1202,6 +1220,8 @@ def solve_semantic_timeline(block_variants, director_sequence, target_frames, fp
                                             for row in block_variants or [] if isinstance(row, dict))}
     if best is None:
         return {"version": "stage6d-semantic-timeline-1", "status": "BLOCKED", "target_frames": target_frames,
+                "preferred_target_frames": preferred_target_frames,
+                "min_target_frames": min_target_frames, "max_target_frames": max_target_frames,
                 "total_frames": 0, "errors": ["search_limit_reached" if search_limit_reached else "no_verified_block_variant"],
                 "selected_block_ids": [], "source_intervals": [], "full_dialogue_text": [],
                 "required_dialogue_unit_ids": [],
@@ -1274,16 +1294,17 @@ def solve_semantic_timeline(block_variants, director_sequence, target_frames, fp
         errors.append("source_interval_overlap")
     if search_limit_reached and "search_limit_reached" not in errors:
         errors.append("search_limit_reached")
-    if best["frames"] != target_frames and not search_limit_reached:
-        if capacity_upper_bound_frames < target_frames:
+    within_range = min_target_frames <= best["frames"] <= max_target_frames
+    if not within_range and not search_limit_reached:
+        if capacity_upper_bound_frames < min_target_frames:
             errors.append("insufficient_verified_material")
         else:
-            errors.append("target_frame_count_unreachable")
+            errors.append("target_frame_range_unreachable")
     if ((director_sequence or {}).get("rows") or (director_sequence or {}).get("transition_reasons")) and any(not value for value in transition_reasons[1:]):
         errors.append("transition_reasoning_missing")
     reachability_status = ("SEARCH_LIMIT_REACHED" if search_limit_reached else
-                           "FEASIBLE" if best["frames"] == target_frames and not source_overlap_error else
-                           "INSUFFICIENT_VERIFIED_MATERIAL" if missing_required or capacity_upper_bound_frames < target_frames else
+                           "FEASIBLE" if within_range and not source_overlap_error else
+                           "INSUFFICIENT_VERIFIED_MATERIAL" if missing_required or capacity_upper_bound_frames < min_target_frames else
                            "INFEASIBLE")
     selected_context_frames = int(best.get("context_frames", 0))
     selected_target_frames = int(best["frames"] - selected_context_frames)
@@ -1297,9 +1318,11 @@ def solve_semantic_timeline(block_variants, director_sequence, target_frames, fp
             errors.append("context_accounting_inconsistent")
         accounting_report = {"frame_accounting_method": "interval_cumulative_quantization_v1",
                              "unknown_frames": totals["unknown"], "remainder_frames": totals["remainder"],
-                             "unfilled_target_frames": max(0, target_frames - int(best["frames"]))}
+                             "unfilled_target_frames": max(0, preferred_target_frames - int(best["frames"]))}
     return {"version": "stage6d-semantic-timeline-1", "status": "PASS" if not errors else "BLOCKED",
-            "target_frames": target_frames, "fps": fps, "duration_scale": duration_scale,
+            "target_frames": target_frames, "preferred_target_frames": preferred_target_frames,
+            "min_target_frames": min_target_frames, "max_target_frames": max_target_frames,
+            "fps": fps, "duration_scale": duration_scale,
             "total_frames": int(best["frames"]),
             "target_identity_frames": selected_target_frames, "context_frames": selected_context_frames,
             **accounting_report, "context_limit_frames": context_limit,

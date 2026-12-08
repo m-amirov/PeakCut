@@ -3847,7 +3847,7 @@ function drawCinematic(preserveForm = false) {
       <div class="fields">
         <label class="wide">${tr("cinematic.source", "Source video")}<input id="ce_video" type="file" accept="video/mp4,video/quicktime,video/x-matroska,.mp4,.mov,.mkv"></label>
         <label>${tr("cinematic.music_track", "Music track")}<select id="ce_track">${trackOptions || `<option value="">${tr("cinematic.library_empty", "Library is empty")}</option>`}</select></label>
-        <label>${tr("cinematic.duration", "Duration")}<select id="ce_duration"><option>15</option><option>30</option><option selected>45</option><option>60</option></select></label>
+        <label>${tr("cinematic.duration", "Duration")}<select id="ce_duration" disabled><option value="adaptive">${ceText("Автоматически (30–60 сек.)","Automatically (30–60 sec.)")}</option></select></label>
         <label>${ceText("AI-бюджет, USD", "AI budget, USD")}<input id="ce_budget" type="number" min="0" step="0.01" value="0.20" inputmode="decimal" aria-label="${ceText("AI-бюджет, USD", "AI budget, USD")}"></label>
         <label>${ceText("Количество роликов", "Number of videos")}<input id="ce_batch_count" list="ce_batch_presets" type="number" min="1" max="10" step="1" value="1" inputmode="numeric" aria-label="${ceText("Количество роликов", "Number of videos")}"><datalist id="ce_batch_presets"><option value="1"><option value="3"><option value="5"><option value="10"></datalist></label>
         <label>${tr("cinematic.visual_preset", "Visual preset")}<select id="ce_visual_preset"><option value="natural_cinematic">${tr("cinematic.preset_natural", "Natural Cinematic")}</option><option value="dark_cinematic">${tr("cinematic.preset_dark", "Dark Cinematic")}</option><option value="emotional">${tr("cinematic.preset_emotional", "Emotional")}</option><option value="phonk_aura">${tr("cinematic.preset_phonk", "Phonk / Aura")}</option><option value="film_look">${tr("cinematic.preset_film", "Film Look")}</option></select></label>
@@ -3925,7 +3925,8 @@ function ceEditModeLabel(value) {
 }
 function ceDurationSummary(j) {
   const d = j.duration_summary || {};
-  if (!d.requested) return "";
+  const adaptive = d.adaptive || d.duration_mode === "adaptive";
+  if (!d.requested && !adaptive) return "";
   const actual = d.actual === null || d.actual === undefined ? tr("cinematic.not_available", "not available") : fmt(d.actual);
   let reason = "";
   if (d.reason_key === "ai_director_response") reason = tr("cinematic.reason_ai_director", "The AI Director returned an incomplete or invalid response. Saved analysis and cost evidence are preserved; rebuild with the local planner without a new paid request.");
@@ -3941,6 +3942,11 @@ function ceDurationSummary(j) {
   if (d.transition_loss) losses.push(tr("cinematic.transition_loss", "transition overlap: {seconds} s", {seconds: fmt(d.transition_loss)}));
   if (d.dropped_short_shots) losses.push(tr("cinematic.short_shot_loss", "short shots dropped: {count}", {count: d.dropped_short_shots}));
   const planned = ["planning", "interrupted", "cancelled", "search_limit_reached"].includes(d.reason_key) && !d.planned ? tr("cinematic.not_available", "not available") : `${fmt(d.planned)} s`;
+  if (adaptive) {
+    const range = d.duration_range || {min_seconds: 30, max_seconds: 60};
+    const label = ceText(`Автоматически (${fmt(range.min_seconds)}–${fmt(range.max_seconds)} сек.)`, `Automatically (${fmt(range.min_seconds)}–${fmt(range.max_seconds)} s)`);
+    return `<div class="cin-note"><b>${tr("cinematic.duration_summary", "Timeline duration")}</b>: ${label} · ${tr("cinematic.planned", "planned")} ${planned} · ${tr("cinematic.actual", "actual")} ${actual} s${reason ? `<br>${esc(reason)}` : ""}${losses.length ? `<br>${esc(losses.join(" · "))}` : ""}</div>`;
+  }
   return `<div class="cin-note"><b>${tr("cinematic.duration_summary", "Timeline duration")}</b>: ${tr("cinematic.requested", "requested")} ${fmt(d.requested)} s · ${tr("cinematic.planned", "planned")} ${planned} · ${tr("cinematic.actual", "actual")} ${actual} s${reason ? `<br>${esc(reason)}` : ""}${losses.length ? `<br>${esc(losses.join(" · "))}` : ""}</div>`;
 }
 function ceJobHtml(j) {
@@ -3988,7 +3994,7 @@ function ceFormOptions() {
   return {product_profile: "cinematic-story-v3", edit_mode: "cinematic_story", planning_mode: "stage6c5",
     ai_mode: Number.isFinite(budget) && budget === 0 ? "disabled" : "enabled", ai_scene_selector: budget > 0,
     director_budget_usd: budget, director_budget_permission: false, batch_count: count,
-    music_source: "library", music_track_id: val("#ce_track") || "", duration: Number(val("#ce_duration") || 45),
+    music_source: "library", music_track_id: val("#ce_track") || "", duration_mode: "adaptive", duration: 0,
     edit_focus: "auto", narrative_context_policy: "allow_dialogue_context", mirror_video: true,
     audio_mode: "dialogue_music", audio_language: "ru", audio_track_index: -1,
     caption_mode: "all_dialogue", caption_language: "ru", speech_volume_db: 0, music_volume_db: -5.5, ducking_depth_db: 6,

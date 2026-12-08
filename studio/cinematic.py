@@ -42,6 +42,10 @@ AI_DISCOVERY_MAX_TEXT_TOKENS = 12_000
 AI_DIRECTOR_MAX_TEXT_TOKENS = 20_000
 FPS = 30
 DURATION_TOLERANCE = 2 / FPS
+STORY_MIN_DURATION_SECONDS = 30.0
+STORY_MAX_DURATION_SECONDS = 60.0
+STORY_MIN_FRAMES = int(round(STORY_MIN_DURATION_SECONDS * FPS))
+STORY_MAX_FRAMES = int(round(STORY_MAX_DURATION_SECONDS * FPS))
 # This is an output-evidence floor, not a discovery or Active Speaker search
 # limit.  A shorter source fragment cannot provide a stable decoded-face and
 # caption/audio-overlap observation in the strict vertical deliverable.
@@ -96,6 +100,11 @@ DEFAULT_OPTIONS = {
     # Accepted Cinematic Story V2 production profile. Explicit values from a
     # saved job or the UI still win in normalize_options().
     "duration": 45,
+    # ``fixed`` is the compatibility default for plans created before the
+    # adaptive Story UI. New Story jobs carry an explicit ``adaptive`` marker.
+    "duration_mode": "fixed",
+    "duration_min_seconds": STORY_MIN_DURATION_SECONDS,
+    "duration_max_seconds": STORY_MAX_DURATION_SECONDS,
     "effects_intensity": "medium",
     "visual_preset": "natural_cinematic",
     "effects_intensity_percent": 25,
@@ -206,6 +215,27 @@ def _is_active_speaker_vertical_story(value) -> bool:
     mode = value.get("edit_mode") if isinstance(value, dict) else value
     return str(mode or "") == "cinematic_story" and bool(
         value.get("_active_speaker_vertical_enforced") if isinstance(value, dict) else False)
+
+
+def _is_adaptive_story(value) -> bool:
+    """Return true only for newly created Cinematic Story adaptive plans."""
+    return bool(isinstance(value, dict) and
+                value.get("product_profile") == STORY_PRODUCT_PROFILE and
+                value.get("edit_mode") == "cinematic_story" and
+                str(value.get("duration_mode") or "fixed").lower() == "adaptive")
+
+
+def _story_duration_bounds(options: dict) -> tuple[float, float]:
+    minimum = max(1.0, float(options.get("duration_min_seconds") or STORY_MIN_DURATION_SECONDS))
+    maximum = max(minimum, float(options.get("duration_max_seconds") or STORY_MAX_DURATION_SECONDS))
+    return minimum, maximum
+
+
+def _story_candidate_search_args(options: dict) -> tuple[float | None, dict]:
+    if _is_adaptive_story(options):
+        minimum, maximum = _story_duration_bounds(options)
+        return None, {"min_duration": minimum, "max_duration": maximum}
+    return float(options.get("duration") or 45), {}
 
 
 def _should_search_full_story_dialogue(options: dict, job: dict | None,
@@ -734,6 +764,7 @@ def _probe(path: Path) -> dict:
     return {"duration": duration, "has_video": bool(video), "has_audio": bool(audio),
             "width": int(video.get("width") or 0) if video else 0,
             "height": int(video.get("height") or 0) if video else 0,
+            "video_frames": int(video.get("nb_frames") or 0) if video else 0,
             "audio_codec": audio.get("codec_name", "") if audio else "",
             "video_duration": cinematic_contract.stream_duration(video),
             "audio_duration": cinematic_contract.stream_duration(audio),
@@ -747,7 +778,7 @@ def story_product_options(options: dict | None) -> dict:
     preset = str(raw.get("visual_preset") or "natural_cinematic")
     if preset not in STORY_PRODUCT_PRESETS:
         preset = "natural_cinematic"
-    choice = {key: raw[key] for key in ("duration", "music_track_id", "director_budget_usd",
+    choice = {key: raw[key] for key in ("duration", "duration_mode", "music_track_id", "director_budget_usd",
                                         "director_budget_permission", "ai_mode", "batch_count",
                                         "batch_id", "batch_index", "batch_total",
                                         "batch_excluded_source_intervals", "batch_shared_ledger_path",
@@ -763,6 +794,9 @@ def story_product_options(options: dict | None) -> dict:
     requested_ai_mode = raw.get("ai_mode") if "director_budget_usd" in raw else None
     choice.update({
         "product_profile": STORY_PRODUCT_PROFILE, "mirror_video": True,
+        "duration_mode": str(raw.get("duration_mode") or "adaptive").strip().lower(),
+        "duration_min_seconds": STORY_MIN_DURATION_SECONDS,
+        "duration_max_seconds": STORY_MAX_DURATION_SECONDS,
         "edit_mode": "cinematic_story", "planning_mode": "stage6c5",
         "semantic_director_v3": False, "semantic_director_only": False,
         "ai_director_required": False, "ai_mode": requested_ai_mode or "enabled", "ai_scene_selector": True,
@@ -796,8 +830,12 @@ def story_product_options(options: dict | None) -> dict:
 def normalize_options(options: dict | None) -> dict:
     raw = options if isinstance(options, dict) else {}
     if raw.get("product_profile") == STORY_PRODUCT_PROFILE:
+        # A persisted pre-adaptive job has no mode marker. Keep it fixed when
+        # it is loaded again; new public callers receive the adaptive marker
+        # from story_product_options() before they reach this branch.
+        legacy_story = "duration_mode" not in raw
         ordinal = raw.get("audio_track_index", -1)
-        raw = story_product_options(raw)
+        raw = story_product_options({**raw, "duration_mode": "fixed" if legacy_story else raw.get("duration_mode")})
         raw["audio_track_index"] = ordinal
     out = dict(DEFAULT_OPTIONS)
     out.update({k: raw[k] for k in DEFAULT_OPTIONS if k in raw})
@@ -807,12 +845,30 @@ def normalize_options(options: dict | None) -> dict:
         raise ValueError("Choose a supported atmosphere.")
     if out["effects_intensity"] not in ALLOWED_INTENSITY:
         raise ValueError("Choose Light, Medium or Strong effects.")
+    out["duration_mode"] = str(out.get("duration_mode") or "fixed").strip().lower()
+    if out["duration_mode"] not in {"fixed", "adaptive"}:
+        raise ValueError("Choose a supported duration mode.")
     try:
-        out["duration"] = int(out["duration"])
+        parsed_duration = int(out["duration"])
     except (TypeError, ValueError):
         raise ValueError("Duration must be 15, 30, 45 or 60 seconds.")
-    if out["duration"] not in (15, 30, 45, 60):
-        raise ValueError("Duration must be 15, 30, 45 or 60 seconds.")
+    if out["duration_mode"] == "adaptive":
+        if out.get("product_profile") != STORY_PRODUCT_PROFILE or out.get("edit_mode") not in {"cinematic_story", None}:
+            raise ValueError("Adaptive duration is available only for Cinematic Story.")
+        out["duration"] = 0
+        out["duration_min_seconds"] = STORY_MIN_DURATION_SECONDS
+        out["duration_max_seconds"] = STORY_MAX_DURATION_SECONDS
+    else:
+        if parsed_duration not in (15, 30, 45, 60):
+            raise ValueError("Duration must be 15, 30, 45 or 60 seconds.")
+        out["duration"] = parsed_duration
+    try:
+        out["duration_min_seconds"] = float(out.get("duration_min_seconds") or STORY_MIN_DURATION_SECONDS)
+        out["duration_max_seconds"] = float(out.get("duration_max_seconds") or STORY_MAX_DURATION_SECONDS)
+    except (TypeError, ValueError):
+        raise ValueError("Duration bounds must be numeric.")
+    if not (0 < out["duration_min_seconds"] <= out["duration_max_seconds"]):
+        raise ValueError("Duration bounds are invalid.")
     try:
         out["music_start_offset"] = max(0.0, float(out["music_start_offset"]))
     except (TypeError, ValueError):
@@ -1019,7 +1075,9 @@ def _ai_cache_key(options: dict | None) -> str:
         "edit_mode": value.get("edit_mode"), "planning_mode": value.get("planning_mode"),
         "edit_focus": value.get("edit_focus"), "edit_focus_text": value.get("edit_focus_text"),
         "target_character": value.get("target_character"),
-        "duration": value.get("duration"), "atmosphere": value.get("atmosphere"),
+        "duration": value.get("duration"), "duration_mode": value.get("duration_mode"),
+        "duration_min_seconds": value.get("duration_min_seconds"),
+        "duration_max_seconds": value.get("duration_max_seconds"), "atmosphere": value.get("atmosphere"),
         "discovery_model": value.get("discovery_model"), "director_model": value.get("director_model"),
         "ai_director_required": bool(value.get("ai_director_required")),
         "audio_mode": value.get("audio_mode"), "audio_language": value.get("audio_language"),
@@ -2520,8 +2578,10 @@ def _story_conversation_content(blocks: list[dict], unit_block_ids: list[str], b
             ("lossy" if text else "missing")}
 
 
-def _story_conversation_arc_candidates(events: list[dict], blocks: list[dict], duration: float,
-                                       limit: int = 12, excluded_intervals=None) -> list[tuple[list[dict], dict]]:
+def _story_conversation_arc_candidates(events: list[dict], blocks: list[dict], duration: float | None,
+                                       limit: int = 12, excluded_intervals=None,
+                                       min_duration: float | None = None,
+                                       max_duration: float | None = None) -> list[tuple[list[dict], dict]]:
     """Rank bounded contiguous conversations for the existing Stage 6D solver.
 
     This is a local editorial search, not a second semantic solver.  It ranks
@@ -2537,7 +2597,10 @@ def _story_conversation_arc_candidates(events: list[dict], blocks: list[dict], d
                         for unit in block.get("dialogue_units") or []
                         if unit.get("complete") and unit.get("id")}
     ranked = {}
+    adaptive = duration is None
     target = max(1.0, float(duration or 0))
+    lower_bound = max(1.0, float(min_duration or STORY_MIN_DURATION_SECONDS))
+    upper_bound = max(lower_bound, float(max_duration or STORY_MAX_DURATION_SECONDS))
     excluded = []
     for row in excluded_intervals or []:
         if not isinstance(row, dict):
@@ -2571,9 +2634,15 @@ def _story_conversation_arc_candidates(events: list[dict], blocks: list[dict], d
             speech = sum(max(0.0, float(unit.get("end") or 0) - float(unit.get("start") or 0))
                          for unit in units)
             span = max(0.0, last - first)
-            if span < target * 0.72:
+            if adaptive:
+                # Adaptive Story is bounded by complete source units.  There
+                # is deliberately no midpoint target: a shorter complete
+                # conversation wins over padding an already finished story.
+                if span < lower_bound - (1.0 / FPS) or span > upper_bound + (1.0 / FPS):
+                    continue
+            elif span < target * 0.72:
                 continue
-            if span > target + 45.0 and speech >= target * 0.75:
+            if not adaptive and span > target + 45.0 and speech >= target * 0.75:
                 # A very long sparse window is a montage reservoir, not a
                 # compact conversation.  A moderately longer window is still
                 # useful when it contains a complete question/answer/turn and
@@ -2586,16 +2655,24 @@ def _story_conversation_arc_candidates(events: list[dict], blocks: list[dict], d
             # humor, numbers/candidates and a response instead of only speech
             # seconds and unit count.  All cues come from the canonical,
             # source-bound transcript; no dramatic phases are invented here.
-            score = (min(speech, target) / target) * 4.0
-            score -= abs(speech - target) / target * 2.2
-            score -= max(0.0, span - target) / target * 1.5
-            score += min(1.5, len(units) * 0.08)
-            score += content["score"]
-            score -= max(0, right - left - 12) * 0.015
+            if adaptive:
+                speech_density = speech / max(0.001, span)
+                score = min(3.0, speech_density * 3.0)
+                score += min(1.5, len(units) * 0.08)
+                score += content["score"]
+                score -= max(0.0, span - lower_bound) * 0.012
+            else:
+                score = (min(speech, target) / target) * 4.0
+                score -= abs(speech - target) / target * 2.2
+                score -= max(0.0, span - target) / target * 1.5
+                score += min(1.5, len(units) * 0.08)
+                score += content["score"]
+                score -= max(0, right - left - 12) * 0.015
             key = (round(score, 6), round(content["score"], 6), round(min(speech, target), 6),
                    -round(span, 6), -left)
             ranked[(left, right)] = (key, left, right, units, speech, span, content)
-            if span >= target + 45.0 and speech >= target * 0.75:
+            if ((not adaptive and span >= target + 45.0 and speech >= target * 0.75) or
+                    (adaptive and span >= upper_bound)):
                 break
     candidates = []
     for _key, left, right, units, speech, span, content in sorted(
@@ -2610,7 +2687,9 @@ def _story_conversation_arc_candidates(events: list[dict], blocks: list[dict], d
             "speech_seconds": round(speech, 3), "source_span_seconds": round(span, 3),
             "content_score": content["score"], "content_features": content["features"],
             "content_feature_types": content["feature_types"],
-            "method": "contiguous_event_window_complete_canonical_units_content_ranked"}))
+            "method": ("contiguous_event_window_complete_canonical_units_content_ranked_adaptive_natural_bounds"
+                        if adaptive else
+                        "contiguous_event_window_complete_canonical_units_content_ranked")}))
     return candidates
 
 
@@ -2659,9 +2738,11 @@ def _select_diverse_story_arcs(arcs: list[tuple[list[dict], dict]], limit: int =
 def _story_conversation_arc(events: list[dict], blocks: list[dict], duration: float,
                             options: dict | None = None) -> tuple[list[dict], dict]:
     options = options if isinstance(options, dict) else {}
+    candidate_duration, candidate_bounds = _story_candidate_search_args(options)
     candidates = _story_conversation_arc_candidates(
-        events, blocks, duration, limit=24,
-        excluded_intervals=options.get("batch_excluded_source_intervals") or [])
+        events, blocks, candidate_duration if _is_adaptive_story(options) else duration, limit=24,
+        excluded_intervals=options.get("batch_excluded_source_intervals") or [],
+        **candidate_bounds)
     candidates = _select_diverse_story_arcs(candidates, limit=24)
     ordinal = max(0, int(options.get("batch_index") or 0))
     if ordinal and len(candidates) <= ordinal:
@@ -3124,6 +3205,20 @@ def _story_saved_arc_fits_target(arc: list[dict], target_duration: float) -> boo
     span = max(right for _left, right in bounds) - min(left for left, _right in bounds)
     tolerance = 1.0 / FPS
     return speech <= float(target_duration or 0) + tolerance and span >= float(target_duration or 0) - tolerance
+
+
+def _story_saved_arc_fits_range(arc: list[dict], minimum: float, maximum: float) -> bool:
+    """Admit a saved reserve only when complete units fit adaptive bounds."""
+    units = [unit for event in arc or []
+             for unit in (event.get("_story_units") or [])
+             if unit.get("complete")]
+    bounds = [_story_unit_bounds(unit) for unit in units]
+    bounds = [(left, right) for left, right in bounds if right > left + 0.001]
+    if not bounds:
+        return False
+    span = max(right for _left, right in bounds) - min(left for left, _right in bounds)
+    tolerance = 1.0 / FPS
+    return float(minimum) - tolerance <= span <= float(maximum) + tolerance
 
 
 def _story_active_speaker_evidence(active_index: dict | None, start: float, end: float) -> list[dict]:
@@ -3844,6 +3939,8 @@ def music_path(tid: str) -> Path:
 
 def choose_music(options: dict, duration: float, record_usage: bool = True) -> tuple[dict | None, str, list[str]]:
     source = options["music_source"]
+    duration_requirement = (max(_story_duration_bounds(options))
+                            if _is_adaptive_story(options) else float(duration or 0))
     warnings = []
     if source == "original_audio":
         return None, "Original Audio selected by the user.", warnings
@@ -3863,7 +3960,7 @@ def choose_music(options: dict, duration: float, record_usage: bool = True) -> t
             options["music_start_offset"] = 0.0
             warnings.append("Music start offset exceeded the selected track; it was reset to 0 seconds.")
         if options.get("product_profile") == STORY_PRODUCT_PROFILE:
-            if float(track["analysis"]["duration"]) + 0.05 < duration:
+            if float(track["analysis"]["duration"]) + 0.05 < duration_requirement:
                 raise ValueError("The selected library track is shorter than the edit duration.")
             if record_usage:
                 items = _library()
@@ -3892,7 +3989,7 @@ def choose_music(options: dict, duration: float, record_usage: bool = True) -> t
         if not track.get("analysis"):
             track["analysis"] = analyze_audio(path, digest=track.get("sha256"))
         remaining = float(track["analysis"]["duration"]) - float(options.get("music_start_offset") or 0)
-        if remaining + 0.25 < duration:
+        if remaining + 0.25 < duration_requirement:
             continue
         all_tags = {str(x).lower() for x in (track.get("genres") or []) + (track.get("moods") or [])}
         tag_score = len(tags & all_tags) / max(1, len(tags))
@@ -5507,18 +5604,20 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
                         music: dict | None, music_analysis: dict | None, reason: str, warnings: list[str],
                         semantic_notes: dict | None, _planning_diagnostics: dict | None = None,
                         cancel=None, progress=None, search_limits=None, job: dict | None = None) -> dict:
-    requested_duration = float(options["duration"])
+    adaptive_story = _is_adaptive_story(options)
+    minimum_duration, maximum_duration = _story_duration_bounds(options)
+    requested_duration = float(options["duration"] or minimum_duration)
     if _is_active_speaker_vertical_story(options):
         return _make_active_speaker_plan(source, source_info, scenes, events, options, music, music_analysis,
                                          reason, warnings, semantic_notes, cancel=cancel)
     search_budget = cinematic_stage6d.SearchBudget(
         limits=search_limits or _semantic_search_limits(), cancel=cancel, progress=progress)
-    if float(source_info["duration"]) + 2 / 30 < requested_duration:
+    if not adaptive_story and float(source_info["duration"]) + 2 / 30 < requested_duration:
         raise InsufficientSuitableFootage(
             f"Insufficient suitable footage for a {int(requested_duration)} second edit: the source is only "
             f"{float(source_info['duration']):.1f} seconds long. Choose a shorter edit or change the edit focus."
         )
-    duration = requested_duration
+    duration = requested_duration if not adaptive_story else minimum_duration
     target_character = str(options.get("target_character") or options.get("edit_focus_text") or "").strip()
     semantic_blocks = (list(options.get("_cinematic_story_semantic_blocks") or [])
                        if options.get("edit_mode") == "cinematic_story" and
@@ -5548,6 +5647,12 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
     story_playback_speed = (light_uniquization.choose_story_speed(
         semantic_blocks, batch_index=int(options.get("batch_index") or 0))
                             if product_story and local_story else 1.0)
+    if adaptive_story and float(source_info["duration"]) + (2 / FPS) < minimum_duration * story_playback_speed:
+        raise InsufficientSuitableFootage(
+            f"Insufficient suitable footage for an adaptive {int(minimum_duration)}-{int(maximum_duration)} second edit: "
+            f"the source is only {float(source_info['duration']):.1f} seconds long after the planned "
+            f"{story_playback_speed:.2f}x dialogue-preserving speed."
+        )
     story_source_target_duration = duration * story_playback_speed
     if local_story:
         _story_reconcile_unit_word_bounds(
@@ -5565,17 +5670,25 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
         if int(options.get("batch_total") or 1) > 1:
             candidate_limit = max(candidate_limit, 512)
         candidate_pool = _story_conversation_arc_candidates(
-            events, semantic_blocks, story_source_target_duration,
+            events, semantic_blocks,
+            None if adaptive_story else story_source_target_duration,
             limit=candidate_limit,
-            excluded_intervals=options.get("batch_excluded_source_intervals") or [])
+            excluded_intervals=options.get("batch_excluded_source_intervals") or [],
+            min_duration=(minimum_duration * story_playback_speed if adaptive_story else None),
+            max_duration=(maximum_duration * story_playback_speed if adaptive_story else None))
         # A local Story solver must retain every selected complete dialogue
         # unit.  Prefer candidate windows whose canonical speech already fits
         # inside the requested duration; an overlong window cannot become
         # valid by trimming a spoken unit and otherwise starves the exact
         # frame search of later source-bound stories.
-        fitting_pool = [candidate for candidate in candidate_pool
-                        if float(candidate[1].get("speech_seconds") or 0) <= story_source_target_duration + (1.0 / FPS) and
-                        float(candidate[1].get("source_span_seconds") or 0) >= story_source_target_duration - (1.0 / FPS)]
+        fitting_pool = ([candidate for candidate in candidate_pool
+                         if float(candidate[1].get("speech_seconds") or 0) <= story_source_target_duration + (1.0 / FPS) and
+                         float(candidate[1].get("source_span_seconds") or 0) >= story_source_target_duration - (1.0 / FPS)]
+                        if not adaptive_story else
+                        [candidate for candidate in candidate_pool
+                         if minimum_duration * story_playback_speed - (1.0 / FPS) <=
+                         float(candidate[1].get("source_span_seconds") or 0) <=
+                         maximum_duration * story_playback_speed + (1.0 / FPS)])
         if len(fitting_pool) >= max(1, int(options.get("batch_total") or 1)):
             candidate_pool = fitting_pool
         conversation_candidates = _select_diverse_story_arcs(
@@ -5670,7 +5783,15 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
                     marked["_story_units"] = [dict(unit) for unit in matched_units]
                     saved_arc.append(marked)
             saved_arc.sort(key=lambda event: (float(event.get("start") or 0), str(event.get("id") or "")))
-            if len(saved_arc) >= 3 and _story_saved_arc_fits_target(saved_arc, story_source_target_duration):
+            saved_arc_fits = (_story_saved_arc_fits_range(
+                saved_arc, minimum_duration * story_playback_speed, maximum_duration * story_playback_speed)
+                              if adaptive_story else
+                              _story_saved_arc_fits_target(saved_arc, story_source_target_duration))
+            if len(saved_arc) >= 3 and saved_arc_fits:
+                saved_units = [unit for event in saved_arc for unit in (event.get("_story_units") or [])
+                               if unit.get("complete")]
+                saved_bounds = [_story_unit_bounds(unit) for unit in saved_units]
+                saved_bounds = [(left, right) for left, right in saved_bounds if right > left + 0.001]
                 conversation_candidates.insert(0, (saved_arc, {
                     "status": "PASS", "event_ids": [str(event.get("id")) for event in saved_arc],
                     "source_start": round(float(saved_arc[0].get("start") or 0), 3),
@@ -5679,6 +5800,9 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
                         1 for event in saved_arc
                         for unit in (owner_by_event.get(str(event.get("id"))) or {}).get("dialogue_units") or []
                         if unit.get("complete")),
+                    "source_span_seconds": round(max(right for _left, right in saved_bounds) -
+                                                  min(left for left, _right in saved_bounds), 3) if saved_bounds else 0.0,
+                    "speech_seconds": round(sum(right - left for left, right in saved_bounds), 3),
                     "method": "saved_source_bound_story_sequence_revalidated_with_current_dialogue"}))
         if product_story and _final_director_response_is_valid(semantic_notes, allow_cached=True):
             # Validated AI may rank entire source-bound conversations, but
@@ -5713,6 +5837,21 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
             options["_story_conversation_report"] = conversation_report
         else:
             arc, conversation_report = conversation_candidates[0]
+            if adaptive_story:
+                natural_source_span = float(conversation_report.get("source_span_seconds") or 0)
+                if natural_source_span <= 0:
+                    raise InsufficientSuitableFootage(
+                        "Adaptive Cinematic Story selected a conversation without a measurable source span.",
+                        diagnostics={"conversation_search": conversation_report})
+                preferred_frames = int(round((natural_source_span / story_playback_speed) * FPS))
+                preferred_frames = max(STORY_MIN_FRAMES, min(STORY_MAX_FRAMES, preferred_frames))
+                duration = preferred_frames / float(FPS)
+                story_source_target_duration = duration * story_playback_speed
+                conversation_report["duration_selection_reason"] = (
+                    "Natural complete-dialogue source span mapped through Light Uniquization speed; "
+                    "no fixed midpoint target or padding was applied.")
+                conversation_report["planned_output_frames_before_solver"] = preferred_frames
+                conversation_report["planned_output_duration_seconds"] = round(duration, 3)
             source_bound_blocks = _story_solver_blocks(semantic_blocks, events, scenes, arc)
             if not source_bound_blocks:
                 raise InsufficientSuitableFootage(
@@ -5894,12 +6033,23 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
         return variants
 
     def solve_story_timeline(variants: list[dict], sequence: dict) -> dict:
+        nonlocal duration, story_source_target_duration
+        preferred_frames = int(round(duration * FPS))
         timeline = cinematic_stage6d.solve_semantic_timeline(
-            variants, sequence, int(round(duration * FPS)), fps=FPS,
+            variants, sequence, preferred_frames, fps=FPS,
             beam_width=512, budget=search_budget,
-            duration_scale=(1.0 / story_playback_speed if story_playback_speed > 1.0 else 1.0))
+            duration_scale=(1.0 / story_playback_speed if story_playback_speed > 1.0 else 1.0),
+            preferred_target_frames=preferred_frames,
+            min_target_frames=STORY_MIN_FRAMES if adaptive_story else None,
+            max_target_frames=STORY_MAX_FRAMES if adaptive_story else None)
+        if adaptive_story and timeline.get("status") == "PASS":
+            duration = float(timeline.get("total_frames") or preferred_frames) / float(FPS)
+            story_source_target_duration = duration * story_playback_speed
         timeline["automatic_playback_speed"] = round(story_playback_speed, 2)
         timeline["source_target_duration"] = round(story_source_target_duration, 3)
+        if adaptive_story:
+            timeline["duration_selection_reason"] = (options.get("_story_conversation_report") or {}).get(
+                "duration_selection_reason", "Natural source-bound complete dialogue span.")
         return timeline
 
     strict_semantic_request = (_is_character_edit(options) and options.get("semantic_director_v3") and
@@ -5946,6 +6096,19 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
                 alternative_blocks = _story_atomic_dialogue_blocks(alternative_blocks, scenes)
                 alternative_blocks.extend(_story_safe_gap_blocks(
                     source, source_info, scenes, alternative_blocks, story_semantic_source_blocks, options))
+                if adaptive_story:
+                    natural_source_span = float(alternative_report.get("source_span_seconds") or 0)
+                    if natural_source_span <= 0:
+                        continue
+                    preferred_frames = int(round((natural_source_span / story_playback_speed) * FPS))
+                    preferred_frames = max(STORY_MIN_FRAMES, min(STORY_MAX_FRAMES, preferred_frames))
+                    duration = preferred_frames / float(FPS)
+                    story_source_target_duration = duration * story_playback_speed
+                    alternative_report["duration_selection_reason"] = (
+                        "Natural complete-dialogue source span mapped through Light Uniquization speed; "
+                        "no fixed midpoint target or padding was applied.")
+                    alternative_report["planned_output_frames_before_solver"] = preferred_frames
+                    alternative_report["planned_output_duration_seconds"] = round(duration, 3)
                 alternative_sequence = _story_local_sequence(alternative_blocks, duration)
                 alternative_candidates = _story_solver_candidates(alternative_blocks, scenes)
                 alternative_variants = prepare_local_story_variants(alternative_blocks, alternative_candidates)
@@ -6031,7 +6194,7 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
                                 str(previous.get("_semantic_variant_id") or "") == str(shot.get("_semantic_variant_id") or "") and
                                 (previous.get("_semantic_interval") or {}).get("required_dialogue_unit_ids") ==
                                 (shot.get("_semantic_interval") or {}).get("required_dialogue_unit_ids") and
-                                float(shot.get("duration") or 0) <= 0.2 and
+                                product_story and
                                 abs(float(shot.get("start") or 0) - float(previous.get("end") or 0)) <= 0.001)
             if same_atomic_unit:
                 previous["end"] = max(float(previous.get("end") or 0), float(shot.get("end") or 0))
@@ -6507,6 +6670,8 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
                          else "letterbox_safe")
         ai_rec = recommendations.get(event_id, {}) if semantic_status in {"ai_semantic", "ai_character"} else {}
         target_evidence = shot.get("target_subject_evidence") or {}
+        persisted_output_frames = int((semantic_interval or {}).get("output_duration_frames") or
+                                      semantic_duration_frames or 0)
         segments.append({"source_id": shot["id"], "event_id": event_id, "semantic_block_id": semantic_block.get("id", ""),
                          "director_sequence_rank": sequence_rank, "required_dialogue_unit_ids": semantic_unit_ids,
                          "visual_role": visual_role, "visual_subject_role": visual_subject_role if story_mode else None,
@@ -6518,7 +6683,7 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
                          "vertical_composition": shot.get("vertical_composition") or _vertical_composition_summary(shot),
                          "visual_group_id": shot.get("visual_group_id"),
                          "source_in": round(source_in, 3), "source_out": round(source_out, 3),
-                         "output_duration_frames": semantic_duration_frames or None,
+                         "output_duration_frames": persisted_output_frames or None,
                          "approved_source_start": round(float(shot["start"]), 3), "approved_source_end": round(float(shot["end"]), 3),
                          "timeline_in": round(timeline_in, 3), "timeline_out": round(timeline_out, 3), "playback_speed": speed,
                           "crop": {"mode": crop_mode, "smart_reframe": options["smart_reframe"],
@@ -6637,6 +6802,11 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
                             "director_intent": director_diagnostics,
                             "automatic_playback_speed": round(story_playback_speed, 2),
                             "source_target_duration": round(story_source_target_duration, 3),
+                            "duration_mode": "adaptive" if adaptive_story else "fixed",
+                            "duration_range": {"min_seconds": minimum_duration, "max_seconds": maximum_duration}
+                            if adaptive_story else None,
+                            "duration_selection_reason": (conversation_report.get("duration_selection_reason")
+                                                          if adaptive_story else None),
                             "planned_duration": total,
                             "playback_speed": sorted({float(x.get("playback_speed") or 1.0) for x in segments})}
     plan = {"planner_version": PLANNER_VERSION, "semantic_version": SEMANTIC_VERSION, "source_name": source.name,
@@ -6645,7 +6815,15 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
             "music_source": options["music_source"], "music_offset": round(float(options["music_start_offset"]), 3),
             "music_duration": round(float((music_analysis or {}).get("duration") or 0), 3),
             "music_segment": {"start": round(float(options["music_start_offset"]), 3), "end": round(float(options["music_start_offset"]) + total, 3)} if music else None,
-            "atmosphere": options["atmosphere"], "intensity": options["effects_intensity"], "requested_duration": options["duration"],
+            "atmosphere": options["atmosphere"], "intensity": options["effects_intensity"],
+            "requested_duration": total if adaptive_story else options["duration"],
+            "duration_mode": "adaptive" if adaptive_story else "fixed",
+            "duration_min_seconds": minimum_duration if adaptive_story else None,
+            "duration_max_seconds": maximum_duration if adaptive_story else None,
+            "duration_range": {"min_seconds": minimum_duration, "max_seconds": maximum_duration}
+            if adaptive_story else None,
+            "duration_selection_reason": (conversation_report.get("duration_selection_reason")
+                                           if adaptive_story else None),
             "total_duration": total, "transition_overlap": transition_max, "selection_reason": reason,
             "character_capacity": character_capacity,
             "strict_vertical_required": bool(_is_character_edit(options) and target_reference),
@@ -6717,9 +6895,12 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
 def make_plan(source: Path, source_info: dict, scenes: list[dict], options: dict, music: dict | None, music_analysis: dict | None,
               reason: str, warnings: list[str], ai_notes: dict | None = None, events: list[dict] | None = None,
               cancel=None, progress=None, search_limits=None, job: dict | None = None) -> dict:
-    if float(source_info["duration"]) + 2 / 30 < float(options["duration"]):
+    adaptive_story = _is_adaptive_story(options)
+    minimum_duration, _maximum_duration = _story_duration_bounds(options)
+    source_minimum = minimum_duration if adaptive_story else float(options["duration"])
+    if not adaptive_story and float(source_info["duration"]) + 2 / 30 < source_minimum:
         raise InsufficientSuitableFootage(
-            f"Insufficient suitable footage for a {int(options['duration'])} second edit: the source is only "
+            f"Insufficient suitable footage for a {int(source_minimum)} second edit: the source is only "
             f"{float(source_info['duration']):.1f} seconds long. Choose a shorter edit or change the edit focus."
         )
     if options.get("product_profile") == STORY_PRODUCT_PROFILE and not events:
@@ -6929,6 +7110,14 @@ def validate_duration_contract(plan: dict, music_duration: float | None = None) 
         errors.append("planned_duration_does_not_match_timeline")
     if "requested_duration" in plan and abs(requested - planned) > DURATION_TOLERANCE and not _active_short_draft(plan):
         errors.append("requested_duration_not_reached")
+    if str(plan.get("duration_mode") or "fixed").lower() == "adaptive":
+        duration_range = plan.get("duration_range") if isinstance(plan.get("duration_range"), dict) else {}
+        minimum = float(duration_range.get("min_seconds") or plan.get("duration_min_seconds") or STORY_MIN_DURATION_SECONDS)
+        maximum = float(duration_range.get("max_seconds") or plan.get("duration_max_seconds") or STORY_MAX_DURATION_SECONDS)
+        if planned < minimum - DURATION_TOLERANCE or planned > maximum + DURATION_TOLERANCE:
+            errors.append("adaptive_duration_out_of_range")
+        if timeline < minimum - DURATION_TOLERANCE or timeline > maximum + DURATION_TOLERANCE:
+            errors.append("adaptive_timeline_out_of_range")
     if music_duration is not None and plan.get("music_segment"):
         try:
             end = float((plan.get("music_segment") or {}).get("end") or 0)
@@ -9885,6 +10074,25 @@ def _caption_covers_speech_window(window: dict, phrases: list[dict]) -> tuple[bo
     return False, "uncovered"
 
 
+def _story_video_finish_filter(planned_duration: float, *, active_speaker_plan: bool = False,
+                               cinematic_story_plan: bool = True, planned_frames: int | None = None) -> str:
+    """Build the video tail while keeping Story endings source-natural.
+
+    Legacy shot-only modes retain their historical one-second safety tail and
+    fades. Cinematic Story has a frame-accounted timeline already, so neither
+    tpad nor a fade may manufacture a start/end boundary.
+    """
+    tail = "" if active_speaker_plan or cinematic_story_plan else "tpad=stop_mode=clone:stop_duration=1,"
+    if cinematic_story_plan:
+        frame_count = max(1, int(planned_frames or round(float(planned_duration) * FPS)))
+        finish = f"trim=end_frame={frame_count},setpts=PTS-STARTPTS"
+    else:
+        finish = "trim=duration={:.3f},setpts=PTS-STARTPTS".format(float(planned_duration))
+    if not active_speaker_plan and not cinematic_story_plan:
+        finish += f",fade=t=in:st=0:d=0.25,fade=t=out:st={max(0.0, float(planned_duration) - 0.25):.3f}:d=0.25"
+    return tail + finish
+
+
 def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict, output: Path,
                 captions_ass: Path | None = None, cancel=None) -> dict:
     errors = validate_plan(plan, float(plan.get("source_duration") or 0))
@@ -9909,9 +10117,14 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
     audio_ordinal = int((selected_audio or {}).get("audio_ordinal") or 0)
     _require_dialogue_and_captions(plan, options, captions_ass)
     planned_duration = float(plan.get("total_duration") or 0)
+    active_speaker_plan = bool(plan.get("active_speaker_vertical_required") or
+                               _is_active_speaker_vertical_story(options))
+    cinematic_story_plan = options.get("edit_mode") == "cinematic_story" and not active_speaker_plan
     cmd = ["ffmpeg", "-y", "-v", "error"]
     for seg in segments:
-        cmd += ["-ss", f"{float(seg['source_in']):.3f}", "-t", f"{float(seg['source_out']) - float(seg['source_in']):.3f}", "-i", str(source)]
+        source_span = max(0.0, float(seg["source_out"]) - float(seg["source_in"]))
+        input_margin = 0.25 if cinematic_story_plan else 0.0
+        cmd += ["-ss", f"{float(seg['source_in']):.3f}", "-t", f"{source_span + input_margin:.3f}", "-i", str(source)]
     music_index = len(segments)
     if music_path:
         # A finite input plus explicit silence padding avoids silently looping
@@ -9925,9 +10138,6 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
     audio_filter_parts = []
     crop_diagnostics = []
     effects_rows = []
-    active_speaker_plan = bool(plan.get("active_speaker_vertical_required") or
-                               _is_active_speaker_vertical_story(options))
-    cinematic_story_plan = options.get("edit_mode") == "cinematic_story" and not active_speaker_plan
     # Keep the legacy shot-only renderer compatible with persisted/test plans
     # that predate the source-bound Story visual contract.  New semantic Story
     # plans carry dialogue/role provenance and are held to the no-fallback
@@ -10151,8 +10361,11 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
         # boundary; without this filter concat can expose that tail at the
         # next timeline position.
         video_duration = max(0.0, float(seg["timeline_out"]) - float(seg["timeline_in"]))
+        segment_frames = max(1, int(seg.get("output_duration_frames") or round(video_duration * FPS)))
+        segment_trim = (f"trim=end_frame={segment_frames}" if cinematic_story_plan
+                        else f"trim=duration={video_duration:.3f}")
         video_chain = (f"[{i}:v]setpts=PTS/{speed:.5f},fps={FPS},settb=1/{FPS},"
-                       f"trim=duration={video_duration:.3f},setpts=N")
+                       f"{segment_trim},setpts=N")
         if safe_letterbox:
             # Keep the source aspect ratio but replace dominant black bars by
             # a blurred, dimmed version of the same frame.
@@ -10212,11 +10425,12 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
             out = f"vx{i}"
             filters.append(f"[{current}][{label}]concat=n=2:v=1:a=0,settb=1/{FPS},setpts=N[{out}]")
             current, accumulated = out, accumulated + length
-    tail = "" if active_speaker_plan else "tpad=stop_mode=clone:stop_duration=1,"
-    finish = "trim=duration={:.3f},setpts=PTS-STARTPTS".format(planned_duration)
-    if not active_speaker_plan:
-        finish += f",fade=t=in:st=0:d=0.25,fade=t=out:st={max(0.0, planned_duration - 0.25):.3f}:d=0.25"
-    filters.append(f"[{current}]{tail}{finish}[vout]")
+    finish = _story_video_finish_filter(planned_duration,
+                                         active_speaker_plan=active_speaker_plan,
+                                         cinematic_story_plan=cinematic_story_plan,
+                                         planned_frames=int((plan.get("semantic_timeline") or {}).get("total_frames") or
+                                                            round(planned_duration * FPS)))
+    filters.append(f"[{current}]{finish}[vout]")
     audio = None
     if audio_labels:
         audio = audio_labels[0][0]
@@ -10366,8 +10580,13 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
     graph_music_stem = output.parent / "music-component.wav"
     graph_music_only_reference = output.parent / "music-only-reference.wav"
     planned_duration = planned_duration or accumulated
-    cmd += ["-t", f"{planned_duration:.3f}", "-c:v", "libx264", "-preset", "medium", "-crf", "19", "-r", "30", "-pix_fmt", "yuv420p",
+    story_planned_frames = int((plan.get("semantic_timeline") or {}).get("total_frames") or
+                               round(planned_duration * FPS))
+    output_time_limit = [] if cinematic_story_plan else ["-t", f"{planned_duration:.3f}"]
+    cmd += output_time_limit + ["-c:v", "libx264", "-preset", "medium", "-crf", "19", "-r", "30", "-pix_fmt", "yuv420p",
             "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", "-color_range", "tv"]
+    if cinematic_story_plan:
+        cmd += ["-frames:v", str(story_planned_frames)]
     if audio:
         cmd += ["-c:a", "aac", "-b:a", "192k", "-ac", "2"]
     cmd += cinematic_finishing.ffmpeg_metadata_args(options.get("export_metadata") or {},
@@ -10394,8 +10613,12 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
             caption_cmd = ["ffmpeg", "-y", "-v", "error", "-i", str(render_output), "-vf", subtitle_filter,
                            "-map", "0:v:0", "-map", "0:a?", "-c:v", "libx264", "-preset", "medium", "-crf", "19",
                            "-pix_fmt", "yuv420p", "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", "-color_range", "tv",
-                           "-r", str(FPS), "-fps_mode", "cfr", "-t", f"{planned_duration:.3f}",
+                           "-r", str(FPS), "-fps_mode", "cfr",
                            "-c:a", "copy"]
+            if not cinematic_story_plan:
+                caption_cmd += ["-t", f"{planned_duration:.3f}"]
+            if cinematic_story_plan:
+                caption_cmd += ["-frames:v", str(story_planned_frames)]
             caption_cmd += cinematic_finishing.ffmpeg_metadata_args(options.get("export_metadata") or {},
                                                                       audio_language=options.get("audio_language") or options.get("caption_language") or "")
             caption_cmd += ["-movflags", "+faststart", str(candidate)]
@@ -10580,7 +10803,22 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
             raise RuntimeError("The selected music could not be confirmed in the rendered audio; the edit was not published as ready.")
         output_info = _probe(candidate)
         actual_duration = float(output_info.get("duration") or 0)
-        if not cinematic_contract.duration_matches(output_info.get("video_duration"), planned_duration, DURATION_TOLERANCE):
+        expected_video_frames = int((plan.get("semantic_timeline") or {}).get("total_frames") or 0)
+        actual_video_frames = int(output_info.get("video_frames") or 0)
+        frame_accounted = (not cinematic_story_plan or not expected_video_frames or
+                           actual_video_frames == expected_video_frames)
+        video_duration_matches = cinematic_contract.duration_matches(
+            output_info.get("video_duration"), planned_duration, DURATION_TOLERANCE)
+        # FFmpeg stream timestamps can describe the final frame as N-1/N at
+        # a boundary even when the encoded frame count is exact.  Story owns
+        # an integer-frame timeline, so an exact saved frame count is the
+        # authoritative duration evidence for this path.
+        if cinematic_story_plan and expected_video_frames:
+            if not frame_accounted:
+                raise RuntimeError(
+                    f"The video frame count does not match the edit timeline: "
+                    f"actual={actual_video_frames}, expected={expected_video_frames}.")
+        elif not video_duration_matches:
             raise RuntimeError("The video stream duration does not match the edit timeline.")
         if audio and not cinematic_contract.duration_matches(output_info.get("audio_duration"), planned_duration, DURATION_TOLERANCE):
             raise RuntimeError(f"The audio stream duration does not match the edit timeline: "
@@ -10757,6 +10995,8 @@ def _duration_summary(job: dict, plan: dict | None = None, gate: dict | None = N
     plan = plan if isinstance(plan, dict) else {}
     gate = gate if isinstance(gate, dict) else {}
     options = job.get("effective_options") or job.get("options") or {}
+    adaptive = str(plan.get("duration_mode") or options.get("duration_mode") or "fixed").lower() == "adaptive"
+    minimum_duration, maximum_duration = _story_duration_bounds({**options, **plan}) if adaptive else (None, None)
     requested = float(gate.get("requested_duration") or plan.get("requested_duration") or options.get("duration") or 0)
     planned = float(gate.get("planned_duration") or plan.get("total_duration") or 0)
     actual_value = gate.get("actual_duration")
@@ -10799,6 +11039,11 @@ def _duration_summary(job: dict, plan: dict | None = None, gate: dict | None = N
         available = None
         available_provenance = "NOT_MEASURED"
     return {"requested": round(requested, 3), "planned": round(planned, 3),
+            "adaptive": adaptive,
+            "duration_mode": "adaptive" if adaptive else "fixed",
+            "duration_range": {"min_seconds": minimum_duration, "max_seconds": maximum_duration}
+            if adaptive else None,
+            "duration_selection_reason": plan.get("duration_selection_reason") if adaptive else None,
             "actual": round(actual, 3) if actual is not None else None,
             "available": round(available, 3) if available is not None else None,
             "available_provenance": available_provenance,
@@ -12300,9 +12545,10 @@ def _build_compact_ai_payloads(job: dict, events: list[dict], options: dict,
     semantic_by_event = _semantic_block_by_event(blocks)
     candidates = _event_candidates(events, candidate_limit)
     if options.get("product_profile") == STORY_PRODUCT_PROFILE:
+        candidate_duration, candidate_bounds = _story_candidate_search_args(options)
         arcs = _story_conversation_arc_candidates(
-            events, blocks, float(options.get("duration") or 45), limit=48,
-            excluded_intervals=options.get("batch_excluded_source_intervals") or [])
+            events, blocks, candidate_duration, limit=48,
+            excluded_intervals=options.get("batch_excluded_source_intervals") or [], **candidate_bounds)
         arcs = _select_diverse_story_arcs(arcs, limit=12)
         chosen_ids = set()
         for arc, _report in arcs:
@@ -12743,8 +12989,9 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
             return {"status": "blocked", "calls": 0, "tokens": 0, "semantic": True,
                     "failure_kind": "LOCAL_CONVERSATION_NOT_READY",
                     "error": "No exact-duration connected conversation has passed the production planner; no AI request was made."}
+    candidate_duration, candidate_bounds = _story_candidate_search_args(options)
     if options.get("product_profile") == STORY_PRODUCT_PROFILE and not _story_conversation_arc_candidates(
-            events, semantic_blocks, float(options.get("duration") or 45), limit=1):
+            events, semantic_blocks, candidate_duration, limit=1, **candidate_bounds):
         return {"status": "blocked", "calls": 0, "tokens": 0, "failure_kind": "NO_DIALOGUE_CONTEXT",
                 "error": "No complete source-bound conversation was found; no AI request was made."}
     payloads = _build_compact_ai_payloads(job, events, options, music_analysis, music,
@@ -12919,9 +13166,10 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
         local_story_ids = []
         if options.get("edit_mode") == "cinematic_story" and not _is_active_speaker_vertical_story(options):
             if options.get("product_profile") == STORY_PRODUCT_PROFILE:
+                candidate_duration, candidate_bounds = _story_candidate_search_args(options)
                 arcs = _story_conversation_arc_candidates(
-                    events, semantic_blocks, float(options.get("duration") or 45), limit=48,
-                    excluded_intervals=options.get("batch_excluded_source_intervals") or [])
+                    events, semantic_blocks, candidate_duration, limit=48,
+                    excluded_intervals=options.get("batch_excluded_source_intervals") or [], **candidate_bounds)
                 arcs = _select_diverse_story_arcs(arcs, limit=12)
                 arcs.sort(key=lambda item: -sum(float(recs.get(value, {}).get("score", 0))
                                                for value in item[1].get("event_ids") or []) /
@@ -13400,6 +13648,14 @@ def quality_gate(plan: dict, output: Path, captions_timeline: Path | None = None
                                              _active_short_draft(plan))
     if not checks["requested_planned_duration"]:
         technical_errors.append("requested_vs_planned_duration")
+    if str(plan.get("duration_mode") or "fixed").lower() == "adaptive":
+        duration_range = plan.get("duration_range") if isinstance(plan.get("duration_range"), dict) else {}
+        minimum = float(duration_range.get("min_seconds") or STORY_MIN_DURATION_SECONDS)
+        maximum = float(duration_range.get("max_seconds") or STORY_MAX_DURATION_SECONDS)
+        checks["adaptive_duration_range"] = (minimum - DURATION_TOLERANCE <= planned_duration <=
+                                               maximum + DURATION_TOLERANCE)
+        if not checks["adaptive_duration_range"]:
+            technical_errors.append("adaptive_duration_out_of_range")
     if active_speaker_required and planned_duration < requested_duration - DURATION_TOLERANCE:
         non_blocking_diagnostics.append("strict_active_speaker_short_draft_below_requested_duration")
     checks["planned_timeline_duration"] = abs(planned_duration - timeline_duration) <= DURATION_TOLERANCE
@@ -13724,9 +13980,17 @@ def plan_only_gate(plan: dict, source_duration: float) -> dict:
     solver = plan.get("semantic_timeline") if isinstance(plan.get("semantic_timeline"), dict) else None
     if solver:
         expected_frames = int(round(requested * FPS))
+        adaptive = str(plan.get("duration_mode") or "fixed").lower() == "adaptive"
+        duration_range = plan.get("duration_range") if isinstance(plan.get("duration_range"), dict) else {}
+        minimum_frames = int(round(float(duration_range.get("min_seconds") or STORY_MIN_DURATION_SECONDS) * FPS))
+        maximum_frames = int(round(float(duration_range.get("max_seconds") or STORY_MAX_DURATION_SECONDS) * FPS))
         if solver.get("status") != "PASS":
             errors.extend(str(value) for value in solver.get("errors") or ["semantic_solver_blocked"])
-        if int(solver.get("target_frames") or 0) != expected_frames or int(solver.get("total_frames") or 0) != expected_frames:
+        solver_frames = int(solver.get("total_frames") or 0)
+        if (adaptive and not (minimum_frames <= solver_frames <= maximum_frames)):
+            errors.append("semantic_target_frames_out_of_range")
+        if ((not adaptive and int(solver.get("target_frames") or 0) != expected_frames) or
+                solver_frames != expected_frames):
             errors.append("semantic_target_frames")
         keys = []
         for interval in solver.get("source_intervals") or []:

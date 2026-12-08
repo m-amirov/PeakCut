@@ -55,7 +55,8 @@ check("translation helper has an English fallback", "UI_LOCALE === \"ru\"" in HT
 check("interface locale is separate from media language contracts", "ui_locale" in HTML and 'caption_language: "ru"' in HTML and "o_lang" in HTML)
 check("single cinematic profile", 'edit_mode: "cinematic_story", planning_mode: "stage6c5"' in HTML and
       'ai_mode: "enabled"' in HTML and 'music_source: "library"' in HTML)
-check("Cinematic Story UI defaults to the accepted V2 duration", 'id="ce_duration"><option>15</option><option>30</option><option selected>45</option>' in HTML)
+check("Cinematic Story UI uses adaptive duration", 'id="ce_duration" disabled' in HTML and "Автоматически (30–60 сек.)" in HTML and
+      'duration_mode: "adaptive", duration: 0' in HTML)
 check("Cinematic Story UI defaults to balanced music gain", 'music_volume_db: -5.5, ducking_depth_db: 6' in HTML)
 check("Russian dialogue and subtitles fixed", 'audio_mode: "dialogue_music", audio_language: "ru"' in HTML and
       'caption_mode: "all_dialogue", caption_language: "ru"' in HTML)

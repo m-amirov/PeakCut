@@ -78,6 +78,7 @@ def cinematic_music_preview(body: dict = Body(...)):
         # same way as upload so stale clients cannot preview removed modes and
         # mistake that response for a valid Story configuration.
         options = cinematic.normalize_options(cinematic.story_product_options(body if isinstance(body, dict) else {}))
+        minimum_duration, maximum_duration = cinematic._story_duration_bounds(options)
         music, reason, warnings = cinematic.choose_music(options, options["duration"], record_usage=False)
         if not music:
             return {"status": "original_audio" if options["music_source"] == "original_audio" else "music_required",
@@ -85,7 +86,11 @@ def cinematic_music_preview(body: dict = Body(...)):
         decoded = cinematic.verify_music_decode(Path(music["path"]))
         return {"status": "selected", "title": music.get("title") or Path(music["path"]).stem,
                 "track_id": music.get("track_id", ""), "duration": decoded.get("duration", 0),
-                "segment": {"start": options["music_start_offset"], "end": options["music_start_offset"] + options["duration"]},
+                "segment": {"start": options["music_start_offset"],
+                            "end": options["music_start_offset"] + maximum_duration,
+                            "min_end": options["music_start_offset"] + minimum_duration,
+                            "max_end": options["music_start_offset"] + maximum_duration,
+                            "duration_mode": options.get("duration_mode", "fixed")},
                 "reason": reason, "warnings": warnings}
     except (FileNotFoundError, ValueError, RuntimeError) as e:
         raise HTTPException(400, str(e))

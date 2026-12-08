@@ -100,7 +100,7 @@ CINEMATIC_DIRECTOR_SCHEMA = {
                     "block_id": {"type": "string"},
                     "phase": {"type": "string", "enum": ["hook", "build_up", "climax", "resolution"]},
                     "reason": {"type": "string"},
-                    "transition_reason": {"type": "string"},
+                    "transition_reason": {"type": "string", "maxLength": 160},
                     "required_dialogue_unit_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 32},
                     "dialogue_text": {"type": "string"},
                 },
@@ -130,16 +130,16 @@ CINEMATIC_DIRECTOR_TRANSPORT_SCHEMA = {
         "resolution", "caption_intent", "sequence",
     ],
     "properties": {
-        "theme": {"type": "string"},
-        "concept": {"type": "string"},
-        "emotional_direction": {"type": "string"},
-        "opening_hook": {"type": "string"},
-        "build_up": {"type": "string"},
-        "climax": {"type": "string"},
-        "resolution": {"type": "string"},
-        "caption_intent": {"type": "string"},
+        "theme": {"type": "string", "maxLength": 160},
+        "concept": {"type": "string", "maxLength": 200},
+        "emotional_direction": {"type": "string", "maxLength": 160},
+        "opening_hook": {"type": "string", "maxLength": 180},
+        "build_up": {"type": "string", "maxLength": 180},
+        "climax": {"type": "string", "maxLength": 180},
+        "resolution": {"type": "string", "maxLength": 180},
+        "caption_intent": {"type": "string", "maxLength": 180},
         "sequence": {
-            "type": "array",
+            "type": "array", "minItems": 1,
             "items": {
                 "type": "object", "additionalProperties": False,
                 "required": ["block_id", "phase", "reason", "transition_reason", "required_dialogue_unit_ids"],
@@ -147,7 +147,7 @@ CINEMATIC_DIRECTOR_TRANSPORT_SCHEMA = {
                     "block_id": {"type": "string"},
                     "phase": {"type": "string"},
                     "visual_role": {"type": "string", "enum": ["hook", "build", "escalation", "climax", "payoff", "resolution"]},
-                    "reason": {"type": "string"},
+                    "reason": {"type": "string", "maxLength": 160},
                     "transition_reason": {"type": "string"},
                     "required_dialogue_unit_ids": {"type": "array", "items": {"type": "string"}},
                 },
@@ -472,7 +472,7 @@ def retry_wait(e, attempt, timeout=None, max_attempts=TRIES):
 
 
 def ask_ai(prompt, schema=None, purpose="AI call", timeout=None, audio=None, temperature=0.4, cheap=False, images=None, audit=None,
-           model_override=None, max_output_tokens=None, max_attempts=None, structured_mode="auto"):
+           model_override=None, max_output_tokens=None, max_attempts=None, structured_mode="auto", reasoning=None):
     """Try each model in order, with retries for rate limits and overloads (see retry_wait).
     Returns (the answer, the model that gave it, tokens used) and notes the tokens in the usage record.
 
@@ -502,6 +502,8 @@ def ask_ai(prompt, schema=None, purpose="AI call", timeout=None, audio=None, tem
                         call_options["max_output_tokens"] = max_output_tokens
                     if structured_mode != "auto":
                         call_options["structured_mode"] = structured_mode
+                    if reasoning is not None:
+                        call_options["reasoning"] = reasoning
                     out, sent, wrote = ai.call(model, prompt, schema or SCHEMA, timeout, temperature,
                                                **call_options)
             except ai.Unreadable as e:       # it answered (and the tokens count), but the answer can't be used

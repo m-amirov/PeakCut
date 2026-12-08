@@ -37,6 +37,15 @@ class StoryProductTests(unittest.TestCase):
         self.assertTrue(o["effect_film_grain"])
         self.assertEqual(cinematic.normalize_options(o), o)
 
+    def test_explicit_audio_controls_and_batch_contract_are_preserved(self):
+        o = cinematic.normalize_options(cinematic.story_product_options({
+            "music_volume_db": -2.75, "ducking_depth_db": 8,
+            "batch_count": 3, "batch_index": 1, "batch_total": 3,
+        }))
+        self.assertEqual(o["music_volume_db"], -2.75)
+        self.assertEqual(o["ducking_depth_db"], 8.0)
+        self.assertEqual((o["batch_count"], o["batch_index"], o["batch_total"]), (3, 1, 3))
+
     def test_legacy_options_unchanged(self):
         o = cinematic.normalize_options({"edit_mode": "action_edit", "audio_mode": "music_only",
                                          "keep_original_dialogue": False})
@@ -75,6 +84,33 @@ class StoryProductTests(unittest.TestCase):
                 self.assertTrue(options["director_budget_permission"])
                 self.assertEqual(options["director_budget_usd"], 0.20)
             self.assertFalse(incoming.exists())
+
+    def test_public_upload_creates_independent_children_with_one_shared_budget(self):
+        with TemporaryDirectory() as tmp:
+            incoming = Path(tmp) / "incoming.mkv"
+            incoming.write_bytes(b"fixture")
+            from types import SimpleNamespace
+            created = []
+
+            def fake_create(_uid, _source, _filename, options):
+                created.append(options)
+                return {"id": f"child-{len(created)}"}
+
+            with patch.object(cinematic_api, "_cinematic_upload", return_value=incoming), \
+                 patch.object(cinematic_api.ctx, "uid", return_value="u_local"), \
+                 patch.object(cinematic_api.config, "user_dir", return_value=Path(tmp) / "user"), \
+                 patch.object(cinematic, "create_job", side_effect=fake_create), \
+                 patch.object(cinematic, "get_job", return_value=None):
+                response = cinematic_api.cinematic_upload_video(
+                    SimpleNamespace(filename="film.mkv"),
+                    '{"batch_count":3,"director_budget_usd":1.25,"ai_mode":"enabled"}')
+            self.assertEqual(response["status"], "queued")
+            self.assertEqual(response["created_count"], 3)
+            self.assertEqual(len(created), 3)
+            self.assertEqual({row["director_budget_usd"] for row in created}, {1.25})
+            self.assertEqual({row["batch_shared_ledger_path"] for row in created}, {created[0]["batch_shared_ledger_path"]})
+            self.assertEqual([row["batch_index"] for row in created], [0, 1, 2])
+            self.assertEqual([row["batch_total"] for row in created], [3, 3, 3])
 
     def test_music_preview_cannot_use_removed_public_modes(self):
         with patch.object(cinematic, "choose_music", return_value=(None, "", [])) as choose:

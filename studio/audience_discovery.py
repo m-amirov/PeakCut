@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import re
 
-VERSION = "audience-discovery-v1"
+VERSION = "audience-discovery-v1.1"
 
 SCORING_WEIGHTS = {
     "hook_strength": 0.20,

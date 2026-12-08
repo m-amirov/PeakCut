@@ -62,6 +62,91 @@ class AdaptiveDurationTests(unittest.TestCase):
         self.assertEqual(candidates[0][1]["complete_unit_count"], 3)
         self.assertEqual(candidates[0][1]["complete_unit_ids"], ["unit-0", "unit-1", "unit-2"])
 
+    def test_story_candidate_uses_canonical_unit_bounds_not_wide_event_envelope(self):
+        event = {"id": "event-wide", "start": 0.0, "end": 120.0,
+                 "dialogue": "wide technical event envelope"}
+        blocks = [{
+            "id": "block-wide", "source_event_id": "event-wide",
+            "dialogue_units": [{"id": f"unit-{index}", "start": start, "end": end,
+                                 "complete": True, "text": f"turn {index}"}
+                                for index, (start, end) in enumerate(((10.0, 20.0),
+                                                                       (21.0, 31.0),
+                                                                       (32.0, 42.0)))]
+        }]
+
+        candidates = cinematic._story_conversation_arc_candidates(
+            [event], blocks, None, limit=4, min_duration=30.0, max_duration=60.0)
+        self.assertTrue(candidates)
+        report = candidates[0][1]
+        self.assertEqual((report["source_start"], report["source_end"]), (10.0, 42.0))
+        self.assertEqual((report["story_start"], report["story_end"]), (10.0, 42.0))
+        self.assertEqual((report["technical_event_reserve"]["start"],
+                          report["technical_event_reserve"]["end"]), (0.0, 120.0))
+        self.assertEqual([row["unit_id"] for row in report["required_dialogue_unit_intervals"]],
+                         ["unit-0", "unit-1", "unit-2"])
+
+    def test_story_dedup_ignores_overlapping_technical_reserve_for_independent_scenes(self):
+        events = [
+            {"id": "event-a", "start": 0.0, "end": 120.0},
+            {"id": "event-b", "start": 0.0, "end": 120.0},
+        ]
+        blocks = [{
+            "id": "block-a", "source_event_id": "event-a",
+            "dialogue_units": [{"id": f"unit-a-{index}", "start": start, "end": end,
+                                 "complete": True, "text": f"scene A turn {index}"}
+                                for index, (start, end) in enumerate(((0.0, 10.0),
+                                                                       (11.0, 21.0),
+                                                                       (22.0, 32.0)))]
+        }, {
+            "id": "block-b", "source_event_id": "event-b",
+            "dialogue_units": [{"id": f"unit-b-{index}", "start": start, "end": end,
+                                 "complete": True, "text": f"scene B turn {index}"}
+                                for index, (start, end) in enumerate(((70.0, 80.0),
+                                                                       (81.0, 91.0),
+                                                                       (92.0, 102.0)))]
+        }]
+
+        rows = cinematic._story_conversation_arc_candidates(
+            events, blocks, None, limit=None, min_duration=30.0, max_duration=60.0)
+        selected = cinematic._select_diverse_story_arcs(rows, limit=2)
+        self.assertEqual(len(selected), 2)
+        self.assertEqual([row[1]["source_start"] for row in selected], [0.0, 70.0])
+
+    def test_story_does_not_bridge_unrelated_clusters_across_long_gap(self):
+        events = [
+            {"id": "event-left", "start": 0.0, "end": 20.0},
+            {"id": "event-right", "start": 40.0, "end": 60.0},
+        ]
+        blocks = [{
+            "id": "block-left", "source_event_id": "event-left",
+            "dialogue_units": [{"id": "unit-left-0", "start": 0.0, "end": 8.0,
+                                 "complete": True, "text": "left one"},
+                                {"id": "unit-left-1", "start": 9.0, "end": 18.0,
+                                 "complete": True, "text": "left two"}],
+        }, {
+            "id": "block-right", "source_event_id": "event-right",
+            "dialogue_units": [{"id": "unit-right-0", "start": 40.0, "end": 48.0,
+                                 "complete": True, "text": "right one"}],
+        }]
+
+        candidates = cinematic._story_conversation_arc_candidates(
+            events, blocks, None, limit=None, min_duration=30.0, max_duration=60.0)
+        self.assertFalse(candidates)
+
+    def test_legacy_split_unit_membership_is_canonical_and_unique(self):
+        shared = {"id": "unit-shared", "start": 10.0, "end": 20.0,
+                  "complete": True, "text": "one complete utterance"}
+        blocks = [
+            {"id": "block-owner", "source_event_id": "event-a",
+             "source_event_ids": ["event-a", "event-b"], "dialogue_units": [dict(shared)]},
+            {"id": "block-continuation", "source_event_id": "event-b",
+             "dialogue_units": [dict(shared)]},
+        ]
+
+        by_event = cinematic._story_complete_units_by_event(blocks)
+        self.assertEqual([unit["id"] for unit in by_event["event-a"]], ["unit-shared"])
+        self.assertEqual([unit["id"] for unit in by_event["event-b"]], ["unit-shared"])
+
     def test_story_solver_aggregates_legacy_event_blocks_without_losing_units(self):
         event = {"id": "event-legacy", "start": 0.0, "end": 50.0}
         blocks = [{

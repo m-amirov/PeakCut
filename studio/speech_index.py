@@ -122,7 +122,7 @@ def _read_index(path: Path) -> dict | None:
 
 
 def full_source_index_proof(index: dict, expected_metadata: dict | None = None,
-                            source_sha256: str = "") -> dict | None:
+                            source_sha256: str = "", coverage_report: dict | None = None) -> dict | None:
     """Return source-wide coverage evidence, or ``None`` for an unsafe index.
 
     A directory name, file size, or word count is not a completeness proof.
@@ -170,10 +170,33 @@ def full_source_index_proof(index: dict, expected_metadata: dict | None = None,
         if 0 <= start < end:
             ranges.append((start, min(duration, end)))
     merged = source_intervals(ranges, duration)
-    if len(merged) != 1:
-        return None
-    covered_start, covered_end = merged[0]
-    if covered_start > 0.01 or covered_end < duration - FULL_SOURCE_TAIL_TOLERANCE_SECONDS:
+    covered_start = merged[0][0] if merged else None
+    covered_end = merged[-1][1] if merged else None
+    active_ranges_cover_source = (len(merged) == 1 and covered_start <= 0.01 and
+                                  covered_end >= duration - FULL_SOURCE_TAIL_TOLERANCE_SECONDS)
+    vad_report_proves_source = False
+    if not active_ranges_cover_source and scope == "full_source_vad" and isinstance(coverage_report, dict):
+        report_metadata = coverage_report.get("metadata") if isinstance(coverage_report.get("metadata"), dict) else {}
+        coverage = coverage_report.get("coverage") if isinstance(coverage_report.get("coverage"), dict) else {}
+        try:
+            vad_checked = float(coverage_report.get("vad_checked_seconds") or 0)
+            report_duration = float(coverage_report.get("source_duration_seconds") or 0)
+            requested_windows = int(coverage.get("requested_windows") or 0)
+            completed_windows = int(coverage.get("completed_windows") or 0)
+        except (TypeError, ValueError):
+            vad_checked, report_duration = 0.0, 0.0
+            requested_windows, completed_windows = 0, 0
+        vad_report_proves_source = (
+            coverage_report.get("status") == "complete" and
+            str(coverage_report.get("search_scope") or "").lower() == "full_source_vad" and
+            (not report_metadata or report_metadata == metadata) and
+            abs(report_duration - duration) <= 0.01 and
+            bool(coverage.get("complete")) and requested_windows > 0 and
+            completed_windows == requested_windows and
+            vad_checked >= duration - FULL_SOURCE_TAIL_TOLERANCE_SECONDS)
+        if vad_report_proves_source:
+            covered_start, covered_end = 0.0, duration
+    if not active_ranges_cover_source and not vad_report_proves_source:
         return None
     stats = index.get("stats") if isinstance(index.get("stats"), dict) else {}
     if stats.get("hypothesis_count") not in (None, len(index["hypotheses"])):
@@ -185,11 +208,13 @@ def full_source_index_proof(index: dict, expected_metadata: dict | None = None,
     return {"scope": scope, "source_duration_seconds": duration,
             "covered_start_seconds": covered_start, "covered_end_seconds": covered_end,
             "covered_seconds": round(covered_end - covered_start, 3),
-            "completed_windows": completed_windows, "total_windows": total_windows}
+            "completed_windows": completed_windows, "total_windows": total_windows,
+            "coverage_proof": "full_source_vad_report" if vad_report_proves_source else "hypothesis_union"}
 
 
 def load_full_source_index(root: Path, metadata: dict | None = None,
-                           source_sha256: str = "", preferred_path: Path | None = None) -> tuple[Path, dict] | None:
+                           source_sha256: str = "", preferred_path: Path | None = None,
+                           coverage_report: dict | None = None) -> tuple[Path, dict] | None:
     """Find a compatible complete source-wide index without using word count as proof."""
     root = Path(root)
     expected_hash = str(source_sha256 or (metadata or {}).get("source_sha256") or "")
@@ -210,7 +235,8 @@ def load_full_source_index(root: Path, metadata: dict | None = None,
         index = _read_index(path)
         if index is None:
             continue
-        if full_source_index_proof(index, expected_metadata=metadata, source_sha256=expected_hash):
+        if full_source_index_proof(index, expected_metadata=metadata, source_sha256=expected_hash,
+                                   coverage_report=coverage_report):
             try:
                 modified_ns = path.stat().st_mtime_ns
             except OSError:

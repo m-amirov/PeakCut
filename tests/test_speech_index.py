@@ -189,6 +189,30 @@ class SpeechIndexTests(unittest.TestCase):
             self.assertEqual(path.name, "speech-index-stage6e1-ffffffffffffffffffffffff.json")
             self.assertEqual(data["search_scope"], "full_source")
 
+    def test_full_source_vad_proof_uses_complete_vad_coverage_not_speech_hypothesis_union(self):
+        metadata = {"source_sha256": "source", "audio_track_id": "track", "language": "ru",
+                    "model": {"model_id": "test-model"},
+                    "algorithm_version": speech_index.ALGORITHM_VERSION,
+                    "word_normalisation_version": speech_index.WORD_NORMALISATION_VERSION,
+                    "cache_key": "test-cache"}
+        index = speech_index.build_index(
+            metadata, "film.mkv", 1000.0,
+            [_hypothesis("speech", 100.0, 110.0, [_word("word", 101, 102)])])
+        index["search_scope"] = "full_source_vad"
+        index["build"] = {"status": "complete", "completed_windows": 1,
+                           "total_windows": 1, "failures": []}
+        report = {"status": "complete", "search_scope": "full_source_vad",
+                  "metadata": metadata, "source_duration_seconds": 1000.0,
+                  "vad_checked_seconds": 999.0,
+                  "coverage": {"requested_windows": 1, "completed_windows": 1,
+                               "complete": True}}
+        self.assertIsNone(speech_index.full_source_index_proof(index, expected_metadata=metadata))
+        proof = speech_index.full_source_index_proof(
+            index, expected_metadata=metadata, coverage_report=report)
+        self.assertIsNotNone(proof)
+        self.assertEqual(proof["coverage_proof"], "full_source_vad_report")
+        self.assertEqual(proof["covered_seconds"], 1000.0)
+
     def test_no_asr_words_remain_unverified_and_no_boundary_is_invented(self):
         index = speech_index.build_index({"cache_key": "k"}, "film.mkv", 5,
                                          [_hypothesis("silent", 0, 5, [], status="unverified")])

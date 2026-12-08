@@ -88,6 +88,36 @@ class SpeechActivityTests(unittest.TestCase):
 
 
 class NarrativeFirstTests(unittest.TestCase):
+    def test_partial_semantic_cache_is_not_full_source_evidence(self):
+        partial = {
+            "version": stage6d.SEMANTIC_VERSION,
+            "blocks": [{"id": "block-1"}],
+            "source_sha256": "a" * 64,
+        }
+        self.assertFalse(cinematic._full_source_semantic_cache_is_valid(partial, "a" * 64))
+        malformed = {**partial, "semantic_scope": cinematic.FULL_SOURCE_SEMANTIC_SCOPE,
+                     "semantic_provenance": {"source_sha256": "a" * 64},
+                     "speech_index_reference": {"full_source_search": True},
+                     "event_count": "not-a-number", "scene_count": 1,
+                     "complete_unit_count": 1}
+        self.assertFalse(cinematic._full_source_semantic_cache_is_valid(malformed, "a" * 64))
+
+        full = {
+            "version": f"{stage6d.SEMANTIC_VERSION}-source-cache-1",
+            "semantic_scope": cinematic.FULL_SOURCE_SEMANTIC_SCOPE,
+            "source_sha256": "a" * 64,
+            "scene_count": 2,
+            "event_count": 2,
+            "complete_unit_count": 1,
+            "blocks": [{"id": "block-1"}],
+            "semantic_provenance": {"source_sha256": "a" * 64},
+            "speech_index_reference": {
+                "full_source_search": True,
+                "metadata": {"source_sha256": "a" * 64},
+            },
+        }
+        self.assertTrue(cinematic._full_source_semantic_cache_is_valid(full, "a" * 64))
+
     def test_semantic_provenance_changes_when_asr_or_vad_changes(self):
         base = stage6e.semantic_provenance(
             source_sha256="a" * 64,

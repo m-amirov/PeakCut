@@ -46,6 +46,9 @@ STORY_MIN_DURATION_SECONDS = 30.0
 STORY_MAX_DURATION_SECONDS = 60.0
 STORY_MIN_FRAMES = int(round(STORY_MIN_DURATION_SECONDS * FPS))
 STORY_MAX_FRAMES = int(round(STORY_MAX_DURATION_SECONDS * FPS))
+STORY_MAX_UNPROVEN_DIALOGUE_GAP_SECONDS = 12.0
+FULL_SOURCE_SEMANTIC_CACHE_FILE = "semantic-blocks-source.json"
+FULL_SOURCE_SEMANTIC_SCOPE = "full_source_semantic"
 # This is an output-evidence floor, not a discovery or Active Speaker search
 # limit.  A shorter source fragment cannot provide a stable decoded-face and
 # caption/audio-overlap observation in the strict vertical deliverable.
@@ -1856,7 +1859,9 @@ def _read_existing_dialogue(job: dict) -> list[dict]:
         context = _speech_job_context(job, source=Path(str(job.get("source_path") or "")), need_hash=True)
         if context is not None:
             _source_info, track, language, metadata = context
-            found = speech_index.load_full_source_index(root, metadata=metadata)
+            found = speech_index.load_full_source_index(
+                root, metadata=metadata,
+                coverage_report=_json_read(root / "dialogue-search.json", {}))
             if found:
                 return _canonical_words(found[1].get("words"))
 
@@ -2108,14 +2113,15 @@ def _discover_full_source_dialogue(source: Path, output_dir: Path, source_info: 
     except InterruptedError:
         raise Cancelled()
     metadata = speech_index.cache_metadata(source_sha, track, language, transcribe.model_provenance(language))
-    full_found = speech_index.load_full_source_index(output_dir, metadata=metadata)
+    cached = _json_read(cache_path, {})
+    full_found = speech_index.load_full_source_index(
+        output_dir, metadata=metadata, coverage_report=cached)
     if full_found:
         options["_speech_index_reference"] = _speech_index_reference(
             full_found[0], full_found[1], full_found[1].get("search_scope") or "full_source")
         return _canonical_words(full_found[1].get("words"))
     found = speech_index.load_matching_index(output_dir, metadata)
     previous = found[1] if found else None
-    cached = _json_read(cache_path, {})
     if (previous and isinstance(cached, dict) and cached.get("version") == "cinematic-dialogue-search-2"
             and cached.get("metadata") == metadata and cached.get("status") == "complete"):
         ranges = [tuple(row) for row in cached.get("search_ranges") or []]
@@ -2558,6 +2564,86 @@ def _story_complete_units(blocks: list[dict]) -> list[dict]:
     return out
 
 
+def _full_source_semantic_cache_is_valid(payload: dict | None, source_sha256: str = "",
+                                         source_dir: Path | None = None) -> bool:
+    """Accept only an explicitly source-wide semantic artifact.
+
+    ``semantic-blocks.json`` is also used for a selected plan, so its block
+    count alone cannot prove source-wide coverage.  The dedicated artifact
+    carries scope, source provenance and a reference to a completed full
+    speech index; a partial/legacy plan cache fails closed here.
+    """
+    if not isinstance(payload, dict) or payload.get("semantic_scope") != FULL_SOURCE_SEMANTIC_SCOPE:
+        return False
+    expected = str(source_sha256 or "").lower()
+    recorded = str(payload.get("source_sha256") or "").lower()
+    if expected and recorded != expected:
+        return False
+    blocks = payload.get("blocks")
+    provenance = payload.get("semantic_provenance")
+    speech_ref = payload.get("speech_index_reference")
+    try:
+        event_count = int(payload.get("event_count") or 0)
+        scene_count = int(payload.get("scene_count") or 0)
+        complete_unit_count = int(payload.get("complete_unit_count") or 0)
+    except (TypeError, ValueError):
+        return False
+    if (not isinstance(blocks, list) or not blocks or
+            not isinstance(provenance, dict) or provenance.get("source_sha256") != recorded or
+            not isinstance(speech_ref, dict) or speech_ref.get("full_source_search") is not True or
+            event_count <= 0 or scene_count <= 0 or complete_unit_count <= 0):
+        return False
+    if source_dir is None:
+        return True
+    metadata = speech_ref.get("metadata") if isinstance(speech_ref.get("metadata"), dict) else None
+    if not metadata:
+        return False
+    found = speech_index.load_full_source_index(
+        source_dir, metadata=metadata,
+        coverage_report=_json_read(source_dir / "dialogue-search.json", {}))
+    return bool(found)
+
+
+def _write_full_source_semantic_cache(job: dict, source_info: dict, scenes: list[dict],
+                                     events: list[dict], blocks: list[dict], dialogue: list[dict],
+                                     options: dict) -> dict:
+    """Persist source-wide semantic coverage separately from the selected plan."""
+    reference = options.get("_speech_index_reference") if isinstance(options, dict) else None
+    reference = reference if isinstance(reference, dict) else {}
+    index_path = Path(str(reference.get("path") or "")) if reference.get("path") else None
+    index_data = _json_read(index_path, {}) if index_path and index_path.is_file() else {}
+    metadata = reference.get("metadata") if isinstance(reference.get("metadata"), dict) else None
+    coverage_root = index_path.parent if index_path else Path(str(job.get("dir") or ""))
+    if not speech_index.full_source_index_proof(
+            index_data, expected_metadata=metadata,
+            coverage_report=_json_read(coverage_root / "dialogue-search.json", {})):
+        return {"status": "NOT_AVAILABLE", "reason": "complete_full_source_speech_index_required"}
+    source_sha = str((metadata or {}).get("source_sha256") or job.get("source_sha256") or "").lower()
+    provenance = cinematic_stage6e.semantic_provenance(
+        source_sha256=source_sha, asr_reference=reference,
+        vad_reference=options.get("_speech_activity_map_reference"), scenes=scenes, events=events)
+    units = _story_complete_units(blocks)
+    speech_reference = {key: reference.get(key) for key in (
+        "version", "metadata", "word_count", "word_fingerprint", "source_duration_seconds",
+        "speech_search_scope", "full_source_search", "scene_index_version") if reference.get(key) is not None}
+    payload = {
+        "version": f"{SEMANTIC_VERSION}-source-cache-1",
+        "semantic_scope": FULL_SOURCE_SEMANTIC_SCOPE,
+        "source_sha256": source_sha,
+        "source_duration_seconds": round(float(source_info.get("duration") or 0), 3),
+        "scene_count": len(scenes or []), "event_count": len(events or []),
+        "dialogue_word_count": len(dialogue or []), "complete_unit_count": len(units),
+        "block_count": len(blocks or []), "speech_index_reference": speech_reference,
+        "semantic_provenance": provenance, "blocks": blocks or [],
+        "dialogue_units": units,
+    }
+    _json_write(_job_file(job, FULL_SOURCE_SEMANTIC_CACHE_FILE), payload)
+    return {"status": "PASS", "semantic_scope": FULL_SOURCE_SEMANTIC_SCOPE,
+            "source_sha256": source_sha, "scene_count": len(scenes or []),
+            "event_count": len(events or []), "complete_unit_count": len(units),
+            "artifact": FULL_SOURCE_SEMANTIC_CACHE_FILE}
+
+
 _STORY_DIALOGUE_CUES = {
     "question": (re.compile(r"[?？]"), 0.55),
     "surprise": (re.compile(r"[!！]|\b(?:ого|ой|вау|wow|не думал|не ожидал|серьезно|правда)\b", re.I), 0.45),
@@ -2625,7 +2711,7 @@ def _story_conversation_content(blocks: list[dict], unit_block_ids: list[str], b
 
 
 def _story_conversation_arc_candidates(events: list[dict], blocks: list[dict], duration: float | None,
-                                       limit: int = 12, excluded_intervals=None,
+                                       limit: int | None = 12, excluded_intervals=None,
                                        min_duration: float | None = None,
                                        max_duration: float | None = None) -> list[tuple[list[dict], dict]]:
     """Rank bounded contiguous conversations for the existing Stage 6D solver.
@@ -2673,6 +2759,15 @@ def _story_conversation_arc_candidates(events: list[dict], blocks: list[dict], d
             units = sorted(units_by_id.values(), key=lambda row: float(row.get("start") or 0))
             if len(units) < 3:
                 continue
+            unit_gaps = [max(0.0, float(following.get("start") or 0) -
+                             float(current.get("end") or 0))
+                         for current, following in zip(units, units[1:])]
+            max_dialogue_gap = max(unit_gaps or [0.0])
+            if max_dialogue_gap > STORY_MAX_UNPROVEN_DIALOGUE_GAP_SECONDS:
+                # A long unanalysed/speech-free interval is not a story
+                # connection.  Start a later candidate from the next event
+                # instead of bridging it merely to reach 30--60 seconds.
+                break
             first = float(units[0].get("start") or 0)
             last = float(units[-1].get("end") or first)
             speech = sum(max(0.0, float(unit.get("end") or 0) - float(unit.get("start") or 0))
@@ -2694,9 +2789,15 @@ def _story_conversation_arc_candidates(events: list[dict], blocks: list[dict], d
                 continue
             unit_block_ids = [unit_owner_by_id.get(str(unit_id), "") for unit_id in units_by_id]
             content = _story_conversation_content(blocks, unit_block_ids, block_by_id)
+            active_event_indexes = [index for index in range(left, right + 1)
+                                    if units_by_event.get(str(events[index].get("id")))]
+            if not active_event_indexes:
+                continue
+            active_right = max(active_event_indexes)
+            selected_events = events[left:active_right + 1]
             audience = audience_discovery.diagnostics(
                 (unit.get("text") for unit in units),
-                event_ids=[event.get("id") for event in events[left:right + 1]],
+                event_ids=[event.get("id") for event in selected_events],
                 source_start=first,
                 source_end=last,
             )
@@ -2709,38 +2810,89 @@ def _story_conversation_arc_candidates(events: list[dict], blocks: list[dict], d
                 speech_density = speech / max(0.001, span)
                 score = min(3.0, speech_density * 3.0)
                 score += min(1.5, len(units) * 0.08)
-                score += content["score"]
-                score += min(2.5, audience["score"] * 0.5)
+                # Transcript regexes are weak local evidence.  Cap their
+                # contribution and give the ordered setup/payoff proxy an
+                # equal bounded reserve so repeated questions, profanity or
+                # cue-heavy text cannot dominate the source-bound ranking.
+                content_contribution = min(2.5, max(0.0, content["score"] * 0.15))
+                audience_contribution = min(2.5, max(0.0, audience["score"]))
+                score += content_contribution
+                score += audience_contribution
                 score -= max(0.0, span - lower_bound) * 0.012
             else:
                 score = (min(speech, target) / target) * 4.0
                 score -= abs(speech - target) / target * 2.2
                 score -= max(0.0, span - target) / target * 1.5
                 score += min(1.5, len(units) * 0.08)
-                score += min(3.0, max(-3.0, content["score"] * 0.25))
-                score += min(2.5, audience["score"] * 0.5)
+                content_contribution = min(3.0, max(-3.0, content["score"] * 0.25))
+                audience_contribution = min(2.5, max(0.0, audience["score"] * 0.5))
+                score += content_contribution
+                score += audience_contribution
                 score -= max(0, right - left - 12) * 0.015
             key = (round(score, 6), round(content["score"], 6), round(min(speech, target), 6),
                    round(audience["score"], 6), -round(span, 6), -left)
             content["audience"] = audience
-            ranked[(left, right)] = (key, left, right, units, speech, span, content)
+            ranked[(left, active_right)] = (key, left, active_right, units, speech, span,
+                                             content, max_dialogue_gap,
+                                             content_contribution, audience_contribution)
             if ((not adaptive and span >= target + 45.0 and speech >= target * 0.75) or
                     (adaptive and span >= upper_bound)):
                 break
     candidates = []
-    for _key, left, right, units, speech, span, content in sorted(
-            ranked.values(), key=lambda row: row[0], reverse=True)[:max(1, int(limit or 1))]:
+    ordered_ranked = sorted(ranked.values(), key=lambda row: row[0], reverse=True)
+    if limit is not None:
+        ordered_ranked = ordered_ranked[:max(1, int(limit or 1))]
+    for _key, left, right, units, speech, span, content, max_dialogue_gap, content_contribution, audience_contribution in ordered_ranked:
         selected = events[left:right + 1]
+        unit_intervals = [{"unit_id": str(unit.get("id")),
+                           "start": round(float(unit.get("start") or 0), 3),
+                           "end": round(float(unit.get("end") or 0), 3),
+                           "kind": "complete_canonical_dialogue_unit"}
+                          for unit in units]
+        story_start = min((row["start"] for row in unit_intervals), default=0.0)
+        story_end = max((row["end"] for row in unit_intervals), default=story_start)
+        technical_start = min((float(row.get("start") or 0) for row in selected), default=story_start)
+        technical_end = max((float(row.get("end") or 0) for row in selected), default=story_end)
+        audience = content["audience"]
+        source_text = " ".join(str(unit.get("text") or "").strip() for unit in units).strip()
         candidates.append((selected, {
             "status": "PASS", "event_ids": [str(row.get("id")) for row in selected],
-            "source_start": round(float(selected[0].get("start") or 0), 3),
-            "source_end": round(float(selected[-1].get("end") or 0), 3),
+            # source_start/source_end are canonical story bounds.  The event
+            # envelope is retained separately as technical reserve and must
+            # not participate in deduplication or editorial claims.
+            "source_start": round(story_start, 3), "source_end": round(story_end, 3),
+            "story_start": round(story_start, 3), "story_end": round(story_end, 3),
             "complete_unit_ids": [str(unit.get("id")) for unit in units],
             "complete_unit_count": len(units),
             "speech_seconds": round(speech, 3), "source_span_seconds": round(span, 3),
+            "required_dialogue_unit_intervals": unit_intervals,
+            "selected_source_intervals": [dict(row) for row in unit_intervals],
+            "necessary_context": {"status": "NOT_INFERRED", "source_intervals": []},
+            "technical_event_reserve": {
+                "status": "TECHNICAL_ONLY", "start": round(technical_start, 3),
+                "end": round(technical_end, 3),
+                "event_ids": [str(row.get("id")) for row in selected],
+                "reason": "event grouping and canonical-unit membership; not story evidence",
+            },
+            "planned_natural_duration_seconds": round(span, 3),
             "content_score": content["score"], "content_features": content["features"],
             "content_feature_types": content["feature_types"],
-            "audience_discovery": content["audience"],
+            "content_contribution": round(content_contribution, 4),
+            "audience_score": audience.get("score", 0.0),
+            "audience_score_origin": audience.get("evidence_type") or "local_heuristic",
+            "audience_contribution": round(audience_contribution, 4),
+            "rank_score": round(float(_key[0]), 4),
+            "audience_discovery": audience,
+            "hook": list(audience.get("hook_evidence") or []),
+            "setup_payoff": list(audience.get("patterns") or []),
+            "category": list(audience.get("categories") or []),
+            "content_summary": source_text[:600],
+            "missing_context": audience.get("missing_context") or "not_inferred_by_local_heuristic",
+            "evidence_limitations": [
+                "audience_score_is_local_heuristic",
+                "artistic_acceptance_requires_independent_review",
+            ],
+            "max_dialogue_gap_seconds": round(max_dialogue_gap, 3),
             "method": ("contiguous_event_window_complete_canonical_units_content_ranked_adaptive_natural_bounds"
                         if adaptive else
                         "contiguous_event_window_complete_canonical_units_content_ranked")}))
@@ -2759,20 +2911,25 @@ def _select_diverse_story_arcs(arcs: list[tuple[list[dict], dict]], limit: int =
     # score order so one strong local cluster cannot hide later source arcs.
     ordered = list(arcs or [])
     selected = []
+
+    def story_interval(report: dict) -> tuple[float, float]:
+        try:
+            start = float(report.get("story_start", report.get("source_start")) or 0)
+            end = float(report.get("story_end", report.get("source_end", start)) or start)
+        except (TypeError, ValueError):
+            return 0.0, 0.0
+        return start, max(start, end)
+
     for candidate in ordered:
         _events, report = candidate
-        event_ids = {str(value) for value in (report.get("event_ids") or []) if value}
-        start = float(report.get("source_start") or 0)
-        end = float(report.get("source_end") or start)
-        span = max(0.001, end - start)
+        start, end = story_interval(report)
+        unit_ids = {str(value) for value in (report.get("complete_unit_ids") or []) if value}
         overlaps = False
         for _chosen_events, chosen_report in selected:
-            chosen_ids = {str(value) for value in (chosen_report.get("event_ids") or []) if value}
-            chosen_start = float(chosen_report.get("source_start") or 0)
-            chosen_end = float(chosen_report.get("source_end") or chosen_start)
+            chosen_start, chosen_end = story_interval(chosen_report)
             overlap = max(0.0, min(end, chosen_end) - max(start, chosen_start))
-            event_overlap = len(event_ids & chosen_ids) / max(1, min(len(event_ids), len(chosen_ids)))
-            if overlap > 0.001 or event_overlap >= 0.50:
+            chosen_units = {str(value) for value in (chosen_report.get("complete_unit_ids") or []) if value}
+            if overlap > 0.001 or (unit_ids and chosen_units and unit_ids & chosen_units):
                 overlaps = True
                 break
         if overlaps:
@@ -5173,7 +5330,8 @@ def _active_speaker_index_input(options: dict) -> tuple[dict | list | None, Path
         expected_metadata = search_report["metadata"]
     if root is not None and root.is_dir():
         found = speech_index.load_full_source_index(root, metadata=expected_metadata,
-                                                    preferred_path=reference_path)
+                                                    preferred_path=reference_path,
+                                                    coverage_report=search_report)
         if found:
             return found[1], found[0]
     candidates = []
@@ -5183,7 +5341,8 @@ def _active_speaker_index_input(options: dict) -> tuple[dict | list | None, Path
         candidates.extend(sorted(root.rglob("speech-index-stage6e1-*.json")))
     for path in candidates:
         data = _json_read(path, None)
-        if speech_index.full_source_index_proof(data, expected_metadata=expected_metadata):
+        if speech_index.full_source_index_proof(data, expected_metadata=expected_metadata,
+                                                coverage_report=search_report):
             return data, path
     explicit = options.get("_active_speaker_speech_index")
     if isinstance(explicit, dict) and speech_index.full_source_index_proof(explicit):
@@ -5785,18 +5944,12 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
     conversation_candidates = []
     story_semantic_source_blocks = semantic_blocks
     if local_story:
-        candidate_limit = max(96, int(options.get("batch_total") or 1) * 16)
-        # A production batch must be able to reach the next complete
-        # conversation after the first children reserve their source ranges.
-        # The candidate builder is already bounded by the event window; this
-        # larger local catalog only prevents a long top-ranked conversation
-        # from hiding shorter fitting arcs needed by later batch children.
-        if int(options.get("batch_total") or 1) > 1:
-            candidate_limit = max(candidate_limit, 512)
         candidate_pool = _story_conversation_arc_candidates(
             events, semantic_blocks,
             None if adaptive_story else story_source_target_duration,
-            limit=candidate_limit,
+            # Build the source-wide pool before diversity admission.  The
+            # final Top-N cap belongs after canonical interval deduplication.
+            limit=None,
             excluded_intervals=options.get("batch_excluded_source_intervals") or [],
             min_duration=(minimum_duration * story_playback_speed if adaptive_story else None),
             max_duration=(maximum_duration * story_playback_speed if adaptive_story else None))
@@ -5815,8 +5968,9 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
                          maximum_duration * story_playback_speed + (1.0 / FPS)])
         if len(fitting_pool) >= max(1, int(options.get("batch_total") or 1)):
             candidate_pool = fitting_pool
-        conversation_candidates = _select_diverse_story_arcs(
-            candidate_pool, limit=max(12, int(options.get("batch_total") or 1)))
+        catalog_candidates = _select_diverse_story_arcs(
+            candidate_pool, limit=max(15, int(options.get("batch_total") or 1)))
+        conversation_candidates = list(catalog_candidates)
         batch_index = max(0, int(options.get("batch_index") or 0))
         if batch_index and len(conversation_candidates) > batch_index:
             # Keep the selected story first so the existing bounded solver
@@ -5835,16 +5989,21 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
                 "requested_duration_seconds": duration,
                 "ranked_candidate_count": len(candidate_pool),
                 "fitting_candidate_count": len(fitting_pool),
-                "selected_candidate_count": len(conversation_candidates),
+                "distinct_candidate_count": len(catalog_candidates),
+                "selected_candidate_count": len(catalog_candidates),
                 "batch_index": batch_index,
                 "batch_total": int(options.get("batch_total") or 1),
                 "excluded_source_intervals": options.get("batch_excluded_source_intervals") or [],
                 "selected": [
                     {key: report.get(key) for key in (
-                        "event_ids", "source_start", "source_end", "speech_seconds",
-                        "source_span_seconds", "complete_unit_count", "content_score",
-                        "method")}
-                    for _events, report in conversation_candidates
+                        "event_ids", "source_start", "source_end", "story_start", "story_end",
+                        "technical_event_reserve", "required_dialogue_unit_intervals",
+                        "selected_source_intervals", "speech_seconds", "source_span_seconds",
+                        "planned_natural_duration_seconds", "complete_unit_count", "content_score",
+                        "content_contribution", "audience_score", "audience_score_origin",
+                        "audience_contribution", "rank_score", "hook", "setup_payoff", "category",
+                        "content_summary", "missing_context", "evidence_limitations", "method")}
+                    for _events, report in catalog_candidates
                 ],
             })
         saved_block_ids = [str(value) for value in (options.get("_saved_story_block_ids") or []) if value]
@@ -7408,14 +7567,18 @@ def _extract_selected_words(source: Path, plan: dict, options: dict, job: dict, 
     if reference_path and reference_path.is_file():
         reference_data = _json_read(reference_path, None)
         expected_metadata = reference.get("metadata") if isinstance(reference.get("metadata"), dict) else None
-        if speech_index.full_source_index_proof(reference_data, expected_metadata=expected_metadata):
+        if speech_index.full_source_index_proof(
+                reference_data, expected_metadata=expected_metadata,
+                coverage_report=_json_read(reference_path.parent / "dialogue-search.json", {})):
             return _canonical_words(reference_data.get("words") or []), "explicit_full_source_speech_index", warnings
     # A compatible complete source-wide index is immutable evidence.  It has
     # priority over the bounded caption cache and is never rebuilt in place.
     context = _speech_job_context(job, source=source, options=options, need_hash=True)
     if context is not None:
         _source_info, _track, _language, metadata = context
-        full_found = speech_index.load_full_source_index(Path(job.get("dir") or ""), metadata=metadata)
+        full_found = speech_index.load_full_source_index(
+            Path(job.get("dir") or ""), metadata=metadata,
+            coverage_report=_json_read(_job_file(job, "dialogue-search.json"), {}))
         if full_found:
             index_path, index_data = full_found
             options["_speech_index_reference"] = _speech_index_reference(
@@ -7482,7 +7645,9 @@ def _extract_selected_words(source: Path, plan: dict, options: dict, job: dict, 
         context = _speech_job_context(job, source=source, options=options, need_hash=True)
         if context is not None:
             _source_info, track, _language, metadata = context
-            found = speech_index.load_full_source_index(Path(job.get("dir") or ""), metadata=metadata)
+            found = speech_index.load_full_source_index(
+                Path(job.get("dir") or ""), metadata=metadata,
+                coverage_report=_json_read(_job_file(job, "dialogue-search.json"), {}))
             if found:
                 index_path, index_data = found
                 options["_speech_index_reference"] = {
@@ -7602,7 +7767,9 @@ def _extract_selected_words(source: Path, plan: dict, options: dict, job: dict, 
     context = _speech_job_context(job, source=source, options=options, need_hash=True)
     if context is not None:
         source_info, audio_track, language, metadata = context
-        full_found = speech_index.load_full_source_index(Path(job.get("dir") or ""), metadata=metadata)
+        full_found = speech_index.load_full_source_index(
+            Path(job.get("dir") or ""), metadata=metadata,
+            coverage_report=_json_read(_job_file(job, "dialogue-search.json"), {}))
         if full_found:
             index_path, index_data = full_found
             options["_speech_index_reference"] = _speech_index_reference(
@@ -7619,7 +7786,9 @@ def _extract_selected_words(source: Path, plan: dict, options: dict, job: dict, 
         full_search = _json_read(_job_file(job, "dialogue-search.json"), {})
         if (isinstance(full_search, dict) and full_search.get("version") == "cinematic-dialogue-search-2"
                 and full_search.get("metadata") == metadata):
-            prior = speech_index.load_full_source_index(Path(job["dir"]), metadata=metadata)
+            prior = speech_index.load_full_source_index(
+                Path(job["dir"]), metadata=metadata,
+                coverage_report=full_search)
             if prior:
                 merged = {str(row["window_id"]): row for row in prior[1].get("hypotheses") or []
                           if isinstance(row, dict) and row.get("window_id")}
@@ -9111,7 +9280,9 @@ def _preplan_dialogue_context(source: Path, scenes: list[dict], options: dict, j
     found_index = None
     if context is not None:
         _source_info, _track, _language, metadata = context
-        found_index = speech_index.load_full_source_index(Path(job.get("dir") or ""), metadata=metadata)
+        found_index = speech_index.load_full_source_index(
+            Path(job.get("dir") or ""), metadata=metadata,
+            coverage_report=_json_read(_job_file(job, "dialogue-search.json"), {}))
     if found_index:
         index_path, canonical_index = found_index
         refreshed = _canonical_words(canonical_index.get("words"))
@@ -9179,7 +9350,9 @@ def _preplan_dialogue_context(source: Path, scenes: list[dict], options: dict, j
     # closed instead of reusing an old activity map.
     if context is not None:
         source_info, track, _language, metadata = context
-        found_index = speech_index.load_full_source_index(Path(job.get("dir") or ""), metadata=metadata)
+        found_index = speech_index.load_full_source_index(
+            Path(job.get("dir") or ""), metadata=metadata,
+            coverage_report=_json_read(_job_file(job, "dialogue-search.json"), {}))
         if found_index:
             index_path, canonical_index = found_index
             options.setdefault("_speech_index_reference", {
@@ -11931,13 +12104,22 @@ def _seed_source_analysis_cache(job: dict) -> dict | None:
     source_dir = Path(str(source_job.get("dir") or ""))
     copied = []
     artifact_refs = []
-    for name in ("scene-analysis.json", "event-analysis.json", "semantic-blocks.json", "music-analysis.json",
+    for name in ("scene-analysis.json", "event-analysis.json", "music-analysis.json",
                  "dialogue-search.json", "analysis-provenance.json"):
         source = source_dir / name
         if source.is_file():
             _link_source_bound(source, _job_file(job, name))
             copied.append(name)
             artifact_refs.append(_source_artifact_reference(source, source_job, name))
+    semantic_source = source_dir / FULL_SOURCE_SEMANTIC_CACHE_FILE
+    semantic_source_payload = _json_read(semantic_source, {})
+    semantic_source_reused = _full_source_semantic_cache_is_valid(
+        semantic_source_payload, str(job.get("source_sha256") or source_job.get("source_sha256") or ""),
+        source_dir=source_dir)
+    if semantic_source_reused:
+        _link_source_bound(semantic_source, _job_file(job, FULL_SOURCE_SEMANTIC_CACHE_FILE))
+        copied.append(FULL_SOURCE_SEMANTIC_CACHE_FILE)
+        artifact_refs.append(_source_artifact_reference(semantic_source, source_job, FULL_SOURCE_SEMANTIC_CACHE_FILE))
     speech_index_copied = False
     source_speech_index = _compatible_source_speech_index(
         source_dir, str(job.get("source_sha256") or source_job.get("source_sha256") or ""))
@@ -11959,7 +12141,9 @@ def _seed_source_analysis_cache(job: dict) -> dict | None:
     source_hash = str(source_job.get("source_sha256") or job.get("source_sha256") or "")
     job["source_cache"] = {"status": "REUSED_ANALYSIS", "source_job_id": source_job.get("id"),
                             "source_sha256": source_hash, "files": copied, "new_paid_ai_calls": 0,
-                            "response_reused": False, "artifact_references": artifact_refs}
+                            "response_reused": False, "artifact_references": artifact_refs,
+                            "semantic_coverage": ("REUSED_FULL_SOURCE" if semantic_source_reused else
+                                                   "NOT_REUSED_PARTIAL_OR_UNAVAILABLE")}
     _json_write(_job_file(job, "cache-reuse.json"), job["source_cache"])
     _json_write(_job_file(job, "source-artifact-references.json"), {"version": 1, "source_sha256": source_hash,
                                                                        "artifacts": artifact_refs})
@@ -13351,9 +13535,9 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
             if options.get("product_profile") == STORY_PRODUCT_PROFILE:
                 candidate_duration, candidate_bounds, _speed = _story_ai_candidate_search_args(options, semantic_blocks)
                 arcs = _story_conversation_arc_candidates(
-                    events, semantic_blocks, candidate_duration, limit=48,
+                    events, semantic_blocks, candidate_duration, limit=None,
                     excluded_intervals=options.get("batch_excluded_source_intervals") or [], **candidate_bounds)
-                arcs = _select_diverse_story_arcs(arcs, limit=12)
+                arcs = _select_diverse_story_arcs(arcs, limit=15)
                 arcs.sort(key=lambda item: -sum(float(recs.get(value, {}).get("score", 0))
                                                for value in item[1].get("event_ids") or []) /
                           max(1, len(item[1].get("event_ids") or [])))
@@ -14491,7 +14675,11 @@ def _run_job(job: dict):
                 # dependent semantic blocks must still reflect the current
                 # event/ASR input rather than a stale cached list.
                 ai_notes["semantic_blocks"] = semantic_blocks
+            full_source_semantic_cache = _write_full_source_semantic_cache(
+                job, source_info, scenes, events, semantic_blocks, dialogue, options)
             _json_write(_job_file(job, "semantic-blocks.json"), {"version": cinematic_stage6d.SEMANTIC_VERSION,
+                                                                  "semantic_scope": "selected_director_or_plan",
+                                                                  "source_semantic_cache": full_source_semantic_cache,
                                                                   "blocks": ai_notes.get("semantic_blocks") or semantic_blocks,
                                                                   "dialogue_units": [unit for block in (ai_notes.get("semantic_blocks") or semantic_blocks)
                                                                                      for unit in (block.get("dialogue_units") or [])],
@@ -14514,6 +14702,7 @@ def _run_job(job: dict):
             if options.get("edit_mode") == "cinematic_story" and isinstance(plan.get("semantic_blocks"), list):
                 _json_write(_job_file(job, "semantic-blocks.json"), {
                     "version": cinematic_stage6d.SEMANTIC_VERSION,
+                    "semantic_scope": "selected_plan",
                     "blocks": plan.get("semantic_blocks") or [],
                     "dialogue_units": [unit for block in (plan.get("semantic_blocks") or [])
                                        for unit in (block.get("dialogue_units") or [])],
@@ -14662,7 +14851,12 @@ def _run_job(job: dict):
                 options["_active_speaker_semantic_blocks"] = semantic_blocks
                 options["_active_speaker_index"] = _ensure_active_speaker_index(
                     source, source_info, scenes, events, options, cancel=cancelled)
+            full_source_semantic_cache = _write_full_source_semantic_cache(
+                job, source_info, scenes, events, semantic_blocks, dialogue, options)
             _json_write(_job_file(job, "semantic-blocks.json"), {"version": cinematic_stage6d.SEMANTIC_VERSION,
+                                                                  "semantic_scope": (FULL_SOURCE_SEMANTIC_SCOPE
+                                                                                     if full_source_semantic_cache.get("status") == "PASS"
+                                                                                     else "unverified_plan_input"),
                                                                   "blocks": semantic_blocks,
                                                                   "dialogue_units": [unit for block in semantic_blocks
                                                                                      for unit in (block.get("dialogue_units") or [])]})
@@ -14808,6 +15002,7 @@ def _run_job(job: dict):
             if options.get("semantic_director_v3"):
                 _json_write(_job_file(job, "semantic-blocks.json"), {
                     "version": cinematic_stage6d.SEMANTIC_VERSION,
+                    "semantic_scope": "selected_director_or_plan",
                     "blocks": ai_notes.get("semantic_blocks") or semantic_blocks,
                     "dialogue_units": [unit for block in (ai_notes.get("semantic_blocks") or semantic_blocks)
                                        for unit in (block.get("dialogue_units") or [])],
@@ -14829,6 +15024,7 @@ def _run_job(job: dict):
             if options.get("edit_mode") == "cinematic_story" and isinstance(plan.get("semantic_blocks"), list):
                 _json_write(_job_file(job, "semantic-blocks.json"), {
                     "version": cinematic_stage6d.SEMANTIC_VERSION,
+                    "semantic_scope": "selected_plan",
                     "blocks": plan.get("semantic_blocks") or [],
                     "dialogue_units": [unit for block in (plan.get("semantic_blocks") or [])
                                        for unit in (block.get("dialogue_units") or [])],

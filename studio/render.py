@@ -222,10 +222,10 @@ def _key(word):
     return re.sub(r"[^a-z0-9']", "", word.lower())
 
 
-def _groups(words, per):
+def _groups(words, per, max_chars=16):
     out, cur = [], []
     for w in words:
-        if cur and (len(cur) >= per or sum(len(x["w"]) for x in cur) + len(w["w"]) > 16
+        if cur and (len(cur) >= per or sum(len(x["w"]) + 1 for x in cur) + len(w["w"]) > max_chars
                     or w["s"] - cur[-1]["e"] > 0.45 or cur[-1]["w"][-1:] in ".?!"):
             out.append(cur)
             cur = []
@@ -432,7 +432,8 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     inside = sorted((w for w in inside if w["w"]), key=lambda w: w["s"])
     for i, w in enumerate(inside[:-1]):
         w["e"] = max(w["s"], min(w["e"], inside[i + 1]["s"]))
-    groups = _groups(inside, st["per"])
+    # Russian dialogue needs slightly more room than short highlight captions.
+    groups = _groups(inside, max(st["per"], 5), max_chars=28) if script == "ru" else _groups(inside, st["per"])
     if script in SCRIPT_FONTS:                           # a whole line at a time: the word being said in its colour
         for gi, g in enumerate(groups):
             g_start = max(0.0, g[0]["s"] - start)

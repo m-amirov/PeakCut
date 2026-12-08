@@ -231,6 +231,31 @@ class CinematicAIPayloadTests(unittest.TestCase):
         self.assertNotIn("json_schema", seen[0]["response_format"])
         self.assertEqual(ai.last_usage()["structured_output_mode"], "json_object")
 
+    def test_director_request_uses_strict_schema_completion_budget_and_reasoning_cap(self):
+        response = {"theme": "Theme", "concept": "Concept", "emotional_direction": "Tension",
+                    "opening_hook": "Hook", "build_up": "Build", "climax": "Climax",
+                    "resolution": "End", "caption_intent": "Caption", "sequence": []}
+
+        class Reply:
+            status_code = 200
+            text = ""
+
+            def json(self):
+                return {"id": "req-director", "choices": [{"message": {"content": json.dumps(response)},
+                         "finish_reason": "stop"}], "usage": {"prompt_tokens": 10, "completion_tokens": 5}}
+
+        seen = []
+        with patch("studio.ai.provider", return_value="openrouter"), \
+             patch("studio.ai.base_url", return_value="https://openrouter.ai/api/v1"), \
+             patch("studio.ai.key", return_value="test-key"), \
+             patch("studio.ai.httpx.post", side_effect=lambda url, **kwargs: (seen.append(kwargs["json"]) or Reply())):
+            ai.call("google/gemini-3.1-pro-preview", "compact", brain.CINEMATIC_DIRECTOR_TRANSPORT_SCHEMA,
+                    max_output_tokens=4096, structured_mode="json_schema",
+                    reasoning={"max_tokens": 512, "exclude": True})
+        self.assertEqual(seen[0]["max_completion_tokens"], 4096)
+        self.assertEqual(seen[0]["reasoning"], {"max_tokens": 512, "exclude": True})
+        self.assertEqual(seen[0]["response_format"]["type"], "json_schema")
+
     def test_json_object_http_400_is_not_retried(self):
         class Reply:
             status_code = 400

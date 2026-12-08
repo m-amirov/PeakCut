@@ -27,7 +27,7 @@ import soundfile as sf
 from . import ai_budget, config, ctx, load, media
 from . import (cinematic_contract, cinematic_stage6c, cinematic_stage6d, cinematic_stage6e,
                cinematic_ai, cinematic_audio, cinematic_recovery, cinematic_stage6f, cinematic_finishing,
-               cinematic_active_speaker, speech_activity, speech_index, speech_vad, light_uniquization)
+               cinematic_active_speaker, speech_activity, speech_index, speech_vad, light_uniquization, caption_display)
 
 
 ANALYZER_VERSION = "cinematic-audio-1"
@@ -131,14 +131,20 @@ DEFAULT_OPTIONS = {
     "publication_metadata": {},
     "discovery_model": "google/gemini-3.1-flash-lite",
     "director_model": "google/gemini-3.1-pro-preview",
-    # Narrative Director is fail-closed by default.  The ordinary UI keeps
-    # this at zero until the user explicitly enables a bounded live request.
-    "director_budget_usd": 0.0,
+    # The public Cinematic Story default is $0.20.  A zero budget remains an
+    # explicit opt-in for fully local generation and is preserved by parsing.
+    "director_budget_usd": 0.20,
     "director_budget_permission": False,
     "director_retry_attempts": 3,
     "ai_output_token_limit": 2048,
     "ai_discovery_output_token_limit": 1024,
     "ai_director_output_token_limit": 2048,
+    "batch_count": 1,
+    "batch_id": "",
+    "batch_index": 0,
+    "batch_total": 1,
+    "batch_excluded_source_intervals": [],
+    "batch_shared_ledger_path": "",
     "caption_mode": "all_dialogue",
     "caption_style": "cinematic",
     "caption_language": "ru",
@@ -741,17 +747,31 @@ def story_product_options(options: dict | None) -> dict:
     preset = str(raw.get("visual_preset") or "natural_cinematic")
     if preset not in STORY_PRODUCT_PRESETS:
         preset = "natural_cinematic"
-    choice = {key: raw[key] for key in ("duration", "music_track_id",
+    choice = {key: raw[key] for key in ("duration", "music_track_id", "director_budget_usd",
+                                        "director_budget_permission", "ai_mode", "batch_count",
+                                        "batch_id", "batch_index", "batch_total",
+                                        "batch_excluded_source_intervals", "batch_shared_ledger_path",
                                         "caption_style", "caption_color", "caption_highlight_color",
-                                        "caption_size", "caption_position", "effects_intensity_percent")
+                                        "caption_size", "caption_position", "effects_intensity_percent",
+                                        "audio_mode", "audio_track_index", "speech_volume_db", "music_volume_db",
+                                        "ducking_depth_db", "ducking_attack_ms", "ducking_release_ms")
               if key in raw}
+    requested_budget = raw["director_budget_usd"] if "director_budget_usd" in raw else 0.20
+    # Historical callers that did not expose a budget still get the public
+    # Story+AI profile.  The current UI sends the budget explicitly, so its
+    # $0.00 local-only choice is preserved.
+    requested_ai_mode = raw.get("ai_mode") if "director_budget_usd" in raw else None
     choice.update({
         "product_profile": STORY_PRODUCT_PROFILE, "mirror_video": True,
         "edit_mode": "cinematic_story", "planning_mode": "stage6c5",
         "semantic_director_v3": False, "semantic_director_only": False,
-        "ai_director_required": False, "ai_mode": "enabled", "ai_scene_selector": True,
-        "director_budget_usd": 0.20, "director_budget_permission": raw.get("director_budget_permission") is True,
+        "ai_director_required": False, "ai_mode": requested_ai_mode or "enabled", "ai_scene_selector": True,
+        # Preserve an explicitly entered amount, including 0.00.  The old
+        # literal here silently discarded every UI value except the default.
+        "director_budget_usd": requested_budget,
+        "director_budget_permission": raw.get("director_budget_permission") is True,
         "director_retry_attempts": 1, "edit_focus": "auto", "edit_focus_text": "",
+        "ai_director_output_token_limit": raw.get("ai_director_output_token_limit", 4096),
         "narrative_context_policy": "allow_dialogue_context",
         # Existing neutral internal scoring profile. The conversation and AI
         # choose content; the user does not choose a theme.
@@ -762,8 +782,11 @@ def story_product_options(options: dict | None) -> dict:
         "transition_style": "auto", "speed_ramp": False,
         "keep_original_dialogue": True, "audio_ducking": True,
         "audio_mode": "dialogue_music", "audio_language": "ru", "audio_track_index": -1,
-        "speech_volume_db": 0.0, "music_volume_db": -5.5, "ducking_depth_db": 6.0,
-        "ducking_attack_ms": 80, "ducking_release_ms": 350,
+        "speech_volume_db": raw.get("speech_volume_db", 0.0),
+        "music_volume_db": raw.get("music_volume_db", -5.5),
+        "ducking_depth_db": raw.get("ducking_depth_db", 6.0),
+        "ducking_attack_ms": raw.get("ducking_attack_ms", 80),
+        "ducking_release_ms": raw.get("ducking_release_ms", 350),
         "caption_mode": "all_dialogue", "caption_language": "ru",
         "publication_metadata": {"enabled": True}, "export_metadata": {"language": "ru"},
     })
@@ -863,10 +886,22 @@ def normalize_options(options: dict | None) -> dict:
             raise ValueError("The cinematic AI model name is not valid.")
         out[key] = model
     try:
-        out["director_budget_usd"] = max(0.0, min(0.20, float(out.get("director_budget_usd") or 0.0)))
-    except (TypeError, ValueError):
-        raise ValueError("Director budget must be a number between 0 and 0.20 USD.")
+        out["director_budget_usd"] = ai_budget.parse_budget_usd(
+            out.get("director_budget_usd") if out.get("director_budget_usd") is not None else 0.0,
+            field="Director budget")
+    except ValueError:
+        raise
     out["director_budget_permission"] = bool(out.get("director_budget_permission"))
+    try:
+        out["batch_count"] = max(1, min(10, int(out.get("batch_count") or 1)))
+        out["batch_index"] = max(0, int(out.get("batch_index") or 0))
+        out["batch_total"] = max(1, min(10, int(out.get("batch_total") or out["batch_count"] or 1)))
+    except (TypeError, ValueError):
+        raise ValueError("The number of Cinematic Stories must be a whole number from 1 to 10.")
+    out["batch_id"] = str(out.get("batch_id") or "")[:80]
+    out["batch_shared_ledger_path"] = str(out.get("batch_shared_ledger_path") or "")[:400]
+    if not isinstance(out.get("batch_excluded_source_intervals"), list):
+        out["batch_excluded_source_intervals"] = []
     try:
         out["director_retry_attempts"] = max(1, min(3, int(out.get("director_retry_attempts") or 3)))
         legacy_limit = max(256, min(4096, int(out.get("ai_output_token_limit") or 2048)))
@@ -2486,7 +2521,7 @@ def _story_conversation_content(blocks: list[dict], unit_block_ids: list[str], b
 
 
 def _story_conversation_arc_candidates(events: list[dict], blocks: list[dict], duration: float,
-                                       limit: int = 12) -> list[tuple[list[dict], dict]]:
+                                       limit: int = 12, excluded_intervals=None) -> list[tuple[list[dict], dict]]:
     """Rank bounded contiguous conversations for the existing Stage 6D solver.
 
     This is a local editorial search, not a second semantic solver.  It ranks
@@ -2503,10 +2538,27 @@ def _story_conversation_arc_candidates(events: list[dict], blocks: list[dict], d
                         if unit.get("complete") and unit.get("id")}
     ranked = {}
     target = max(1.0, float(duration or 0))
+    excluded = []
+    for row in excluded_intervals or []:
+        if not isinstance(row, dict):
+            continue
+        try:
+            left, right = float(row.get("start")), float(row.get("end"))
+        except (TypeError, ValueError):
+            continue
+        if right > left:
+            excluded.append((left, right))
     for left in range(len(events)):
         units_by_id = {}
         for right in range(left, min(len(events), left + 24)):
             event = events[right]
+            if excluded and any(float(event.get("end") or 0) > start and float(event.get("start") or 0) < end
+                                for start, end in excluded):
+                # Do not let a candidate that starts before an already used
+                # interval bridge through it into a later story.  The source
+                # interval exclusion is an editorial boundary, not merely a
+                # penalty applied after the candidate has been built.
+                break
             block = owner_by_event.get(str(event.get("id"))) or {}
             for unit in block.get("dialogue_units") or []:
                 if unit.get("complete") and unit.get("id"):
@@ -2562,8 +2614,60 @@ def _story_conversation_arc_candidates(events: list[dict], blocks: list[dict], d
     return candidates
 
 
-def _story_conversation_arc(events: list[dict], blocks: list[dict], duration: float) -> tuple[list[dict], dict]:
-    candidates = _story_conversation_arc_candidates(events, blocks, duration, limit=1)
+def _select_diverse_story_arcs(arcs: list[tuple[list[dict], dict]], limit: int = 12) -> list[tuple[list[dict], dict]]:
+    """Keep high-scoring complete conversations while suppressing one local cluster.
+
+    The score remains the primary order.  A candidate is admitted when it
+    contributes a materially different source interval and event run; if the
+    source genuinely contains only one usable conversation, the remaining
+    top-ranked candidates are retained as a truthful fallback.
+    """
+    ordered = list(arcs or [])[:max(1, int(limit or 1)) * 4]
+    selected = []
+    deferred = []
+    for candidate in ordered:
+        _events, report = candidate
+        event_ids = {str(value) for value in (report.get("event_ids") or []) if value}
+        start = float(report.get("source_start") or 0)
+        end = float(report.get("source_end") or start)
+        span = max(0.001, end - start)
+        overlaps = False
+        for _chosen_events, chosen_report in selected:
+            chosen_ids = {str(value) for value in (chosen_report.get("event_ids") or []) if value}
+            chosen_start = float(chosen_report.get("source_start") or 0)
+            chosen_end = float(chosen_report.get("source_end") or chosen_start)
+            overlap = max(0.0, min(end, chosen_end) - max(start, chosen_start))
+            event_overlap = len(event_ids & chosen_ids) / max(1, min(len(event_ids), len(chosen_ids)))
+            if overlap >= min(span, max(2.0, span * 0.30)) or event_overlap >= 0.50:
+                overlaps = True
+                break
+        if overlaps:
+            deferred.append(candidate)
+        else:
+            selected.append(candidate)
+        if len(selected) >= max(1, int(limit or 1)):
+            break
+    if len(selected) < max(1, int(limit or 1)):
+        for candidate in deferred:
+            if candidate not in selected:
+                selected.append(candidate)
+            if len(selected) >= max(1, int(limit or 1)):
+                break
+    return selected
+
+
+def _story_conversation_arc(events: list[dict], blocks: list[dict], duration: float,
+                            options: dict | None = None) -> tuple[list[dict], dict]:
+    options = options if isinstance(options, dict) else {}
+    candidates = _story_conversation_arc_candidates(
+        events, blocks, duration, limit=24,
+        excluded_intervals=options.get("batch_excluded_source_intervals") or [])
+    candidates = _select_diverse_story_arcs(candidates, limit=24)
+    ordinal = max(0, int(options.get("batch_index") or 0))
+    if ordinal and len(candidates) <= ordinal:
+        return [], {"status": "NOT_FOUND", "reason": "no unused compact complete dialogue window",
+                    "requested_batch_index": ordinal, "available_distinct_arcs": len(candidates)}
+    candidates = candidates[ordinal:ordinal + 1] if ordinal else candidates[:1]
     if not candidates:
         return [], {"status": "NOT_FOUND", "reason": "no compact complete dialogue window"}
     return candidates[0]
@@ -4253,7 +4357,7 @@ def _select_event_arc(events: list[dict], notes: dict | None, duration: float, o
                 semantic_event_order[str(event_id)] = rank
     mode = str(options.get("edit_mode") or "cinematic_story")
     if mode == "cinematic_story" and options.get("_cinematic_story_local_selection"):
-        conversation, report = _story_conversation_arc(events, semantic_blocks or blocks, duration)
+        conversation, report = _story_conversation_arc(events, semantic_blocks or blocks, duration, options)
         if conversation:
             return conversation, "Contiguous complete conversation selected locally from canonical speech.", "local_conversation"
     if mode == "character_edit":
@@ -5383,7 +5487,7 @@ def _make_active_speaker_plan(source: Path, source_info: dict, scenes: list[dict
 def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], events: list[dict], options: dict,
                         music: dict | None, music_analysis: dict | None, reason: str, warnings: list[str],
                         semantic_notes: dict | None, _planning_diagnostics: dict | None = None,
-                        cancel=None, progress=None, search_limits=None) -> dict:
+                        cancel=None, progress=None, search_limits=None, job: dict | None = None) -> dict:
     requested_duration = float(options["duration"])
     if _is_active_speaker_vertical_story(options):
         return _make_active_speaker_plan(source, source_info, scenes, events, options, music, music_analysis,
@@ -5429,7 +5533,51 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
     conversation_candidates = []
     story_semantic_source_blocks = semantic_blocks
     if local_story:
-        conversation_candidates = _story_conversation_arc_candidates(events, semantic_blocks, duration, limit=12)
+        candidate_pool = _story_conversation_arc_candidates(
+            events, semantic_blocks, duration,
+            limit=max(96, int(options.get("batch_total") or 1) * 16),
+            excluded_intervals=options.get("batch_excluded_source_intervals") or [])
+        # A local Story solver must retain every selected complete dialogue
+        # unit.  Prefer candidate windows whose canonical speech already fits
+        # inside the requested duration; an overlong window cannot become
+        # valid by trimming a spoken unit and otherwise starves the exact
+        # frame search of later source-bound stories.
+        fitting_pool = [candidate for candidate in candidate_pool
+                        if float(candidate[1].get("speech_seconds") or 0) <= duration + (1.0 / FPS)]
+        if len(fitting_pool) >= max(1, int(options.get("batch_total") or 1)):
+            candidate_pool = fitting_pool
+        conversation_candidates = _select_diverse_story_arcs(
+            candidate_pool, limit=max(12, int(options.get("batch_total") or 1)))
+        batch_index = max(0, int(options.get("batch_index") or 0))
+        if batch_index and len(conversation_candidates) > batch_index:
+            # Keep the selected story first so the existing bounded solver
+            # fallback can still try the remaining diverse candidates if its
+            # exact frame target is not reachable.
+            conversation_candidates = (
+                conversation_candidates[batch_index:batch_index + 1] +
+                conversation_candidates[:batch_index] +
+                conversation_candidates[batch_index + 1:])
+        if job and job.get("dir"):
+            _json_write(_job_file(job, "story-candidate-catalog.json"), {
+                "version": "cinematic-story-candidate-catalog-1",
+                "status": "MEASURED",
+                "scope": "top_ranked_bounded_source_conversations_before_solver",
+                "source_duration_seconds": round(float(source_info.get("duration") or 0), 3),
+                "requested_duration_seconds": duration,
+                "ranked_candidate_count": len(candidate_pool),
+                "fitting_candidate_count": len(fitting_pool),
+                "selected_candidate_count": len(conversation_candidates),
+                "batch_index": batch_index,
+                "batch_total": int(options.get("batch_total") or 1),
+                "excluded_source_intervals": options.get("batch_excluded_source_intervals") or [],
+                "selected": [
+                    {key: report.get(key) for key in (
+                        "event_ids", "source_start", "source_end", "speech_seconds",
+                        "source_span_seconds", "complete_unit_count", "content_score",
+                        "method")}
+                    for _events, report in conversation_candidates
+                ],
+            })
         saved_block_ids = [str(value) for value in (options.get("_saved_story_block_ids") or []) if value]
         if saved_block_ids:
             owner_by_event = _semantic_block_by_event(semantic_blocks)
@@ -6183,7 +6331,8 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
         retry_diagnostics["beat_alignment_loss"] = round(max(0.0, _selection_capacity(shots, options, include_transitions=False) - rendered), 3)
         retry_diagnostics["beat_sync_attempt_duration"] = round(rendered, 3)
         return _make_semantic_plan(source, source_info, scenes, events, {**options, "beat_sync": False},
-                                   music, music_analysis, reason, retry_warnings, semantic_notes, retry_diagnostics)
+                                   music, music_analysis, reason, retry_warnings, semantic_notes, retry_diagnostics,
+                                   job=job)
     segments, rendered = [], 0.0
     recommendations = _validated_event_recommendations(semantic_notes, events)
     for index, shot in enumerate(selected_shots):
@@ -6332,7 +6481,8 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
         retry_diagnostics["beat_alignment_loss"] = round(max(0.0, _selection_capacity(shots, options, include_transitions=False) - timeline_duration), 3)
         retry_diagnostics["beat_sync_attempt_duration"] = round(timeline_duration, 3)
         return _make_semantic_plan(source, source_info, scenes, events, {**options, "beat_sync": False},
-                                   music, music_analysis, reason, retry_warnings, semantic_notes, retry_diagnostics)
+                                   music, music_analysis, reason, retry_warnings, semantic_notes, retry_diagnostics,
+                                   job=job)
     if timeline_duration < duration - DURATION_TOLERANCE:
         available = max(0.0, timeline_duration)
         raise InsufficientSuitableFootage(
@@ -6478,7 +6628,7 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
 
 def make_plan(source: Path, source_info: dict, scenes: list[dict], options: dict, music: dict | None, music_analysis: dict | None,
               reason: str, warnings: list[str], ai_notes: dict | None = None, events: list[dict] | None = None,
-              cancel=None, progress=None, search_limits=None) -> dict:
+              cancel=None, progress=None, search_limits=None, job: dict | None = None) -> dict:
     if float(source_info["duration"]) + 2 / 30 < float(options["duration"]):
         raise InsufficientSuitableFootage(
             f"Insufficient suitable footage for a {int(options['duration'])} second edit: the source is only "
@@ -6489,7 +6639,7 @@ def make_plan(source: Path, source_info: dict, scenes: list[dict], options: dict
                                           diagnostics={"reason": "missing_event_index"})
     if events:
         return _make_semantic_plan(source, source_info, scenes, events, options, music, music_analysis, reason, warnings,
-                                   ai_notes, cancel=cancel, progress=progress, search_limits=search_limits)
+                                   ai_notes, cancel=cancel, progress=progress, search_limits=search_limits, job=job)
     duration = float(options["duration"])
     usable = [dict(s) for s in scenes if not s.get("excluded") and float(s.get("duration") or 0) >= 0.65]
     if not usable:
@@ -7524,7 +7674,8 @@ def prepare_captions(job: dict, source: Path, plan: dict, options: dict, existin
     dialogue = _dialogue_timeline(source_words, plan, options)
     dialogue = _attach_vad_audio_windows(source, plan, options, dialogue)
     plan["retained_dialogue_timeline"] = dialogue
-    remapped = _caption_words_for_mode(dialogue["words"], plan, options)
+    remapped = caption_display.clean_words(_caption_words_for_mode(dialogue["words"], plan, options),
+                                           language=options.get("caption_language", ""))
     try:
         from . import render as caption_render
         caption_render.install_fonts()
@@ -7539,6 +7690,7 @@ def prepare_captions(job: dict, source: Path, plan: dict, options: dict, existin
                                                             "style": options.get("caption_style"), "language": options.get("caption_language"),
                                                             "audio_mode": options.get("audio_mode"), "source": source_kind,
                                                             "source_words": source_words, "words": remapped,
+                                                            "display_filter_version": caption_display.VERSION,
                                                             "phrases": dialogue.get("phrases") or [],
                                                             "audio_windows": dialogue.get("audio_windows") or [],
                                                             "retained_dialogue": dialogue,
@@ -7560,7 +7712,7 @@ def prepare_captions(job: dict, source: Path, plan: dict, options: dict, existin
         "source_audio_verification": dialogue.get("source_audio_verification", {}),
         "note": "Mechanical phrase/timing report; readability and human listening acceptance remain separate gates.",
     })
-    _write_captions_srt(_job_file(job, "captions.srt"), remapped, dialogue.get("phrases") or None)
+    _write_captions_srt(_job_file(job, "captions.srt"), remapped)
     return {"status": "ready" if remapped or options.get("caption_mode") == "off" else "not_available", "mode": options.get("caption_mode"),
             "style": options.get("caption_style"), "language": options.get("caption_language"), "source": source_kind,
             "word_count": len(remapped), "retained_dialogue_words": len(dialogue["words"]), "warnings": warnings,
@@ -8035,25 +8187,34 @@ def _make_plan_with_dialogue_boundaries(source: Path, source_info: dict, scenes:
     # built; otherwise a large, cached production input can time out before
     # natural-boundary, sub-interval or replacement recovery gets a turn.
     deadline = float("inf")
-    base_limits = dict(search_limits or _semantic_search_limits())
-    if options.get("_enforce_absolute_memory_guard"):
-        # The local ASR runtime is resident during paid production planning.
-        # Keep bounded model headroom above the solver cap while stopping the
-        # multi-gigabyte growth seen in the F1 recovery run.
-        base_limits["absolute_memory_limit_bytes"] = config.CINEMATIC_SOLVER_MAX_MEMORY_BYTES + 512 * 1024 * 1024
-    else:
-        base_limits.pop("absolute_memory_limit_bytes", None)
     worker_memory_baseline = cinematic_stage6d._private_memory_bytes()
     initial_memory_baseline = cinematic_stage6d._private_memory_bytes()
+    base_limits = dict(search_limits or _semantic_search_limits())
+    memory_admission = load.planner_memory_limits(
+        initial_memory_baseline, int(base_limits.get("max_memory_bytes") or config.CINEMATIC_SOLVER_MAX_MEMORY_BYTES))
+    if options.get("_enforce_absolute_memory_guard"):
+        # The ASR/VAD/model footprint is a resident worker baseline, not a
+        # planner allocation.  The old fixed 1.5 GiB process limit compared
+        # that baseline directly with the cap and rejected Bullet Train before
+        # the first search state was built.  Keep the additional solver cap,
+        # but derive the process limit from measured system headroom and the
+        # active heavy-job count.
+        additional_budget = max(1, int(memory_admission.get("planner_additional_memory_budget_bytes") or 1))
+        base_limits["max_memory_bytes"] = min(int(base_limits.get("max_memory_bytes") or additional_budget),
+                                               additional_budget)
+        base_limits["absolute_memory_limit_bytes"] = memory_admission.get("absolute_process_memory_limit_bytes")
+    else:
+        base_limits.pop("absolute_memory_limit_bytes", None)
     initial_limits = dict(base_limits)
     initial_limits["memory_baseline_bytes"] = initial_memory_baseline
     recovery_limits = dict(base_limits)
     recovery_limits["wall_clock_seconds"] = recovery_seconds
     recovery_limits["max_memory_bytes"] = min(
         int(recovery_limits.get("max_memory_bytes") or DIALOGUE_BOUNDARY_RECOVERY_MAX_MEMORY_BYTES),
-        DIALOGUE_BOUNDARY_RECOVERY_MAX_MEMORY_BYTES)
-    recovery_limits["memory_baseline_bytes"] = None
-    recovery_memory_baseline = None
+        DIALOGUE_BOUNDARY_RECOVERY_MAX_MEMORY_BYTES,
+        max(1, int(memory_admission.get("planner_additional_memory_budget_bytes") or 1)))
+    recovery_limits["memory_baseline_bytes"] = initial_memory_baseline
+    recovery_memory_baseline = initial_memory_baseline
     resource_accounting = {
         "worker": {"baseline_private_bytes": worker_memory_baseline,
                    "peak_private_bytes": worker_memory_baseline, "delta_private_bytes": 0},
@@ -8064,8 +8225,9 @@ def _make_plan_with_dialogue_boundaries(source: Path, source_info: dict, scenes:
             "accounting": "resident ASR/VAD allocations are included in the process baseline; component bytes are not isolated",
         },
         "initial_planning": {"baseline_private_bytes": initial_memory_baseline},
-        "recovery": {"baseline_private_bytes": None},
+        "recovery": {"baseline_private_bytes": initial_memory_baseline},
         "absolute_process_limit_bytes": base_limits.get("absolute_memory_limit_bytes"),
+        "memory_admission": memory_admission,
     }
     artifact = {"version": DIALOGUE_BOUNDARY_RECOVERY_VERSION, "status": "RUNNING",
                 "max_attempts": max_attempts, "max_seconds": round(recovery_seconds, 3),
@@ -8165,7 +8327,7 @@ def _make_plan_with_dialogue_boundaries(source: Path, source_info: dict, scenes:
             _prepare_planning_inputs(planning_scenes, planning_events, options, ai_notes)
             plan = make_plan(source, source_info, planning_scenes, options, music, music_analysis, reason, warnings,
                              ai_notes=ai_notes, events=planning_events, cancel=planner_cancel, progress=progress,
-                             search_limits=recovery_limits if recovery_phase else initial_limits)
+                             search_limits=recovery_limits if recovery_phase else initial_limits, job=job)
             caption_result = prepare_captions(job, source, plan, options, existing_words=existing_words,
                                               cancel=planner_cancel)
         except (cinematic_stage6d.SearchCancelled, Cancelled) as exc:
@@ -8179,10 +8341,19 @@ def _make_plan_with_dialogue_boundaries(source: Path, source_info: dict, scenes:
                     diagnostics={"dialogue_boundary_recovery": artifact,
                                  "resource_status": artifact["resource_status"]})
             if isinstance(exc, cinematic_stage6d.SearchCancelled):
-                artifact.update(status="BLOCKED_RESOURCE_LIMIT", resource_status="DIALOGUE_BOUNDARY_SEARCH_LIMIT")
+                current = cinematic_stage6d._private_memory_bytes()
+                absolute_limit = initial_limits.get("absolute_memory_limit_bytes")
+                if current is not None and absolute_limit and current > absolute_limit:
+                    resource_status = "DIALOGUE_BOUNDARY_ABSOLUTE_MEMORY"
+                    message = "Dialogue boundary planning stopped at the measured process memory limit before a safe plan was proven."
+                else:
+                    resource_status = "DIALOGUE_BOUNDARY_SEARCH_LIMIT"
+                    message = "Dialogue boundary planning stopped at its bounded search limit before a safe plan was proven."
+                artifact.update(status="BLOCKED_RESOURCE_LIMIT", resource_status=resource_status,
+                                peak_private_bytes=current)
                 _persist_dialogue_boundary_recovery(job, artifact)
                 raise InsufficientSuitableFootage(
-                    "Dialogue boundary recovery stopped at the planner search limit before a safe plan was proven.",
+                    message,
                     diagnostics={"dialogue_boundary_recovery": artifact,
                                  "resource_status": artifact["resource_status"]})
             raise
@@ -8221,7 +8392,10 @@ def _make_plan_with_dialogue_boundaries(source: Path, source_info: dict, scenes:
                                       if worker.get("peak_private_bytes") is not None and
                                       worker.get("baseline_private_bytes") is not None else None)
     gc_collected = gc.collect()
-    recovery_memory_baseline = cinematic_stage6d._private_memory_bytes()
+    # Keep the worker baseline stable across planning and recovery.  GC/model
+    # lifetime changes are diagnostic facts; they must not turn resident ASR
+    # allocations into a second planner budget.
+    recovery_memory_baseline = initial_memory_baseline
     recovery_limits["memory_baseline_bytes"] = recovery_memory_baseline
     resource_accounting["recovery"].update({
         "baseline_private_bytes": recovery_memory_baseline,
@@ -10372,6 +10546,40 @@ def _all_jobs() -> list[dict]:
         return list(_jobs.values())
 
 
+def _batch_completed_source_intervals(job: dict) -> list[dict]:
+    """Return source-time unions already consumed by successful batch children."""
+    options = job.get("effective_options") or job.get("options") or {}
+    batch_id = str(options.get("batch_id") or "")
+    if not batch_id:
+        return []
+    ranges = []
+    for sibling in _all_jobs():
+        if sibling.get("id") == job.get("id") or sibling.get("user") != job.get("user"):
+            continue
+        sibling_options = sibling.get("effective_options") or sibling.get("options") or {}
+        if str(sibling_options.get("batch_id") or "") != batch_id or sibling.get("status") != "done":
+            continue
+        plan = _json_read(_job_file(sibling, "edit-plan.json"), {})
+        for segment in plan.get("segments") or [] if isinstance(plan, dict) else []:
+            if not isinstance(segment, dict):
+                continue
+            try:
+                left = float(segment.get("source_in"))
+                right = float(segment.get("source_out"))
+            except (TypeError, ValueError):
+                continue
+            if right > left:
+                ranges.append((left, right))
+    merged = []
+    for left, right in sorted(ranges):
+        if merged and left <= merged[-1]["end"] + 0.001:
+            merged[-1]["end"] = round(max(merged[-1]["end"], right), 3)
+        else:
+            merged.append({"start": round(left, 3), "end": round(right, 3),
+                           "source": "completed_batch_child"})
+    return merged
+
+
 def _duration_summary(job: dict, plan: dict | None = None, gate: dict | None = None) -> dict:
     plan = plan if isinstance(plan, dict) else {}
     gate = gate if isinstance(gate, dict) else {}
@@ -10469,6 +10677,7 @@ def _load_all():
 
 def public_job(job: dict) -> dict:
     out = {k: v for k, v in job.items() if k not in ("dir", "user", "source_path", "source_sha256", "source_store_path",
+                                                      "ai_budget_ledger_path",
                                                       "cancel_requested", "selected_music", "cached_director_notes") and not str(k).startswith("_")}
     # Internal source indexes and target descriptors can be megabytes. They
     # remain in the job record for the worker, but must never be embedded in
@@ -10486,6 +10695,36 @@ def public_job(job: dict) -> dict:
     raw_effective = job.get("effective_options") or job.get("options") or {}
     out["effective_options"] = ({k: v for k, v in raw_effective.items() if not str(k).startswith("_")}
                                 if isinstance(raw_effective, dict) else {})
+    ledger_path = Path(str(job.get("ai_budget_ledger_path") or ""))
+    if ledger_path.is_file():
+        ledger = ai_budget.BudgetLedger(ledger_path, out["effective_options"].get("director_budget_usd") or 0.0,
+                                        int(out["effective_options"].get("ai_director_output_token_limit") or 4096)).snapshot()
+        out["ai_budget"] = {
+            "budget_usd": ledger.get("budget_usd"), "spent_usd": ledger.get("spent_usd", 0.0),
+            "reserved_usd": ledger.get("reserved_usd", 0.0),
+            "remaining_usd": round(max(0.0, float(ledger.get("budget_usd") or 0) -
+                                       float(ledger.get("spent_usd") or 0) - float(ledger.get("reserved_usd") or 0)), 8),
+            "paid_calls": sum(1 for row in ledger.get("attempts") or []
+                              if isinstance(row, dict) and row.get("status") in {"success", "rejected", "failed"}),
+            "last_status": str((ledger.get("attempts") or [{}])[-1].get("status") or "NOT_RUN"),
+        }
+    else:
+        # A local-only single Story is allowed to run without creating a
+        # ledger file.  The UI still needs to show the explicit ceiling and
+        # its available remainder instead of hiding budget state until the
+        # first paid operation.
+        budget = ai_budget.parse_budget_usd(
+            out["effective_options"].get("director_budget_usd") or 0.0,
+            field="Director budget")
+        out["ai_budget"] = {
+            "budget_usd": budget, "spent_usd": 0.0, "reserved_usd": 0.0,
+            "remaining_usd": budget, "paid_calls": 0, "last_status": "NOT_RUN",
+        }
+    batch_count = int(out["effective_options"].get("batch_total") or out["effective_options"].get("batch_count") or 1)
+    if batch_count > 1:
+        out["batch"] = {"id": out["effective_options"].get("batch_id") or "",
+                         "index": int(out["effective_options"].get("batch_index") or 0),
+                         "count": batch_count}
     plan = {} if job.get("status") in {"queued", "running"} else _json_read(_job_file(job, "edit-plan.json"), {})
     gate = _json_read(_job_file(job, "quality-gate.json"), {})
     error_data = _json_read(_job_file(job, "error.json"), {})
@@ -10552,6 +10791,7 @@ def public_job(job: dict) -> dict:
                               ("semantic-timeline-report.json", "semantic_timeline_report"),
                               ("audio-metrics.json", "audio_metrics"), ("contact-sheet.jpg", "contact_sheet"),
                               ("effects-report.json", "effects_report"), ("metadata-report.json", "metadata_report"),
+                              ("story-candidate-catalog.json", "story_candidate_catalog"),
                               ("source-provenance.json", "source_provenance"), ("publication-metadata.json", "publication_metadata"),
                               ("global-discovery.json", "global_discovery"), ("director-shot-report.json", "director_shot_report"),
                               ("selection-audit.json", "selection_audit"), ("target-material-blocker.json", "target_material_blocker"),
@@ -10626,6 +10866,7 @@ def create_job(uid: str, source_path: Path, filename: str, options: dict | None 
         elif opts["music_source"] == "original_audio":
             selected = {"track_id": "", "title": "Original Audio", "source": "original_audio"}
         effective = _effective_options(opts, music)
+        ledger_path = str(opts.get("batch_shared_ledger_path") or (root / "ai-budget-ledger.json"))
         job = {"id": jid, "user": uid, "dir": str(root), "created": _now(), "kind": "cinematic_edit", "status": "music_required" if music_required else "queued",
                "stage": "Music required" if music_required else "Waiting", "progress": 0.0, "error": "", "options": opts, "effective_options": effective,
                "source": {"name": _clean_name(filename, "source"), "duration": round(info["duration"], 3),
@@ -10633,7 +10874,11 @@ def create_job(uid: str, source_path: Path, filename: str, options: dict | None 
                "source_sha256": digest, "source_store_path": str(canonical),
                "warnings": warnings, "selection_reason": reason, "selected_music": selected, "repeat": False,
                "music_required": music_required, "ai_cache_key": _ai_cache_key(effective),
+               "ai_budget_ledger_path": ledger_path,
                "storage_policy": storage.storage_policy()}
+        if opts.get("batch_shared_ledger_path"):
+            ai_budget.BudgetLedger(Path(ledger_path), opts.get("director_budget_usd") or 0.0,
+                                   int(opts.get("ai_director_output_token_limit") or 4096)).ensure()
         if effective.get("ai_mode") == "enabled":
             # A new AI request may reuse source-bound analysis, but never a
             # prior editorial answer whose options/provenance may differ.
@@ -10654,6 +10899,38 @@ def create_job(uid: str, source_path: Path, filename: str, options: dict | None 
     _save_job(job)
     if not music_required:
         _queue.put(jid)
+    return public_job(job)
+
+
+def update_budget(uid: str, jid: str, budget_usd, permission: bool | None = None) -> dict:
+    """Update a job's consent ceiling while preserving its accounting history."""
+    job = get_job(uid, jid)
+    if not job:
+        raise FileNotFoundError("Cinematic edit not found.")
+    amount = ai_budget.parse_budget_usd(budget_usd, field="Director budget")
+    options = dict(job.get("options") or {})
+    effective = dict(job.get("effective_options") or options)
+    ledger_path = Path(str(job.get("ai_budget_ledger_path") or (Path(job["dir"]) / "ai-budget-ledger.json")))
+    ledger = ai_budget.BudgetLedger(ledger_path, options.get("director_budget_usd") or 0.0,
+                                    int(options.get("ai_director_output_token_limit") or 4096))
+    snapshot = ledger.set_budget(amount)
+    options["director_budget_usd"] = amount
+    effective["director_budget_usd"] = amount
+    if permission is not None:
+        options["director_budget_permission"] = bool(permission)
+        effective["director_budget_permission"] = bool(permission)
+    job.update(options=options, effective_options=effective, ai_budget_ledger_path=str(ledger_path),
+               budget_updated_at=_now())
+    _json_write(_job_file(job, "budget-change.json"), {
+        "version": "cinematic-budget-change-1", "budget_usd": amount,
+        "permission": effective.get("director_budget_permission") is True,
+        "ledger_spent_usd": snapshot.get("spent_usd", 0.0),
+        "ledger_reserved_usd": snapshot.get("reserved_usd", 0.0),
+        "remaining_usd": round(max(0.0, amount - float(snapshot.get("spent_usd") or 0) -
+                                   float(snapshot.get("reserved_usd") or 0)), 8),
+        "history_preserved": True,
+    })
+    _save_job(job)
     return public_job(job)
 
 
@@ -10738,7 +11015,9 @@ def rerender(uid: str, jid: str, changes: dict | None = None) -> dict:
                     source_words = _normalise_timeline_words(timeline.get("words"))
                 dialogue = _dialogue_timeline(source_words, plan, job["effective_options"])
                 plan["retained_dialogue_timeline"] = dialogue
-                timeline_words = _caption_words_for_mode(dialogue["words"], plan, job["effective_options"])
+                timeline_words = caption_display.clean_words(
+                    _caption_words_for_mode(dialogue["words"], plan, job["effective_options"]),
+                    language=job["effective_options"].get("caption_language", ""))
                 from . import render as caption_render
                 caption_render.install_fonts()
                 ass = caption_render.build_ass(timeline_words, 0.0, float(plan.get("total_duration") or 0), "", _caption_style(job["effective_options"]),
@@ -10753,6 +11032,8 @@ def rerender(uid: str, jid: str, changes: dict | None = None) -> dict:
                 timeline["audio_mode"] = job["effective_options"].get("audio_mode")
                 timeline["source_words"] = source_words
                 timeline["words"] = timeline_words
+                timeline["display_filter_version"] = caption_display.VERSION
+                timeline["phrases"] = dialogue.get("phrases") or []
                 timeline["retained_dialogue"] = dialogue
                 _json_write(timeline_path, timeline)
                 plan.setdefault("captions", {}).update({"mode": timeline["mode"], "style": timeline["style"],
@@ -11184,7 +11465,11 @@ def _director_budget_plan(job: dict, options: dict, package: dict | None = None,
                                      for key in ("discovery", "director")},
             "text_input_limits": {"discovery": AI_DISCOVERY_MAX_TEXT_TOKENS, "director": AI_DIRECTOR_MAX_TEXT_TOKENS},
             "max_expected_cost_usd": round(total, 8) if total is not None else None,
-            "proposal_max_usd": 0.20,
+            "proposal_max_usd": round((float(options.get("director_budget_usd") or 0)
+                                        if float(options.get("director_budget_usd") or 0) > 0 or
+                                        options.get("product_profile") == STORY_PRODUCT_PROFILE or
+                                        options.get("planning_mode") == "semantic_director" or
+                                        options.get("ai_mode") == "disabled" else 0.20), 8),
             "multimodal_cost_policy": "every attached image uses the verified local token bound; unknown multimodal cost blocks",
             "unknown_cost_is_blocked": True}
 
@@ -11692,7 +11977,10 @@ def _director_budget_report(job: dict, options: dict, *, status: str, source: st
             "status": status, "source": source, "discovery_model": discovery_model,
             "director_model": director_model, "preferred_first_live_model": director_model,
             "max_output_tokens": limit, "estimated_cost_usd": options.get("ai_request_estimated_cost_usd"),
-            "configured_budget_usd": configured, "proposal_max_usd": 0.20,
+            "configured_budget_usd": configured,
+            "proposal_max_usd": (configured if configured > 0 or options.get("product_profile") == STORY_PRODUCT_PROFILE or
+                                  options.get("planning_mode") == "semantic_director" or
+                                  options.get("ai_mode") == "disabled" else 0.20),
             "max_expected_cost_usd": plan.get("max_expected_cost_usd"),
             "cost_estimate_status": plan.get("cost_estimate_status") or plan.get("status"), "requests": requests,
             "configured_retry_attempts": plan.get("configured_retry_attempts", int(options.get("director_retry_attempts") or 3)),
@@ -11839,7 +12127,10 @@ def _build_compact_ai_payloads(job: dict, events: list[dict], options: dict,
     semantic_by_event = _semantic_block_by_event(blocks)
     candidates = _event_candidates(events, candidate_limit)
     if options.get("product_profile") == STORY_PRODUCT_PROFILE:
-        arcs = _story_conversation_arc_candidates(events, blocks, float(options.get("duration") or 45), limit=12)
+        arcs = _story_conversation_arc_candidates(
+            events, blocks, float(options.get("duration") or 45), limit=48,
+            excluded_intervals=options.get("batch_excluded_source_intervals") or [])
+        arcs = _select_diverse_story_arcs(arcs, limit=12)
         chosen_ids = set()
         for arc, _report in arcs:
             ids = {str(event.get("id")) for event in arc}
@@ -11849,6 +12140,11 @@ def _build_compact_ai_payloads(job: dict, events: list[dict], options: dict,
                 chosen_ids.update(ids)
         if chosen_ids:
             candidates = [event for event in events if str(event.get("id")) in chosen_ids]
+        elif int(options.get("batch_index") or 0) > 0:
+            # A requested batch item with no unused complete conversation is
+            # blocked later as an unavailable story, never padded with a
+            # duplicate or unrelated event.
+            candidates = []
     active_story = _is_active_speaker_vertical_story(options)
     active_index = options.get("_active_speaker_index") if active_story else None
     active_intervals_by_block = {}
@@ -12081,8 +12377,7 @@ def build_cinematic_ai_previews(job: dict, events: list[dict], options: dict,
     payloads = _build_compact_ai_payloads(job, events, options, music_analysis, music,
                                           semantic_blocks=semantic_blocks)
     from . import brain, ai as ai_layer
-    transport_prompt = ai_layer._json_object_prompt(
-        payloads["director_prompt"], brain.CINEMATIC_DIRECTOR_TRANSPORT_SCHEMA)
+    transport_prompt = payloads["director_prompt"]
     transport_schema_bytes = len(json.dumps(brain.CINEMATIC_DIRECTOR_TRANSPORT_SCHEMA,
                                              ensure_ascii=False, sort_keys=True).encode("utf-8"))
     transport_schema_sha256 = hashlib.sha256(json.dumps(
@@ -12099,7 +12394,7 @@ def build_cinematic_ai_previews(job: dict, events: list[dict], options: dict,
         "director": {"model": options.get("director_model") or DEFAULT_OPTIONS["director_model"],
                      "purpose": "Cinematic final semantic plan", "prompt": payloads["director_prompt"],
                      "images": payloads["director_images"], "candidate_event_ids": payloads["director_event_ids"],
-                     "transport_mode": "json_object", "transport_prompt_bytes": len(transport_prompt.encode("utf-8")),
+                     "transport_mode": "json_schema", "transport_prompt_bytes": len(transport_prompt.encode("utf-8")),
                      "transport_schema_bytes": transport_schema_bytes,
                      "transport_schema_sha256": transport_schema_sha256},
     }
@@ -12313,7 +12608,7 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                                            "images": payloads["director_images"],
                                            "output_token_limit": options.get("ai_director_output_token_limit"),
                                            "max_input_tokens": AI_DIRECTOR_MAX_TEXT_TOKENS,
-                                           "structured_mode": "json_object", "schema": director_schema}})
+                                           "structured_mode": "json_schema", "schema": director_schema}})
         job["_director_budget_preflight"] = preflight
         allowed, reason, remaining = _director_budget_preflight(job, options, preflight)
         if not allowed:
@@ -12451,15 +12746,18 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
         local_story_ids = []
         if options.get("edit_mode") == "cinematic_story" and not _is_active_speaker_vertical_story(options):
             if options.get("product_profile") == STORY_PRODUCT_PROFILE:
-                arcs = _story_conversation_arc_candidates(events, semantic_blocks,
-                                                          float(options.get("duration") or 45), limit=12)
+                arcs = _story_conversation_arc_candidates(
+                    events, semantic_blocks, float(options.get("duration") or 45), limit=48,
+                    excluded_intervals=options.get("batch_excluded_source_intervals") or [])
+                arcs = _select_diverse_story_arcs(arcs, limit=12)
                 arcs.sort(key=lambda item: -sum(float(recs.get(value, {}).get("score", 0))
                                                for value in item[1].get("event_ids") or []) /
                           max(1, len(item[1].get("event_ids") or [])))
-                local_arc = arcs[0][0] if arcs else []
+                ordinal = max(0, int(options.get("batch_index") or 0))
+                local_arc = arcs[ordinal][0] if ordinal < len(arcs) else []
             else:
                 local_arc, _local_report = _story_conversation_arc(events, semantic_blocks,
-                                                                   float(options.get("duration") or 30))
+                                                                   float(options.get("duration") or 30), options)
             local_story_ids = list(dict.fromkeys(str(row.get("id")) for row in local_arc
                                                  if row.get("id")))
         director_limit = 8 if (_is_character_edit(options) or _is_active_speaker_vertical_story(options)) else 4
@@ -12524,7 +12822,12 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                     job, options, final_prompt, schema=director_schema, purpose="Cinematic final semantic plan",
                     timeout=120, cheap=False, images=director_images, audit=final_audit, model=final_model,
                     output_token_limit=int(options.get("ai_director_output_token_limit") or 2048),
-                    max_input_tokens=AI_DIRECTOR_MAX_TEXT_TOKENS, structured_mode="json_object")
+                    max_input_tokens=AI_DIRECTOR_MAX_TEXT_TOKENS, structured_mode="json_schema",
+                    # The prior production request spent 1,962 of 2,034
+                    # output tokens on reasoning.  Director only needs a
+                    # compact source-bound ordering; cap hidden reasoning and
+                    # exclude it from the visible answer.
+                    reasoning={"max_tokens": 512, "exclude": True})
                 attempts[-1].update(status="reused" if local_replay else "success", used_model=final_used,
                                     input_tokens=final_audit.get("input_tokens", 0),
                                     output_tokens=final_audit.get("output_tokens", 0))
@@ -12638,7 +12941,7 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                                                                     final_source_validation, final_error),
                   "director_recommendation_validation": final_validation,
                   "director_transport_validation": final_source_validation,
-                  "director_transport_mode": "json_object",
+                  "director_transport_mode": "json_schema",
                   "director_transport_schema": {
                       "name": "CINEMATIC_DIRECTOR_TRANSPORT_SCHEMA",
                       "bytes": len(json.dumps(director_schema, ensure_ascii=False, sort_keys=True).encode("utf-8")),
@@ -12868,6 +13171,45 @@ def _crop_trajectory_valid(rows: list[dict] | None) -> bool:
         except (TypeError, ValueError, KeyError):
             return False
     return True
+
+
+def _adaptive_music_balance_retry(job: dict, options: dict, gate: dict) -> dict | None:
+    """Return one measured music-gain adjustment for an otherwise valid render.
+
+    This is deliberately narrow: it never changes the source/dialogue plan,
+    never bypasses the quality gate, and runs at most once when the only
+    mechanical failure is the existing 6--10 dB speech/music check.
+    """
+    if job.get("speech_music_balance_retry"):
+        return None
+    if list(gate.get("technical_errors") or []) != ["speech_music_balance"]:
+        return None
+    metrics = _json_read(_job_file(job, "audio-metrics.json"), {})
+    balance = metrics.get("speech_music_balance") if isinstance(metrics, dict) else None
+    try:
+        difference = float(balance.get("active_speech_minus_music_db"))
+        current = float(options.get("music_volume_db", -5.5))
+    except (AttributeError, TypeError, ValueError):
+        return None
+    if not math.isfinite(difference) or not math.isfinite(current):
+        return None
+    target = 8.0
+    # A positive correction raises the music stem and brings an over-wide
+    # measured speech/music gap back toward the unchanged gate target.
+    adjusted = max(-30.0, min(6.0, round(current + difference - target, 2)))
+    if abs(adjusted - current) < 0.25:
+        return None
+    options["music_volume_db"] = adjusted
+    job["speech_music_balance_retry"] = {
+        "status": "REQUESTED", "before_music_volume_db": current,
+        "after_music_volume_db": adjusted, "measured_difference_db": round(difference, 3),
+        "target_db": [6, 10], "target_midpoint_db": target,
+        "source": "decoded_component_audio_metrics", "attempts": 1,
+    }
+    _json_write(_job_file(job, "speech-music-balance-retry.json"), job["speech_music_balance_retry"])
+    job["effective_options"] = options
+    _save_job(job)
+    return job["speech_music_balance_retry"]
 
 
 def quality_gate(plan: dict, output: Path, captions_timeline: Path | None = None, captions_ass: Path | None = None) -> dict:
@@ -13254,6 +13596,19 @@ def _run_job(job: dict):
     uid = job["user"]
     source = Path(job["source_path"])
     options = normalize_options(job.get("effective_options") or job.get("options"))
+    if int(options.get("batch_total") or 1) > 1:
+        exclusions = list(options.get("batch_excluded_source_intervals") or [])
+        exclusions.extend(_batch_completed_source_intervals(job))
+        options["batch_excluded_source_intervals"] = exclusions
+        job["effective_options"] = options
+        _save_job(job)
+    # Batch children are queued together, so creation-time cache seeding may
+    # happen before child 0 has finished.  At worker time the queue is serial;
+    # reuse the completed sibling's source analysis now instead of rescanning
+    # ASR/VAD/scene/event indexes for every story.
+    if (int(options.get("batch_index") or 0) > 0 and
+            options.get("batch_id") and not job.get("reuse_cached_event_analysis")):
+        _seed_source_analysis_cache(job)
     job.setdefault("stage_profile", [])
     job["_stage_started_at"] = time.time()
     ai_mode = str(options.get("ai_mode") or "disabled").lower()
@@ -13551,7 +13906,10 @@ def _run_job(job: dict):
         elif job.get("repeat") and saved_plan_path.is_file() and saved_plan_compatible:
             _update(job, status="running", stage="Rendering saved edit plan", progress=0.55)
             plan = saved_plan
-            if job.pop("rebuild_captions", False):
+            caption_data = _json_read(_job_file(job, "captions-timeline.json"), {})
+            stale_display = (options.get("caption_mode") != "off" and options.get("audio_mode") != "music_only" and
+                             caption_data.get("display_filter_version") != caption_display.VERSION)
+            if job.pop("rebuild_captions", False) or stale_display:
                 _update(job, stage="Preparing captions", progress=0.60)
                 caption_result = prepare_captions(job, source, plan, options, existing_words=[], cancel=cancelled)
                 plan["captions"] = caption_result
@@ -13846,6 +14204,20 @@ def _run_job(job: dict):
         _json_write(_job_file(job, "quality-gate.json"), gate)
         _json_write(_job_file(job, "metrics.json"), {**metrics, "ai_usage": _json_read(_job_file(job, "ai-scene-selection.json"), {"status": "not_requested"}),
                                                         "quality_gate": gate})
+        balance_retry = _adaptive_music_balance_retry(job, options, gate)
+        if balance_retry:
+            render_candidate.unlink(missing_ok=True)
+            _update(job, stage="Rebalancing measured dialogue/music mix", progress=0.78)
+            render_candidate = _job_file(job, f"result.candidate-{uuid.uuid4().hex}.mp4")
+            metrics = render_plan(source, Path(music["path"]) if music else None, plan, options, render_candidate,
+                                  captions_ass=_job_file(job, "captions.ass"), cancel=cancelled)
+            _update(job, stage="Verifying decoded crop and foreground pixels", progress=0.84)
+            gate = quality_gate(plan, render_candidate, _job_file(job, "captions-timeline.json"), _job_file(job, "captions.ass"))
+            balance_retry["status"] = "PASS" if gate.get("technical_status") == "PASS" else "FAILED_QUALITY_GATE"
+            _json_write(_job_file(job, "speech-music-balance-retry.json"), balance_retry)
+            _json_write(_job_file(job, "quality-gate.json"), gate)
+            _json_write(_job_file(job, "metrics.json"), {**metrics, "ai_usage": _json_read(_job_file(job, "ai-scene-selection.json"), {"status": "not_requested"}),
+                                                            "quality_gate": gate})
         if gate.get("technical_status") != "PASS":
             reasons = ", ".join(gate.get("technical_errors") or gate.get("errors") or ["unknown mechanical failure"])
             message = f"Quality Gate failed: {reasons}"

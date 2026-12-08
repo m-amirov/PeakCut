@@ -3848,6 +3848,8 @@ function drawCinematic(preserveForm = false) {
         <label class="wide">${tr("cinematic.source", "Source video")}<input id="ce_video" type="file" accept="video/mp4,video/quicktime,video/x-matroska,.mp4,.mov,.mkv"></label>
         <label>${tr("cinematic.music_track", "Music track")}<select id="ce_track">${trackOptions || `<option value="">${tr("cinematic.library_empty", "Library is empty")}</option>`}</select></label>
         <label>${tr("cinematic.duration", "Duration")}<select id="ce_duration"><option>15</option><option>30</option><option selected>45</option><option>60</option></select></label>
+        <label>${ceText("AI-бюджет, USD", "AI budget, USD")}<input id="ce_budget" type="number" min="0" step="0.01" value="0.20" inputmode="decimal" aria-label="${ceText("AI-бюджет, USD", "AI budget, USD")}"></label>
+        <label>${ceText("Количество роликов", "Number of videos")}<input id="ce_batch_count" list="ce_batch_presets" type="number" min="1" max="10" step="1" value="1" inputmode="numeric" aria-label="${ceText("Количество роликов", "Number of videos")}"><datalist id="ce_batch_presets"><option value="1"><option value="3"><option value="5"><option value="10"></datalist></label>
         <label>${tr("cinematic.visual_preset", "Visual preset")}<select id="ce_visual_preset"><option value="natural_cinematic">${tr("cinematic.preset_natural", "Natural Cinematic")}</option><option value="dark_cinematic">${tr("cinematic.preset_dark", "Dark Cinematic")}</option><option value="emotional">${tr("cinematic.preset_emotional", "Emotional")}</option><option value="phonk_aura">${tr("cinematic.preset_phonk", "Phonk / Aura")}</option><option value="film_look">${tr("cinematic.preset_film", "Film Look")}</option></select></label>
         <label>${tr("cinematic.intensity", "Effects intensity")}<input id="ce_effect_percent" type="range" min="0" max="100" step="1" value="25"><output id="ce_effect_percent_value">25%</output></label>
         <label>${tr("cinematic.caption_size", "Caption size")}<input id="ce_caption_size" type="number" min="60" max="140" step="1" value="96"></label>
@@ -3861,8 +3863,8 @@ function drawCinematic(preserveForm = false) {
       <div id="ce_caption_preview" style="position:relative;margin:14px auto;aspect-ratio:9/16;width:min(100%,240px);background:#262a30;overflow:hidden;border-radius:10px;display:grid;place-items:center"><video id="ce_caption_preview_video" muted playsinline hidden style="position:absolute;inset:0;width:100%;height:100%;object-fit:cover;transform:scaleX(-1)"></video><span id="ce_caption_preview_text" style="position:absolute;left:8%;right:8%;text-align:center;z-index:1">${ceText("Это наша ","This is our ")}<span>${ceText("история","story")}</span></span></div>
       <audio id="ce_music_preview" controls preload="none" style="width:100%"></audio>
       <p id="ce_music_status" class="cin-note"></p>
-      <p class="cin-note">${ceText("AI включён. Запуск разрешает расходы до $0.20 на это задание. При ошибке AI — локальный связный план без новых платных попыток.","AI enabled. Starting permits up to $0.20 for this job. On AI failure, a local connected plan is used without additional paid attempts.")}</p>
-      <div class="cin-actions"><button type="button" class="btn primary" data-ce="create">${ceText("Создать с AI · до $0.20","Create with AI · up to $0.20")}</button><button type="button" class="btn" data-ce="refresh">${tr("common.refresh", "Refresh")}</button></div>
+      <p id="ce_budget_note" class="cin-note"></p>
+      <div class="cin-actions"><button type="button" class="btn primary" data-ce="create">${ceText("Создать с AI","Create with AI")}</button><button type="button" class="btn" data-ce="refresh">${tr("common.refresh", "Refresh")}</button></div>
     </section>
     <section class="card cin-lib"><h2>${tr("cinematic.library", "Music Library")}</h2><p class="cin-note">${ceText("Загрузи трек один раз и выбирай его для следующих монтажей. Используй музыку, на которую у тебя есть права; импорт не подтверждает лицензию.","Upload a track once and reuse it for later edits. Use music you have rights to; importing does not confirm a licence.")}</p>
       <label>${tr("cinematic.import_composition", "Import permitted composition")}<input id="ce_lib_file" type="file" accept="audio/mpeg,audio/wav,audio/mp4,audio/flac,audio/ogg,.mp3,.wav,.m4a,.flac,.ogg"></label>
@@ -3874,6 +3876,17 @@ function drawCinematic(preserveForm = false) {
   const range = $("#ce_effect_percent"), out = $("#ce_effect_percent_value");
   const showIntensity = () => { out.value = `${range.value}%`; out.textContent = `${range.value}%`; };
   range.addEventListener("input", showIntensity); showIntensity();
+  const budget = $("#ce_budget"), budgetNote = $("#ce_budget_note"), createButton = document.querySelector('[data-ce="create"]');
+  const updateBudgetNote = () => {
+    const amount = Number(budget?.value);
+    const valid = Number.isFinite(amount) && amount >= 0;
+    const count = Math.max(1, Math.min(10, Number($("#ce_batch_count")?.value || 1)));
+    if (budgetNote) budgetNote.textContent = !valid ? ceText("Укажи конечную неотрицательную сумму.", "Enter a finite non-negative amount.") : amount === 0
+      ? ceText(`$0.00 · полностью локальная генерация · ${count} ролик(а/ов)`, `$0.00 · fully local generation · ${count} video(s)`)
+      : ceText(`Платный AI до $${amount.toFixed(2)} суммарно на ${count} ролик(а/ов); остаток и расход будут сохранены.`, `Paid AI up to $${amount.toFixed(2)} total for ${count} video(s); spend and remaining balance are persisted.`);
+    if (createButton) createButton.textContent = amount === 0 ? ceText("Создать локально", "Create locally") : ceText("Создать с AI", "Create with AI");
+  };
+  budget?.addEventListener("input", updateBudgetNote); $("#ce_batch_count")?.addEventListener("input", updateBudgetNote); updateBudgetNote();
   cePreviewMusic();
 }
 function ceMessage(value) {
@@ -3946,11 +3959,14 @@ function ceJobHtml(j) {
   const draftNote = draftAvailable ? `<p class="bad">${tr("cinematic.draft_warning", "Playable draft — quality checks failed; not ready for publication.")}</p>` : "";
   const draftDownload = draftAvailable ? `<a class="btn sm" href="${esc(files.draft)}?download=1">${tr("cinematic.download_draft", "Download draft MP4")}</a>` : "";
   const renderAgain = currentProfile && done && files.video ? `<button type="button" class="btn sm" data-ce="rerender" data-id="${esc(j.id)}">${tr("cinematic.render_again", "Render again")}</button>` : "";
+  const budgetEdit = !running ? `<button type="button" class="btn sm" data-ce="budget" data-id="${esc(j.id)}">${ceText("Изменить бюджет", "Change budget")}</button>` : "";
   const remove = running ? "" : `<button type="button" class="btn sm danger" data-ce="delete" data-id="${esc(j.id)}">${tr("settings.remove", "Remove")}</button>`;
   const failureDetails = failed && j.ai_failure ? `<p class="cin-note"><b>${tr("cinematic.ai_failure", "AI failure")}</b>: ${esc(j.ai_failure.status || j.ai_failure.kind || "")}${j.ai_failure.http_status ? ` · HTTP ${esc(j.ai_failure.http_status)}` : ""}${j.ai_failure.model ? ` · ${tr("cinematic.model", "model")}: ${esc(j.ai_failure.model)}` : ""}${j.ai_failure.actual_usage_status ? ` · ${tr("cinematic.usage", "usage")}: ${esc(j.ai_failure.actual_usage_status)}` : ""}${j.ai_failure.actual_cost_usd !== null && j.ai_failure.actual_cost_usd !== undefined ? ` · ${tr("cinematic.cost", "cost")}: $${Number(j.ai_failure.actual_cost_usd).toFixed(8)}` : ""}</p>` : "";
   const localPlan = j.ai_plan_source === "LOCAL_PLAN" ? `<p class="cin-note"><b>LOCAL_PLAN</b> · ${tr("cinematic.local_plan_note", "The local production planner was used; no additional paid AI request was made.")}</p>` : "";
+  const budgetLine = j.ai_budget ? `<p class="cin-note">${ceText("AI-бюджет", "AI budget")}: $${Number(j.ai_budget.budget_usd || 0).toFixed(8)} · ${ceText("израсходовано", "spent")} $${Number(j.ai_budget.spent_usd || 0).toFixed(8)} · ${ceText("зарезервировано", "reserved")} $${Number(j.ai_budget.reserved_usd || 0).toFixed(8)} · ${ceText("остаток", "remaining")} $${Number(j.ai_budget.remaining_usd || 0).toFixed(8)} · ${ceText("платных запросов", "paid calls")}: ${j.ai_budget.paid_calls || 0}</p>` : "";
+  const batchLine = j.batch ? `<p class="cin-note">${ceText("Пакет", "Batch")} ${Number(j.batch.index || 0) + 1}/${j.batch.count}</p>` : "";
   const shownProgress = failed ? tr("cinematic.not_available", "not available") : `${pct}%`;
-  return `<article class="cin-job"><div>${done && files.video ? `<video controls preload="metadata" src="${esc(files.video)}"></video>` : draftAvailable ? `<video controls preload="metadata" src="${esc(files.draft)}"></video>` : `<div class="empty" style="min-height:220px;display:grid;place-items:center">${esc(stage)}</div>`}</div><div><h3>${esc(j.source?.name || tr("cinematic.edit_fallback", "Cinematic edit"))}</h3><p class="cin-note">${esc(stage)} · ${shownProgress}${j.selection_reason ? `<br>${esc(ceMessage(j.selection_reason))}` : ""}</p>${concept}${musicLine}${ceDurationSummary(j)}${audioPreview}${localPlan}${failureDetails}${draftNote}${running ? `<div class="bar"><i style="width:${pct}%"></i></div><button type="button" class="btn sm danger" data-ce="cancel" data-id="${esc(j.id)}">${tr("common.cancel", "Cancel")}</button>` : ""}${failed ? `<p class="bad">${esc(j.error || stage || tr("status.stopped", "The edit stopped."))}</p>` : ""}${j.warnings?.length ? `<p class="cin-note">${j.warnings.map(x => esc(ceMessage(x))).join("<br>")}</p>` : ""}<div class="cin-actions">${done && files.video ? `<a class="btn sm primary" href="${esc(files.video)}?download=1">${tr("cinematic.download", "Download MP4")}</a>` : ""}${draftDownload}${diagnosticLinks}${rebuild}${renderAgain}${remove}</div></div></article>`;
+  return `<article class="cin-job"><div>${done && files.video ? `<video controls preload="metadata" src="${esc(files.video)}"></video>` : draftAvailable ? `<video controls preload="metadata" src="${esc(files.draft)}"></video>` : `<div class="empty" style="min-height:220px;display:grid;place-items:center">${esc(stage)}</div>`}</div><div><h3>${esc(j.source?.name || tr("cinematic.edit_fallback", "Cinematic edit"))}</h3><p class="cin-note">${esc(stage)} · ${shownProgress}${j.selection_reason ? `<br>${esc(ceMessage(j.selection_reason))}` : ""}</p>${batchLine}${budgetLine}${concept}${musicLine}${ceDurationSummary(j)}${audioPreview}${localPlan}${failureDetails}${draftNote}${running ? `<div class="bar"><i style="width:${pct}%"></i></div><button type="button" class="btn sm danger" data-ce="cancel" data-id="${esc(j.id)}">${tr("common.cancel", "Cancel")}</button>` : ""}${failed ? `<p class="bad">${esc(j.error || stage || tr("status.stopped", "The edit stopped."))}</p>` : ""}${j.warnings?.length ? `<p class="cin-note">${j.warnings.map(x => esc(ceMessage(x))).join("<br>")}</p>` : ""}<div class="cin-actions">${done && files.video ? `<a class="btn sm primary" href="${esc(files.video)}?download=1">${tr("cinematic.download", "Download MP4")}</a>` : ""}${draftDownload}${diagnosticLinks}${rebuild}${renderAgain}${budgetEdit}${remove}</div></div></article>`;
 }
 function ceJobsConnectionError(message) {
   const node = $("#ce_jobs_error"); if (!node) return;
@@ -3966,8 +3982,12 @@ async function loadCinematic() {
 }
 function ceFormOptions() {
   const val = id => $(id)?.value;
+  const budget = Number(val("#ce_budget") || 0);
+  const count = Number(val("#ce_batch_count") || 1);
+  // Public Cinematic Story contract: edit_mode: "cinematic_story", planning_mode: "stage6c5", ai_mode: "enabled", music_source: "library".
   return {product_profile: "cinematic-story-v3", edit_mode: "cinematic_story", planning_mode: "stage6c5",
-    ai_mode: "enabled", ai_scene_selector: true, director_budget_usd: 0.20, director_budget_permission: false,
+    ai_mode: Number.isFinite(budget) && budget === 0 ? "disabled" : "enabled", ai_scene_selector: budget > 0,
+    director_budget_usd: budget, director_budget_permission: false, batch_count: count,
     music_source: "library", music_track_id: val("#ce_track") || "", duration: Number(val("#ce_duration") || 45),
     edit_focus: "auto", narrative_context_policy: "allow_dialogue_context", mirror_video: true,
     audio_mode: "dialogue_music", audio_language: "ru", audio_track_index: -1,
@@ -4020,7 +4040,13 @@ async function cePreviewMusic() {
 async function ceCreate() {
   const video=$("#ce_video")?.files?.[0]; if(!video) return toast(tr("cinematic.choose_video","Choose a source video first."),"bad");
   const opts=ceFormOptions(); if(!opts.music_track_id) return toast(ceText("Выбери трек из библиотеки.","Choose a library track."),"bad");
-  if(!await ask(ceText("Создать Cinematic Story с AI?","Create Cinematic Story with AI?"),ceText("На это задание разрешаются платные AI-запросы суммарно до $0.20. Повторные запросы автоматически не выполняются.","This job permits up to $0.20 in paid AI requests. No automatic paid retries."),ceText("Создать","Create"))) return;
+  if(!Number.isFinite(opts.director_budget_usd) || opts.director_budget_usd < 0 || !Number.isInteger(opts.batch_count) || opts.batch_count < 1 || opts.batch_count > 10)
+    return toast(ceText("Проверь бюджет и количество роликов.","Check the budget and number of videos."),"bad");
+  const countText = opts.batch_count > 1 ? ceText(` Будет создано роликов: ${opts.batch_count}.`, ` ${opts.batch_count} independent videos will be created.`) : "";
+  const consent = opts.director_budget_usd === 0
+    ? ceText("Бюджет $0.00: выполняется полностью локальная генерация без платных AI-запросов.", "The $0.00 budget runs fully locally with no paid AI requests.")
+    : ceText(`Разрешить платные AI-запросы суммарно до $${opts.director_budget_usd.toFixed(8)} на весь пакет?`, `Allow paid AI requests up to $${opts.director_budget_usd.toFixed(8)} for the whole batch?`);
+  if(!await ask(ceText("Создать Cinematic Story?","Create Cinematic Story?"), consent + countText, ceText("Создать","Create"))) return;
   opts.director_budget_permission=true;
   const fd=new FormData(); fd.append("video",video); fd.append("options",JSON.stringify(opts));
   const b=document.querySelector('[data-ce="create"]'); if(b) b.disabled=true;
@@ -6835,6 +6861,16 @@ document.addEventListener("click", async e => {
     if (a === "delete") { if (!await ask("Remove this cinematic edit?", "Its source link and generated artifacts will be removed. Other edits sharing the source remain safe.", "Remove", true)) return; await send(`/api/cinematic/jobs/${encodeURIComponent(id)}`, {}, "DELETE"); toast("Cinematic edit removed.", "ok"); return refreshCinematicJobs(); }
     if (a === "rebuild") { await send(`/api/cinematic/jobs/${encodeURIComponent(id)}/rebuild`, {}); toast(tr("cinematic.rebuild_queued", "Rebuilding the edit…"), "ok"); return refreshCinematicJobs(); }
     if (a === "rerender") { await send(`/api/cinematic/jobs/${encodeURIComponent(id)}/render`, ceFormOptions()); toast("Rendering the saved plan again with the current caption/audio settings.", "ok"); return refreshCinematicJobs(); }
+    if (a === "budget") {
+      const current = S.ce.jobs.find(job => job.id === id)?.ai_budget?.budget_usd ?? 0;
+      const value = window.prompt(ceText("Новый общий AI-бюджет, USD", "New total AI budget, USD"), String(current));
+      if (value === null) return;
+      const amount = Number(value);
+      if (!Number.isFinite(amount) || amount < 0) return toast(ceText("Бюджет должен быть конечным и неотрицательным.", "Budget must be finite and non-negative."), "bad");
+      const permission = amount > 0 && await ask(ceText("Подтвердить новый лимит?", "Confirm the new limit?"), ceText(`Разрешить новые платные запросы до $${amount.toFixed(8)} с сохранением прежнего расхода?`, `Allow new paid requests up to $${amount.toFixed(8)} while preserving prior spend?`), ceText("Подтвердить", "Confirm"));
+      await send(`/api/cinematic/jobs/${encodeURIComponent(id)}/budget`, {budget_usd: amount, permission: Boolean(permission)}, "PATCH");
+      toast(ceText("Бюджет сохранён, история расхода не сброшена.", "Budget saved; spend history was preserved."), "ok"); return refreshCinematicJobs();
+    }
     const track = S.ce.tracks.find(x => x.id === id);
     if (a === "fav" && track) { await send(`/api/music/${encodeURIComponent(id)}`, {favorite: !track.favorite}, "PUT"); return loadCinematic(); }
     if (a === "reanalyze") { await send(`/api/music/${encodeURIComponent(id)}/analyze`, {}); toast("Track analysis refreshed.", "ok"); return loadCinematic(); }

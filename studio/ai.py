@@ -594,7 +594,7 @@ def _parse(text):
 # ---------------------------------------------------------------- one call
 def call(model: str, prompt: str, schema: dict, timeout: float | None = None, temperature: float = 0.4,
          images=None, thinking: str = "", max_output_tokens: int | None = None,
-         structured_mode: str = "auto"):
+         structured_mode: str = "auto", reasoning: dict | None = None):
     """Ask one model. Returns (the parsed JSON answer, tokens sent, tokens written back).
 
     `timeout` is how long one answer may take. A live stream passes a short one, because a slow
@@ -608,7 +608,8 @@ def call(model: str, prompt: str, schema: dict, timeout: float | None = None, te
                        max_output_tokens=max_output_tokens, structured_mode=structured_mode)
     if how == "openai":
         return _openai(model, prompt, schema, timeout, temperature, images=images,
-                       max_output_tokens=max_output_tokens, structured_mode=structured_mode)
+                       max_output_tokens=max_output_tokens, structured_mode=structured_mode,
+                       reasoning=reasoning)
     return _anthropic(model, prompt, schema, timeout, temperature,
                       images=images, max_output_tokens=max_output_tokens)
 
@@ -875,7 +876,7 @@ def _from_events(text: str) -> dict:
 
 
 def _openai(model, prompt, schema, timeout=None, temperature=0.4, images=None, max_output_tokens=None,
-            structured_mode="auto"):
+            structured_mode="auto", reasoning=None):
     headers = {"Authorization": f"Bearer {key()}"} if key() else {}
     requested_mode = str(structured_mode or "auto").lower()
     if requested_mode not in {"auto", "json_schema", "json_object"}:
@@ -890,7 +891,12 @@ def _openai(model, prompt, schema, timeout=None, temperature=0.4, images=None, m
             {"type": "image_url", "image_url": {"url": f"data:{typ};base64," + base64.b64encode(raw).decode()}} for raw, typ in images]
     body = {"model": model, "messages": [{"role": "user", "content": content}], "stream": False}
     if max_output_tokens:
-        body["max_tokens"] = int(max_output_tokens)
+        # OpenRouter documents max_tokens as deprecated for this endpoint;
+        # keep the legacy spelling for other OpenAI-compatible providers.
+        body["max_completion_tokens" if provider() == "openrouter" else "max_tokens"] = int(max_output_tokens)
+    if isinstance(reasoning, dict) and provider() == "openrouter":
+        body["reasoning"] = {key: value for key, value in reasoning.items()
+                              if key in {"effort", "max_tokens", "exclude"}}
     # OpenRouter supports JSON Schema on the current multimodal routes. Keep
     # the existing JSON-object fallback because provider/model capabilities can
     # differ even when the catalog advertises structured output.

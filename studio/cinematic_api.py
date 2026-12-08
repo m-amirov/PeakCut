@@ -134,8 +134,37 @@ def cinematic_upload_video(video: UploadFile = File(...), options: str = Form("{
             raw = json.loads(options)
         except ValueError:
             raw = {}
-        return cinematic.create_job(ctx.uid(), path, video.filename or "source.mp4",
-                                    cinematic.story_product_options(raw))
+        if not isinstance(raw, dict):
+            raw = {}
+        try:
+            count = max(1, min(10, int(raw.get("batch_count", 1) or 1)))
+        except (TypeError, ValueError):
+            raise HTTPException(400, "The number of Cinematic Stories must be a whole number from 1 to 10.")
+        if count == 1:
+            return cinematic.create_job(ctx.uid(), path, video.filename or "source.mp4",
+                                        cinematic.story_product_options(raw))
+        batch_id = "batch-" + os.urandom(8).hex()
+        ledger_path = config.user_dir(ctx.uid()) / "cinematic" / batch_id / "ai-budget-ledger.json"
+        ledger_path.parent.mkdir(parents=True, exist_ok=True)
+        base = dict(raw)
+        base.update({"batch_count": count, "batch_id": batch_id, "batch_total": count,
+                     "batch_shared_ledger_path": str(ledger_path)})
+        jobs = []
+        current_source = path
+        for index in range(count):
+            item = dict(base)
+            item["batch_index"] = index
+            try:
+                created = cinematic.create_job(ctx.uid(), current_source, video.filename or "source.mp4",
+                                               cinematic.story_product_options(item))
+            except Exception as exc:  # retain already-created children for independent recovery
+                return {"status": "partial", "batch_id": batch_id, "requested_count": count,
+                        "created_count": len(jobs), "jobs": jobs, "error": str(exc)[:300]}
+            jobs.append(created)
+            internal = cinematic.get_job(ctx.uid(), created["id"])
+            current_source = Path(str((internal or {}).get("source_store_path") or current_source))
+        return {"status": "queued", "batch_id": batch_id, "requested_count": count,
+                "created_count": len(jobs), "jobs": jobs}
     except ValueError as e:
         message = str(e)
         if "not enough room" in message.lower() or "almost full" in message.lower():
@@ -184,6 +213,19 @@ def cinematic_rebuild(jid: str):
         raise HTTPException(404, str(e))
     except ValueError as e:
         raise HTTPException(409, str(e))
+
+
+@router.patch("/api/cinematic/jobs/{jid}/budget")
+def cinematic_budget_update(jid: str, body: dict = Body(default={} )):
+    try:
+        if not isinstance(body, dict) or "budget_usd" not in body:
+            raise ValueError("budget_usd is required.")
+        permission = body.get("permission") if "permission" in body else None
+        return cinematic.update_budget(ctx.uid(), jid, body.get("budget_usd"), permission)
+    except FileNotFoundError as e:
+        raise HTTPException(404, str(e))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
 
 
 @router.post("/api/cinematic/jobs/{jid}/render")

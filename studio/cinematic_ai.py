@@ -161,7 +161,7 @@ def ask_with_budget(job: dict, options: dict, prompt: str, *, purpose: str,
                     audit=None, estimated_cost_usd: float | None = None,
                     attempts: int = 1, output_token_limit: int | None = None,
                     max_input_tokens: int | None = None,
-                    structured_mode: str = "auto"):
+                    structured_mode: str = "auto", reasoning: dict | None = None):
     """Replay local recovery, or call the provider after a persistent reservation."""
     if job.get("recovery_local_only"):
         return replay_paid_response(job, prompt, purpose=purpose, model=model, schema=schema,
@@ -174,7 +174,7 @@ def ask_with_budget(job: dict, options: dict, prompt: str, *, purpose: str,
             raise ai_budget.BudgetBlocked("Active Speaker paid requests require a persistent explicit budget.")
         return brain.ask_ai(prompt, schema, purpose=purpose, timeout=timeout, audio=audio,
                             temperature=temperature, cheap=cheap, images=images, audit=audit,
-                            model_override=model, structured_mode=structured_mode)
+                            model_override=model, structured_mode=structured_mode, reasoning=reasoning)
     if audit is None:
         audit = {}
     limit = int(output_token_limit or options.get("ai_output_token_limit") or 2048)
@@ -249,7 +249,8 @@ def ask_with_budget(job: dict, options: dict, prompt: str, *, purpose: str,
         result = brain.ask_ai(prompt, schema, purpose=purpose, timeout=timeout, audio=audio,
                               temperature=temperature, cheap=cheap, images=images, audit=audit,
                               model_override=model, max_output_tokens=limit,
-                              max_attempts=max(1, int(attempts or 1)), structured_mode=structured_mode)
+                              max_attempts=max(1, int(attempts or 1)), structured_mode=structured_mode,
+                              reasoning=reasoning)
     except Exception as exc:
         provider_metadata = dict((audit or {}))
         try:
@@ -284,14 +285,20 @@ def ask_with_budget(job: dict, options: dict, prompt: str, *, purpose: str,
     # Persist the paid result before settlement or downstream validation.
     # If settlement is interrupted, the reserved record still prevents a retry,
     # and the response/usage remains available for explicit reconciliation.
-    artifact.update(status="RESPONSE_RECEIVED", paid_call_made=True, audit=audit or {}, actual_cost_usd=actual,
+    finish_reason = str((audit or {}).get("finish_reason") or "").lower()
+    truncated = finish_reason in {"length", "max_tokens", "incomplete"}
+    artifact.update(status="TRUNCATED" if truncated else "RESPONSE_RECEIVED", paid_call_made=True,
+                    audit=audit or {}, actual_cost_usd=actual,
                     usage_status=usage_status, source_sha256=job.get("source_sha256"),
                     response=response, response_hash=response_hash)
     write_request_artifact(job, purpose, artifact)
-    settled = ledger.settle(reservation["reservation_id"], status="success", actual_cost_usd=actual,
-                            usage_status=usage_status, response_hash=response_hash)
+    settled = ledger.settle(reservation["reservation_id"], status="rejected" if truncated else "success",
+                            actual_cost_usd=actual, usage_status="PROVIDER_TRUNCATED" if truncated else usage_status,
+                            response_hash=response_hash,
+                            error="finish_reason=length; partial response is not reusable" if truncated else "")
     row = next((item for item in settled.get("attempts") or []
                 if item.get("reservation_id") == reservation["reservation_id"]), {})
-    artifact.update(status="SUCCESS", accounted_cost_usd=row.get("actual_cost_usd"))
+    artifact.update(status="TRUNCATED" if truncated else "SUCCESS", accounted_cost_usd=row.get("actual_cost_usd"),
+                    generation_status="TRUNCATED" if truncated else "COMPLETE")
     write_request_artifact(job, purpose, artifact)
     return result

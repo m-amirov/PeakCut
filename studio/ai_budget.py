@@ -11,6 +11,7 @@ import json
 import os
 import threading
 import uuid
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
 
 
@@ -60,6 +61,19 @@ OPENROUTER_MODEL_PRICING = {
 # different billing rule it must add a verified bound instead of falling back
 # to zero-cost accounting.
 IMAGE_TOKENS_PER_IMAGE = 4096
+
+
+def parse_budget_usd(value, *, field: str = "AI budget") -> float:
+    """Parse a finite, non-negative USD amount with deterministic precision."""
+    if isinstance(value, bool):
+        raise ValueError(f"{field} must be a finite non-negative number.")
+    try:
+        amount = Decimal(str(value).strip())
+    except (InvalidOperation, ValueError, TypeError):
+        raise ValueError(f"{field} must be a finite non-negative number.")
+    if not amount.is_finite() or amount < 0:
+        raise ValueError(f"{field} must be a finite non-negative number.")
+    return float(amount.quantize(Decimal("0.00000001"), rounding=ROUND_HALF_UP))
 
 
 def model_pricing(model: str) -> dict | None:
@@ -144,7 +158,7 @@ class BudgetLedger:
 
     def __init__(self, path: Path, budget_usd: float, output_token_limit: int = 2048):
         self.path = Path(path)
-        self.budget_usd = max(0.0, float(budget_usd))
+        self.budget_usd = parse_budget_usd(budget_usd)
         self.output_token_limit = max(1, int(output_token_limit))
         # Jobs can create separate BudgetLedger instances for the same user
         # ledger. A process-wide lock keeps reservations cumulative across
@@ -243,6 +257,16 @@ class BudgetLedger:
     def snapshot(self) -> dict:
         with self._lock:
             return self._read()
+
+    def set_budget(self, budget_usd) -> dict:
+        """Change the consent ceiling without resetting attempts or spend."""
+        amount = parse_budget_usd(budget_usd)
+        with self._lock:
+            value = self._read()
+            value["budget_usd"] = amount
+            self.budget_usd = amount
+            self._write(value)
+            return value
 
     def ensure(self) -> dict:
         with self._lock:

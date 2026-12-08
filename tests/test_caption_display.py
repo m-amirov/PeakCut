@@ -1,0 +1,36 @@
+import unittest
+
+from studio import caption_display as captions
+
+
+class CaptionDisplayTests(unittest.TestCase):
+    def clean(self, *values, language="ru"):
+        rows = [{"w": word, "s": i, "e": i + .5, "word_id": str(i)}
+                for i, word in enumerate(values)]
+        before = [dict(row) for row in rows]
+        result = captions.clean_words(rows, language=language)
+        self.assertEqual(rows, before)
+        for row in result:
+            source = rows[int(row["word_id"])]
+            self.assertEqual((row["s"], row["e"]), (source["s"], source["e"]))
+        return [row["w"] for row in result]
+
+    def test_substitute_and_omit(self):
+        self.assertEqual(self.clean("Блядь,", "что", "заебал!", "пиздец", "похуй"),
+                         ["что", "достал!", "кошмар", "всё равно"])
+        self.assertEqual(self.clean("Он", "ебанутый?", "ОХУЕЛ"), ["Он", "чокнутый?", "ОБАЛДЕЛ"])
+
+    def test_markers_and_fillers(self):
+        self.assertEqual(self.clean("<unk>", "Uh", "[noise]", "Привет!"), ["Привет!"])
+        self.assertEqual(self.clean("uh", language="en"), ["uh"])
+
+    def test_do_not_censor_substrings(self):
+        words = ["страхуй", "хлеб", "бляшка", "потреблять", "Хабаровск", "ошибка"]
+        self.assertEqual(self.clean(*words), words)
+
+    def test_removed_terminal_token_preserves_punctuation(self):
+        self.assertEqual(self.clean("Понятно", "блять!"), ["Понятно!"])
+
+
+if __name__ == "__main__":
+    unittest.main()

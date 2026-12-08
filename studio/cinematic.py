@@ -2941,6 +2941,77 @@ def _select_diverse_story_arcs(arcs: list[tuple[list[dict], dict]], limit: int =
     return selected
 
 
+def _batch_discovery_shared_path(job: dict, options: dict) -> Path | None:
+    """Return the immutable batch-level Discovery checkpoint, when configured."""
+    if int(options.get("batch_total") or 1) <= 1:
+        return None
+    raw = str(options.get("batch_shared_ledger_path") or "").strip()
+    return Path(raw).with_name("ai-discovery-shared.json") if raw else None
+
+
+def _batch_discovery_scope_options(options: dict) -> dict:
+    """Build the one source-wide Discovery scope shared by all batch children."""
+    scoped = dict(options)
+    scoped["batch_index"] = 0
+    scoped["batch_excluded_source_intervals"] = []
+    return scoped
+
+
+def _load_batch_discovery_shared(job: dict, options: dict, payload: dict, events: list[dict]) -> dict | None:
+    """Reuse only a validated, paid, source-bound Discovery response from child 0."""
+    path = _batch_discovery_shared_path(job, options)
+    if not path or int(options.get("batch_index") or 0) <= 0 or not path.is_file():
+        return None
+    cached = _json_read(path, {})
+    if not isinstance(cached, dict) or cached.get("source_sha256") != job.get("source_sha256"):
+        return None
+    if cached.get("model") != options.get("discovery_model") or cached.get("paid_call_made") is not True:
+        return None
+    current_ids = [str(row.get("event_id")) for row in payload.get("discovery_rows") or []]
+    if cached.get("candidate_event_ids") != current_ids:
+        return None
+    expected_payload = cached.get("payload") if isinstance(cached.get("payload"), dict) else {}
+    current_payload = cinematic_ai.payload_manifest(payload.get("discovery_prompt") or "",
+                                                   payload.get("discovery_images") or [])
+    if (expected_payload.get("prompt_sha256") != current_payload.get("prompt_sha256") or
+            expected_payload.get("images") != current_payload.get("images")):
+        return None
+    response = cached.get("response")
+    validation = _event_recommendation_validation(
+        {"status": "available", "recommendations": (response or {}).get("recommendations")
+         if isinstance(response, dict) else []}, events, allowed_event_ids=current_ids,
+        max_items=14, allow_legacy_source_id=False, require_reason=False)
+    return cached if validation.get("status") == "PASS" else None
+
+
+def _write_batch_discovery_shared(job: dict, options: dict, payload: dict, response: dict,
+                                  model: str, audit: dict, generation_status: str):
+    """Persist a minimal source-bound Discovery checkpoint after validation."""
+    path = _batch_discovery_shared_path(job, options)
+    if not path or int(options.get("batch_index") or 0) != 0:
+        return
+    manifest = _json_read(_job_file(job, "ai-request-discovery.json"), {})
+    if not isinstance(manifest, dict) or manifest.get("paid_call_made") is not True:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _json_write(path, {
+        "version": "cinematic-batch-discovery-1",
+        "source_sha256": job.get("source_sha256"),
+        "model": model,
+        "paid_call_made": True,
+        "candidate_event_ids": [str(row.get("event_id")) for row in payload.get("discovery_rows") or []],
+        "payload": cinematic_ai.payload_manifest(payload.get("discovery_prompt") or "",
+                                                  payload.get("discovery_images") or []),
+        "response": response,
+        "response_hash": ai_budget.response_hash(response),
+        "generation_status": generation_status,
+        "provider_usage": {key: audit.get(key) for key in (
+            "input_tokens", "output_tokens", "provider_cost_usd", "provider_request_id",
+            "provider_name", "finish_reason", "reasoning_tokens", "structured_output_mode",
+            "raw_response_sha256") if audit.get(key) is not None},
+    })
+
+
 def _story_conversation_arc(events: list[dict], blocks: list[dict], duration: float,
                             options: dict | None = None) -> tuple[list[dict], dict]:
     options = options if isinstance(options, dict) else {}
@@ -5941,6 +6012,8 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
         _story_reconcile_unit_word_bounds(
             semantic_blocks, options.get("_cinematic_story_canonical_words"))
     local_visual_story = False
+    conversation_report = dict(options.get("_story_conversation_report") or {})
+    ai_ranking_applied = False
     conversation_candidates = []
     story_semantic_source_blocks = semantic_blocks
     if local_story:
@@ -6090,24 +6163,41 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
         if product_story and _final_director_response_is_valid(semantic_notes, allow_cached=True):
             # Validated AI may rank entire source-bound conversations, but
             # never splice its disjoint recommendations into the timeline.
+            ranked_event_ids = {
+                str(row.get("event_id")) for row in semantic_notes.get("recommendations") or []
+                if isinstance(row, dict) and row.get("event_id")
+            }
+            ranked_event_ids.update(str(value) for value in semantic_notes.get("director_candidate_event_ids") or []
+                                    if value)
             validation = _event_recommendation_validation(
-                semantic_notes, events, allowed_event_ids=semantic_notes.get("director_candidate_event_ids") or [],
+                semantic_notes, events, allowed_event_ids=sorted(ranked_event_ids),
                 allow_legacy_source_id=False)
             if validation.get("status") == "PASS":
                 scores = validation["recommendations"]
+                director_event_ids = {str(value) for value in semantic_notes.get("director_candidate_event_ids") or []
+                                      if value}
                 for _arc, report in conversation_candidates:
                     ids = report.get("event_ids") or []
                     report["ai_conversation_score"] = round(sum(float(scores.get(value, {}).get("score", 0))
                                                               for value in ids) / max(1, len(ids)), 4)
+                    report["ai_director_sequence_match_count"] = len(
+                        director_event_ids.intersection(str(value) for value in ids))
                 # Validated AI scores remain the primary editorial ranking;
-                # local audience evidence is a bounded tie-breaker and never
-                # replaces source-bound duration or dialogue constraints.
+                # a feasible arc intersecting the validated Director sequence
+                # is preferred before the score tie-breakers. Local audience
+                # evidence never replaces source-bound duration or dialogue
+                # constraints.
                 conversation_candidates.sort(key=lambda item: (
+                    -int(item[1].get("ai_director_sequence_match_count") or 0),
                     -float(item[1].get("ai_conversation_score") or 0),
                     -float((item[1].get("audience_discovery") or {}).get("score") or 0),
                     -float(item[1].get("content_score") or 0),
                     float(item[1].get("source_start") or 0),
                 ))
+                ai_ranking_applied = bool(conversation_candidates and
+                                         any((float(item[1].get("ai_conversation_score") or 0) > 0 or
+                                              int(item[1].get("ai_director_sequence_match_count") or 0) > 0)
+                                             for item in conversation_candidates))
         if product_story and not conversation_candidates:
             raise InsufficientSuitableFootage("Cinematic Story requires a complete Russian dialogue context.",
                                               diagnostics={"reason": "no_complete_dialogue_conversation"})
@@ -7125,6 +7215,9 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
                                       if product_story and local_story else None),
             "ai_conversation_ranking_used": bool(product_story and local_story and
                                                   (conversation_report.get("ai_conversation_score") or 0) > 0),
+            "ai_recommendations_application": (
+                "validated_director_sequence_and_scores_ranked_complete_source_bound_conversations"
+                if ai_ranking_applied else "not_applied"),
             "semantic_concept": concept, "target_character": target_character or ((semantic_notes or {}).get("target_character", "") if isinstance(semantic_notes, dict) else ""),
             "semantic_provenance": (semantic_notes or {}).get("semantic_provenance") if isinstance(semantic_notes, dict) else None,
             "director_version": (semantic_notes or {}).get("director_version") if isinstance(semantic_notes, dict) else None,
@@ -7168,7 +7261,8 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
             "rhythm_confidence": sync_profile.get("confidence", 0.0),
             "crossfade_sync_definition": "beat-aligned at crossfade start; visual blend spans the following overlap" if transition_max else "not applicable",
             "ai_scene_selector": bool(options.get("ai_scene_selector")),
-            "ai_recommendations_applied": semantic_status in {"ai_semantic", "ai_character"},
+            "ai_recommendations_applied": bool(ai_ranking_applied or
+                                               semantic_status in {"ai_semantic", "ai_character"}),
             "semantic_timeline": semantic_timeline,
             "semantic_planning_mode": "block_first" if semantic_mode else "shot_legacy"}
     plan["capacity_audit"] = cinematic_stage6d.capacity_audit(
@@ -12165,7 +12259,7 @@ def _director_budget_plan(job: dict, options: dict, package: dict | None = None,
         "discovery": ("ai_discovery_output_token_limit", AI_DISCOVERY_MAX_TEXT_TOKENS),
         "director": ("ai_director_output_token_limit", AI_DIRECTOR_MAX_TEXT_TOKENS),
     }
-    reuse_discovery = bool(options.get("_director_retry_only"))
+    reuse_discovery = bool(options.get("_director_retry_only") or options.get("_shared_discovery_reused"))
     for key, model_key, purpose in (("discovery", "discovery_model", "Cinematic semantic montage"),
                                     ("director", "director_model", "Cinematic final semantic plan")):
         stage_limit_key, stage_input_limit = stage_defaults[key]
@@ -12782,7 +12876,8 @@ def _ai_safe_source_text(value, limit=320) -> str:
 
 
 def _compact_ai_event(event: dict, scene_by_id: dict[str, dict], semantic_by_event: dict[str, dict], *,
-                      image_labels=None, include_shot_ids=False) -> dict:
+                      image_labels=None, include_shot_ids=False,
+                      dialogue_limit: int = 480, context_limit: int = 360) -> dict:
     event_id = str(event.get("id") or "")
     shots = [scene_by_id.get(str(shot_id)) for shot_id in (event.get("shot_ids") or [])]
     shots = [shot for shot in shots if isinstance(shot, dict)]
@@ -12828,8 +12923,8 @@ def _compact_ai_event(event: dict, scene_by_id: dict[str, dict], semantic_by_eve
                                "end": round(float(event.get("end") or 0), 3)},
         "duration": round(float(event.get("duration") or 0), 3),
         "local_characteristics": characteristics,
-        "dialogue": _ai_safe_source_text(event.get("dialogue"), 480),
-        "context": _ai_safe_source_text(" | ".join(context_parts), 360),
+        "dialogue": _ai_safe_source_text(event.get("dialogue"), dialogue_limit),
+        "context": _ai_safe_source_text(" | ".join(context_parts), context_limit),
         "image_labels": [str(value) for value in (image_labels or [])],
     }
     if include_shot_ids:
@@ -12913,7 +13008,7 @@ def _build_compact_ai_payloads(job: dict, events: list[dict], options: dict,
     if options.get("product_profile") == STORY_PRODUCT_PROFILE:
         candidate_duration, candidate_bounds, _speed = _story_ai_candidate_search_args(options, blocks)
         arcs = _story_conversation_arc_candidates(
-            events, blocks, candidate_duration, limit=48,
+            events, blocks, candidate_duration, limit=None,
             excluded_intervals=options.get("batch_excluded_source_intervals") or [], **candidate_bounds)
         arcs = _select_diverse_story_arcs(arcs, limit=12)
         chosen_ids = set()
@@ -12965,10 +13060,9 @@ def _build_compact_ai_payloads(job: dict, events: list[dict], options: dict,
             # blocks.  For Active Speaker, the source-bound verified pool is
             # the admissible shortlist; keep all of it up to the transport
             # limit so Director can choose a coherent multi-block sequence.
-            candidates = sorted(
-                [event for event in events if str(event.get("id")) in active_candidate_event_ids and
-                 active_verified_blocks_by_event.get(str(event.get("id")))],
-                key=lambda row: float(row.get("local_discovery_score") or 0), reverse=True)[:candidate_limit]
+            verified_events = [event for event in events if str(event.get("id")) in active_candidate_event_ids and
+                               active_verified_blocks_by_event.get(str(event.get("id")))]
+            candidates = _event_candidates(verified_events, candidate_limit)
     event_frames = {str(event.get("id")): _ai_frame_candidates(job_dir, event) for event in candidates}
     # Timeline anchors plus local-scoring coverage keep the source diverse;
     # image count is bounded independently of event count.
@@ -12995,7 +13089,8 @@ def _build_compact_ai_payloads(job: dict, events: list[dict], options: dict,
     for event in candidates:
         event_id = str(event.get("id"))
         row = _compact_ai_event(event, scene_by_id, semantic_by_event,
-                                image_labels=discovery_labels.get(event_id, []))
+                                image_labels=discovery_labels.get(event_id, []),
+                                dialogue_limit=300, context_limit=60)
         if active_story and isinstance(active_index, dict):
             row["context"] = _ai_safe_source_text(row.get("context"), 0)
             verified_blocks = active_verified_blocks_by_event.get(event_id) or []
@@ -13361,7 +13456,9 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
             events, semantic_blocks, candidate_duration, limit=1, **candidate_bounds):
         return {"status": "blocked", "calls": 0, "tokens": 0, "failure_kind": "NO_DIALOGUE_CONTEXT",
                 "error": "No complete source-bound conversation was found; no AI request was made."}
-    payloads = _build_compact_ai_payloads(job, events, options, music_analysis, music,
+    discovery_options = (_batch_discovery_scope_options(options)
+                         if int(options.get("batch_total") or 1) > 1 else options)
+    payloads = _build_compact_ai_payloads(job, events, discovery_options, music_analysis, music,
                                           semantic_blocks=semantic_blocks,
                                           candidate_limit=AI_DISCOVERY_MAX_EVENTS)
     candidates = payloads["candidates"]
@@ -13385,6 +13482,10 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
     discovery_schema = brain.CINEMATIC_DISCOVERY_SCHEMA
     director_schema = brain.CINEMATIC_DIRECTOR_TRANSPORT_SCHEMA
     local_replay = bool(job.get("recovery_local_only"))
+    shared_discovery = (None if local_replay else
+                        _load_batch_discovery_shared(job, options, payloads, events))
+    if shared_discovery:
+        options["_shared_discovery_reused"] = True
     if not local_replay:
         preflight = _director_budget_plan(
             job, options,
@@ -13408,7 +13509,15 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
         discovery_generation_status = _generation_status(audit.get("finish_reason"))
         attempts = [{"stage": "discovery", "requested_model": primary_model, "input_event_ids": [x["event_id"] for x in discovery_rows],
                      "image_count": len(discovery_images), "status": "started"}]
-        if not local_replay and (options.get("semantic_director_only") or options.get("_director_retry_only")):
+        if shared_discovery:
+            answer = shared_discovery.get("response")
+            model, spent = str(shared_discovery.get("model") or primary_model), 0
+            discovery_generation_status = str(shared_discovery.get("generation_status") or "COMPLETE")
+            audit.update(replayed=True, input_tokens=0, output_tokens=0, tokens=0,
+                         provider_cost_usd=0.0, shared_batch_discovery=True)
+            attempts[-1].update(status="reused", used_model=model, input_tokens=0, output_tokens=0,
+                                reused_from="batch-shared-discovery")
+        elif not local_replay and (options.get("semantic_director_only") or options.get("_director_retry_only")):
             # Reuse the existing Discovery/index result; this run may spend
             # its bounded AI allowance only on the new semantic Director.
             cached_notes = options.get("_cached_discovery_notes")
@@ -13490,6 +13599,9 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                         "error": ("The AI Discovery response was truncated by the provider (finish_reason=length); "
                                   "no Director plan or partial score set was accepted." if truncated else
                                   "The AI response did not contain valid event IDs and scores.")}
+        if not shared_discovery:
+            _write_batch_discovery_shared(job, options, payloads, answer, model, audit,
+                                          discovery_generation_status)
         prices = getattr(brain, "VIEWER_TOKEN_PRICES", {})
         discovery_used_model = model
         def cost(audit_data, model_name):
@@ -13615,7 +13727,7 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                     # output tokens on reasoning.  Director only needs a
                     # compact source-bound ordering; cap hidden reasoning and
                     # exclude it from the visible answer.
-                    reasoning={"max_tokens": 512, "exclude": True})
+                    reasoning={"effort": "low", "exclude": True})
                 attempts[-1].update(status="reused" if local_replay else "success", used_model=final_used,
                                     input_tokens=final_audit.get("input_tokens", 0),
                                     output_tokens=final_audit.get("output_tokens", 0))
@@ -13637,8 +13749,12 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                     {"status": "available", "recommendations": final_answer.get("recommendations")}, events,
                     # Scores are restored from validated Discovery, not emitted
                     # by the Final Director. Its sequence uses Director scope.
+                    # Discovery's production contract deliberately returns only
+                    # event_id + score, so do not invent or require rationale
+                    # for those restored score rows; Director rationale is
+                    # validated on the source-bound sequence above.
                     allowed_event_ids=[row["event_id"] for row in discovery_rows],
-                    allow_legacy_source_id=False, require_reason=True)
+                    allow_legacy_source_id=False, require_reason=False)
                 final_recs = final_validation["recommendations"]
                 final_sequence = cinematic_stage6d.director_sequence(final_answer, semantic_blocks)
                 final_source_validation = transport_validation

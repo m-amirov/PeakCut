@@ -58,6 +58,77 @@ class CinematicAIPayloadTests(unittest.TestCase):
         self.assertEqual(context["candidate_scope"],
                          "complete_source_bound_conversation_windows_with_natural_30_60_second_bounds")
 
+    def test_story_discovery_searches_full_arc_pool_before_diversity_selection(self):
+        with tempfile.TemporaryDirectory(prefix="peakcut-story-discovery-scope-") as tmp:
+            root = Path(tmp)
+            (root / "frames").mkdir()
+            (root / "frames" / "frame.jpg").write_bytes(b"bounded-preview")
+            events = [event(f"event-{index}", f"scene-{index}", "frames/frame.jpg", float(index * 5 + 1))
+                      for index in range(1, 5)]
+            scenes = [scene(f"scene-{index}") for index in range(1, 5)]
+            (root / "scene-analysis.json").write_text(json.dumps({"scenes": scenes}), encoding="utf-8")
+            options = cinematic.normalize_options(cinematic.story_product_options({"duration": 45}))
+            with patch("studio.cinematic._story_conversation_arc_candidates", return_value=[]) as search:
+                cinematic._build_compact_ai_payloads(
+                    {"dir": str(root)}, events, options, {}, {"title": "Test music"},
+                    semantic_blocks=[], candidate_limit=4)
+            self.assertIsNone(search.call_args.kwargs["limit"])
+
+    def test_active_speaker_shortlist_keeps_timeline_coverage(self):
+        with tempfile.TemporaryDirectory(prefix="peakcut-active-scope-") as tmp:
+            root = Path(tmp)
+            (root / "frames").mkdir()
+            (root / "frames" / "frame.jpg").write_bytes(b"bounded-preview")
+            events = [event(f"event-{index}", f"scene-{index}", "frames/frame.jpg", float(index * 5 + 1))
+                      for index in range(10)]
+            for index, row in enumerate(events):
+                row["local_discovery_score"] = 1.0 - index / 10
+            scenes = [scene(f"scene-{index}") for index in range(10)]
+            (root / "scene-analysis.json").write_text(json.dumps({"scenes": scenes}), encoding="utf-8")
+            blocks = []
+            intervals = []
+            for index, row in enumerate(events):
+                start = float(row["start"])
+                unit = {"id": f"unit-{index}", "start": start, "end": start + 2.0,
+                        "source_interval": {"start": start, "end": start + 2.0},
+                        "complete": True, "text": "A complete source-backed line."}
+                blocks.append({"id": f"block-{index}", "source_event_id": row["id"],
+                               "source_event_ids": [row["id"]], "dialogue_units": [unit]})
+                intervals.append({"event_id": row["id"], "source_start": start, "source_end": start + 5.0,
+                                  "status": "ELIGIBLE", "face_track_id": f"face-{index}"})
+            options = cinematic.normalize_options({"ai_mode": "enabled", "director_budget_usd": 0.2})
+            options["_active_speaker_vertical_enforced"] = True
+            options["_active_speaker_index"] = {"version": "test", "eligible_intervals": intervals}
+            payload = cinematic._build_compact_ai_payloads(
+                {"dir": str(root)}, events, options, {}, {"title": "Test music"},
+                semantic_blocks=blocks, candidate_limit=4)
+            ids = [row["id"] for row in payload["candidates"]]
+            self.assertIn("event-0", ids)
+            self.assertIn("event-9", ids)
+            self.assertNotEqual(ids, ["event-9", "event-8", "event-7", "event-6"])
+
+    def test_batch_discovery_checkpoint_is_source_bound_and_reusable(self):
+        with tempfile.TemporaryDirectory(prefix="peakcut-batch-discovery-") as tmp:
+            root = Path(tmp)
+            ledger = root / "batch" / "ai-budget-ledger.json"
+            job = {"dir": str(root / "child-0"), "source_sha256": "source-sha"}
+            Path(job["dir"]).mkdir()
+            payload = {"discovery_prompt": "same source-wide request", "discovery_images": [(b"frame", "image/jpeg")],
+                       "discovery_rows": [{"event_id": "event-1"}]}
+            response = {"recommendations": [{"event_id": "event-1", "score": 90}]}
+            (Path(job["dir"]) / "ai-request-discovery.json").write_text(
+                json.dumps({"paid_call_made": True}), encoding="utf-8")
+            options = cinematic.normalize_options({"batch_total": 3, "batch_index": 0,
+                                                    "batch_shared_ledger_path": str(ledger),
+                                                    "discovery_model": "google/gemini-3.1-flash-lite"})
+            cinematic._write_batch_discovery_shared(
+                job, options, payload, response, options["discovery_model"], {}, "COMPLETE")
+            child_options = dict(options, batch_index=1)
+            reused = cinematic._load_batch_discovery_shared(
+                {"dir": str(root / "child-1"), "source_sha256": "source-sha"},
+                child_options, payload, [{"id": "event-1"}])
+            self.assertEqual(reused["response"], response)
+
     def test_director_payload_keeps_the_complete_local_story_candidate(self):
         with tempfile.TemporaryDirectory(prefix="peakcut-story-payload-") as tmp:
             root = Path(tmp)
@@ -459,9 +530,11 @@ class CinematicAIPayloadTests(unittest.TestCase):
                 "target_shot_ids": [], "context_shot_ids": [],
             }
             calls = []
+            call_options = []
 
             def mocked_call(_job, _options, _prompt, *, purpose, **_kwargs):
                 calls.append(purpose)
+                call_options.append(_kwargs)
                 return (discovery_answer, "mock-discovery", 10) if "semantic montage" in purpose else (director_answer, "mock-director", 12)
 
             with patch("studio.cinematic._ask_ai_with_budget", side_effect=mocked_call):
@@ -471,6 +544,7 @@ class CinematicAIPayloadTests(unittest.TestCase):
             self.assertEqual(result["status"], "available")
             self.assertEqual(result["director_sequence"]["status"], "PASS")
             self.assertEqual(result["recommendations"][0]["event_id"], "event-1")
+            self.assertEqual(call_options[1]["reasoning"], {"effort": "low", "exclude": True})
 
     def test_discovery_scores_are_not_revalidated_as_director_output(self):
         with tempfile.TemporaryDirectory(prefix="peakcut-discovery-scope-") as tmp:
@@ -485,8 +559,8 @@ class CinematicAIPayloadTests(unittest.TestCase):
             options = cinematic.normalize_options({"ai_mode": "enabled", "director_budget_usd": 0.2})
             blocks = cinematic_stage6d.build_semantic_blocks(events, scenes, [])
             block_id = next(b["id"] for b in blocks if b["source_event_id"] == "event-1")
-            discovery = {"recommendations": [{"event_id": f"event-{i}", "score": 100 - i,
-                                              "reason": "source-backed event"} for i in range(1, 7)]}
+            discovery = {"recommendations": [{"event_id": f"event-{i}", "score": 100 - i}
+                                              for i in range(1, 7)]}
             director = {"theme": "Theme", "concept": "Concept", "emotional_direction": "Tension",
                         "opening_hook": "Hook", "build_up": "Build", "climax": "Climax",
                         "resolution": "Resolution", "caption_intent": "Caption",

@@ -853,7 +853,7 @@ def block_capacity_variants(blocks, scenes, approved_intervals=None, fps=30,
     return out
 
 
-def _variant_frame_accounting(variant, fps):
+def _variant_frame_accounting(variant, fps, frame_scale=1.0):
     """Partition planned frames by interval, not by the enclosing dialogue.
 
     This is planning evidence, not measured identity coverage of rendered
@@ -861,7 +861,8 @@ def _variant_frame_accounting(variant, fps):
     category counts sum exactly to its declared output frame count. Never
     infer a target from the presence of a face or from a mixed block flag.
     """
-    total = int(variant.get("duration_frames") or round(float(variant.get("duration") or 0) * float(fps)))
+    scale = max(0.01, float(frame_scale or 1.0))
+    total = _scaled_variant_frames(variant, scale, fps)
     counts = {"target": 0, "context": 0, "unknown": 0, "remainder": 0}
     intervals = variant.get("source_intervals") or []
     if total <= 0 or not intervals:
@@ -876,7 +877,7 @@ def _variant_frame_accounting(variant, fps):
         if not bounds or not all(math.isfinite(x) for x in bounds) or bounds[1] <= bounds[0]:
             return {"target": 0, "context": 0, "unknown": 0, "remainder": total}
         spans.append(bounds[1] - bounds[0])
-        boundary = int(round(round(math.fsum(spans), 9) * float(fps)))
+        boundary = int(round(round(math.fsum(spans), 9) * float(fps) * scale))
         if boundary > total:
             return {"target": 0, "context": 0, "unknown": 0, "remainder": total}
         frames = boundary - previous
@@ -898,8 +899,30 @@ def _variant_frame_accounting(variant, fps):
     return counts
 
 
+def _scaled_variant_frames(variant, scale, fps):
+    """Convert source frames to output frames without over-crediting speed-up."""
+    intervals = variant.get("source_intervals") or []
+    if scale < 1.0 and intervals:
+        # ``duration_frames`` is intentionally ceil-quantized for source
+        # variants.  Using it after a speed-up can credit a fractional frame
+        # for every dialogue block and make a 45-second plan short at render
+        # time.  The immutable source intervals are the conservative bound.
+        source_seconds = sum(max(0.0, _interval_seconds(row))
+                             for row in intervals if isinstance(row, dict))
+        source_frames = source_seconds * float(fps)
+    else:
+        source_frames = float(variant.get("duration_frames") or
+                              round(float(variant.get("duration") or 0) * float(fps)))
+    scaled = source_frames * max(0.01, float(scale or 1.0))
+    # A speed-up must not turn a fractional source frame into extra audio/video
+    # capacity.  The planner can still choose a longer measured pause when it
+    # is available; this floor keeps its duration accounting source-bound.
+    return max(0, int(math.floor(scaled + 1e-9)) if scale < 1.0 else int(round(scaled)))
+
+
 def solve_semantic_timeline(block_variants, director_sequence, target_frames, fps=30, beam_width=8,
-                            max_context_frames=None, budget=None, limits=None, cancel=None, progress=None):
+                            max_context_frames=None, budget=None, limits=None, cancel=None, progress=None,
+                            duration_scale=1.0):
     """Choose whole verified block variants with deterministic, bounded frame DP.
 
     The solver keeps only compact conflict footprints.  Visual combinations are
@@ -908,6 +931,7 @@ def solve_semantic_timeline(block_variants, director_sequence, target_frames, fp
     unbounded power set. Context variants never receive target identity credit.
     """
     target_frames = max(1, int(target_frames))
+    duration_scale = max(0.01, float(duration_scale or 1.0))
     context_limit = (max(0, int(max_context_frames)) if max_context_frames is not None else None)
     budget = budget or SearchBudget(limits=limits, cancel=cancel, progress=progress)
     accounting_cache = {}
@@ -915,13 +939,13 @@ def solve_semantic_timeline(block_variants, director_sequence, target_frames, fp
     def accounting(variant):
         key = id(variant)
         if key not in accounting_cache:
-            accounting_cache[key] = _variant_frame_accounting(variant, fps)
+            accounting_cache[key] = _variant_frame_accounting(variant, fps, duration_scale)
         return accounting_cache[key]
 
     def context_frames(variants):
         if context_limit is not None:
             return sum(accounting(variant)["context"] for variant in variants)
-        return sum(int(variant.get("duration_frames") or round(float(variant.get("duration") or 0) * float(fps)))
+        return sum(_scaled_variant_frames(variant, duration_scale, fps)
                    for variant in variants
                    if variant.get("identity_credited") is False or "context_face" in (variant.get("anchor_classes") or []))
 
@@ -1023,7 +1047,7 @@ def solve_semantic_timeline(block_variants, director_sequence, target_frames, fp
             if not budget.tick(phase="solver_search", fraction=block_number / max(1, len(sequence_ids))):
                 search_limit_reached = True
                 break
-            duration = int(variant.get("duration_frames") or round(float(variant.get("duration") or 0) * float(fps)))
+            duration = _scaled_variant_frames(variant, duration_scale, fps)
             if duration <= 0 or duration > target_frames:
                 continue
             if context_limit is not None:
@@ -1183,7 +1207,8 @@ def solve_semantic_timeline(block_variants, director_sequence, target_frames, fp
                 "required_dialogue_unit_ids": [],
                 "reachability_status": "SEARCH_LIMIT_REACHED" if search_limit_reached else "INSUFFICIENT_VERIFIED_MATERIAL",
                 "max_reachable_frames": 0, "variant_counts": variant_counts,
-                "context_limit_frames": context_limit, "search_limit_reached": search_limit_reached,
+                "context_limit_frames": context_limit, "duration_scale": duration_scale,
+                "search_limit_reached": search_limit_reached,
                 "conflict_index": conflict_index_report,
                 "search_budget": budget.report()}
     selected_variants = best["variants"]
@@ -1197,7 +1222,8 @@ def solve_semantic_timeline(block_variants, director_sequence, target_frames, fp
         dialogue_text.extend(str(value) for value in variant.get("full_dialogue_text") or [] if str(value).strip())
         transition_reasons.append(reasons.get(block_id, ""))
         variant_intervals = list(variant.get("source_intervals") or [])
-        variant_frames = int(variant.get("duration_frames") or 0)
+        source_duration_frames = int(variant.get("duration_frames") or 0)
+        variant_frames = _scaled_variant_frames(variant, duration_scale, fps)
         interval_lengths = [max(0.0, _interval_seconds(interval)) for interval in variant_intervals]
         interval_total = sum(interval_lengths)
         # A variant's duration is frame-quantized by the solver. Preserve
@@ -1206,29 +1232,22 @@ def solve_semantic_timeline(block_variants, director_sequence, target_frames, fp
         # every visual cut.
         allocated_frames = []
         if variant_frames > 0 and interval_total > 0:
-            allocated_frames = [int(math.floor(length * float(fps) + 1e-6))
-                                for length in interval_lengths]
-            # Keep each source interval within a conservative decoded-audio
-            # overlap reserve. A very short source slice can provide only four
-            # reliable 30-fps frames even when variant-level rounding asks for
-            # five; place the spare frame on a longer interval of the same
-            # atomic variant instead of failing source-audio preservation.
-            frame_caps = [max(base, int(math.floor(length * float(fps) / 0.91 + 1e-6)))
-                          for length, base in zip(interval_lengths, allocated_frames)]
-            remaining = max(0, variant_frames - sum(allocated_frames))
-            while remaining and allocated_frames:
-                candidates = [index for index, value in enumerate(allocated_frames)
-                              if value < frame_caps[index]]
-                if not candidates:
-                    break
-                index = min(candidates, key=lambda value: (interval_lengths[value],
-                                                            frame_caps[value] - allocated_frames[value]))
-                allocated_frames[index] += 1
-                remaining -= 1
-            if remaining and allocated_frames:
-                allocated_frames[-1] += remaining
+            allocated_frames = []
+            cumulative = 0.0
+            previous_boundary = 0
+            for index, length in enumerate(interval_lengths):
+                cumulative += length
+                # The variant-level frame count is authoritative.  Do not
+                # add a per-interval ceil/round reserve: that can make the
+                # expanded intervals exceed the DP state and later force the
+                # montage layer to trim the final dialogue unit.
+                boundary = (variant_frames if index == len(interval_lengths) - 1 else
+                            int(round(cumulative * float(fps) * duration_scale)))
+                boundary = max(previous_boundary, min(variant_frames, boundary))
+                allocated_frames.append(boundary - previous_boundary)
+                previous_boundary = boundary
         else:
-            allocated_frames = [int(round(length * float(fps))) for length in interval_lengths]
+            allocated_frames = [0 for _length in interval_lengths]
         for interval_index, interval in enumerate(variant_intervals):
             key = (str(interval.get("parent_shot_id") or _base_source_id(interval.get("source_id"))),
                    round(float(interval.get("source_in") or 0), 3), round(float(interval.get("source_out") or 0), 3))
@@ -1240,6 +1259,8 @@ def solve_semantic_timeline(block_variants, director_sequence, target_frames, fp
             seen.add(key)
             item = dict(interval)
             item.update({"semantic_block_id": block_id, "variant_id": variant.get("variant_id"),
+                         "source_duration_frames": int(round(interval_lengths[interval_index] * float(fps)))
+                         if interval_index < len(interval_lengths) else 0,
                          "output_duration_frames": int(allocated_frames[interval_index]) if interval_index < len(allocated_frames) else 0,
                          "transition_reason": transition_reasons[-1],
                          "required_dialogue_unit_ids": [str(value) for value in variant.get("required_dialogue_unit_ids") or []],
@@ -1278,7 +1299,8 @@ def solve_semantic_timeline(block_variants, director_sequence, target_frames, fp
                              "unknown_frames": totals["unknown"], "remainder_frames": totals["remainder"],
                              "unfilled_target_frames": max(0, target_frames - int(best["frames"]))}
     return {"version": "stage6d-semantic-timeline-1", "status": "PASS" if not errors else "BLOCKED",
-            "target_frames": target_frames, "fps": fps, "total_frames": int(best["frames"]),
+            "target_frames": target_frames, "fps": fps, "duration_scale": duration_scale,
+            "total_frames": int(best["frames"]),
             "target_identity_frames": selected_target_frames, "context_frames": selected_context_frames,
             **accounting_report, "context_limit_frames": context_limit,
             "max_reachable_frames": int(max(max_reachable_frames, best["frames"])),

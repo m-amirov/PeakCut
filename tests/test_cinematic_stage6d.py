@@ -182,6 +182,25 @@ class Stage6DTests(unittest.TestCase):
         self.assertEqual(solved["source_intervals"][0]["source_out"], 6)
         self.assertEqual(solved["required_dialogue_unit_ids"], ["dialogue-1"])
 
+    def test_duration_scale_selects_source_frames_before_output_speed(self):
+        variant = self._variant("block-01", "speech", 0, 2, text="A complete line.", required=["dialogue-1"])
+        solved = stage6d.solve_semantic_timeline(
+            [variant], {"block_ids": ["block-01"]}, target_frames=30, duration_scale=0.5)
+        self.assertEqual(solved["status"], "PASS")
+        self.assertEqual(solved["target_frames"], 30)
+        self.assertEqual(solved["total_frames"], 30)
+        self.assertEqual(solved["duration_scale"], 0.5)
+        self.assertEqual(solved["source_intervals"][0]["source_duration_frames"], 60)
+        self.assertEqual(solved["source_intervals"][0]["output_duration_frames"], 30)
+
+    def test_speed_accounting_uses_source_intervals_not_ceil_variant_frames(self):
+        variant = self._variant("block-01", "speech", 0, 1.24, required=["dialogue-1"])
+        variant["duration_frames"] = 38
+        # A variant duration may be ceil-quantized to 38 source frames, while
+        # its immutable interval contains only 37.2 frames. Speed-up must not
+        # turn that fractional reserve into extra output capacity.
+        self.assertEqual(stage6d._scaled_variant_frames(variant, 1 / 1.1, 30), 33)
+
     def test_solver_uses_block_variants_and_preserves_director_order(self):
         variants = [
             self._variant("block-a", "a", 0, 2, text="First."),

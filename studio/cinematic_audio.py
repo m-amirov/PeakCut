@@ -35,6 +35,30 @@ def samples(path: Path, start: float = 0.0, duration: float | None = None,
     return np.frombuffer(raw, dtype=np.float32)
 
 
+def speed_adjusted_samples(path: Path, start: float, duration: float, speed: float,
+                           audio_ordinal: int | None = None) -> np.ndarray:
+    """Decode one source interval after the same pitch-preserving speed step as the render."""
+    speed = float(speed or 1.0)
+    if speed <= 0:
+        raise ValueError("speed must be positive")
+    if abs(speed - 1.0) < 1e-6:
+        return samples(path, start, duration, audio_ordinal=audio_ordinal)
+    # Keep the duration before ``-i``: FFmpeg otherwise treats ``-t`` as an
+    # output cap and hides the atempo-compressed length by truncating/padding
+    # the filtered stream back to the unscaled source duration.
+    cmd = ["ffmpeg", "-v", "error", "-ss", f"{max(0.0, start):.3f}",
+           "-t", f"{max(0.0, duration):.3f}", "-i", str(path)]
+    if audio_ordinal is not None:
+        cmd += ["-map", f"0:a:{int(audio_ordinal)}"]
+    cmd += ["-vn", "-af", f"atempo={speed:.6f}", "-ac", "1", "-ar", str(SAMPLE_RATE),
+            "-f", "f32le", "pipe:1"]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=_NO_WINDOW)
+    raw, err = proc.communicate(timeout=180)
+    if proc.returncode:
+        raise RuntimeError(f"Speed-adjusted audio verification failed: {err.decode('utf-8', 'replace')[-800:]}")
+    return np.frombuffer(raw, dtype=np.float32)
+
+
 def stereo_samples(path: Path, start: float = 0.0, duration: float | None = None) -> np.ndarray:
     """Decode the signal without mono downmix cancellation."""
     cmd = ["ffmpeg", "-v", "error", "-ss", f"{max(0.0, start):.3f}", "-i", str(path)]

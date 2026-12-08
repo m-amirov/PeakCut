@@ -3107,6 +3107,25 @@ def _story_local_sequence(blocks: list[dict], duration: float) -> dict:
             "requested_duration": round(float(duration or 0), 3)}
 
 
+def _story_saved_arc_fits_target(arc: list[dict], target_duration: float) -> bool:
+    """Keep a saved Story reserve only when its complete speech fits this run."""
+    units = [unit for event in arc or []
+             for unit in (event.get("_story_units") or [])
+             if unit.get("complete")]
+    if not units:
+        # Recovery callers normally attach the owning units before reaching
+        # this check.  Do not admit an unmeasured reserve as a fallback.
+        return False
+    bounds = [_story_unit_bounds(unit) for unit in units]
+    bounds = [(left, right) for left, right in bounds if right > left + 0.001]
+    if not bounds:
+        return False
+    speech = sum(right - left for left, right in bounds)
+    span = max(right for _left, right in bounds) - min(left for left, _right in bounds)
+    tolerance = 1.0 / FPS
+    return speech <= float(target_duration or 0) + tolerance and span >= float(target_duration or 0) - tolerance
+
+
 def _story_active_speaker_evidence(active_index: dict | None, start: float, end: float) -> list[dict]:
     if not isinstance(active_index, dict):
         return []
@@ -5524,8 +5543,12 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
                    not _is_active_speaker_vertical_story(options) and
                    (product_story or bool(options.get("_cinematic_story_local_selection")) or
                     (str(options.get("ai_mode") or "disabled").lower() == "disabled" and
-                     not options.get("semantic_director_only") and
-                     not has_source_bound_ai_notes)))
+                    not options.get("semantic_director_only") and
+                    not has_source_bound_ai_notes)))
+    story_playback_speed = (light_uniquization.choose_story_speed(
+        semantic_blocks, batch_index=int(options.get("batch_index") or 0))
+                            if product_story and local_story else 1.0)
+    story_source_target_duration = duration * story_playback_speed
     if local_story:
         _story_reconcile_unit_word_bounds(
             semantic_blocks, options.get("_cinematic_story_canonical_words"))
@@ -5533,9 +5556,17 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
     conversation_candidates = []
     story_semantic_source_blocks = semantic_blocks
     if local_story:
+        candidate_limit = max(96, int(options.get("batch_total") or 1) * 16)
+        # A production batch must be able to reach the next complete
+        # conversation after the first children reserve their source ranges.
+        # The candidate builder is already bounded by the event window; this
+        # larger local catalog only prevents a long top-ranked conversation
+        # from hiding shorter fitting arcs needed by later batch children.
+        if int(options.get("batch_total") or 1) > 1:
+            candidate_limit = max(candidate_limit, 512)
         candidate_pool = _story_conversation_arc_candidates(
-            events, semantic_blocks, duration,
-            limit=max(96, int(options.get("batch_total") or 1) * 16),
+            events, semantic_blocks, story_source_target_duration,
+            limit=candidate_limit,
             excluded_intervals=options.get("batch_excluded_source_intervals") or [])
         # A local Story solver must retain every selected complete dialogue
         # unit.  Prefer candidate windows whose canonical speech already fits
@@ -5543,7 +5574,8 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
         # valid by trimming a spoken unit and otherwise starves the exact
         # frame search of later source-bound stories.
         fitting_pool = [candidate for candidate in candidate_pool
-                        if float(candidate[1].get("speech_seconds") or 0) <= duration + (1.0 / FPS)]
+                        if float(candidate[1].get("speech_seconds") or 0) <= story_source_target_duration + (1.0 / FPS) and
+                        float(candidate[1].get("source_span_seconds") or 0) >= story_source_target_duration - (1.0 / FPS)]
         if len(fitting_pool) >= max(1, int(options.get("batch_total") or 1)):
             candidate_pool = fitting_pool
         conversation_candidates = _select_diverse_story_arcs(
@@ -5614,6 +5646,7 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
                     marked = dict(event)
                     marked["_story_block_id"] = str(block.get("id") or block_id)
                     marked["_story_unit_ids"] = [str(unit.get("id")) for unit in matched_units]
+                    marked["_story_units"] = [dict(unit) for unit in matched_units]
                     saved_arc.append(marked)
             if not saved_arc and saved_ranges:
                 # Atomic ids from an older plan may not survive local ASR
@@ -5634,9 +5667,10 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
                     marked = dict(event)
                     marked["_story_block_id"] = str(block.get("id") or "")
                     marked["_story_unit_ids"] = [str(unit.get("id")) for unit in matched_units]
+                    marked["_story_units"] = [dict(unit) for unit in matched_units]
                     saved_arc.append(marked)
             saved_arc.sort(key=lambda event: (float(event.get("start") or 0), str(event.get("id") or "")))
-            if len(saved_arc) >= 3:
+            if len(saved_arc) >= 3 and _story_saved_arc_fits_target(saved_arc, story_source_target_duration):
                 conversation_candidates.insert(0, (saved_arc, {
                     "status": "PASS", "event_ids": [str(event.get("id")) for event in saved_arc],
                     "source_start": round(float(saved_arc[0].get("start") or 0), 3),
@@ -5859,6 +5893,15 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
                     min(3.0, visual_quality) * 1.15, 6)
         return variants
 
+    def solve_story_timeline(variants: list[dict], sequence: dict) -> dict:
+        timeline = cinematic_stage6d.solve_semantic_timeline(
+            variants, sequence, int(round(duration * FPS)), fps=FPS,
+            beam_width=512, budget=search_budget,
+            duration_scale=(1.0 / story_playback_speed if story_playback_speed > 1.0 else 1.0))
+        timeline["automatic_playback_speed"] = round(story_playback_speed, 2)
+        timeline["source_target_duration"] = round(story_source_target_duration, 3)
+        return timeline
+
     strict_semantic_request = (_is_character_edit(options) and options.get("semantic_director_v3") and
                                target_identity_available and isinstance(target_reference, dict))
     if director_sequence.get("block_ids") and not strict_semantic_request:
@@ -5889,9 +5932,7 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
                 require_identity_evidence=False, require_crop_evidence=False,
                 allow_visual_frame_trims=True,
                 visual_trim_steps=(1, 2, 4, 8, 16, 30, 60, 90))
-        semantic_timeline = cinematic_stage6d.solve_semantic_timeline(
-            semantic_block_variants, director_sequence, int(round(duration * FPS)), fps=FPS,
-            beam_width=512, budget=search_budget)
+        semantic_timeline = solve_story_timeline(semantic_block_variants, director_sequence)
         if semantic_timeline.get("status") != "PASS":
             # A high-scoring conversation can still be impossible to trim to
             # the exact target after complete-unit and scene-frame constraints
@@ -5908,9 +5949,7 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
                 alternative_sequence = _story_local_sequence(alternative_blocks, duration)
                 alternative_candidates = _story_solver_candidates(alternative_blocks, scenes)
                 alternative_variants = prepare_local_story_variants(alternative_blocks, alternative_candidates)
-                alternative_timeline = cinematic_stage6d.solve_semantic_timeline(
-                    alternative_variants, alternative_sequence, int(round(duration * FPS)), fps=FPS,
-                    beam_width=512, budget=search_budget)
+                alternative_timeline = solve_story_timeline(alternative_variants, alternative_sequence)
                 if alternative_timeline.get("status") != "PASS":
                     continue
                 semantic_blocks = alternative_blocks
@@ -5972,6 +6011,8 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
             shot["end"] = round(float(interval.get("source_out") or source_row.get("end") or 0), 3)
             shot["duration"] = round(max(0.0, shot["end"] - shot["start"]), 3)
             shot["_semantic_duration_frames"] = int(interval.get("output_duration_frames") or 0)
+            shot["_semantic_source_duration_frames"] = int(
+                interval.get("source_duration_frames") or round(shot["duration"] * FPS))
             shot["_semantic_block_id"] = str(interval.get("semantic_block_id") or "")
             shot["_semantic_variant_id"] = str(interval.get("variant_id") or "")
             shot["_semantic_interval"] = dict(interval)
@@ -5998,6 +6039,7 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
                 previous["approved_source_end"] = max(float(previous.get("approved_source_end") or 0),
                                                        float(shot.get("approved_source_end") or shot.get("end") or 0))
                 previous["_semantic_duration_frames"] = int(previous.get("_semantic_duration_frames") or 0) + int(shot.get("_semantic_duration_frames") or 0)
+                previous["_semantic_source_duration_frames"] = int(previous.get("_semantic_source_duration_frames") or 0) + int(shot.get("_semantic_source_duration_frames") or 0)
                 semantic_interval = previous.get("_semantic_interval") or {}
                 semantic_interval["source_out"] = round(float(previous["end"]), 3)
                 semantic_interval["output_duration_frames"] = previous["_semantic_duration_frames"]
@@ -6149,6 +6191,8 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
             shot["start"] = round(float(interval.get("source_in") or source_row.get("start") or 0), 3)
             shot["end"] = round(float(interval.get("source_out") or source_row.get("end") or 0), 3)
             shot["duration"] = round(max(0.0, shot["end"] - shot["start"]), 3)
+            shot["_semantic_source_duration_frames"] = int(
+                interval.get("source_duration_frames") or round(shot["duration"] * FPS))
             shot["_semantic_block_id"] = str(interval.get("semantic_block_id") or "")
             shot["_semantic_variant_id"] = str(interval.get("variant_id") or "")
             shot["_semantic_interval"] = dict(interval)
@@ -6233,6 +6277,41 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
         sync_profile = {"mode": "off", "confidence": sync_profile.get("confidence", 0.0), "markers": []}
     markers = list(sync_profile.get("markers") or [])
     dialogue_mode = options.get("audio_mode") in {"dialogue_intro_music", "music_key_dialogue", "dialogue_music"}
+    semantic_output_budget = {}
+    if semantic_mode:
+        # The semantic solver selects source-bound intervals, while this
+        # layer owns their final timeline placement.  Use the exact source
+        # spans for dialogue units so a frame-level reserve cannot truncate
+        # the end of a complete utterance.  If the selected source spans are
+        # longer than the requested output after speed-up, take the excess
+        # only from safe visual gaps; never shorten a dialogue interval.
+        raw_output = []
+        visual_gap_indexes = []
+        for index, shot in enumerate(shots):
+            source_span = max(0.0, float(shot.get("end") or 0) - float(shot.get("start") or 0))
+            output_seconds = source_span / max(0.01, story_playback_speed)
+            interval = shot.get("_semantic_interval") or {}
+            unit_ids = [str(value) for value in interval.get("required_dialogue_unit_ids") or []]
+            raw_output.append(output_seconds)
+            if not unit_ids:
+                visual_gap_indexes.append(index)
+        excess = max(0.0, sum(raw_output) - duration)
+        for index in visual_gap_indexes:
+            if excess <= 1e-9:
+                break
+            reduction = min(raw_output[index], excess)
+            raw_output[index] -= reduction
+            excess -= reduction
+        if excess > 1e-4:
+            # The solver should already have proved the selected source
+            # capacity.  Keep the failure explicit if a future change makes
+            # the excess impossible to absorb without cutting dialogue.
+            raise InsufficientSuitableFootage(
+                "Complete dialogue requires more source time than the requested accelerated timeline can contain.",
+                diagnostics={"semantic_output_excess_seconds": round(excess, 6),
+                             "automatic_playback_speed": story_playback_speed})
+        semantic_output_budget = {index: value for index, value in enumerate(raw_output)
+                                  if value > 1e-6}
     # First build visible timeline boundaries.  With Beat Sync enabled a
     # usable marker is the boundary itself; the following segment begins at
     # exactly that frame.  The preceding segment gets the crossfade overlap,
@@ -6243,14 +6322,17 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
         if rendered >= duration - 0.02:
             break
         phase = _phase_at(phases, rendered)
-        speed = 1.0
+        speed = story_playback_speed if semantic_mode and story_playback_speed > 1.0 else 1.0
         if not semantic_mode and options["speed_ramp"] and options["effects_intensity"] == "strong" and not (
                 dialogue_mode and (float(shot.get("dialogue_complete_overlap_seconds") or 0) > 0 or
                                    float(shot.get("dialogue_overlap_seconds") or 0) > 0)):
             speed = 1.04 if phase["name"] == "climax" else 0.98
         semantic_duration_frames = int(shot.get("_semantic_duration_frames") or 0)
-        source_length = (semantic_duration_frames / float(FPS)
-                         if semantic_mode and semantic_duration_frames > 0 else float(shot["duration"]))
+        semantic_source_duration_frames = int(shot.get("_semantic_source_duration_frames") or 0)
+        source_length = (semantic_output_budget.get(shot_index, 0.0) * speed
+                         if semantic_mode else float(shot["duration"]))
+        if semantic_mode and source_length <= 1e-6:
+            continue
         target_pace = source_length if semantic_mode else min(profile["max"], max(profile["min"], source_length))
         if not semantic_mode and phase["name"] == "climax" and options.get("edit_mode") in {"action_edit", "phonk_aura"}:
             target_pace = max(profile["min"], target_pace * 0.72)
@@ -6553,6 +6635,8 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
                             "semantic_planning_mode": "block_first" if semantic_mode else "shot_legacy",
                             "director_pool_expanded": director_pool_expanded,
                             "director_intent": director_diagnostics,
+                            "automatic_playback_speed": round(story_playback_speed, 2),
+                            "source_target_duration": round(story_source_target_duration, 3),
                             "planned_duration": total,
                             "playback_speed": sorted({float(x.get("playback_speed") or 1.0) for x in segments})}
     plan = {"planner_version": PLANNER_VERSION, "semantic_version": SEMANTIC_VERSION, "source_name": source.name,
@@ -6607,6 +6691,10 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
             "director_scene_order": [str(x) for x in ((semantic_notes or {}).get("scene_order") or [])] if isinstance(semantic_notes, dict) else [],
             "semantic_status": semantic_status, "selected_event_ids": [x["id"] for x in arc],
             "warnings": warnings, "segments": segments, "beat_sync": bool(options["beat_sync"]),
+            "playback_speed_policy": {"status": "AUTO_PLANNED" if story_playback_speed > 1.0 else "NOT_APPLICABLE",
+                                      "speed": round(story_playback_speed, 2),
+                                      "source_target_duration": round(story_source_target_duration, 3),
+                                      "preserves_dialogue_boundaries": True},
             "sync_mode": sync_profile.get("mode", "none") if options["beat_sync"] else "off",
             "rhythm_confidence": sync_profile.get("confidence", 0.0),
             "crossfade_sync_definition": "beat-aligned at crossfade start; visual blend spans the following overlap" if transition_max else "not applicable",
@@ -8897,6 +8985,7 @@ def _ffmpeg_supports_filter_complex_script() -> bool:
 
 
 _audio_samples = cinematic_audio.samples
+_speed_adjusted_audio_samples = cinematic_audio.speed_adjusted_samples
 _audio_stereo_samples = cinematic_audio.stereo_samples
 _energy_vad_windows = cinematic_audio.energy_vad_windows
 
@@ -8951,7 +9040,11 @@ def _verify_source_audio_preservation(source: Path, dialogue_component: Path, pl
             source_duration = max(0.02, float(segment.get("source_out") or 0) - source_start)
             timeline_start = float(segment.get("timeline_in") or 0)
             timeline_duration = max(0.02, float(segment.get("timeline_out") or 0) - timeline_start)
-            source_samples = _audio_samples(source, source_start, source_duration, audio_ordinal=audio_ordinal)
+            playback_speed = max(0.01, float(segment.get("playback_speed") or 1.0))
+            raw_source_samples = _audio_samples(source, source_start, source_duration, audio_ordinal=audio_ordinal)
+            source_samples = (_speed_adjusted_audio_samples(
+                source, source_start, source_duration, playback_speed, audio_ordinal=audio_ordinal)
+                if abs(playback_speed - 1.0) >= 1e-6 else raw_source_samples)
             processed_samples = _audio_samples(reference, timeline_start, timeline_duration)
             if min(len(source_samples), len(processed_samples)) < 160:
                 rows.append({"segment_index": index, "source_segment": str(segment.get("source_id") or ""),
@@ -8961,9 +9054,11 @@ def _verify_source_audio_preservation(source: Path, dialogue_component: Path, pl
             x = source_samples.astype(np.float64) - float(np.mean(source_samples))
             y = processed_samples.astype(np.float64) - float(np.mean(processed_samples))
             source_rms = float(np.sqrt(np.mean(x * x) + 1e-12))
+            raw_source_rms = float(np.sqrt(np.mean((raw_source_samples.astype(np.float64) -
+                                                    float(np.mean(raw_source_samples))) ** 2) + 1e-12))
             processed_rms = float(np.sqrt(np.mean(y * y) + 1e-12))
             alignment = _bounded_signal_alignment(source_samples, processed_samples)
-            source_silent = source_rms < 1e-4
+            source_silent = raw_source_rms < 1e-4
             overlap_ok = alignment["overlap_fraction"] >= 0.90
             correlation_ok = alignment["aligned_correlation"] >= 0.02
             sync_ok = alignment["sync_status"] == "PASS"
@@ -8977,8 +9072,13 @@ def _verify_source_audio_preservation(source: Path, dialogue_component: Path, pl
                          "source_s": round(source_start, 3), "source_e": round(source_start + source_duration, 3),
                          "timeline_s": round(timeline_start, 3),
                          "timeline_e": round(timeline_start + timeline_duration, 3),
-                         "source_rms": round(source_rms, 6), "processed_rms": round(processed_rms, 6),
+                         "source_rms": round(raw_source_rms, 6),
+                         "comparison_source_rms": round(source_rms, 6),
+                         "processed_rms": round(processed_rms, 6),
                          "processed_to_source_rms": round(processed_rms / max(source_rms, 1e-9), 4),
+                         "playback_speed": round(playback_speed, 5),
+                         "source_time_scaled_for_comparison": abs(playback_speed - 1.0) >= 1e-6,
+                         "comparison_source_duration": round(len(source_samples) / cinematic_audio.SAMPLE_RATE, 4),
                          "normalized_correlation": alignment["direct_correlation"],
                          "aligned_correlation": alignment["aligned_correlation"],
                          "alignment_lag_samples": alignment["alignment_lag_samples"],
@@ -9902,16 +10002,38 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
                 raise ValueError(f"Strict vertical crop unavailable for segment {seg.get('source_id')}: {crop_reason}")
             safe_letterbox = sampled_center is None and not strict_vertical and not story_visual_contract
             if sampled_center is None and story_visual_contract:
+                partial_trajectory = list(trajectory or [])
+                static_center = None
+                if not crop_details.get("source_letterbox_detected"):
+                    # A failed full trajectory can still contain enough
+                    # source-bound face evidence for one conservative crop.
+                    # Use it only as a static anchor; never promote partial
+                    # observations to a moving camera path.
+                    static_center = cinematic_contract.safe_face_center(
+                        [point.get("box") for point in partial_trajectory],
+                        source_info["width"], source_info["height"])
+                    if static_center is None and crop_meta.get("face_box"):
+                        static_center = cinematic_contract.safe_face_center(
+                            [crop_meta.get("face_box")], source_info["width"], source_info["height"])
+                if static_center is not None:
+                    center_x, center_y = static_center
+                    crop_reason = "verified static face anchor; moving path not proven"
+                    crop_details["composition_status"] = "STATIC_CONFIRMED"
+                    crop_details["static_anchor_source"] = (
+                        "partial_yunet_trajectory" if partial_trajectory else "saved_face_box")
+                    trajectory = []
+                else:
+                    trajectory = []
                 # Story remains a strict fullscreen 9:16 crop.  When the
                 # local face pass cannot prove a stable trajectory, retain
                 # the source scene's planned visual-subject center instead of
                 # inventing a letterbox/blurred fallback.
-                crop_reason = "source-backed visual subject center; local face refinement unavailable"
-                crop_details["composition_status"] = "NOT_PROVEN"
+                if static_center is None:
+                    crop_reason = "source-backed visual subject center; local face refinement unavailable"
+                    crop_details["composition_status"] = "NOT_PROVEN"
                 # An unsuccessful sampler may still return partial detections.
                 # They are diagnostic evidence only; never hand an unproven or
                 # out-of-bounds trajectory to the Story renderer.
-                trajectory = []
             if sampled_center is not None:
                 center_x, center_y = sampled_center
                 # The sampler has proved a named target track at frequent
@@ -9937,15 +10059,33 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
             raise ValueError(f"Strict vertical composition rejected fallback for segment {seg.get('source_id')}")
         if story_visual_contract and (safe_letterbox or adaptive_foreground):
             raise ValueError(f"Cinematic Story rejected fallback composition for segment {seg.get('source_id')}")
+        # Non-Story render modes do not build a crop trajectory, but the
+        # diagnostics contract is shared by all modes.
+        render_trajectory = []
         if safe_letterbox:
             scale = "scale=1080:1920:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos"
             crop = "pad=1080:1920:(ow-iw)/2:(oh-ih)/2:color=black"
         else:
             render_trajectory = (trajectory if story_visual_contract and len(trajectory) <= 24
                                  else _trajectory_for_render(trajectory))
+            if (story_visual_contract and render_trajectory and
+                    not _ffmpeg_supports_filter_complex_script()):
+                # Keep the source-bound trajectory in diagnostics and the
+                # render contract, but use the already verified static anchor
+                # for older Windows builds without -filter_complex_script.
+                # A 27-segment graph with even a two-anchor crop expression
+                # can still exceed Win32's command-line limit. Static output
+                # is the safe fallback here: it cannot invent camera motion,
+                # and the full trajectory remains available for capable
+                # FFmpeg builds and for audit.
+                crop_details["inline_trajectory_points"] = 0
+                crop_details["full_trajectory_points"] = len(render_trajectory)
+                crop_details["inline_trajectory_reduced_for_command_line"] = True
+                crop_details["inline_trajectory_render_mode"] = "static_safe_anchor"
+                render_trajectory = []
             crop = (cinematic_contract.crop_filter_trajectory(
                 render_trajectory, source_in=float(seg.get("source_in") or 0), playback_speed=speed)
-                    if trajectory else cinematic_contract.crop_filter(center_x, center_y))
+                    if render_trajectory else cinematic_contract.crop_filter(center_x, center_y))
         crop_mode = ("speaker_vertical" if active_speaker_plan else
                      "adaptive_foreground" if adaptive_foreground else
                      "letterbox_safe" if safe_letterbox else
@@ -9964,9 +10104,15 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
                                  "target_time_coverage": crop_details.get("coverage", 0.0),
                                  "sample_count": crop_details.get("sample_count", 0),
                                  "matched_count": crop_details.get("matched_count", 0),
+                                 "inline_trajectory_points": crop_details.get("inline_trajectory_points"),
+                                 "full_trajectory_points": crop_details.get("full_trajectory_points"),
+                                 "inline_trajectory_reduced_for_command_line": bool(
+                                     crop_details.get("inline_trajectory_reduced_for_command_line")),
+                                 "inline_trajectory_render_mode": crop_details.get("inline_trajectory_render_mode"),
+                                 "source_trajectory_points": len(trajectory),
                                  "source_letterbox_detected": bool(crop_details.get("source_letterbox_detected")),
                                  "target_reference_id": crop_details.get("target_reference_id", ""),
-                                 "trajectory_applied": bool(trajectory),
+                                 "trajectory_applied": bool(render_trajectory),
                                  "fallback_reason": crop_reason if safe_letterbox else "none",
                                  "foreground_geometry": foreground_geometry,
                                  "target_subject": crop_meta.get("target_subject") or {},

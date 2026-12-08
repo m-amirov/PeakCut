@@ -148,6 +148,12 @@ class StoryProductTests(unittest.TestCase):
             grades.add((cinematic_finishing.visual_grade(o), tuple(o["effect_toggles"].items())))
         self.assertEqual(len(grades), len(cinematic.STORY_PRODUCT_PRESETS))
 
+    def test_saved_recovery_arc_is_rejected_when_complete_speech_exceeds_speed_target(self):
+        unit = {"id": "u-1", "start": 0.0, "end": 6.0, "complete": True}
+        arc = [{"id": "event-1", "_story_units": [unit]}]
+        self.assertTrue(cinematic._story_saved_arc_fits_target(arc, 6.0))
+        self.assertFalse(cinematic._story_saved_arc_fits_target(arc, 5.0))
+
 
 if __name__ == "__main__":
     unittest.main()

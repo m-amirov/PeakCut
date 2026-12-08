@@ -37,6 +37,13 @@ def plan_for(duration=1.0):
             "retained_dialogue_timeline": {"source_audio_policy": "full_selected_segment"}}
 
 
+def speed_plan_for(source_duration=1.2, speed=1.2):
+    return {"segments": [{"source_id": "audio-shot", "source_in": 0.0, "source_out": source_duration,
+                          "timeline_in": 0.0, "timeline_out": source_duration / speed,
+                          "playback_speed": speed}],
+            "retained_dialogue_timeline": {"source_audio_policy": "full_selected_segment"}}
+
+
 def write_signal(path, rate=48000, duration=1.0, phase=0.0, invert=False):
     t = np.arange(int(rate * duration), dtype=np.float64) / rate
     signal = (0.32 * np.sin(2 * np.pi * 311 * t + phase) +
@@ -62,11 +69,18 @@ with tempfile.TemporaryDirectory(prefix="stage6f-audio-contract-") as tmp:
                     "-i", str(source), "-filter_complex", "[0:a][1:a]concat=n=2:v=0:a=1[a]", "-map", "[a]", str(large_shifted)], check=True)
     subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(source), "-t", "0.5", str(truncated)], check=True)
     correct = cinematic._verify_source_audio_preservation(source, normalized, plan_for(), {}, 0)
+    accelerated = root / "accelerated.wav"
+    subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(source), "-af", "atempo=1.2", str(accelerated)], check=True)
+    accelerated_result = cinematic._verify_source_audio_preservation(
+        source, accelerated, speed_plan_for(), {}, 0)
     small_shift = cinematic._verify_source_audio_preservation(source, shifted, plan_for(), {}, 0)
     large_shift = cinematic._verify_source_audio_preservation(source, large_shifted, plan_for(), {}, 0)
     cut = cinematic._verify_source_audio_preservation(source, truncated, plan_for(), {}, 0)
     missing = cinematic._verify_source_audio_preservation(source, root / "missing.wav", plan_for(), {}, 0)
     check("normalized selected source audio passes", correct["status"] == "PASS")
+    check("pitch-preserving accelerated source audio passes", accelerated_result["status"] == "PASS" and
+          accelerated_result["segments"][0]["source_time_scaled_for_comparison"] and
+          accelerated_result["segments"][0]["playback_speed"] == 1.2)
     check("bounded temporal alignment is reported", small_shift["status"] == "PASS" and
           small_shift["segments"][0]["alignment_applied"] and
           abs(small_shift["segments"][0]["alignment_lag_ms"]) >= 8)

@@ -34,6 +34,23 @@ class LightUniquizationTests(unittest.TestCase):
         self.assertNotIn("hflip", light.video_filter(profile))
         self.assertTrue(light.audio_filter(profile).startswith("volume=-"))
 
+    def test_story_speed_is_deterministic_and_speech_friendly(self):
+        blocks = [{"id": "dialogue", "source_start": 10.0, "source_end": 14.0,
+                   "source_intervals": [{"start": 10.0, "end": 14.0}],
+                   "dialogue_units": [{"id": "u1", "complete": True, "start": 10.0, "end": 13.0}]}]
+        speed = light.choose_story_speed(blocks, batch_index=2)
+        self.assertEqual(speed, light.choose_story_speed(blocks, batch_index=2))
+        self.assertGreaterEqual(speed, light.MIN_PLAYBACK_SPEED)
+        self.assertLessEqual(speed, light.MAX_PLAYBACK_SPEED)
+        self.assertLessEqual(speed, 1.15)
+
+    def test_profile_records_planned_speed_without_changing_subtitle_geometry(self):
+        plan = self.plan()
+        plan["segments"][0]["playback_speed"] = 1.12
+        profile = light.profile_for_plan(plan, force_mirror=True)
+        self.assertEqual(profile["playback_speed"], 1.12)
+        self.assertEqual(profile["playback_speed_status"], "AUTO_PLANNED")
+
 
 if __name__ == "__main__":
     unittest.main()

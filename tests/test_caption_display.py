@@ -31,6 +31,11 @@ class CaptionDisplayTests(unittest.TestCase):
     def test_removed_terminal_token_preserves_punctuation(self):
         self.assertEqual(self.clean("Понятно", "блять!"), ["Понятно!"])
 
+    def test_contextual_replacements_cover_common_asr_variants(self):
+        self.assertEqual(self.clean("Мне", "похуй"), ["Мне", "всё равно"])
+        self.assertEqual(self.clean("Блядь,", "что", "происходит?"), ["что", "происходит?"])
+        self.assertEqual(self.clean("ебонатов"), ["идиотов"])
+
 
 if __name__ == "__main__":
     unittest.main()

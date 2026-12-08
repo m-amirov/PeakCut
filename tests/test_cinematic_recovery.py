@@ -21,7 +21,7 @@ class CinematicRecoveryTests(unittest.TestCase):
         self.assertEqual(options["caption_mode"], "all_dialogue")
         self.assertEqual(options["caption_language"], "ru")
         self.assertEqual(options["caption_style"], "cinematic")
-        self.assertEqual(options["caption_size"], 96)
+        self.assertEqual(options["caption_size"], 104)
         self.assertEqual(options["caption_position"], "bottom")
         self.assertTrue(options["smart_reframe"])
         self.assertTrue(options["audio_ducking"])

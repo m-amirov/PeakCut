@@ -39,6 +39,35 @@ class SpeechIndexTests(unittest.TestCase):
         self.assertEqual(result["conflict_count"], 1)
         self.assertEqual(result["intervals"][0]["status"], "conflicting_asr_hypotheses")
 
+    def test_later_overlap_does_not_replace_established_source_spelling(self):
+        result = speech_index.reconcile_intervals([
+            _hypothesis("first", 0, 3, [_word("состоит", 1.00, 1.30)]),
+            _hypothesis("second", 0.4, 3.4, [_word("состои", 1.04, 1.34)]),
+        ])
+        self.assertEqual(result["words"][0]["w"], "состоит")
+        self.assertEqual(result["words"][0]["conflicting_alternatives"], ["состои"])
+
+    def test_long_overlap_discards_boundary_fragments_but_keeps_new_words(self):
+        result = speech_index.reconcile_intervals([
+            _hypothesis("first", 0, 12, [_word("состав", 6.0, 6.5)]),
+            _hypothesis("second", 6, 18, [_word("сост", 6.1, 6.3), _word("продолжение", 7.0, 7.6)]),
+        ])
+        self.assertEqual([row["w"] for row in result["words"]], ["состав", "продолжение"])
+
+    def test_compound_tokenisation_does_not_duplicate_adjacent_prefix(self):
+        result = speech_index.reconcile_intervals([
+            _hypothesis("first", 0, 3, [_word("не", 1.0, 1.3)]),
+            _hypothesis("second", 0.4, 3.4, [_word("неизученное", 1.02, 1.8)]),
+        ])
+        self.assertEqual([row["w"] for row in result["words"]], ["неизученное"])
+
+    def test_overlap_replacement_does_not_drop_unmatched_following_word(self):
+        result = speech_index.reconcile_intervals([
+            _hypothesis("first", 0, 12, [_word("какие-то", 7.0, 7.4), _word("шансы.", 7.45, 8.0)]),
+            _hypothesis("second", 6, 18, [_word("какие-шансы.", 7.0, 7.6), _word("Я", 8.05, 8.35)]),
+        ])
+        self.assertEqual([row["w"] for row in result["words"]], ["какие-то", "шансы.", "Я"])
+
     def test_real_sequential_repetition_is_preserved(self):
         result = speech_index.reconcile_intervals([
             _hypothesis("a", 0, 3, [_word("yes", 1.00, 1.20), _word("yes", 1.32, 1.54)]),

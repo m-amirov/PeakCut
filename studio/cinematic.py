@@ -56,6 +56,9 @@ DIALOGUE_BOUNDARY_RECOVERY_MAX_DIAGNOSTIC_SEGMENTS = 256
 DIALOGUE_BOUNDARY_RECOVERY_MAX_DIAGNOSTIC_PHRASES = 64
 DIALOGUE_BOUNDARY_RECOVERY_MAX_DIAGNOSTIC_INTERVALS = 256
 SOURCE_DIALOGUE_CONTINUITY_GAP = 0.12
+STORY_BOUNDED_ASR_ALGORITHM_VERSION = f"{speech_index.ALGORITHM_VERSION}-story-overlap24-stride12-v5-boundary-preserving"
+STORY_BOUNDED_ASR_WINDOW_SECONDS = 24.0
+STORY_BOUNDED_ASR_STRIDE_SECONDS = 12.0
 MUSIC_EXTS = {".mp3", ".wav", ".m4a", ".flac", ".ogg"}
 VIDEO_EXTS = {".mp4", ".mkv", ".mov"}
 ATMOSPHERE_TAGS = {
@@ -1631,7 +1634,7 @@ def _legacy_hypotheses(rows: list[dict], prefix: str) -> list[dict]:
             for index, group in enumerate(groups, 1)]
 
 
-def _cache_hypotheses(entries: dict) -> list[dict]:
+def _cache_hypotheses(entries: dict, prefix: str = "legacy-cache") -> list[dict]:
     hypotheses = []
     for key, rows in (entries or {}).items():
         if not isinstance(rows, list):
@@ -1644,10 +1647,70 @@ def _cache_hypotheses(entries: dict) -> list[dict]:
             if not normalized:
                 continue
             start, end = normalized[0]["s"], normalized[-1]["e"]
-        hypotheses.append({"window_id": f"legacy-cache:{key}", "source_start": round(start, 3),
+        hypotheses.append({"window_id": f"{prefix}:{key}", "source_start": round(start, 3),
                            "source_end": round(end, 3), "words": speech_index.normalise_words(rows),
                            "status": "speech_detected" if rows else "unverified"})
     return hypotheses
+
+
+def _merge_story_asr_ranges(ranges: list[tuple[float, float]], merge_gap: float = 3.0,
+                            max_span: float = 180.0) -> list[tuple[float, float]]:
+    """Group nearby visual ranges into bounded source-audio ASR windows.
+
+    A visual cut is not a speech boundary. Story recovery therefore gives
+    the recognizer enough neighbouring audio to decode one continuous line,
+    while the maximum span keeps the local refresh bounded to the approved
+    source reserve.
+    """
+    normalized = []
+    for left, right in ranges or []:
+        try:
+            left, right = float(left), float(right)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(left) and math.isfinite(right) and right > left:
+            normalized.append((max(0.0, left), right))
+    normalized.sort()
+    if not normalized:
+        return []
+    gap_limit = max(0.0, float(merge_gap))
+    span_limit = max(0.1, float(max_span))
+    merged = []
+    left, right = normalized[0]
+    for next_left, next_right in normalized[1:]:
+        if next_left <= right + gap_limit and next_right - left <= span_limit:
+            right = max(right, next_right)
+            continue
+        merged.append((left, right))
+        left, right = next_left, next_right
+    merged.append((left, right))
+    return merged
+
+
+def _clip_story_words_to_ranges(words: list[dict], ranges: list[tuple[float, float]]) -> list[dict]:
+    """Keep refreshed words inside the saved Story reserve, in source order."""
+    out = []
+    for word in words or []:
+        try:
+            left = float(word.get("s", word.get("start")))
+            right = float(word.get("e", word.get("end", left)))
+        except (AttributeError, TypeError, ValueError):
+            continue
+        if right > left and any(right > start and left < end for start, end in ranges):
+            out.append(word)
+    return out
+
+
+def _story_bounded_asr_metadata(metadata: dict, ranges: list[tuple[float, float]]) -> dict:
+    """Bind Story-only overlapping ASR to the exact approved source reserve."""
+    payload = dict(metadata or {})
+    payload["algorithm_version"] = STORY_BOUNDED_ASR_ALGORITHM_VERSION
+    payload["selected_source_ranges"] = [[round(float(left), 3), round(float(right), 3)]
+                                         for left, right in ranges if float(right) > float(left)]
+    payload.pop("cache_key", None)
+    encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    payload["cache_key"] = hashlib.sha256(encoded).hexdigest()
+    return payload
 
 
 def _read_existing_dialogue(job: dict) -> list[dict]:
@@ -2598,6 +2661,16 @@ def _story_solver_blocks(blocks: list[dict], events: list[dict], scenes: list[di
 
 
 def _story_unit_bounds(unit: dict) -> tuple[float, float]:
+    word_starts, word_ends = [], []
+    for word in unit.get("words") or []:
+        try:
+            word_starts.append(float(word.get("s", word.get("source_s"))))
+            word_ends.append(float(word.get("e", word.get("source_e"))))
+        except (AttributeError, TypeError, ValueError):
+            continue
+    if word_starts and word_ends:
+        left, right = min(word_starts), max(word_ends)
+        return left, max(left, right)
     starts, ends = [], []
     for key, values in (("start", starts), ("end", ends)):
         try:
@@ -2605,12 +2678,6 @@ def _story_unit_bounds(unit: dict) -> tuple[float, float]:
         except (AttributeError, TypeError, ValueError):
             continue
         values.append(value)
-    for word in unit.get("words") or []:
-        try:
-            starts.append(float(word.get("s", word.get("source_s"))))
-            ends.append(float(word.get("e", word.get("source_e"))))
-        except (AttributeError, TypeError, ValueError):
-            continue
     if not starts or not ends:
         return 0.0, 0.0
     left, right = min(starts), max(ends)
@@ -2649,9 +2716,12 @@ def _story_reconcile_unit_word_bounds(blocks: list[dict], canonical_words: list[
                 if not matches:
                     continue
                 candidate = max(matches, key=lambda row: (row[0], -row[1]))[2]
-                merged_start = min(start, float(candidate.get("s", candidate.get("source_s"))))
-                merged_end = max(end, float(candidate.get("e", candidate.get("source_e"))))
-                word["s"], word["e"] = round(merged_start, 3), round(merged_end, 3)
+                # The current source-bound index is authoritative for the
+                # word's duration.  Unioning an older bound with it can carry
+                # a trailing word through a real pause and make remapping
+                # appear to lose the next caption event.
+                word["s"], word["e"] = round(float(candidate.get("s", candidate.get("source_s"))), 3), \
+                    round(float(candidate.get("e", candidate.get("source_e"))), 3)
                 word["source_s"], word["source_e"] = word["s"], word["e"]
             bounds = [_story_unit_bounds(unit)]
             if bounds[0][1] > bounds[0][0]:
@@ -5371,6 +5441,9 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
             saved_ranges = [(float(row.get("start") or 0), float(row.get("end") or 0))
                             for row in (options.get("_saved_story_source_ranges") or [])
                             if isinstance(row, dict) and float(row.get("end") or 0) > float(row.get("start") or 0)]
+            recovery_extension = options.get("_story_recovery_extension_range") or {}
+            extension_start = float(recovery_extension.get("start") or 0) if isinstance(recovery_extension, dict) else 0.0
+            extension_end = float(recovery_extension.get("end") or 0) if isinstance(recovery_extension, dict) else 0.0
             for block_id in saved_block_ids:
                 block = block_by_id.get(block_id) or {}
                 if not block:
@@ -5380,7 +5453,10 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
                                      not saved_ranges or any(
                                          float(unit.get("end") or 0) > left and
                                          float(unit.get("start") or 0) < right
-                                         for left, right in saved_ranges))]
+                                         for left, right in saved_ranges) or
+                                     (extension_end > extension_start and
+                                      float(unit.get("end") or 0) > extension_start and
+                                      float(unit.get("start") or 0) < extension_end))]
                 if not matched_units:
                     continue
                 event_ids = [str(block.get("source_event_id") or "")] + [
@@ -5747,11 +5823,41 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
             shot["start"] = round(float(interval.get("source_in") or source_row.get("start") or 0), 3)
             shot["end"] = round(float(interval.get("source_out") or source_row.get("end") or 0), 3)
             shot["duration"] = round(max(0.0, shot["end"] - shot["start"]), 3)
+            shot["_semantic_duration_frames"] = int(interval.get("output_duration_frames") or 0)
             shot["_semantic_block_id"] = str(interval.get("semantic_block_id") or "")
             shot["_semantic_variant_id"] = str(interval.get("variant_id") or "")
             shot["_semantic_interval"] = dict(interval)
             shot["_semantic_event_id"] = str(source_row.get("_semantic_event_id") or source_row.get("event_id") or "")
             shots.append(shot)
+        # A complete utterance may cross a source visual cut by only a few
+        # frames. Keep that audio run in one source-backed render segment so a
+        # 150 ms tail is not independently rounded into a shorter audio clip.
+        # The source video still contains its natural visual cut inside the
+        # longer input; only the editorial boundary is removed.
+        merged_shots = []
+        for shot in shots:
+            previous = merged_shots[-1] if merged_shots else None
+            same_atomic_unit = (previous and
+                                str(previous.get("_semantic_block_id") or "") == str(shot.get("_semantic_block_id") or "") and
+                                str(previous.get("_semantic_variant_id") or "") == str(shot.get("_semantic_variant_id") or "") and
+                                (previous.get("_semantic_interval") or {}).get("required_dialogue_unit_ids") ==
+                                (shot.get("_semantic_interval") or {}).get("required_dialogue_unit_ids") and
+                                float(shot.get("duration") or 0) <= 0.2 and
+                                abs(float(shot.get("start") or 0) - float(previous.get("end") or 0)) <= 0.001)
+            if same_atomic_unit:
+                previous["end"] = max(float(previous.get("end") or 0), float(shot.get("end") or 0))
+                previous["duration"] = round(float(previous["end"]) - float(previous.get("start") or 0), 3)
+                previous["approved_source_end"] = max(float(previous.get("approved_source_end") or 0),
+                                                       float(shot.get("approved_source_end") or shot.get("end") or 0))
+                previous["_semantic_duration_frames"] = int(previous.get("_semantic_duration_frames") or 0) + int(shot.get("_semantic_duration_frames") or 0)
+                semantic_interval = previous.get("_semantic_interval") or {}
+                semantic_interval["source_out"] = round(float(previous["end"]), 3)
+                semantic_interval["output_duration_frames"] = previous["_semantic_duration_frames"]
+                semantic_interval.setdefault("merged_source_ids", []).append(str(shot.get("id") or ""))
+                previous["_semantic_interval"] = semantic_interval
+                continue
+            merged_shots.append(shot)
+        shots = merged_shots
         semantic_mode = True
     elif strict_semantic_request:
         if not director_sequence.get("block_ids"):
@@ -5994,7 +6100,9 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
                 dialogue_mode and (float(shot.get("dialogue_complete_overlap_seconds") or 0) > 0 or
                                    float(shot.get("dialogue_overlap_seconds") or 0) > 0)):
             speed = 1.04 if phase["name"] == "climax" else 0.98
-        source_length = float(shot["duration"])
+        semantic_duration_frames = int(shot.get("_semantic_duration_frames") or 0)
+        source_length = (semantic_duration_frames / float(FPS)
+                         if semantic_mode and semantic_duration_frames > 0 else float(shot["duration"]))
         target_pace = source_length if semantic_mode else min(profile["max"], max(profile["min"], source_length))
         if not semantic_mode and phase["name"] == "climax" and options.get("edit_mode") in {"action_edit", "phonk_aura"}:
             target_pace = max(profile["min"], target_pace * 0.72)
@@ -6088,7 +6196,13 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
         phase = _phase_at(phases, timeline_in)
         source_in = float(shot["start"])
         source_out = min(float(shot["end"]), float(source_info["duration"]), source_in + (timeline_out - timeline_in) * speed)
-        actual = (source_out - source_in) / speed
+        source_actual = (source_out - source_in) / speed
+        # The semantic solver owns the output frame count. A source interval
+        # can be a fraction of a frame longer or shorter after source-time
+        # rounding; keeping the frame-quantized timeline prevents those small
+        # errors from accumulating into a shorter final MP4.
+        actual = ((timeline_out - timeline_in)
+                  if semantic_mode and semantic_duration_frames > 0 else source_actual)
         # The pacing loop permits a final 0.5 s tail when that is the
         # remaining approved source window.  Do not discard it here and turn
         # an otherwise valid 30 s plan into a 29.5 s timeline.
@@ -6173,6 +6287,7 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
                          "vertical_composition": shot.get("vertical_composition") or _vertical_composition_summary(shot),
                          "visual_group_id": shot.get("visual_group_id"),
                          "source_in": round(source_in, 3), "source_out": round(source_out, 3),
+                         "output_duration_frames": semantic_duration_frames or None,
                          "approved_source_start": round(float(shot["start"]), 3), "approved_source_end": round(float(shot["end"]), 3),
                          "timeline_in": round(timeline_in, 3), "timeline_out": round(timeline_out, 3), "playback_speed": speed,
                           "crop": {"mode": crop_mode, "smart_reframe": options["smart_reframe"],
@@ -6747,6 +6862,58 @@ def _extract_selected_words(source: Path, plan: dict, options: dict, job: dict, 
             options["_speech_index_reference"] = _speech_index_reference(
                 index_path, index_data, index_data.get("search_scope") or "full_source")
             return _canonical_words(index_data.get("words")), "cached_full_source_speech_index", warnings
+    story_asr_ranges = options.get("_story_asr_ranges") if options.get("_force_local_asr_recheck") else None
+    if (options.get("edit_mode") == "cinematic_story" and isinstance(story_asr_ranges, list)
+            and story_asr_ranges and context is not None):
+        try:
+            from . import transcribe as transcribe_module
+            source_info, audio_track, language, base_metadata = context
+            bounded_ranges = []
+            for row in story_asr_ranges:
+                try:
+                    if isinstance(row, dict):
+                        left, right = float(row.get("start")), float(row.get("end"))
+                    else:
+                        left, right = float(row[0]), float(row[1])
+                except (TypeError, ValueError, KeyError, IndexError):
+                    continue
+                if right > left:
+                    bounded_ranges.append((max(0.0, left), right))
+            bounded_metadata = _story_bounded_asr_metadata(base_metadata, bounded_ranges)
+            root = Path(job.get("dir") or "")
+            found = speech_index.load_matching_index(root, bounded_metadata)
+            if found and found[1].get("status") == "complete":
+                index_path, index_data = found
+            else:
+                existing_index = found[1] if found else None
+
+                def decode(start, end):
+                    wav = config.TMP_DIR / f"cinematic-story-asr-{uuid.uuid4().hex}.wav"
+                    try:
+                        media.run(["ffmpeg", "-y", "-v", "error", "-ss", f"{start:.3f}",
+                                   "-t", f"{max(0.1, end - start):.3f}", "-i", str(source),
+                                   "-map", f"0:a:{int(audio_track['audio_ordinal'])}", "-vn",
+                                   "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(wav)], timeout=300)
+                        return media.load_audio(wav)
+                    finally:
+                        wav.unlink(missing_ok=True)
+
+                index_data = speech_index.build_from_audio(
+                    bounded_metadata, source.name, source_info.get("duration", 0), bounded_ranges,
+                    decode, lambda pcm, lang: transcribe_module.transcribe(pcm, lang=lang), language,
+                    existing_index=existing_index, window_seconds=STORY_BOUNDED_ASR_WINDOW_SECONDS,
+                    stride_seconds=STORY_BOUNDED_ASR_STRIDE_SECONDS, cancel=cancel)
+                index_data["search_scope"] = "selected_context"
+                index_path = speech_index.index_path(root, bounded_metadata["cache_key"])
+                speech_index.atomic_write(index_path, index_data)
+            if index_data.get("build", {}).get("status") == "complete" and index_data.get("status") == "complete":
+                options["_speech_index_reference"] = _speech_index_reference(
+                    index_path, index_data, "selected_context")
+                return _canonical_words(index_data.get("words")), \
+                    "bounded_story_overlap24_canonical_speech_index", warnings
+            warnings.append("Bounded Story overlap ASR did not complete; the existing local evidence was retained.")
+        except Exception as exc:  # noqa: BLE001 - preserve the local fallback diagnostics
+            warnings.append(f"Bounded Story overlap ASR was unavailable: {str(exc)[:180]}")
     # A rebuild/resume with a source-bound speech index must not instantiate
     # the ASR model again merely because the current job did not carry the
     # in-memory reference from the original worker.  The persisted index is
@@ -6775,10 +6942,20 @@ def _extract_selected_words(source: Path, plan: dict, options: dict, job: dict, 
     cache_meta = cache.get("_meta") if isinstance(cache.get("_meta"), dict) else {}
     cache_entries = cache.get("entries") if isinstance(cache.get("entries"), dict) else {}
     context_seconds = max(1.5, min(8.0, float(options.get("_dialogue_context_seconds") or 1.5)))
+    transcribe = None
+    asr_provenance = {}
+    try:
+        from . import transcribe as transcribe_module
+        transcribe = transcribe_module
+        asr_provenance = transcribe.model_provenance(
+            options.get("audio_language") or options.get("caption_language") or "en")
+    except Exception as e:  # noqa: BLE001 - the normal ASR error is reported below
+        warnings.append(f"Local ASR provenance was unavailable: {str(e)[:160]}")
+    language = options.get("audio_language") or options.get("caption_language") or "en"
     expected_meta = {"source_size": int(source_stat.st_size), "source_mtime_ns": int(source_stat.st_mtime_ns),
                      "audio_ordinal": int((audio_track or {}).get("audio_ordinal") or 0),
-                     "language": options.get("audio_language") or options.get("caption_language") or "en",
-                     "context_seconds": round(context_seconds, 3)}
+                     "language": language, "context_seconds": round(context_seconds, 3),
+                     "model": asr_provenance, "cache_schema_version": "cinematic-caption-cache-2"}
     cache_valid = all(cache_meta.get(key) == value for key, value in expected_meta.items())
     if options.get("_force_local_asr_recheck"):
         cache_entries = {}
@@ -6789,7 +6966,6 @@ def _extract_selected_words(source: Path, plan: dict, options: dict, job: dict, 
         warnings.append("The persisted ASR cache lacked matching source/track/language/context provenance; selected intervals were refreshed.")
     new_hypotheses = []
     try:
-        from . import transcribe
         for index, segment in enumerate(plan.get("segments") or []):
             if cancel and cancel():
                 raise Cancelled()
@@ -6873,7 +7049,7 @@ def _extract_selected_words(source: Path, plan: dict, options: dict, job: dict, 
             options["_speech_index_reference"] = _speech_index_reference(
                 index_path, index_data, index_data.get("search_scope") or "full_source")
             return _canonical_words(index_data.get("words")), "cached_full_source_speech_index", warnings
-        hypotheses = _cache_hypotheses(cache_entries)
+        hypotheses = _cache_hypotheses(cache_entries, prefix="selected-asr")
         has_new_words = any(hypothesis.get("words") for hypothesis in new_hypotheses)
         if not hypotheses and existing_words and not has_new_words:
             existing = _normalise_words(existing_words)
@@ -6891,6 +7067,9 @@ def _extract_selected_words(source: Path, plan: dict, options: dict, job: dict, 
                 merged.update({str(row["window_id"]): row for row in hypotheses if row.get("window_id")})
                 hypotheses = list(merged.values())
         index_data = speech_index.build_index(metadata, source.name, source_info.get("duration", 0), hypotheses)
+        # This index covers only the approved bounded reserve. It must never
+        # be mistaken for source-wide proof on a later rebuild.
+        index_data["search_scope"] = "selected_context"
         path = speech_index.index_path(Path(job["dir"]), metadata["cache_key"])
         speech_index.atomic_write(path, index_data)
         canonical = _canonical_words(index_data.get("words"))
@@ -6910,6 +7089,7 @@ def remap_caption_words(words: list[dict], plan: dict) -> list[dict]:
     """Map source word stamps into the final timeline, excluding transition overlap."""
     remapped, seen = [], set()
     segments = list(plan.get("segments") or [])
+    source_boundary_tolerance = max(0.01, 2.0 / FPS)
     def span_for(start, end):
         for first, segment in enumerate(segments):
             source_in = float(segment["source_in"])
@@ -6923,14 +7103,14 @@ def remap_caption_words(words: list[dict], plan: dict) -> list[dict]:
                 continue
             covered = source_out
             last = first
-            while covered < end - 0.01 and last + 1 < len(segments):
+            while covered < end - source_boundary_tolerance and last + 1 < len(segments):
                 following = segments[last + 1]
                 following_in = float(following["source_in"])
                 if following_in > covered + 0.02:
                     break
                 last += 1
                 covered = max(covered, float(following["source_out"]))
-            if end <= covered + 0.01:
+            if end <= covered + source_boundary_tolerance:
                 return first, last
         return None
 
@@ -7318,7 +7498,16 @@ def _write_captions_srt(path: Path, words: list[dict], phrases: list[dict] | Non
 
 
 def prepare_captions(job: dict, source: Path, plan: dict, options: dict, existing_words: list[dict] | None = None, cancel=None) -> dict:
-    words, source_kind, warnings = _extract_selected_words(source, plan, options, job, existing_words or [], cancel=cancel)
+    canonical_story_words = options.get("_cinematic_story_canonical_words")
+    if (options.get("edit_mode") == "cinematic_story" and
+            isinstance(canonical_story_words, list) and canonical_story_words):
+        # Story planning and captions must consume the same refreshed,
+        # source-bound index. Re-running ASR per final visual segment creates
+        # short-window winners that can drop context words.
+        words = _normalise_words(canonical_story_words)
+        source_kind, warnings = "preplanned_canonical_story_speech_index", []
+    else:
+        words, source_kind, warnings = _extract_selected_words(source, plan, options, job, existing_words or [], cancel=cancel)
     words, recheck_report = _apply_story_caption_recheck(words, plan, options)
     if options.get("edit_mode") == "cinematic_story" and options.get("caption_mode") == "all_dialogue":
         story_words = _story_caption_source_words(words, plan)
@@ -8229,7 +8418,7 @@ def _preplan_dialogue_context(source: Path, scenes: list[dict], options: dict, j
     # Never carry a map/index reference from a previous context expansion.
     # The final canonical index below is the only ASR authority for this run.
     for key in ("_speech_index_reference", "_speech_activity_map_reference", "_speech_vad_windows",
-                "_non_speech_audio_windows", "_speech_activity_words"):
+                "_non_speech_audio_windows", "_speech_activity_words", "_story_asr_ranges"):
         options.pop(key, None)
     by_id = {str(row.get("id")): row for row in scenes}
     if story_recovery:
@@ -8258,21 +8447,31 @@ def _preplan_dialogue_context(source: Path, scenes: list[dict], options: dict, j
                 merged_ranges[-1] = (merged_ranges[-1][0], max(merged_ranges[-1][1], right))
             else:
                 merged_ranges.append((left, right))
-        if story_recovery and merged_ranges:
-            # A saved visual reserve can end during the pause immediately
-            # before the next complete utterance. Keep the local ASR/source
-            # rebind bounded, but allow one context tail to recover it rather
-            # than treating the old plan edge as a dialogue boundary.
-            reserve_tail = max(4.0, float(options.get("_dialogue_context_seconds") or 0.0))
-            left, right = merged_ranges[-1]
-            merged_ranges[-1] = (left, right + reserve_tail)
+        # Keep visual planning ranges for provenance, but feed the ASR a
+        # bounded context tail and head so the first/last retained line is
+        # not decoded as an isolated fragment.  The refreshed words are
+        # clipped back to the original reserve below.
+        reserve_context = max(8.0, float(options.get("_dialogue_context_seconds") or 0.0))
+        asr_seed_ranges = list(merged_ranges)
+        first_left, first_right = asr_seed_ranges[0]
+        asr_seed_ranges[0] = (max(0.0, first_left - reserve_context), first_right)
+        last_left, last_right = asr_seed_ranges[-1]
+        asr_seed_ranges[-1] = (last_left, last_right + reserve_context)
+        asr_ranges = _merge_story_asr_ranges(asr_seed_ranges, merge_gap=3.0, max_span=180.0)
+        # A long single decoder window is more likely to lose Russian word
+        # forms at visual boundaries.  Keep the approved reserve bounded, but
+        # let the Story-only refresh use overlapping context windows below.
+        options["_story_asr_ranges"] = [
+            {"start": round(left, 3), "end": round(right, 3)}
+            for left, right in asr_ranges
+        ]
         options["_saved_story_source_ranges"] = [
             {"start": round(left, 3), "end": round(right, 3)}
             for left, right in merged_ranges
         ]
         candidates = [{"id": f"story-recovery-{index:03d}", "start": left, "end": right,
                        "duration": right - left, "excluded": False}
-                      for index, (left, right) in enumerate(merged_ranges)]
+                      for index, (left, right) in enumerate(asr_ranges)]
     else:
         notes = job.get("cached_director_notes") if isinstance(job.get("cached_director_notes"), dict) else {}
         ids = set(str(value) for value in (notes.get("approved_shot_ids") or []))
@@ -8296,7 +8495,10 @@ def _preplan_dialogue_context(source: Path, scenes: list[dict], options: dict, j
     fake_plan = {"segments": [{"source_id": row["id"], "source_in": row["start"], "source_out": row["end"],
                                 "timeline_in": 0.0, "timeline_out": row["duration"]}
                                for row in candidates]}
-    initial_context = max(4.0, float(options.get("_dialogue_context_seconds") or 1.5))
+    # One bounded conversation window is intentionally given the recognizer's
+    # maximum local context. Short visual cuts otherwise change the decoder's
+    # result for the same Russian words.
+    initial_context = max(8.0, float(options.get("_dialogue_context_seconds") or 1.5))
     refreshed = existing_words
     # A Stage 6E.1 index already represents the full-film/context-expanded
     # canonical source. Do not rebuild it from the older bounded caption cache,
@@ -8337,6 +8539,36 @@ def _preplan_dialogue_context(source: Path, scenes: list[dict], options: dict, j
                 break
         if story_recovery and refresh_kinds:
             options["_story_dialogue_refreshed"] = True
+
+    if story_recovery and merged_ranges:
+        # A previous Story plan can end just before the next complete source
+        # utterance. Do not let that damaged terminal reserve suppress a
+        # source-bound continuation discovered in the bounded ASR context.
+        # Admit only the first complete unit after the saved tail; unrelated
+        # later speech remains outside the recovery reserve.
+        reserve_ranges = list(merged_ranges)
+        saved_right = max(right for _left, right in merged_ranges)
+        refreshed_units = cinematic_stage6d.build_dialogue_units(refreshed, scenes)
+        extension = next((unit for unit in refreshed_units
+                          if unit.get("complete") and
+                          float(unit.get("start") or 0) > saved_right + 0.001 and
+                          float(unit.get("start") or 0) <= saved_right + reserve_context), None)
+        if extension:
+            extension_range = (float(extension.get("start") or 0), float(extension.get("end") or 0))
+            if extension_range[1] > extension_range[0]:
+                reserve_ranges.append(extension_range)
+                options["_story_recovery_extension_range"] = {
+                    "start": round(extension_range[0], 3), "end": round(extension_range[1], 3),
+                    "text": str(extension.get("text") or ""),
+                }
+        options["_saved_story_source_ranges"] = [
+            {"start": round(left, 3), "end": round(right, 3)}
+            for left, right in reserve_ranges
+        ]
+        # Keep the bounded context words in the canonical analysis so the
+        # final admitted unit has a proven boundary. The saved ranges and the
+        # explicit extension below still control what can enter the montage;
+        # trailing context is not silently treated as selected dialogue.
 
     # Build/reuse Silero only after the final canonical ASR index is known.
     # Exact metadata matching makes a context-expanded ASR/VAD mismatch fail
@@ -13200,6 +13432,8 @@ def _run_job(job: dict):
                 dialogue = _discover_full_source_dialogue(
                     source, Path(job["dir"]), source_info, options, existing=dialogue,
                     cancel=cancelled, progress=analysis_progress)
+                if options.get("edit_mode") == "cinematic_story":
+                    options["_cinematic_story_canonical_words"] = [dict(word) for word in dialogue if isinstance(word, dict)]
                 # Cached event analysis may have been produced before the
                 # canonical speech index existed; rebind events now.
                 events = analyze_events(scenes, Path(job["dir"]), dialogue=dialogue, cancel=cancelled,
@@ -13404,6 +13638,8 @@ def _run_job(job: dict):
                 dialogue = _discover_full_source_dialogue(
                     source, Path(job["dir"]), source_info, options, existing=dialogue,
                     cancel=cancelled, progress=analysis_progress)
+                if options.get("edit_mode") == "cinematic_story":
+                    options["_cinematic_story_canonical_words"] = [dict(word) for word in dialogue if isinstance(word, dict)]
                 events = analyze_events(scenes, Path(job["dir"]), dialogue=dialogue, cancel=cancelled,
                                         progress=analysis_progress)
             _write_analysis_provenance(job, scenes, events, dialogue)

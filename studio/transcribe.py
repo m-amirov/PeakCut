@@ -288,6 +288,14 @@ def _words(tokens, timestamps, a: int, b: int) -> list:
     return out
 
 
+def _finish_word_ends(words: list) -> list:
+    """Keep word spans readable without allowing a raw decoder tail to cover a later pause."""
+    for i, word in enumerate(words):
+        nxt = words[i + 1]["s"] if i + 1 < len(words) else word["s"] + 0.4
+        word["e"] = round(max(word["s"] + 0.08, min(nxt, word["s"] + 0.6)), 2)
+    return words
+
+
 def decode_pieces(pieces: list, rec=None, lang: str = fetch_model.DEFAULT) -> list:
     """[(tokens, timestamps), ...] for float32 pieces of audio, done on this machine with one copy of the model."""
     streams = []
@@ -402,7 +410,4 @@ def transcribe(audio: np.ndarray, on_progress=None, lang: str = fetch_model.DEFA
                     continue  # the model sometimes says the same word twice at the same moment
                 words.append(w)
     # A word lasts until the next one starts, capped so pauses stay pauses.
-    for i, w in enumerate(words):
-        nxt = words[i + 1]["s"] if i + 1 < len(words) else w["e"] + 0.4
-        w["e"] = round(max(w["s"] + 0.08, min(nxt, max(w["e"], w["s"] + 0.6))), 2)
-    return words
+    return _finish_word_ends(words)

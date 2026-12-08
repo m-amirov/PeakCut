@@ -195,6 +195,19 @@ class Stage6DTests(unittest.TestCase):
         self.assertEqual([row["source_id"] for row in solved["source_intervals"]], ["a", "b", "c"])
         self.assertEqual(solved["full_dialogue_text"], ["First.", "Second.", "Third."])
 
+    def test_solver_preserves_variant_frames_when_expanding_multiple_visual_intervals(self):
+        variant = self._variant("block-a", "a", 0, 4.11)
+        variant["source_intervals"] = [
+            {"source_id": "a", "parent_shot_id": "a", "source_in": 0.0, "source_out": 4.11},
+            {"source_id": "b", "parent_shot_id": "b", "source_in": 5.0, "source_out": 5.25},
+        ]
+        variant["duration_frames"] = 131
+        solved = stage6d.solve_semantic_timeline(
+            [variant], {"block_ids": ["block-a"]}, target_frames=131)
+        self.assertEqual(solved["status"], "PASS")
+        self.assertEqual(sum(row["output_duration_frames"] for row in solved["source_intervals"]), 131)
+        self.assertEqual([row["output_duration_frames"] for row in solved["source_intervals"]], [123, 8])
+
     def test_solver_rejects_impossible_plan_before_render(self):
         variant = self._variant("block-a", "a", 0, 2)
         solved = stage6d.solve_semantic_timeline(
@@ -423,6 +436,11 @@ class Stage6DTests(unittest.TestCase):
         self.assertTrue(units[0]["complete"])
         self.assertEqual(units[0]["source_shot_ids"], ["s1", "s2"])
         self.assertEqual(units[0]["text"], "I can do this now.")
+
+    def test_caption_coverage_normalises_edge_punctuation_between_asr_passes(self):
+        unit_word = {"w": "море.", "s": 1.0, "e": 1.4}
+        retained = [{"w": "море", "s": 1.0, "e": 1.4}]
+        self.assertTrue(stage6d._caption_word_present(unit_word, retained))
 
     def test_punctuation_without_a_real_pause_does_not_prove_a_boundary(self):
         words = [

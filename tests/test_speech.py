@@ -173,6 +173,10 @@ words = transcribe._words(tokens, [0.0, 0.1, 0.2, 0.3, 0.4, 0.6, 0.7, 0.8, 1.0],
 check("Arabic pieces join into words, vowel marks and the stretching line removed, punctuation kept",
       [w["w"] for w in words], ["الكتاب", "جميل،", "ok"])
 check("live word matching works in Arabic letters", (live._plain("الكتابُ"), live._plain("Clip-That!")), ("الكتاب", "clipthat"))
+bounded = transcribe._finish_word_ends([{"w": "tail", "s": 10.0, "e": 13.2},
+                                       {"w": "next", "s": 10.8, "e": 11.0}])
+check("ASR word tails cannot cover a pause or the next word",
+      [(bounded[0]["e"], bounded[1]["e"])], [(10.6, 11.2)])
 
 from studio import roman  # noqa: E402
 check("Arabic without the AI is spelled in Roman letters the caption font can draw, hamza and commas too",

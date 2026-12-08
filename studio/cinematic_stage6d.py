@@ -12,6 +12,8 @@ import os
 import re
 import time
 
+from .speech_index import normalised_text
+
 
 SEMANTIC_VERSION = "cinematic-semantic-5"
 _PUNCTUATION = ".?!。！？…"
@@ -664,10 +666,16 @@ def block_capacity_variants(blocks, scenes, approved_intervals=None, fps=30,
                                   for row, source in zip(quality_rows, group)) / quality_duration
                                   if quality_duration > 0 else 0.0)
                 story_candidate = any(str(row.get("anchor_class") or "") == "story_visual_subject" for row in group)
+                duration_frames = (int(math.ceil(duration * float(fps) - 1e-6))
+                                   if variant_required else int(round(duration * float(fps))))
                 variant = {
                     "variant_id": f"{block_id}:variant-{len(variants) + 1:03d}", "block_id": block_id,
                     "source_intervals": [dict(row) for row in group], "duration": duration,
-                    "duration_frames": int(round(duration * float(fps))), "required_dialogue_unit_ids": variant_required,
+                    # A complete utterance must receive enough output frames
+                    # to cover its source end; rounding a 2.68 s utterance
+                    # down to 80 frames would make the final 13 ms invisible
+                    # to the audio/caption boundary.
+                    "duration_frames": duration_frames, "required_dialogue_unit_ids": variant_required,
                     "variant_kind": ("visual_interlude" if visual_only or not variant_required
                                      else "dialogue_block"),
                     "complete_dialogue_atomic": bool(variant_required or not (block.get("dialogue_units") or [])),
@@ -1188,7 +1196,40 @@ def solve_semantic_timeline(block_variants, director_sequence, target_frames, fp
         required_units.extend(str(value) for value in variant.get("required_dialogue_unit_ids") or [])
         dialogue_text.extend(str(value) for value in variant.get("full_dialogue_text") or [] if str(value).strip())
         transition_reasons.append(reasons.get(block_id, ""))
-        for interval in variant.get("source_intervals") or []:
+        variant_intervals = list(variant.get("source_intervals") or [])
+        variant_frames = int(variant.get("duration_frames") or 0)
+        interval_lengths = [max(0.0, _interval_seconds(interval)) for interval in variant_intervals]
+        interval_total = sum(interval_lengths)
+        # A variant's duration is frame-quantized by the solver. Preserve
+        # that exact allocation when it is expanded into montage segments;
+        # independently rounding each source interval can lose a frame at
+        # every visual cut.
+        allocated_frames = []
+        if variant_frames > 0 and interval_total > 0:
+            allocated_frames = [int(math.floor(length * float(fps) + 1e-6))
+                                for length in interval_lengths]
+            # Keep each source interval within a conservative decoded-audio
+            # overlap reserve. A very short source slice can provide only four
+            # reliable 30-fps frames even when variant-level rounding asks for
+            # five; place the spare frame on a longer interval of the same
+            # atomic variant instead of failing source-audio preservation.
+            frame_caps = [max(base, int(math.floor(length * float(fps) / 0.91 + 1e-6)))
+                          for length, base in zip(interval_lengths, allocated_frames)]
+            remaining = max(0, variant_frames - sum(allocated_frames))
+            while remaining and allocated_frames:
+                candidates = [index for index, value in enumerate(allocated_frames)
+                              if value < frame_caps[index]]
+                if not candidates:
+                    break
+                index = min(candidates, key=lambda value: (interval_lengths[value],
+                                                            frame_caps[value] - allocated_frames[value]))
+                allocated_frames[index] += 1
+                remaining -= 1
+            if remaining and allocated_frames:
+                allocated_frames[-1] += remaining
+        else:
+            allocated_frames = [int(round(length * float(fps))) for length in interval_lengths]
+        for interval_index, interval in enumerate(variant_intervals):
             key = (str(interval.get("parent_shot_id") or _base_source_id(interval.get("source_id"))),
                    round(float(interval.get("source_in") or 0), 3), round(float(interval.get("source_out") or 0), 3))
             if key in seen:
@@ -1199,6 +1240,7 @@ def solve_semantic_timeline(block_variants, director_sequence, target_frames, fp
             seen.add(key)
             item = dict(interval)
             item.update({"semantic_block_id": block_id, "variant_id": variant.get("variant_id"),
+                         "output_duration_frames": int(allocated_frames[interval_index]) if interval_index < len(allocated_frames) else 0,
                          "transition_reason": transition_reasons[-1],
                          "required_dialogue_unit_ids": [str(value) for value in variant.get("required_dialogue_unit_ids") or []],
                          "phase": str(sequence_row.get("phase") or ""),
@@ -1316,18 +1358,25 @@ def _segment_belongs_to_block(segment, block):
     if event_id and event_id not in block_event_ids:
         return False
     intervals = block.get("source_intervals") or []
+    try:
+        left = float(segment.get("source_in") or 0)
+        right = float(segment.get("source_out") or 0)
+    except (TypeError, ValueError):
+        return False
+    matching_ranges = []
     for interval in intervals:
         try:
-            left = float(segment.get("source_in") or 0)
-            right = float(segment.get("source_out") or 0)
             i_left = float(interval.get("start") or 0)
             i_right = float(interval.get("end") or 0)
         except (TypeError, ValueError):
             return False
         source_matches = _base_source_id(interval.get("source_id")) == source_id
-        if (source_matches or event_id) and left >= i_left - 0.06 and right <= i_right + 0.06 and right > left:
-            return True
-    return False
+        if (source_matches or event_id) and i_right > i_left:
+            matching_ranges.append((i_left, i_right))
+    # One render segment may intentionally span contiguous source visual
+    # intervals from the same complete utterance. Membership is therefore
+    # checked against their union, not only against the first scene row.
+    return bool(right > left and matching_ranges and _union_covers(matching_ranges, left, right, tolerance=0.06))
 
 
 def _union_covers(ranges, start, end, tolerance=0.05):
@@ -1357,7 +1406,7 @@ def _caption_word_present(unit_word, retained_words, allow_source_bound_recheck=
     """
     if _word_key(unit_word) in {_word_key(word) for word in retained_words}:
         return True
-    text = str(unit_word.get("w") or "").strip().lower()
+    text = normalised_text(unit_word.get("w"))
     if not text:
         return False
     try:
@@ -1375,7 +1424,7 @@ def _caption_word_present(unit_word, retained_words, allow_source_bound_recheck=
             overlap = min(end, other_end) - max(start, other_start)
             if overlap > 0.02:
                 return True
-        if str(word.get("w") or "").strip().lower() != text:
+        if normalised_text(word.get("w")) != text:
             continue
         try:
             other_start = float(word.get("source_s", word.get("s")))

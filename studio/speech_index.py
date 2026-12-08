@@ -383,16 +383,50 @@ def reconcile_hypotheses(hypotheses: list[dict] | None) -> dict:
             result["conflicting_alternatives"] = sorted(set(str(value) for value in alternatives))[:8]
         return result
 
+    def near_word(word: dict, others: list[dict], tolerance: float = 0.25) -> bool:
+        return any(float(other.get("e", 0.0)) >= float(word.get("s", 0.0)) - tolerance
+                   and float(other.get("s", 0.0)) <= float(word.get("e", 0.0)) + tolerance
+                   for other in others)
+
+    def preferred_spelling(old_word: dict, new_word: dict) -> tuple[dict, list[str]]:
+        old_text = normalised_text(old_word.get("w"))
+        new_text = normalised_text(new_word.get("w"))
+        if old_text == new_text:
+            return new_word, []
+        if old_text and new_text and (old_text.startswith(new_text) or new_text.startswith(old_text)):
+            selected, alternative = ((old_word, new_word) if len(old_text) >= len(new_text)
+                                     else (new_word, old_word))
+            return selected, [alternative.get("w")]
+        # A later overlapping window may begin or end with less context and
+        # produce an isolated lexical variant. Keep the established source
+        # spelling while retaining the later form as a conflict diagnostic.
+        return old_word, [new_word.get("w")]
+
     # Merge windows in source order.  Each new window replaces only the
     # already-covered overlap with its own coherent word sequence and appends
     # its new suffix.  This prevents the old global-reference bug from
     # concatenating unmatched edge words from every window.
-    for row in rows[1:]:
+    for row_index, row in enumerate(rows[1:], 1):
         hypothesis_id = row["window_id"]
-        candidate = [_candidate_word(word, hypothesis_id) for word in row["words"]]
+        start = row["source_start"]
+        end = row["source_end"]
+        prior_words = [word for previous in rows[:row_index] for word in previous.get("words") or []]
+        future_words = [word for following in rows[row_index + 1:] for word in following.get("words") or []]
+        long_context_boundary = end - start >= 10.0
+        candidate = []
+        for raw_word in row["words"]:
+            # A decoder window often starts or ends inside an existing word.
+            # If the adjacent overlapping window has evidence at that edge,
+            # keep one source-bound copy instead of appending the fragment.
+            leading_edge = float(raw_word.get("s", 0.0)) < start + 0.8
+            trailing_edge = float(raw_word.get("s", 0.0)) >= end - 0.8
+            if (long_context_boundary and
+                    ((leading_edge and near_word(raw_word, prior_words))
+                     or (trailing_edge and near_word(raw_word, future_words)))):
+                continue
+            candidate.append(_candidate_word(raw_word, hypothesis_id))
         if not candidate:
             continue
-        start = row["source_start"]
         if (start >= current_start and row["source_end"] <= current_end
                 and (start > current_start or row["source_end"] < current_end)):
             # A shorter context cannot improve the already selected longer
@@ -440,21 +474,77 @@ def reconcile_hypotheses(hypotheses: list[dict] | None) -> dict:
                 # The new window starts exactly at the end of the same word;
                 # keep one occurrence while leaving genuine spaced repeats.
                 prefix.pop()
+        paired_current_indices = {current_index for current_index, _ in pairs}
+        preserved_current = []
+        for current_index, old_word in enumerate(current_overlap):
+            if current_index in paired_current_indices:
+                continue
+            if float(old_word.get("e", 0.0)) <= replacement_start + 0.02:
+                continue
+            covered = any(float(candidate_word.get("s", 0.0)) <= float(old_word.get("s", 0.0)) + 0.02
+                          and float(candidate_word.get("e", 0.0)) >= float(old_word.get("e", 0.0)) - 0.02
+                          for candidate_word in candidate_overlap)
+            if not covered:
+                preserved_current.append(old_word)
         merged_candidate = []
         for candidate_index, word in enumerate(candidate):
             ids = support.get(candidate_index, {hypothesis_id})
             alternatives = []
+            selected_word = word
             for current_index, paired_candidate_index in pairs:
                 if candidate_overlap_with_index[paired_candidate_index][0] == candidate_index:
-                    alternatives = [current_overlap[current_index]["w"]]
+                    selected_word, alternatives = preferred_spelling(current_overlap[current_index], word)
                     break
-            merged_candidate.append(canonical_word(word, ids, alternatives if alternatives and
-                                                    normalised_text(alternatives[0]) != normalised_text(word["w"]) else None))
-        current = prefix + merged_candidate
+            merged_candidate.append(canonical_word(
+                selected_word, ids, alternatives if alternatives and any(
+                    normalised_text(value) != normalised_text(selected_word["w"])
+                    for value in alternatives) else None))
+        preserved_current = [old_word for old_word in preserved_current
+                             if not any(normalised_text(old_word.get("w")) == normalised_text(new_word.get("w"))
+                                        and float(old_word.get("e", 0.0)) >= float(new_word.get("s", 0.0)) - 0.02
+                                        and float(old_word.get("s", 0.0)) <= float(new_word.get("e", 0.0)) + 0.02
+                                        for new_word in merged_candidate)]
+        current = prefix + preserved_current + merged_candidate
         current_start = min(current_start, start)
         current_end = max(current_end, row["source_end"])
 
     current.sort(key=lambda row: (row["s"], row["e"], row.get("word_id", "")))
+    # Resolve a generic ASR tokenisation disagreement such as "не" followed
+    # by "неизученное" at the same source time.  Prefer the compound token
+    # only when it explicitly contains the adjacent token; this is not text
+    # correction and cannot invent a word.
+    compacted = []
+    for word in current:
+        if compacted:
+            previous = compacted[-1]
+            previous_text = normalised_text(previous.get("w"))
+            word_text = normalised_text(word.get("w"))
+            if (previous_text and word_text and word_text.startswith(previous_text)
+                    and word_text != previous_text
+                    and float(word.get("s", 0.0)) <= float(previous.get("e", 0.0)) + 0.08):
+                word["s"] = min(float(previous.get("s", 0.0)), float(word.get("s", 0.0)))
+                word["e"] = max(float(previous.get("e", 0.0)), float(word.get("e", 0.0)))
+                word["hypothesis_ids"] = sorted(set(previous.get("hypothesis_ids") or []) |
+                                                   set(word.get("hypothesis_ids") or []))
+                word["hypothesis_count"] = len(word["hypothesis_ids"])
+                word.setdefault("conflicting_alternatives", []).append(previous.get("w"))
+                compacted[-1] = word
+                continue
+            alternatives = [str(value) for value in (word.get("conflicting_alternatives") or [])]
+            compound = next((value for value in alternatives
+                              if normalised_text(value).startswith(previous_text)
+                              and normalised_text(value) != previous_text), "")
+            if (compound and float(word.get("s", 0.0)) <= float(previous.get("e", 0.0)) + 0.08):
+                word["w"] = compound
+                word["s"] = min(float(previous.get("s", 0.0)), float(word.get("s", 0.0)))
+                word["e"] = max(float(previous.get("e", 0.0)), float(word.get("e", 0.0)))
+                word["hypothesis_ids"] = sorted(set(previous.get("hypothesis_ids") or []) |
+                                                   set(word.get("hypothesis_ids") or []))
+                word["hypothesis_count"] = len(word["hypothesis_ids"])
+                compacted[-1] = word
+                continue
+        compacted.append(word)
+    current = compacted
     for index, row in enumerate(current, 1):
         row["word_id"] = str(row.get("word_id") or f"canonical:{reference_id}:{index:04d}")
         row.pop("hypothesis_id", None)

@@ -527,6 +527,113 @@ class CinematicAIPayloadTests(unittest.TestCase):
             self.assertEqual([row["w"] for row in words], ["новое"])
             asr.assert_called_once()
 
+    def test_story_asr_context_merges_visual_cuts_with_a_bounded_span(self):
+        self.assertEqual(
+            cinematic._merge_story_asr_ranges([(10.0, 11.0), (12.5, 13.0), (16.1, 17.0), (100.0, 101.0)]),
+            [(10.0, 13.0), (16.1, 17.0), (100.0, 101.0)],
+        )
+        self.assertEqual(
+            cinematic._merge_story_asr_ranges([(0.0, 100.0), (101.0, 150.0)], max_span=120.0),
+            [(0.0, 100.0), (101.0, 150.0)],
+        )
+        words = [{"w": "контекст", "s": 9.0, "e": 9.5},
+                 {"w": "сохранённое", "s": 10.0, "e": 10.5},
+                 {"w": "слово", "s": 12.0, "e": 12.4}]
+        self.assertEqual(
+            [row["w"] for row in cinematic._clip_story_words_to_ranges(words, [(10.0, 12.0)])],
+            ["сохранённое"],
+        )
+
+    def test_story_recheck_uses_provenanced_overlapping_asr_windows(self):
+        with tempfile.TemporaryDirectory(prefix="peakcut-story-overlap-asr-") as tmp:
+            source = Path(tmp) / "source.mkv"
+            source.write_bytes(b"source")
+            metadata = {"source_sha256": "source", "audio_track_id": "track", "language": "ru",
+                        "model": {"model_id": "model"}, "algorithm_version": "algorithm",
+                        "word_normalisation_version": "normalisation", "cache_key": "base"}
+            captured = {}
+
+            def build(*args, **kwargs):
+                captured["window_seconds"] = kwargs["window_seconds"]
+                captured["stride_seconds"] = kwargs["stride_seconds"]
+                captured["metadata"] = args[0]
+                return {"status": "complete", "build": {"status": "complete"},
+                        "words": [{"w": "новое", "s": 10.0, "e": 10.4}], "hypotheses": [],
+                        "intervals": []}
+
+            options = {"audio_mode": "dialogue_music", "caption_mode": "all_dialogue",
+                       "caption_language": "ru", "audio_language": "ru", "edit_mode": "cinematic_story",
+                       "_force_local_asr_recheck": True,
+                       "_story_asr_ranges": [{"start": 10.0, "end": 30.0}]}
+            job = {"dir": tmp, "source_path": str(source)}
+            with patch.object(cinematic, "_probe", return_value={"duration": 60.0, "has_audio": True}), \
+                 patch.object(cinematic, "_speech_job_context", return_value=(
+                     {"duration": 60.0}, {"audio_ordinal": 0}, "ru", metadata)), \
+                 patch.object(cinematic.speech_index, "load_full_source_index", return_value=None), \
+                 patch.object(cinematic.speech_index, "load_matching_index", return_value=None), \
+                 patch.object(cinematic.speech_index, "build_from_audio", side_effect=build), \
+                 patch.object(cinematic.speech_index, "atomic_write"), \
+                 patch("studio.transcribe.transcribe", return_value=[]):
+                words, source_kind, _warnings = cinematic._extract_selected_words(
+                    source, {"segments": []}, options, job, [])
+            self.assertEqual(source_kind, "bounded_story_overlap24_canonical_speech_index")
+            self.assertEqual([row["w"] for row in words], ["новое"])
+            self.assertEqual(captured["window_seconds"], 24.0)
+            self.assertEqual(captured["stride_seconds"], 12.0)
+            self.assertEqual(captured["metadata"]["selected_source_ranges"], [[10.0, 30.0]])
+            self.assertTrue(captured["metadata"]["algorithm_version"].endswith("story-overlap24-stride12-v5-boundary-preserving"))
+
+    def test_story_unit_reconciliation_uses_current_word_bounds(self):
+        blocks = [{"dialogue_units": [{"complete": True, "start": 1.0, "end": 2.0,
+                                        "words": [{"w": "слово", "s": 1.0, "e": 2.0}]}]}]
+        cinematic._story_reconcile_unit_word_bounds(
+            blocks, [{"w": "слово", "s": 1.02, "e": 1.40}])
+        word = blocks[0]["dialogue_units"][0]["words"][0]
+        self.assertEqual((word["s"], word["e"]), (1.02, 1.40))
+        self.assertEqual((blocks[0]["dialogue_units"][0]["start"], blocks[0]["dialogue_units"][0]["end"]),
+                         (1.02, 1.40))
+
+    def test_caption_remap_keeps_word_ending_just_after_quantized_source_boundary(self):
+        remapped = cinematic.remap_caption_words(
+            [{"w": "граница", "s": 0.90, "e": 1.013}],
+            {"segments": [{"source_in": 0.0, "source_out": 1.0, "timeline_in": 0.0,
+                            "timeline_out": 1.0, "playback_speed": 1.0, "transition": {}}]},
+        )
+        self.assertEqual([row["w"] for row in remapped], ["граница"])
+
+    def test_bounded_caption_cache_without_model_provenance_is_rechecked(self):
+        with tempfile.TemporaryDirectory(prefix="peakcut-caption-cache-provenance-") as tmp:
+            source = Path(tmp) / "source.mkv"
+            source.write_bytes(b"source")
+            stat = source.stat()
+            (Path(tmp) / "caption-asr-cache.json").write_text(json.dumps({
+                "_meta": {"source_size": stat.st_size, "source_mtime_ns": stat.st_mtime_ns,
+                          "audio_ordinal": 0, "language": "ru", "context_seconds": 1.5},
+                "entries": {"ru:0:0.000:2.000": [{"w": "старое", "s": 0.9, "e": 1.2}]},
+            }), encoding="utf-8")
+            metadata = {"source_sha256": "source", "audio_track_id": "track", "language": "ru",
+                        "model": {"model_id": "model"}, "algorithm_version": "algorithm",
+                        "word_normalisation_version": "normalisation", "cache_key": "fresh"}
+            job = {"dir": tmp, "source_path": str(source)}
+            options = {"audio_mode": "dialogue_music", "caption_mode": "all_dialogue",
+                       "caption_language": "ru", "audio_language": "ru"}
+            with patch.object(cinematic, "_probe", return_value={
+                         "duration": 2.0, "has_audio": True,
+                         "audio_streams": [{"audio_ordinal": 0, "language": "rus"}]}), \
+                 patch.object(cinematic, "_speech_job_context", return_value=(
+                     {"duration": 2.0}, {"audio_ordinal": 0}, "ru", metadata)), \
+                 patch.object(cinematic.speech_index, "load_full_source_index", return_value=None), \
+                 patch.object(cinematic.media, "run"), \
+                 patch.object(cinematic.media, "load_audio", return_value=b"pcm"), \
+                 patch("studio.transcribe.transcribe",
+                       return_value=[{"w": "новое", "s": 0.2, "e": 0.5}]) as asr:
+                words, source_kind, warnings = cinematic._extract_selected_words(
+                    source, {"segments": [{"source_in": 0.8, "source_out": 1.2}]}, options, job, [])
+            self.assertEqual(source_kind, "canonical_source_speech_index")
+            self.assertEqual([row["w"] for row in words], ["новое"])
+            self.assertTrue(any("provenance" in warning for warning in warnings))
+            asr.assert_called_once()
+
     def test_story_rebuild_does_not_use_bounded_legacy_caption_words(self):
         with tempfile.TemporaryDirectory(prefix="peakcut-story-legacy-words-") as tmp:
             root = Path(tmp)
@@ -536,6 +643,31 @@ class CinematicAIPayloadTests(unittest.TestCase):
             job = {"dir": str(root), "options": {"edit_mode": "cinematic_story"}}
             with patch.object(cinematic, "_speech_job_context", return_value=None):
                 self.assertEqual(cinematic._read_existing_dialogue(job), [])
+
+    def test_story_captions_reuse_preplanned_canonical_words_without_segment_asr(self):
+        with tempfile.TemporaryDirectory(prefix="peakcut-story-caption-canonical-") as tmp:
+            root = Path(tmp)
+            canonical = [{"w": "каноническое", "s": 1.0, "e": 1.4}]
+            plan = {
+                "total_duration": 1.0, "semantic_status": "local_conversation",
+                "semantic_timeline": {"required_dialogue_unit_ids": ["unit-1"]},
+                "semantic_dialogue_units": [{"id": "unit-1", "start": 1.0, "end": 1.4,
+                                              "end": 1.4, "complete": True, "words": canonical,
+                                              "text": "каноническое"}],
+                "segments": [{"source_id": "scene-1", "source_in": 1.0, "source_out": 1.5,
+                               "timeline_in": 0.0, "timeline_out": 1.0,
+                               "required_dialogue_unit_ids": ["unit-1"]}],
+            }
+            options = cinematic.normalize_options({"edit_mode": "cinematic_story",
+                                                   "caption_mode": "all_dialogue", "caption_language": "ru",
+                                                   "audio_mode": "dialogue_music"})
+            options["_cinematic_story_canonical_words"] = canonical
+            with patch.object(cinematic, "_extract_selected_words", side_effect=AssertionError("segment ASR must not run")), \
+                 patch.object(cinematic, "_attach_vad_audio_windows", side_effect=lambda _source, _plan, _options, dialogue: dialogue), \
+                 patch("studio.render.install_fonts"), patch("studio.render.build_ass", return_value=""):
+                result = cinematic.prepare_captions({"dir": str(root)}, root / "source.mkv", plan, options)
+            self.assertTrue(result["source"].startswith("preplanned_canonical_story_speech_index"))
+            self.assertEqual(result["word_count"], 1)
 
     def test_local_recovery_replays_legacy_paid_response_without_reservation(self):
         with tempfile.TemporaryDirectory(prefix="peakcut-paid-replay-") as tmp:

@@ -27,7 +27,7 @@ import soundfile as sf
 from . import ai_budget, config, ctx, load, media
 from . import (cinematic_contract, cinematic_stage6c, cinematic_stage6d, cinematic_stage6e,
                cinematic_ai, cinematic_audio, cinematic_recovery, cinematic_stage6f, cinematic_finishing,
-               cinematic_active_speaker, speech_activity, speech_index, speech_vad)
+               cinematic_active_speaker, speech_activity, speech_index, speech_vad, light_uniquization)
 
 
 ANALYZER_VERSION = "cinematic-audio-1"
@@ -9608,6 +9608,8 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
         raise ValueError("Invalid duration contract: " + " ".join(duration_errors))
     segments = plan["segments"]
     options = normalize_options(options)
+    light_profile = light_uniquization.profile_for_plan(plan, force_mirror=options.get("mirror_video") is True)
+    light_video = light_uniquization.video_filter(light_profile)
     options["export_metadata"] = cinematic_finishing.production_export_metadata(options.get("export_metadata"), plan)
     if options.get("audio_mode") == "original_audio":
         music_path = None
@@ -9814,12 +9816,11 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
                          if adaptive_foreground else "(W-w)/2")
             overlay_y = (_ordered_clip_expression(f"(H-h)/2+(0.5-{center_y:.6f})*h", "H", "h")
                          if adaptive_foreground else "(H-h)/2")
-            filters.append(video_chain + f",split=2[bg{i}][fg{i}];[bg{i}]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=20:10,eq=brightness=-0.08[bgf{i}];[fg{i}]{foreground_scale},format=rgba[fgf{i}];[bgf{i}][fgf{i}]overlay=x='{overlay_x}':y='{overlay_y}',{eq},setsar=1[v{i}]")
+            filters.append(video_chain + f",split=2[bg{i}][fg{i}];[bg{i}]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=20:10,eq=brightness=-0.08[bgf{i}];[fg{i}]{foreground_scale},format=rgba[fgf{i}];[bgf{i}][fgf{i}]overlay=x='{overlay_x}':y='{overlay_y}',{eq},{light_video},setsar=1[v{i}]")
         else:
             # Mirror after source-space crop/tracking. Subtitles are burned
             # in a separate pass and must never be mirrored.
-            mirror = ",hflip" if options.get("mirror_video") is True else ""
-            filters.append(video_chain + f",{scale},{crop},{eq},{effect_graph}{mirror},setsar=1[v{i}]")
+            filters.append(video_chain + f",{scale},{crop},{eq},{effect_graph},{light_video},setsar=1[v{i}]")
         video_labels.append((f"v{i}", float(seg["timeline_out"]) - float(seg["timeline_in"])))
         retain_audio = options.get("audio_mode") in {"dialogue_intro_music", "music_key_dialogue", "dialogue_music", "original_audio"} or options["keep_original_dialogue"]
         if retain_audio and source_has_audio:
@@ -9943,6 +9944,9 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
         filters.append(_music_filter(plan, options, music_index, planned_duration).replace("[music]", "[aout]"))
         music_component_label = "aout"
         audio = "aout"
+    if audio:
+        filters.append(f"[{audio}]{light_uniquization.audio_filter(light_profile)}[light_program_audio]")
+        audio = "light_program_audio"
     filter_graph = ";".join(filters)
     (output.parent / "render-filter-graph.txt").write_text(filter_graph, encoding="utf-8")
     # Keep the filter graph out of the Windows command line. Full-source
@@ -9966,7 +9970,8 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
     output.parent.mkdir(parents=True, exist_ok=True)
     render_contract = {"timeline_version": plan.get("timeline_version", TIMELINE_VERSION),
                        "fps": FPS, "planned_duration": round(planned_duration, 3),
-                       "mirror_video": bool(options.get("mirror_video")),
+                       "mirror_video": light_profile["mirror"],
+                       "light_uniquization": {**light_profile, "audio_applied": bool(audio)},
                        "product_profile": options.get("product_profile", ""),
                        "transition_source": "edit-plan.json",
                        "strict_vertical_required": bool(strict_vertical),
@@ -9996,9 +10001,10 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
         "intensity_percent": options.get("effects_intensity_percent", 25),
         "individual_effects": {key: bool(options.get(key)) for key in cinematic_finishing.EFFECT_KEYS.values()},
         "rows": effects_rows, "random_distortions": False, "subtitle_filter_isolated": True,
+        "light_uniquization": {**light_profile, "audio_applied": bool(audio)},
         "quality_policy": {"micro_zoom": "only_with_saved_or_measured_strict_crop",
-                            "no_mirroring": not bool(options.get("mirror_video")),
-                            "mirror_video": bool(options.get("mirror_video")),
+                            "no_mirroring": not light_profile["mirror"],
+                            "mirror_video": light_profile["mirror"],
                             "no_letterbox_or_blur_for_narrative_character": bool(strict_vertical)},
     })
     # Render into a unique candidate and publish only after the complete

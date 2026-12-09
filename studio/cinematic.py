@@ -24,7 +24,7 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 
-from . import ai_budget, audience_discovery, config, ctx, load, media, story_ranking
+from . import ai_budget, audience_discovery, config, ctx, load, media, story_ranking, editing_profile, signature_captions
 from . import (cinematic_contract, cinematic_stage6c, cinematic_stage6d, cinematic_stage6e,
                cinematic_ai, cinematic_audio, cinematic_recovery, cinematic_stage6f, cinematic_finishing,
                cinematic_active_speaker, speech_activity, speech_index, speech_vad, light_uniquization, caption_display)
@@ -161,6 +161,8 @@ DEFAULT_OPTIONS = {
     # Internal display-policy marker.  New public Story options preserve the
     # recognized profanity; historical saved options keep the old filter.
     "caption_display_policy": "legacy_censored",
+    "caption_render_policy": signature_captions.LEGACY,
+    "profile_editing_policy": editing_profile.LEGACY_POLICY,
     "caption_style": "cinematic",
     "caption_language": "ru",
     "caption_size": 104,
@@ -850,6 +852,8 @@ def story_product_options(options: dict | None) -> dict:
         "ducking_release_ms": raw.get("ducking_release_ms", 350),
         "caption_mode": "all_dialogue", "caption_language": "ru",
         "caption_display_policy": str(raw.get("caption_display_policy") or "story_preserve_profanity").strip().lower(),
+        "caption_render_policy": str(raw.get("caption_render_policy") or signature_captions.VERSION).strip().lower(),
+        "profile_editing_policy": str(raw.get("profile_editing_policy") or editing_profile.AUTO_POLICY).strip().lower(),
         "publication_metadata": {"enabled": True}, "export_metadata": {"language": "ru"},
     })
     return choice
@@ -868,7 +872,9 @@ def normalize_options(options: dict | None) -> dict:
         # story_product_options() with the explicit preserve marker.
         policy = raw.get("caption_display_policy") or "legacy_censored"
         raw = story_product_options({**raw, "duration_mode": "fixed" if legacy_story else raw.get("duration_mode"),
-                                     "caption_display_policy": policy})
+                                     "caption_display_policy": policy,
+                                     "caption_render_policy": raw.get("caption_render_policy") or signature_captions.LEGACY,
+                                     "profile_editing_policy": raw.get("profile_editing_policy") or editing_profile.LEGACY_POLICY})
         raw["audio_track_index"] = ordinal
     out = dict(DEFAULT_OPTIONS)
     out.update({k: raw[k] for k in DEFAULT_OPTIONS if k in raw})
@@ -1008,6 +1014,12 @@ def normalize_options(options: dict | None) -> dict:
     out["caption_mode"] = str(out.get("caption_mode") or "off").lower()
     if out["caption_mode"] not in CAPTION_MODES:
         raise ValueError("Choose a supported cinematic caption mode.")
+    out["caption_render_policy"] = str(out.get("caption_render_policy") or signature_captions.LEGACY).strip().lower()
+    if out["caption_render_policy"] not in {signature_captions.LEGACY, signature_captions.VERSION}:
+        raise ValueError("Choose a supported caption rendering policy.")
+    out["profile_editing_policy"] = str(out.get("profile_editing_policy") or editing_profile.LEGACY_POLICY).strip().lower()
+    if out["profile_editing_policy"] not in {editing_profile.LEGACY_POLICY, editing_profile.AUTO_POLICY}:
+        raise ValueError("Choose a supported profile editing policy.")
     out["caption_display_policy"] = str(out.get("caption_display_policy") or "legacy_censored").strip().lower()
     if out["caption_display_policy"] not in {"legacy_censored", "story_preserve_profanity"}:
         raise ValueError("Choose a supported caption display policy.")
@@ -7324,8 +7336,15 @@ def make_plan(source: Path, source_info: dict, scenes: list[dict], options: dict
         raise InsufficientSuitableFootage("Cinematic Story requires a source-bound dialogue event index.",
                                           diagnostics={"reason": "missing_event_index"})
     if events:
-        return _make_semantic_plan(source, source_info, scenes, events, options, music, music_analysis, reason, warnings,
+        plan = _make_semantic_plan(source, source_info, scenes, events, options, music, music_analysis, reason, warnings,
                                    ai_notes, cancel=cancel, progress=progress, search_limits=search_limits, job=job)
+        # Freeze the finishing decisions only after the actual solver selection.
+        profile = editing_profile.build_profile(plan, options, audience_discovery.assess_dialogue)
+        if profile is not None:
+            plan["editing_profile"] = profile
+        if adaptive_story and options.get("caption_render_policy") == signature_captions.VERSION:
+            plan["caption_render_policy"] = signature_captions.VERSION
+        return plan
     duration = float(options["duration"])
     usable = [dict(s) for s in scenes if not s.get("excluded") and float(s.get("duration") or 0) >= 0.65]
     if not usable:
@@ -7564,6 +7583,29 @@ def _caption_style(options: dict) -> dict:
 
 def _caption_y(position: str) -> int:
     return {"top": 360, "middle": 1010, "bottom": 1510}.get(position, 1510)
+
+
+def _caption_render_metadata(plan: dict, options: dict) -> dict:
+    if (plan.get("caption_render_policy") == signature_captions.VERSION and
+            options.get("caption_language") == "ru"):
+        return {"style": signature_captions.VERSION, "position": "signature",
+                "render_policy": signature_captions.VERSION}
+    return {"style": options.get("caption_style"), "position": options.get("caption_position") or "bottom",
+            "render_policy": signature_captions.LEGACY}
+
+
+def _build_story_caption_ass(words: list[dict], plan: dict, options: dict) -> str:
+    from . import render as caption_render
+    caption_render.install_fonts()
+    duration = float(plan.get("total_duration") or 0)
+    if _caption_render_metadata(plan, options)["render_policy"] == signature_captions.VERSION:
+        font = caption_render._Font.get(signature_captions.FONT)
+        return signature_captions.build_ass(words, duration, font.hook_width)
+    return caption_render.build_ass(
+        words, 0.0, duration, "", _caption_style(options),
+        [x["w"] for x in words if len(str(x["w"])) >= 6][:3], 300,
+        _caption_y(options.get("caption_position")), show_hook=False,
+        script="ru" if options.get("caption_language") == "ru" else "")
 
 
 def _normalise_words(rows: list[dict] | None) -> list[dict]:
@@ -8402,17 +8444,14 @@ def prepare_captions(job: dict, source: Path, plan: dict, options: dict, existin
     raw_caption_words = _caption_words_for_mode(dialogue["words"], plan, options)
     remapped = _clean_caption_display_words(raw_caption_words, options)
     try:
-        from . import render as caption_render
-        caption_render.install_fonts()
-        ass = caption_render.build_ass(remapped, 0.0, float(plan.get("total_duration") or 0), "", _caption_style(options),
-                                       [x["w"] for x in remapped if len(str(x["w"])) >= 6][:3], 300, _caption_y(options.get("caption_position")),
-                                       show_hook=False, script="ru" if options.get("caption_language") == "ru" else "")
+        ass = _build_story_caption_ass(remapped, plan, options)
     except Exception as e:  # noqa: BLE001
         warnings.append(f"Caption ASS generation failed: {str(e)[:160]}")
         ass = ""
     _job_file(job, "captions.ass").write_text(ass, encoding="utf-8")
     _json_write(_job_file(job, "captions-timeline.json"), {"version": "cinematic-captions-3", "mode": options.get("caption_mode"),
-                                                            "style": options.get("caption_style"), "language": options.get("caption_language"),
+                                                            **_caption_render_metadata(plan, options),
+                                                            "language": options.get("caption_language"),
                                                             "audio_mode": options.get("audio_mode"), "source": source_kind,
                                                             "source_words": source_words, "words": remapped,
                                                             "display_filter_version": _caption_display_version(options),
@@ -8439,8 +8478,8 @@ def prepare_captions(job: dict, source: Path, plan: dict, options: dict, existin
     })
     _write_captions_srt(_job_file(job, "captions.srt"), remapped)
     return {"status": "ready" if remapped or (raw_caption_words and "[Events]" in ass) or options.get("caption_mode") == "off" else "not_available", "mode": options.get("caption_mode"),
-            "style": options.get("caption_style"), "language": options.get("caption_language"), "source": source_kind,
-            "word_count": len(remapped), "retained_dialogue_words": len(dialogue["words"]), "warnings": warnings,
+            **_caption_render_metadata(plan, options), "language": options.get("caption_language"),
+            "source": source_kind, "word_count": len(remapped), "retained_dialogue_words": len(dialogue["words"]), "warnings": warnings,
             "timeline_file": "captions-timeline.json", "ass_file": "captions.ass",
             "srt_file": "captions.srt"}
 
@@ -10081,6 +10120,8 @@ def _verify_caption_pixels(output: Path, captions_timeline: Path | None, positio
                 height = image.shape[0]
                 if position == "top":
                     roi = image[int(height * 0.08):int(height * 0.36)]
+                elif position == "signature":
+                    roi = image[int(height * 0.50):int(height * 0.64)]
                 elif position == "middle":
                     roi = image[int(height * 0.38):int(height * 0.72)]
                 else:
@@ -10128,6 +10169,8 @@ def _compare_caption_frames(with_captions: Path, without_captions: Path | None,
                 height = first.shape[0]
                 if position == "top":
                     roi = slice(int(height * 0.08), int(height * 0.36))
+                elif position == "signature":
+                    roi = slice(int(height * 0.50), int(height * 0.64))
                 elif position == "middle":
                     roi = slice(int(height * 0.38), int(height * 0.72))
                 else:
@@ -10250,8 +10293,9 @@ def _music_filter(plan: dict, options: dict, music_index: int, planned_duration:
     content_duration = max(0.01, planned_duration - delay)
     chain = f"[{music_index}:a]{cinematic_contract.canonical_audio()},atrim=duration={content_duration:.3f}"
     ducking = _ducking_volume_expression(plan, options)
-    chain += (f",afade=t=in:st=0:d={min(0.35, content_duration):.3f},"
-              f"afade=t=out:st={max(0.0, content_duration - 0.5):.3f}:d={min(0.5, content_duration):.3f}"
+    fade_in, fade_out = editing_profile.music_fades(plan)
+    chain += (f",afade=t=in:st=0:d={min(fade_in, content_duration):.3f},"
+              f"afade=t=out:st={max(0.0, content_duration - fade_out):.3f}:d={min(fade_out, content_duration):.3f}"
               + (f",adelay={int(round(delay * 1000))}:all=1" if delay > 0.0 else "") +
               f",atrim=duration={planned_duration:.3f},"
               "aresample=192000,aformat=sample_fmts=dbl:sample_rates=192000:channel_layouts=stereo,"
@@ -11662,6 +11706,10 @@ def public_job(job: dict) -> dict:
         out["edit_concept"] = plan.get("semantic_concept", "")
         out["target_character"] = plan.get("target_character", "")
         out["pacing_profile"] = plan.get("pacing_profile", {})
+        if isinstance(plan.get("editing_profile"), dict):
+            out["editing_profile"] = plan["editing_profile"]
+        if plan.get("caption_render_policy") == signature_captions.VERSION:
+            out["caption_render_policy"] = signature_captions.VERSION
     cached_summary = error_data.get("duration_summary") if isinstance(error_data, dict) and isinstance(error_data.get("duration_summary"), dict) else None
     active_without_plan = job.get("status") in {"queued", "running", "interrupted", "cancelled"} and not plan
     out["duration_summary"] = _duration_summary(job, plan, gate) if active_without_plan or not cached_summary else cached_summary
@@ -11945,16 +11993,11 @@ def rerender(uid: str, jid: str, changes: dict | None = None) -> dict:
                 timeline_words = _clean_caption_display_words(
                     _caption_words_for_mode(dialogue["words"], plan, job["effective_options"]),
                     job["effective_options"])
-                from . import render as caption_render
-                caption_render.install_fonts()
-                ass = caption_render.build_ass(timeline_words, 0.0, float(plan.get("total_duration") or 0), "", _caption_style(job["effective_options"]),
-                                               [x["w"] for x in timeline_words if len(str(x["w"])) >= 6][:3], 300,
-                                               _caption_y(job["effective_options"].get("caption_position")), show_hook=False,
-                                               script="ru" if job["effective_options"].get("caption_language") == "ru" else "")
+                ass = _build_story_caption_ass(timeline_words, plan, job["effective_options"])
                 _job_file(job, "captions.ass").write_text(ass, encoding="utf-8")
                 _write_captions_srt(_job_file(job, "captions.srt"), timeline_words)
                 timeline["mode"] = job["effective_options"].get("caption_mode")
-                timeline["style"] = job["effective_options"].get("caption_style")
+                timeline.update(_caption_render_metadata(plan, job["effective_options"]))
                 timeline["language"] = job["effective_options"].get("caption_language")
                 timeline["audio_mode"] = job["effective_options"].get("audio_mode")
                 timeline["source_words"] = source_words
@@ -11963,7 +12006,7 @@ def rerender(uid: str, jid: str, changes: dict | None = None) -> dict:
                 timeline["phrases"] = dialogue.get("phrases") or []
                 timeline["retained_dialogue"] = dialogue
                 _json_write(timeline_path, timeline)
-                plan.setdefault("captions", {}).update({"mode": timeline["mode"], "style": timeline["style"],
+                plan.setdefault("captions", {}).update({"mode": timeline["mode"], **_caption_render_metadata(plan, job["effective_options"]),
                                                          "language": timeline["language"], "audio_mode": timeline["audio_mode"],
                                                          "word_count": len(timeline_words)})
                 _json_write(_job_file(job, "edit-plan.json"), plan)
@@ -14930,24 +14973,23 @@ def _run_job(job: dict):
             caption_data = _json_read(_job_file(job, "captions-timeline.json"), {})
             stale_display = (options.get("caption_mode") != "off" and options.get("audio_mode") != "music_only" and
                              (not isinstance(caption_data, dict) or
-                              caption_data.get("display_filter_version") != _caption_display_version(options)))
+                              caption_data.get("display_filter_version") != _caption_display_version(options) or
+                              caption_data.get("render_policy", signature_captions.LEGACY) !=
+                              _caption_render_metadata(plan, options)["render_policy"]))
             rebuild_captions = job.pop("rebuild_captions", False)
             saved_dialogue = plan.get("retained_dialogue_timeline") or {}
             if stale_display and not rebuild_captions and isinstance(caption_data, dict) and saved_dialogue.get("words"):
                 # Refresh the display from the immutable saved words, not ASR.
-                from . import render as caption_render
-                caption_render.install_fonts()
                 display_words = _clean_caption_display_words(
                     _caption_words_for_mode(saved_dialogue["words"], plan, options), options)
-                ass = caption_render.build_ass(display_words, 0.0, float(plan.get("total_duration") or 0), "",
-                    _caption_style(options), [x["w"] for x in display_words if len(str(x["w"])) >= 6][:3],
-                    300, _caption_y(options.get("caption_position")), show_hook=False,
-                    script="ru" if options.get("caption_language") == "ru" else "")
+                ass = _build_story_caption_ass(display_words, plan, options)
                 _job_file(job, "captions.ass").write_text(ass, encoding="utf-8")
                 _write_captions_srt(_job_file(job, "captions.srt"), display_words)
-                caption_data.update(words=display_words, display_filter_version=_caption_display_version(options))
+                caption_data.update(words=display_words, display_filter_version=_caption_display_version(options),
+                                    **_caption_render_metadata(plan, options))
                 _json_write(_job_file(job, "captions-timeline.json"), caption_data)
-                plan.setdefault("captions", {}).update(word_count=len(display_words))
+                plan.setdefault("captions", {}).update(word_count=len(display_words),
+                                                       **_caption_render_metadata(plan, options))
                 _json_write(_job_file(job, "edit-plan.json"), plan)
             elif rebuild_captions or stale_display:
                 _update(job, stage="Preparing captions", progress=0.60)

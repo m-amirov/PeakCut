@@ -53,6 +53,7 @@ def main() -> int:
                 ("cinematic edit engine: media, music, plan and decode", ["tests/test_cinematic.py"]),
                 ("cinematic single Russian Story product profile", ["tests/test_cinematic_story_product.py"]),
                 ("audience discovery editorial ranking", ["tests/test_audience_discovery.py"]),
+                ("profile-aware Story music finishing and unified captions", ["tests/test_editing_profile.py", "tests/test_editing_profile_integration.py", "tests/test_signature_captions.py"]),
                 ("source-bound story ranking and batch selection", ["tests/test_story_ranking.py"]),
                 ("cinematic strict vertical active-speaker contract", ["tests/test_cinematic_active_speaker.py"]),
                 ("cinematic Stage 6B: director modes, pacing and caption remap", ["tests/test_cinematic_stage6b.py"]),

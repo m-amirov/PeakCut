@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from studio import visual_editing as ve
+from studio import cinematic, visual_editing as ve
 
 
 def fixture():
@@ -98,6 +98,22 @@ class VisualEditingTests(unittest.TestCase):
         self.assertEqual(rows[0]["micro_zoom"], "SKIPPED_INLINE_GRAPH_BUDGET")
         self.assertEqual(visual["planned_filters"], [])
         self.assertNotIn("zoom_max", visual)
+
+    def test_inline_budget_reserves_windows_encode_tail(self):
+        # The graph is checked before codec/metadata arguments are appended.
+        # This size used to be reported as fitting, then failed with WinError
+        # 206 on the installed Windows FFmpeg when the tail was added.
+        self.assertFalse(cinematic._inline_filter_graph_fits(
+            ["ffmpeg", "-filter_complex"], "x" * 32200))
+
+    def test_stale_saved_segment_frames_follow_timeline_clock(self):
+        segments = [{"timeline_in": 0, "timeline_out": 8.545, "output_duration_frames": 48}]
+        self.assertEqual(cinematic._segment_frame_counts(segments, 256), [256])
+        self.assertEqual(cinematic._segment_frame_counts(
+            [{"timeline_in": 0, "timeline_out": 8.545, "output_duration_frames": 256}], 256), [256])
+        stale = [{"timeline_in": 0, "timeline_out": 1, "output_duration_frames": 48},
+                 {"timeline_in": 1, "timeline_out": 2, "output_duration_frames": 48}]
+        self.assertEqual(cinematic._segment_frame_counts(stale, 60), [30, 30])
 
     def test_v11_zoom_and_nested_optional_fallback(self):
         from studio import visual_finishing as vf

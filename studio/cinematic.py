@@ -9779,8 +9779,37 @@ def _ffmpeg_supports_filter_complex_script() -> bool:
 
 
 def _inline_filter_graph_fits(command: list[str], filter_graph: str, limit: int = 32767) -> bool:
-    """Keep inline FFmpeg graphs below the Windows command-line ceiling."""
-    return sum(len(str(arg)) + 1 for arg in command) + len(filter_graph) + 512 <= limit
+    """Keep inline FFmpeg graphs below the Windows command-line ceiling.
+
+    The graph is checked before the output codec/metadata arguments are
+    appended.  Reserve space for that tail and Windows quoting so a command
+    which looks safe at this point cannot fail later with WinError 206.
+    """
+    return sum(len(str(arg)) + 1 for arg in command) + len(filter_graph) + 1024 <= limit
+
+
+def _segment_frame_counts(segments: list[dict], total_frames: int | None) -> list[int]:
+    """Use saved frame accounting only when it agrees with the edit clock.
+
+    Some persisted semantic plans contain a stale per-segment value while
+    their source/timeline intervals and aggregate frame contract are valid.
+    Falling back to the timeline preserves the saved intervals and avoids
+    truncating an otherwise renderable Story during a compatibility replay.
+    """
+    expected = [max(1, int(round((float(row["timeline_out"]) - float(row["timeline_in"])) * FPS)))
+                for row in segments]
+    stored = []
+    for row in segments:
+        try:
+            value = int(row.get("output_duration_frames") or 0)
+        except (TypeError, ValueError, OverflowError):
+            value = 0
+        stored.append(value)
+    if (total_frames and len(stored) == len(expected) and all(value >= 1 for value in stored)
+            and sum(stored) == total_frames
+            and all(abs(saved - clock) <= 1 for saved, clock in zip(stored, expected))):
+        return stored
+    return expected
 
 
 _audio_samples = cinematic_audio.samples
@@ -10812,6 +10841,9 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
         options.get("product_profile") == STORY_PRODUCT_PROFILE or
         str(plan.get("semantic_status") or "") in {"local_conversation", "local_visual", "ai_semantic", "ai_character"} or
         any(bool(row.get("visual_subject_role")) for row in plan.get("segments") or []))
+    story_segment_frames = (_segment_frame_counts(
+        segments, int((plan.get("semantic_timeline") or {}).get("total_frames") or 0))
+        if cinematic_story_plan else None)
     visual_profile = visual_editing.profile_for_plan(plan, options) if story_visual_contract else None
     finishing_v11 = bool(visual_profile and visual_profile["version"] == visual_finishing.POLICY)
     impact_index = visual_finishing.choose_impact(plan, visual_profile, options) if finishing_v11 else None
@@ -11069,7 +11101,8 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
         # boundary; without this filter concat can expose that tail at the
         # next timeline position.
         video_duration = max(0.0, float(seg["timeline_out"]) - float(seg["timeline_in"]))
-        segment_frames = max(1, int(seg.get("output_duration_frames") or round(video_duration * FPS)))
+        segment_frames = (story_segment_frames[i] if story_segment_frames is not None
+                          else max(1, int(round(video_duration * FPS))))
         segment_trim = (f"trim=end_frame={segment_frames}" if cinematic_story_plan
                         else f"trim=duration={video_duration:.3f}")
         video_chain = (f"[{i}:v]setpts=PTS/{speed:.5f},fps={FPS},settb=1/{FPS},"
@@ -11217,13 +11250,11 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
         filters.append(f"[{audio}]{light_uniquization.audio_filter(light_profile)}[light_program_audio]")
         audio = "light_program_audio"
     filter_graph = ";".join(filters)
-    # On FFmpeg builds without the script option, drop optional post-crop
-    # filters before ever reducing an existing source-bound crop trajectory.
-    # This also ensures a punch-in cannot survive a static-crop fallback.
-    if (not filter_script_supported and optional_visual_replacements and
-            not _inline_filter_graph_fits(cmd + ["-filter_complex"], filter_graph)):
-        filter_graph = visual_editing.drop_inline_effects(
-            filter_graph, optional_visual_replacements, effects_rows, light_video)
+    # On FFmpeg builds without the script option, reduce the existing
+    # source-bound crop trajectory before dropping the new optional visual
+    # unit.  A static anchor is already checked against the optional punch-in
+    # reserve, so this preserves V1.1 finishing whenever the shorter graph
+    # fits.  Only the optional unit is removed as a last resort.
     if (not filter_script_supported and dynamic_crop_replacements and
             not _inline_filter_graph_fits(cmd + ["-filter_complex"], filter_graph)):
         for dynamic_crop, static_crop, segment_index in dynamic_crop_replacements:
@@ -11237,6 +11268,10 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
         crop_diagnostics_note = "inline graph exceeded Windows command-line budget; static anchors retained"
     else:
         crop_diagnostics_note = "inline trajectory applied"
+    if (not filter_script_supported and optional_visual_replacements and
+            not _inline_filter_graph_fits(cmd + ["-filter_complex"], filter_graph)):
+        filter_graph = visual_editing.drop_inline_effects(
+            filter_graph, optional_visual_replacements, effects_rows, light_video)
     (output.parent / "render-filter-graph.txt").write_text(filter_graph, encoding="utf-8")
     # Keep the filter graph out of the Windows command line. Full-source
     # Active Speaker plans can contain hundreds of source-bound segments;

@@ -150,7 +150,16 @@ def main() -> int:
                 ("no working AI key, no clipping", ["tests/test_need_key.py"])]
         for name, args in runs:
             print(f"\n=== {name} ===", flush=True)
-            r = subprocess.run([sys.executable, *args], cwd=ROOT, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace")
+            # A Python script can execute one unittest file directly, but extra
+            # test-file paths become unittest argv and are treated as module
+            # names by the first script.  Run grouped test files through the
+            # unittest loader instead.
+            if len(args) > 1 and all(Path(arg).suffix == ".py" for arg in args):
+                modules = [Path(arg).with_suffix("").as_posix().replace("/", ".") for arg in args]
+                command = [sys.executable, "-m", "unittest", *modules]
+            else:
+                command = [sys.executable, *args]
+            r = subprocess.run(command, cwd=ROOT, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace")
             lines = (r.stdout + r.stderr).splitlines()
             passed = sum(1 for x in lines if x.startswith("PASS"))
             for x in lines:

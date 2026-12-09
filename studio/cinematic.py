@@ -11010,9 +11010,14 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
             segment_grade = visual_editing.segment_grade(visual_profile, options, seg)
             eq = (f"eq=contrast={segment_grade[0]:.3f}:saturation={segment_grade[1]:.3f}:brightness={segment_grade[2]:.3f}"
                   if segment_grade != (1.0, 1.0, 0.0) else "null")
+            # Inline builds may fall back to the existing static anchor.
+            # Check its centre too, independently of optional graph removal.
+            reserve_trajectory = render_trajectory
+            if render_trajectory and not filter_script_supported:
+                reserve_trajectory = [*render_trajectory, {"center_x": center_x, "center_y": center_y}]
             new_graph, visual_row = visual_editing.segment_effects(
                 visual_profile, plan, seg, options, trajectory=trajectory,
-                render_trajectory=render_trajectory, width=source_info["width"], height=source_info["height"],
+                render_trajectory=reserve_trajectory, width=source_info["width"], height=source_info["height"],
                 fps=FPS, base_crop_safe=bool(render_trajectory and crop_meta.get("zoom_safe", True)
                     and not safe_letterbox and not adaptive_foreground
                     and not crop_details.get("source_letterbox_detected")
@@ -11194,20 +11199,8 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
     # This also ensures a punch-in cannot survive a static-crop fallback.
     if (not filter_script_supported and optional_visual_replacements and
             not _inline_filter_graph_fits(cmd + ["-filter_complex"], filter_graph)):
-        for segment_index, optional_graph in optional_visual_replacements:
-            suffix = f",{light_video},setsar=1[v{segment_index}]"
-            original = f",{optional_graph}{suffix}"
-            if original not in filter_graph:
-                continue
-            filter_graph = filter_graph.replace(original, suffix, 1)
-            row = effects_rows[segment_index]
-            visual = row["visual_editing"]
-            visual["planned_filters"] = []
-            visual.pop("zoom_max", None)
-            visual.pop("music_marker_evidence", None)
-            for key in ("micro_zoom", "music_accents"):
-                if str(visual.get(key, "")).startswith("PLANNED_"):
-                    visual[key] = row[key] = "SKIPPED_INLINE_GRAPH_BUDGET"
+        filter_graph = visual_editing.drop_inline_effects(
+            filter_graph, optional_visual_replacements, effects_rows, light_video)
     if (not filter_script_supported and dynamic_crop_replacements and
             not _inline_filter_graph_fits(cmd + ["-filter_complex"], filter_graph)):
         for dynamic_crop, static_crop, segment_index in dynamic_crop_replacements:

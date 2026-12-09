@@ -50,6 +50,20 @@ class StoryProductTests(unittest.TestCase):
         self.assertEqual(legacy["caption_display_policy"], "legacy_censored")
         self.assertEqual(cinematic._clean_caption_display_words(word, legacy)[0]["w"], "кошмар")
 
+    def test_visual_policy_is_explicit_and_saved_jobs_are_compatible(self):
+        from studio import visual_editing
+        new = cinematic.normalize_options(cinematic.story_product_options({"effect_micro_zoom": False}))
+        self.assertEqual(new["visual_editing_policy"], visual_editing.VERSION)
+        self.assertFalse(new["effect_micro_zoom"])
+        self.assertEqual(cinematic.normalize_options(new), new)
+        saved = cinematic.normalize_options({"product_profile": cinematic.STORY_PRODUCT_PROFILE,
+                                              "duration_mode": "adaptive"})
+        self.assertEqual(saved["visual_editing_policy"], visual_editing.LEGACY)
+        self.assertEqual(cinematic.normalize_options(saved), saved)
+        disabled = cinematic.normalize_options(cinematic.story_product_options({"visual_preset": "off"}))
+        self.assertEqual(disabled["visual_preset"], "off")
+        self.assertFalse(disabled["effect_micro_zoom"])
+
     def test_explicit_audio_controls_and_batch_contract_are_preserved(self):
         o = cinematic.normalize_options(cinematic.story_product_options({
             "music_volume_db": -2.75, "ducking_depth_db": 8,

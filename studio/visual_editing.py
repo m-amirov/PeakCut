@@ -201,3 +201,22 @@ def segment_effects(profile, plan, segment, options, *, trajectory, render_traje
         else:
             row["music_accents"] = "SKIPPED_NO_ELIGIBLE_ALIGNED_MARKER"
     return ",".join(filters) or "null", row
+
+
+def drop_inline_effects(filter_graph, replacements, effects_rows, light_video):
+    """Drop optional effects only, before a Windows inline graph crop fallback."""
+    for segment_index, optional_graph in replacements:
+        suffix = f",{light_video},setsar=1[v{segment_index}]"
+        original = f",{optional_graph}{suffix}"
+        if filter_graph.count(original) != 1:
+            continue
+        filter_graph = filter_graph.replace(original, suffix, 1)
+        row = effects_rows[segment_index]
+        visual = row["visual_editing"]
+        visual["planned_filters"] = []
+        visual.pop("zoom_max", None)
+        visual.pop("music_marker_evidence", None)
+        for key in ("micro_zoom", "music_accents"):
+            if str(visual.get(key, "")).startswith("PLANNED_"):
+                visual[key] = row[key] = "SKIPPED_INLINE_GRAPH_BUDGET"
+    return filter_graph

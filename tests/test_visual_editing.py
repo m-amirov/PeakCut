@@ -87,6 +87,18 @@ class VisualEditingTests(unittest.TestCase):
         self.assertEqual(self.effect(opts, plan, {**seg, "music_beat_reference": 3.2}, points, music=True)[0], "null")
         self.assertEqual(self.effect(opts, plan, {**seg, "required_dialogue_unit_ids": ["unit"]}, points, music=True)[0], "null")
 
+    def test_inline_budget_drops_only_optional_filters(self):
+        opts, plan, seg, points = fixture()
+        optional, visual = self.effect(opts, plan, seg, points)
+        rows = [{"micro_zoom": visual["micro_zoom"], "music_accents": visual["music_accents"],
+                 "visual_editing": visual}]
+        original = f"[0:v]crop=1080:1920,vignette,{optional},hflip,setsar=1[v0];[1:v]null[v1]"
+        result = ve.drop_inline_effects(original, [(0, optional)], rows, "hflip")
+        self.assertEqual(result, "[0:v]crop=1080:1920,vignette,hflip,setsar=1[v0];[1:v]null[v1]")
+        self.assertEqual(rows[0]["micro_zoom"], "SKIPPED_INLINE_GRAPH_BUDGET")
+        self.assertEqual(visual["planned_filters"], [])
+        self.assertNotIn("zoom_max", visual)
+
     @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg unavailable")
     def test_render_preserves_frames_geometry_and_changes_pixels(self):
         opts, plan, seg, points = fixture()
@@ -97,15 +109,18 @@ class VisualEditingTests(unittest.TestCase):
             for name, vf in (("before", "null"), ("after", graph)):
                 output = root / (name + ".mkv")
                 subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i",
-                                "testsrc2=s=1080x1920:r=30", "-frames:v", "36",
+                                "testsrc2=s=1080x1920:r=30:d=1.2",
                                 "-vf", vf, "-c:v", "ffv1", "-threads", "2", str(output)], check=True)
                 probe = json.loads(subprocess.check_output(["ffprobe", "-v", "error", "-count_frames",
                     "-select_streams", "v:0", "-show_entries", "stream=width,height,nb_read_frames,r_frame_rate",
                     "-of", "json", str(output)]))["streams"][0]
                 self.assertEqual((probe["width"], probe["height"], probe["nb_read_frames"], probe["r_frame_rate"]),
                                  (1080, 1920, "36", "30/1"))
-                hashes.append(subprocess.check_output(["ffmpeg", "-v", "error", "-i", str(output),
-                                                      "-f", "framemd5", "-"]))
+                digest = subprocess.check_output(["ffmpeg", "-v", "error", "-i", str(output),
+                                                  "-f", "framemd5", "-"])
+                hashes.append([line.split(b",")[-1].strip() for line in digest.splitlines()
+                               if line and not line.startswith(b"#")])
+            self.assertEqual([len(x) for x in hashes], [36, 36])
             self.assertNotEqual(hashes[0], hashes[1])
 
 

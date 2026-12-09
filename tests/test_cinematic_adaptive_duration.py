@@ -251,6 +251,18 @@ class AdaptiveDurationTests(unittest.TestCase):
         self.assertAlmostEqual(result["total_seconds"], 1090 / 30, places=3)
         self.assertEqual(result["duration_scale"], 1 / 1.1)
 
+    def test_complete_dialogue_frame_reconciliation_does_not_pad_or_clip(self):
+        shots = [{
+            "start": 10.0, "end": 11.24,
+            "_semantic_interval": {"required_dialogue_unit_ids": ["unit-1"]},
+        }]
+        result = cinematic._semantic_output_budget(shots, 1.1, 1.1, 60.0)
+        self.assertEqual(result["status"], "EXTENDED_FOR_COMPLETE_DIALOGUE_FRAME_RECONCILIATION")
+        self.assertEqual(result["source_bound_frames"], 34)
+        self.assertEqual(result["duration"], round(1.24 / 1.1, 6))
+        self.assertEqual(result["visual_gap_reduction_seconds"], 0.0)
+        self.assertAlmostEqual(result["raw_output"][0], 1.24 / 1.1, places=6)
+
     def test_adaptive_duration_contract_is_frame_bounded_and_legacy_is_unchanged(self):
         segment = {"source_id": "scene-1", "source_in": 0, "source_out": 30,
                    "timeline_in": 0, "timeline_out": 30, "playback_speed": 1,

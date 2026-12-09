@@ -25,6 +25,7 @@ import numpy as np
 import soundfile as sf
 
 from . import ai_budget, audience_discovery, config, ctx, load, media, story_ranking, editing_profile, signature_captions
+from . import narrative_pacing, signature_captions_v2
 from . import (cinematic_contract, cinematic_stage6c, cinematic_stage6d, cinematic_stage6e,
                cinematic_ai, cinematic_audio, cinematic_recovery, cinematic_stage6f, cinematic_finishing,
                cinematic_active_speaker, speech_activity, speech_index, speech_vad, light_uniquization, caption_display)
@@ -852,8 +853,8 @@ def story_product_options(options: dict | None) -> dict:
         "ducking_release_ms": raw.get("ducking_release_ms", 350),
         "caption_mode": "all_dialogue", "caption_language": "ru",
         "caption_display_policy": str(raw.get("caption_display_policy") or "story_preserve_profanity").strip().lower(),
-        "caption_render_policy": str(raw.get("caption_render_policy") or signature_captions.VERSION).strip().lower(),
-        "profile_editing_policy": str(raw.get("profile_editing_policy") or editing_profile.AUTO_POLICY).strip().lower(),
+        "caption_render_policy": str(raw.get("caption_render_policy") or signature_captions_v2.VERSION).strip().lower(),
+        "profile_editing_policy": str(raw.get("profile_editing_policy") or editing_profile.PACING_POLICY).strip().lower(),
         "publication_metadata": {"enabled": True}, "export_metadata": {"language": "ru"},
     })
     return choice
@@ -1015,10 +1016,10 @@ def normalize_options(options: dict | None) -> dict:
     if out["caption_mode"] not in CAPTION_MODES:
         raise ValueError("Choose a supported cinematic caption mode.")
     out["caption_render_policy"] = str(out.get("caption_render_policy") or signature_captions.LEGACY).strip().lower()
-    if out["caption_render_policy"] not in {signature_captions.LEGACY, signature_captions.VERSION}:
+    if out["caption_render_policy"] not in {signature_captions.LEGACY, signature_captions.VERSION, signature_captions_v2.VERSION}:
         raise ValueError("Choose a supported caption rendering policy.")
     out["profile_editing_policy"] = str(out.get("profile_editing_policy") or editing_profile.LEGACY_POLICY).strip().lower()
-    if out["profile_editing_policy"] not in {editing_profile.LEGACY_POLICY, editing_profile.AUTO_POLICY}:
+    if out["profile_editing_policy"] not in {editing_profile.LEGACY_POLICY, editing_profile.AUTO_POLICY, editing_profile.PACING_POLICY}:
         raise ValueError("Choose a supported profile editing policy.")
     out["caption_display_policy"] = str(out.get("caption_display_policy") or "legacy_censored").strip().lower()
     if out["caption_display_policy"] not in {"legacy_censored", "story_preserve_profanity"}:
@@ -5970,6 +5971,69 @@ def _make_active_speaker_plan(source: Path, source_info: dict, scenes: list[dict
 
 
 
+def _semantic_output_budget(shots: list[dict], duration: float, story_playback_speed: float,
+                            maximum_duration: float) -> dict:
+    """Reconcile exact source spans with the solver's conservative frame floor.
+
+    The semantic solver deliberately floors each accelerated variant so it
+    never overstates available output capacity.  When the selected variants
+    are expanded into render segments, their immutable source intervals still
+    need their exact dialogue tail.  Optional visual gaps may absorb that
+    rounding difference; if no gap remains, adaptive duration follows the
+    complete source-bound dialogue; the separate frame report is ceil
+    quantized so the encoded video cannot clip the final source frame.  No
+    new source material is admitted and fixed-duration plans remain
+    fail-closed.
+    """
+    raw_output = []
+    visual_gap_indexes = []
+    for index, shot in enumerate(shots):
+        source_span = max(0.0, float(shot.get("end") or 0) - float(shot.get("start") or 0))
+        output_seconds = source_span / max(0.01, float(story_playback_speed or 1.0))
+        interval = shot.get("_semantic_interval") or {}
+        unit_ids = [str(value) for value in interval.get("required_dialogue_unit_ids") or []]
+        raw_output.append(output_seconds)
+        if not unit_ids:
+            visual_gap_indexes.append(index)
+    raw_total_before_gap_reduction = math.fsum(raw_output)
+    excess = max(0.0, raw_total_before_gap_reduction - float(duration))
+    reduced_visual_gap_seconds = 0.0
+    for index in visual_gap_indexes:
+        if excess <= 1e-9:
+            break
+        reduction = min(raw_output[index], excess)
+        raw_output[index] -= reduction
+        reduced_visual_gap_seconds += reduction
+        excess -= reduction
+    source_bound_total = math.fsum(raw_output)
+    reconciled_duration = float(duration)
+    solver_frames = int(round(float(duration) * FPS))
+    source_bound_frames = int(math.ceil(max(0.0, source_bound_total) * FPS - 1e-9))
+    status = "UNCHANGED"
+    if excess > 1e-4:
+        natural_duration = source_bound_frames / float(FPS)
+        if natural_duration <= float(maximum_duration) + DURATION_TOLERANCE:
+            # Keep the exact source-bound duration in the plan.  The render
+            # frame report is ceil-quantized separately; forcing the plan
+            # duration to that frame boundary would borrow a few milliseconds
+            # from an approved source interval and look like padding.
+            reconciled_duration = round(source_bound_total, 6)
+            status = "EXTENDED_FOR_COMPLETE_DIALOGUE_FRAME_RECONCILIATION"
+        else:
+            status = "BLOCKED_SOURCE_BOUND_DIALOGUE_EXCEEDS_MAXIMUM"
+    return {
+        "status": status,
+        "duration": reconciled_duration,
+        "raw_output": raw_output,
+        "excess_seconds": round(excess, 6),
+        "solver_frames": solver_frames,
+        "source_bound_frames": source_bound_frames,
+        "source_bound_total_seconds": round(source_bound_total, 6),
+        "visual_gap_reduction_seconds": round(reduced_visual_gap_seconds, 6),
+        "method": "exact_source_spans_with_safe_visual_gap_reduction_and_full_frame_ceiling",
+    }
+
+
 def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], events: list[dict], options: dict,
                         music: dict | None, music_analysis: dict | None, reason: str, warnings: list[str],
                         semantic_notes: dict | None, _planning_diagnostics: dict | None = None,
@@ -6424,6 +6488,9 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
     shots = []
 
     def prepare_local_story_variants(current_blocks: list[dict], current_candidates: list[dict]) -> list[dict]:
+        pacing_context = narrative_pacing.build_context(
+            current_blocks, options, audience_discovery.assess_dialogue, story_playback_speed
+        ) if adaptive_story else {}
         variants = cinematic_stage6d.block_capacity_variants(
             current_blocks, scenes, current_candidates, fps=FPS, budget=search_budget,
             require_identity_evidence=False, require_crop_evidence=False,
@@ -6451,6 +6518,14 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
                     len(variant.get("required_dialogue_unit_ids") or []) * 4.0 +
                     float(variant.get("duration") or 0) / max(1.0, duration) +
                     min(3.0, visual_quality) * 1.15, 6)
+                preference = narrative_pacing.preference(
+                    variant, block, pacing_context, cinematic_stage6d._speech_free_interval_proven)
+                if preference is not None:
+                    # Optional measured pauses only. The existing required-unit,
+                    # frame, capacity and source-interval checks remain authoritative.
+                    preference["previous_semantic_score"] = variant["semantic_score"]
+                    variant["semantic_score"] = preference["score"]
+                    variant["narrative_pacing"] = preference
         return variants
 
     def solve_story_timeline(variants: list[dict], sequence: dict) -> dict:
@@ -6868,33 +6943,50 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
         # spans for dialogue units so a frame-level reserve cannot truncate
         # the end of a complete utterance.  If the selected source spans are
         # longer than the requested output after speed-up, take the excess
-        # only from safe visual gaps; never shorten a dialogue interval.
-        raw_output = []
-        visual_gap_indexes = []
-        for index, shot in enumerate(shots):
-            source_span = max(0.0, float(shot.get("end") or 0) - float(shot.get("start") or 0))
-            output_seconds = source_span / max(0.01, story_playback_speed)
-            interval = shot.get("_semantic_interval") or {}
-            unit_ids = [str(value) for value in interval.get("required_dialogue_unit_ids") or []]
-            raw_output.append(output_seconds)
-            if not unit_ids:
-                visual_gap_indexes.append(index)
-        excess = max(0.0, sum(raw_output) - duration)
-        for index in visual_gap_indexes:
-            if excess <= 1e-9:
-                break
-            reduction = min(raw_output[index], excess)
-            raw_output[index] -= reduction
-            excess -= reduction
-        if excess > 1e-4:
-            # The solver should already have proved the selected source
-            # capacity.  Keep the failure explicit if a future change makes
-            # the excess impossible to absorb without cutting dialogue.
+        # only from safe visual gaps; never shorten a dialogue interval.  The
+        # solver uses a conservative per-variant floor under speed-up, so an
+        # adaptive plan may need a full-frame duration reconciliation for the
+        # exact source spans after all optional gaps are removed.
+        budget = _semantic_output_budget(shots, duration, story_playback_speed, maximum_duration)
+        if budget["status"] == "BLOCKED_SOURCE_BOUND_DIALOGUE_EXCEEDS_MAXIMUM":
             raise InsufficientSuitableFootage(
                 "Complete dialogue requires more source time than the requested accelerated timeline can contain.",
-                diagnostics={"semantic_output_excess_seconds": round(excess, 6),
-                             "automatic_playback_speed": story_playback_speed})
-        semantic_output_budget = {index: value for index, value in enumerate(raw_output)
+                diagnostics={"semantic_output_excess_seconds": budget["excess_seconds"],
+                             "automatic_playback_speed": story_playback_speed,
+                             "semantic_output_budget": budget})
+        if (budget["status"] == "EXTENDED_FOR_COMPLETE_DIALOGUE_FRAME_RECONCILIATION" or
+                budget["visual_gap_reduction_seconds"] > 0):
+            if budget["status"] == "EXTENDED_FOR_COMPLETE_DIALOGUE_FRAME_RECONCILIATION":
+                duration = float(budget["duration"])
+                story_source_target_duration = duration * story_playback_speed
+            previous_frames = int(semantic_timeline.get("total_frames") or round(duration * FPS))
+            reconciled_frames = int(round(float(duration) * FPS))
+            if budget["status"] == "EXTENDED_FOR_COMPLETE_DIALOGUE_FRAME_RECONCILIATION":
+                semantic_timeline["solver_total_frames"] = previous_frames
+                semantic_timeline["total_frames"] = reconciled_frames
+                semantic_timeline["total_seconds"] = round(duration, 3)
+                if "unfilled_target_frames" in semantic_timeline:
+                    semantic_timeline["unfilled_target_frames"] = max(
+                        0, int(semantic_timeline.get("preferred_target_frames") or 0) - reconciled_frames)
+            cumulative_frames = 0.0
+            previous_boundary = 0
+            for index, shot in enumerate(shots):
+                cumulative_frames += float(budget["raw_output"][index]) * FPS
+                boundary = (reconciled_frames if index == len(shots) - 1 else
+                            min(reconciled_frames, int(round(cumulative_frames))))
+                allocated = max(0, boundary - previous_boundary)
+                previous_boundary = boundary
+                shot["_semantic_duration_frames"] = allocated
+                interval = shot.get("_semantic_interval") or {}
+                interval["output_duration_frames"] = allocated
+                shot["_semantic_interval"] = interval
+                for row in semantic_timeline.get("source_intervals") or []:
+                    if (str(row.get("source_id") or "") == str(shot.get("id") or "") and
+                            str(row.get("semantic_block_id") or "") == str(shot.get("_semantic_block_id") or "")):
+                        row["output_duration_frames"] = allocated
+                        break
+        semantic_timeline["render_frame_reconciliation"] = budget
+        semantic_output_budget = {index: value for index, value in enumerate(budget["raw_output"])
                                   if value > 1e-6}
     # First build visible timeline boundaries.  With Beat Sync enabled a
     # usable marker is the boundary itself; the following segment begins at
@@ -7342,8 +7434,10 @@ def make_plan(source: Path, source_info: dict, scenes: list[dict], options: dict
         profile = editing_profile.build_profile(plan, options, audience_discovery.assess_dialogue)
         if profile is not None:
             plan["editing_profile"] = profile
-        if adaptive_story and options.get("caption_render_policy") == signature_captions.VERSION:
-            plan["caption_render_policy"] = signature_captions.VERSION
+        if adaptive_story and options.get("caption_render_policy") in {signature_captions.VERSION, signature_captions_v2.VERSION}:
+            plan["caption_render_policy"] = options["caption_render_policy"]
+        if adaptive_story and options.get("profile_editing_policy") == editing_profile.PACING_POLICY:
+            plan["narrative_pacing"] = narrative_pacing.report(plan)
         return plan
     duration = float(options["duration"])
     usable = [dict(s) for s in scenes if not s.get("excluded") and float(s.get("duration") or 0) >= 0.65]
@@ -7586,10 +7680,10 @@ def _caption_y(position: str) -> int:
 
 
 def _caption_render_metadata(plan: dict, options: dict) -> dict:
-    if (plan.get("caption_render_policy") == signature_captions.VERSION and
+    policy = plan.get("caption_render_policy")
+    if (policy in {signature_captions.VERSION, signature_captions_v2.VERSION} and
             options.get("caption_language") == "ru"):
-        return {"style": signature_captions.VERSION, "position": "signature",
-                "render_policy": signature_captions.VERSION}
+        return {"style": policy, "position": "signature", "render_policy": policy}
     return {"style": options.get("caption_style"), "position": options.get("caption_position") or "bottom",
             "render_policy": signature_captions.LEGACY}
 
@@ -7598,7 +7692,11 @@ def _build_story_caption_ass(words: list[dict], plan: dict, options: dict) -> st
     from . import render as caption_render
     caption_render.install_fonts()
     duration = float(plan.get("total_duration") or 0)
-    if _caption_render_metadata(plan, options)["render_policy"] == signature_captions.VERSION:
+    policy = _caption_render_metadata(plan, options)["render_policy"]
+    if policy == signature_captions_v2.VERSION:
+        font = caption_render._Font.get(signature_captions_v2.FONT)
+        return signature_captions_v2.build_ass(words, duration, font.hook_width)
+    if policy == signature_captions.VERSION:
         font = caption_render._Font.get(signature_captions.FONT)
         return signature_captions.build_ass(words, duration, font.hook_width)
     return caption_render.build_ass(
@@ -11708,8 +11806,10 @@ def public_job(job: dict) -> dict:
         out["pacing_profile"] = plan.get("pacing_profile", {})
         if isinstance(plan.get("editing_profile"), dict):
             out["editing_profile"] = plan["editing_profile"]
-        if plan.get("caption_render_policy") == signature_captions.VERSION:
-            out["caption_render_policy"] = signature_captions.VERSION
+        if plan.get("caption_render_policy") in {signature_captions.VERSION, signature_captions_v2.VERSION}:
+            out["caption_render_policy"] = plan["caption_render_policy"]
+        if isinstance(plan.get("narrative_pacing"), dict):
+            out["narrative_pacing"] = plan["narrative_pacing"]
     cached_summary = error_data.get("duration_summary") if isinstance(error_data, dict) and isinstance(error_data.get("duration_summary"), dict) else None
     active_without_plan = job.get("status") in {"queued", "running", "interrupted", "cancelled"} and not plan
     out["duration_summary"] = _duration_summary(job, plan, gate) if active_without_plan or not cached_summary else cached_summary

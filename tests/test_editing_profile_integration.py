@@ -3,17 +3,17 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from studio import cinematic, editing_profile, render, signature_captions
+from studio import cinematic, editing_profile, render, signature_captions, signature_captions_v2
 
 
 class EditingProfileIntegrationTests(unittest.TestCase):
     def test_new_and_saved_options_have_distinct_policy(self):
         new = cinematic.normalize_options(cinematic.story_product_options({}))
-        self.assertEqual(new["profile_editing_policy"], editing_profile.AUTO_POLICY)
+        self.assertEqual(new["profile_editing_policy"], editing_profile.PACING_POLICY)
         old = dict(new)
         del old["profile_editing_policy"]
         self.assertEqual(cinematic.normalize_options(old)["profile_editing_policy"], editing_profile.LEGACY_POLICY)
-        self.assertEqual(new["caption_render_policy"], signature_captions.VERSION)
+        self.assertEqual(new["caption_render_policy"], signature_captions_v2.VERSION)
         del old["caption_render_policy"]
         self.assertEqual(cinematic.normalize_options(old)["caption_render_policy"], signature_captions.LEGACY)
 
@@ -29,7 +29,8 @@ class EditingProfileIntegrationTests(unittest.TestCase):
                                          None, None, "", [], events=[{"id": "e"}])
         self.assertEqual(result["editing_profile"]["name"], "reveal_dialogue")
         self.assertEqual(result["editing_profile"]["source_unit_ids"], ["a", "b"])
-        self.assertEqual(result["caption_render_policy"], signature_captions.VERSION)
+        self.assertEqual(result["caption_render_policy"], signature_captions_v2.VERSION)
+        self.assertIn("narrative_pacing", result)
 
     def test_music_filter_uses_saved_profile_without_changing_gain(self):
         opts = {"audio_mode": "dialogue_music", "audio_ducking": False, "music_volume_db": -8}

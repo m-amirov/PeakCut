@@ -9,6 +9,7 @@ import math
 
 VERSION = "profile-aware-editing-v1"
 AUTO_POLICY = "auto_v1"
+PACING_POLICY = "auto_v2"
 LEGACY_POLICY = "legacy"
 
 # Music fade-in/out seconds. Subtitles use an independent unified policy.
@@ -49,15 +50,8 @@ def selected_dialogue(plan: dict) -> list[dict]:
     return sorted(by_id.values(), key=lambda row: (row["start"], row["end"], row["id"]))
 
 
-def build_profile(plan: dict, options: dict, assess_dialogue) -> dict | None:
-    """Freeze a profile after the actual story has been chosen by the solver."""
-    if (options.get("profile_editing_policy") != AUTO_POLICY or
-            options.get("product_profile") != "cinematic-story-v3" or
-            options.get("edit_mode") != "cinematic_story" or
-            options.get("duration_mode") != "adaptive" or
-            plan.get("active_speaker_vertical_required")):
-        return None
-    units = selected_dialogue(plan)
+def classify(units: list[dict], options: dict, assess_dialogue) -> tuple[str, str, set]:
+    """The same weak evidence policy is used before and after the solver."""
     evidence = assess_dialogue([unit["text"] for unit in units]) if units else {}
     patterns = set(evidence.get("patterns") or []) if evidence.get("status") == "lexical_proxy" else set()
     name, origin = "neutral", "insufficient_semantic_evidence"
@@ -73,6 +67,19 @@ def build_profile(plan: dict, options: dict, assess_dialogue) -> dict | None:
             if cue_set & patterns:
                 name, origin = candidate, "weak_local_dialogue_proxy"
                 break
+    return name, origin, patterns
+
+
+def build_profile(plan: dict, options: dict, assess_dialogue) -> dict | None:
+    """Freeze a profile after the actual story has been chosen by the solver."""
+    if (options.get("profile_editing_policy") not in {AUTO_POLICY, PACING_POLICY} or
+            options.get("product_profile") != "cinematic-story-v3" or
+            options.get("edit_mode") != "cinematic_story" or
+            options.get("duration_mode") != "adaptive" or
+            plan.get("active_speaker_vertical_required")):
+        return None
+    units = selected_dialogue(plan)
+    name, origin, patterns = classify(units, options, assess_dialogue)
     fade_in, fade_out = _PROFILES[name]
     return {"version": VERSION, "name": name, "origin": origin,
             "source_unit_ids": [unit["id"] for unit in units],

@@ -1,0 +1,113 @@
+"""Regression coverage for experimental visual direction and FFmpeg clock."""
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from studio import visual_editing as ve
+
+
+def fixture():
+    options = {"visual_editing_policy": ve.VERSION, "product_profile": "cinematic-story-v3",
+               "edit_mode": "cinematic_story", "duration_mode": "adaptive",
+               "visual_preset": "natural_cinematic", "effects_intensity_percent": 100,
+               "effect_micro_zoom": True, "dynamic_zoom": True, "color_grading": True,
+               "effect_color_grading": True, "effect_music_accents": True}
+    plan = {"product_profile": "cinematic-story-v3",
+            "editing_profile": {"version": "profile-aware-editing-v1", "name": "reaction_dialogue"}}
+    seg = {"source_in": 4.0, "source_out": 5.2, "timeline_in": 1.0,
+           "timeline_out": 2.2, "output_duration_frames": 36,
+           "visual_subject_role": "listener_reaction"}
+    points = [{"time": 4 + i * 0.2, "center_x": 0.5, "center_y": 0.5,
+               "box": {"x": 0.46, "y": 0.32, "w": 0.08, "h": 0.30}}
+              for i in range(7)]
+    return options, plan, seg, points
+
+
+class VisualEditingTests(unittest.TestCase):
+    def effect(self, options, plan, seg, points, **kw):
+        return ve.segment_effects(ve.profile_for_plan(plan, options), plan, seg, options,
+                                  trajectory=points, render_trajectory=points,
+                                  width=1920, height=1080, fps=30,
+                                  base_crop_safe=kw.get("safe", True),
+                                  music_available=kw.get("music", False))
+
+    def test_profile_and_legacy(self):
+        opts, plan, seg, points = fixture()
+        profile = ve.profile_for_plan(plan, opts)
+        self.assertEqual(profile["name"], "meme_comedy")
+        self.assertEqual(profile["reference_evidence"], ve.REFERENCE_STATUS)
+        self.assertEqual(profile["artistic_acceptance"], "NOT_RUN")
+        self.assertIsNone(ve.profile_for_plan(plan, {**opts, "visual_editing_policy": "legacy"}))
+        self.assertIsNone(ve.profile_for_plan(plan, {**opts, "duration_mode": "fixed"}))
+        self.assertIsNone(ve.profile_for_plan({**plan, "active_speaker_vertical_required": True}, opts))
+        self.assertEqual(ve.profile_for_plan(plan, {**opts, "visual_preset": "emotional"})["name"],
+                         "emotional_drama")
+
+    def test_off_zero_and_grade(self):
+        opts, plan, seg, points = fixture()
+        for patch in ({"effects_intensity_percent": 0}, {"visual_preset": "off"}):
+            o = {**opts, **patch}
+            self.assertEqual(ve.segment_grade(ve.profile_for_plan(plan, o), o, seg), (1, 1, 0))
+            self.assertEqual(self.effect(o, plan, seg, points)[0], "null")
+        profile = ve.profile_for_plan(plan, opts)
+        reaction = ve.segment_grade(profile, opts, seg)
+        speaker = ve.segment_grade(profile, opts, {**seg, "visual_subject_role": "speaking_subject"})
+        self.assertGreater(reaction[0], speaker[0])
+        self.assertEqual(ve.segment_grade(profile, {**opts, "effect_color_grading": False}, seg),
+                         (1, 1, 0))
+
+    def test_zoom_reserve_and_rejection(self):
+        opts, plan, seg, points = fixture()
+        graph, row = self.effect(opts, plan, seg, points)
+        self.assertIn("zoompan", graph)
+        self.assertEqual(row["micro_zoom"], "PLANNED_SAMPLED_RESERVE")
+        self.assertEqual(self.effect(opts, plan, seg, points, safe=False)[0], "null")
+        self.assertEqual(self.effect(opts, plan, seg, points[:2])[0], "null")
+        self.assertEqual(self.effect(opts, plan, seg, [points[0], points[3], points[-1]])[0], "null")
+        edge = [{**p, "box": {"x": 0.35, "y": 0.32, "w": 0.12, "h": 0.3}} for p in points]
+        self.assertEqual(self.effect(opts, plan, seg, edge)[0], "null")
+        malformed = [{**p, "box": {"x": float("nan"), "y": 0, "w": 0.1, "h": 0.1}} for p in points]
+        self.assertEqual(self.effect(opts, plan, seg, malformed)[0], "null")
+
+    def test_marker_requires_real_music_and_aligned_non_dialogue_cut(self):
+        opts, plan, seg, points = fixture()
+        opts["visual_preset"] = "phonk_aura"
+        plan.update(beat_sync=True, sync_mode="beats", rhythm_confidence=0.8, music_offset=2.0)
+        seg.update(visual_subject_role="action_or_object", music_beat_reference=3.0,
+                   sync_error_frames=0, sync_point_type="hard_cut")
+        graph, row = self.effect(opts, plan, seg, points, music=True)
+        self.assertIn("eq=brightness", graph)
+        self.assertEqual(row["music_accents"], "PLANNED_CUT_MARKER_ACCENT")
+        self.assertEqual(self.effect(opts, plan, seg, points)[0], "null")
+        self.assertEqual(self.effect(opts, plan, {**seg, "music_beat_reference": 3.2}, points, music=True)[0], "null")
+        self.assertEqual(self.effect(opts, plan, {**seg, "required_dialogue_unit_ids": ["unit"]}, points, music=True)[0], "null")
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg unavailable")
+    def test_render_preserves_frames_geometry_and_changes_pixels(self):
+        opts, plan, seg, points = fixture()
+        graph, _ = self.effect(opts, plan, seg, points)
+        with tempfile.TemporaryDirectory(prefix="peakcut-visual-") as directory:
+            root = Path(directory)
+            hashes = []
+            for name, vf in (("before", "null"), ("after", graph)):
+                output = root / (name + ".mkv")
+                subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i",
+                                "testsrc2=s=1080x1920:r=30", "-frames:v", "36",
+                                "-vf", vf, "-c:v", "ffv1", "-threads", "2", str(output)], check=True)
+                probe = json.loads(subprocess.check_output(["ffprobe", "-v", "error", "-count_frames",
+                    "-select_streams", "v:0", "-show_entries", "stream=width,height,nb_read_frames,r_frame_rate",
+                    "-of", "json", str(output)]))["streams"][0]
+                self.assertEqual((probe["width"], probe["height"], probe["nb_read_frames"], probe["r_frame_rate"]),
+                                 (1080, 1920, "36", "30/1"))
+                hashes.append(subprocess.check_output(["ffmpeg", "-v", "error", "-i", str(output),
+                                                      "-f", "framemd5", "-"]))
+            self.assertNotEqual(hashes[0], hashes[1])
+
+
+if __name__ == "__main__":
+    unittest.main()

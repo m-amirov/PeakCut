@@ -24,7 +24,7 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 
-from . import ai_budget, audience_discovery, config, ctx, load, media, story_ranking, editing_profile, signature_captions
+from . import ai_budget, audience_discovery, config, ctx, load, media, story_ranking, editing_profile, signature_captions, visual_editing
 from . import narrative_pacing, signature_captions_v2, signature_captions_v21
 from . import (cinematic_contract, cinematic_stage6c, cinematic_stage6d, cinematic_stage6e,
                cinematic_ai, cinematic_audio, cinematic_recovery, cinematic_stage6f, cinematic_finishing,
@@ -90,7 +90,7 @@ def _semantic_search_limits() -> dict:
 
 
 STORY_PRODUCT_PROFILE = "cinematic-story-v3"
-STORY_PRODUCT_PRESETS = {"natural_cinematic", "dark_cinematic", "film_look", "emotional", "phonk_aura"}
+STORY_PRODUCT_PRESETS = {"natural_cinematic", "dark_cinematic", "film_look", "emotional", "phonk_aura", "off"}
 
 DEFAULT_OPTIONS = {
     "product_profile": "",
@@ -164,6 +164,7 @@ DEFAULT_OPTIONS = {
     "caption_display_policy": "legacy_censored",
     "caption_render_policy": signature_captions.LEGACY,
     "profile_editing_policy": editing_profile.LEGACY_POLICY,
+    "visual_editing_policy": visual_editing.LEGACY,
     "caption_style": "cinematic",
     "caption_language": "ru",
     "caption_size": 104,
@@ -855,8 +856,12 @@ def story_product_options(options: dict | None) -> dict:
         "caption_display_policy": str(raw.get("caption_display_policy") or "story_preserve_profanity").strip().lower(),
         "caption_render_policy": str(raw.get("caption_render_policy") or signature_captions_v21.VERSION).strip().lower(),
         "profile_editing_policy": str(raw.get("profile_editing_policy") or editing_profile.PACING_POLICY).strip().lower(),
+        "visual_editing_policy": str(raw.get("visual_editing_policy") or visual_editing.VERSION).strip().lower(),
         "publication_metadata": {"enabled": True}, "export_metadata": {"language": "ru"},
     })
+    for key in cinematic_finishing.EFFECT_KEYS.values():
+        if key in raw:
+            choice[key] = raw[key]
     return choice
 
 
@@ -875,7 +880,8 @@ def normalize_options(options: dict | None) -> dict:
         raw = story_product_options({**raw, "duration_mode": "fixed" if legacy_story else raw.get("duration_mode"),
                                      "caption_display_policy": policy,
                                      "caption_render_policy": raw.get("caption_render_policy") or signature_captions.LEGACY,
-                                     "profile_editing_policy": raw.get("profile_editing_policy") or editing_profile.LEGACY_POLICY})
+                                     "profile_editing_policy": raw.get("profile_editing_policy") or editing_profile.LEGACY_POLICY,
+                                     "visual_editing_policy": raw.get("visual_editing_policy") or visual_editing.LEGACY})
         raw["audio_track_index"] = ordinal
     out = dict(DEFAULT_OPTIONS)
     out.update({k: raw[k] for k in DEFAULT_OPTIONS if k in raw})
@@ -1021,6 +1027,9 @@ def normalize_options(options: dict | None) -> dict:
     out["profile_editing_policy"] = str(out.get("profile_editing_policy") or editing_profile.LEGACY_POLICY).strip().lower()
     if out["profile_editing_policy"] not in {editing_profile.LEGACY_POLICY, editing_profile.AUTO_POLICY, editing_profile.PACING_POLICY}:
         raise ValueError("Choose a supported profile editing policy.")
+    out["visual_editing_policy"] = str(out.get("visual_editing_policy") or visual_editing.LEGACY).strip().lower()
+    if out["visual_editing_policy"] not in {visual_editing.LEGACY, visual_editing.VERSION}:
+        raise ValueError("Choose a supported visual editing policy.")
     out["caption_display_policy"] = str(out.get("caption_display_policy") or "legacy_censored").strip().lower()
     if out["caption_display_policy"] not in {"legacy_censored", "story_preserve_profanity"}:
         raise ValueError("Choose a supported caption display policy.")
@@ -10798,6 +10807,7 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
         options.get("product_profile") == STORY_PRODUCT_PROFILE or
         str(plan.get("semantic_status") or "") in {"local_conversation", "local_visual", "ai_semantic", "ai_character"} or
         any(bool(row.get("visual_subject_role")) for row in plan.get("segments") or []))
+    visual_profile = visual_editing.profile_for_plan(plan, options) if story_visual_contract else None
     external_plan = _is_narrative_character_edit(options) and bool(plan.get("external_director"))
     target_reference = plan.get("target_subject_reference") if _is_character_edit(options) else None
     require_target = _is_character_edit(options) and bool(target_reference)
@@ -10819,6 +10829,9 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
         crop_verified = bool(saved_anchor and saved_anchor.get("actual_safe_vertical"))
         zoom = float(crop_meta.get("zoom") or 1.0) if not external_anchor else 1.0
         if not crop_verified and (strict_vertical or story_visual_contract):
+            zoom = 1.0
+        if visual_profile is not None:
+            # New policy owns punch-in; never stack an unproved pre-crop zoom.
             zoom = 1.0
         clip_duration = max(0.25, float(seg["timeline_out"]) - float(seg["timeline_in"]))
         audio_duration = max(0.02, float(seg["timeline_out"]) - float(seg["timeline_in"]))
@@ -10990,6 +11003,28 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
         if options.get("effect_micro_zoom") and not effect_options.get("effect_micro_zoom"):
             effect_row.setdefault("requested", {})["micro_zoom"] = True
             effect_row["micro_zoom"] = "BLOCKED_NO_COMPOSITION_RESERVE"
+        if visual_profile is not None:
+            segment_grade = visual_editing.segment_grade(visual_profile, options, seg)
+            eq = (f"eq=contrast={segment_grade[0]:.3f}:saturation={segment_grade[1]:.3f}:brightness={segment_grade[2]:.3f}"
+                  if segment_grade != (1.0, 1.0, 0.0) else "null")
+            new_graph, visual_row = visual_editing.segment_effects(
+                visual_profile, plan, seg, options, trajectory=trajectory,
+                render_trajectory=render_trajectory, width=source_info["width"], height=source_info["height"],
+                fps=FPS, base_crop_safe=bool(render_trajectory and filter_script_supported
+                    and not safe_letterbox and not adaptive_foreground
+                    and not crop_details.get("source_letterbox_detected")
+                    and cinematic_contract.trajectory_crop_safe(trajectory, source_info["width"], source_info["height"])),
+                music_available=music_path is not None)
+            if visual_profile["enabled"]:
+                effect_graph = ",".join(f for f in (effect_graph, new_graph) if f != "null") or "null"
+            else:
+                effect_graph = "null"
+                effect_row["applied"] = []
+            effect_row["micro_zoom"] = visual_row["micro_zoom"]
+            effect_row["music_accents"] = visual_row["music_accents"]
+            effect_row["visual_editing"] = {**visual_row, "grade": list(segment_grade)}
+            if eq == "null" and "bounded_color_grade" in effect_row["applied"]:
+                effect_row["applied"].remove("bounded_color_grade")
         effect_row.update({"segment_index": i, "source_id": seg.get("source_id"), "anchor_class": anchor_class or "target_character"})
         effects_rows.append(effect_row)
         # Every video input and every transition result must share the same
@@ -11216,6 +11251,8 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
         "intensity_percent": options.get("effects_intensity_percent", 25),
         "individual_effects": {key: bool(options.get(key)) for key in cinematic_finishing.EFFECT_KEYS.values()},
         "rows": effects_rows, "random_distortions": False, "subtitle_filter_isolated": True,
+        "visual_editing_profile": visual_profile,
+        "visual_editing_evidence": "PLANNED_FILTER_GRAPH_NOT_ARTISTIC_ACCEPTANCE" if visual_profile else "LEGACY",
         "light_uniquization": {**light_profile, "audio_applied": bool(audio)},
         "quality_policy": {"micro_zoom": "only_with_saved_or_measured_strict_crop",
                             "no_mirroring": not light_profile["mirror"],
@@ -12071,7 +12108,7 @@ def rerender(uid: str, jid: str, changes: dict | None = None) -> dict:
                                                    "caption_color", "caption_highlight_color", "audio_mode", "keep_original_dialogue",
                                                    "audio_ducking", "visual_preset", "effects_intensity_percent", "effect_color_grading",
                                                    "effect_micro_zoom", "effect_vignette", "effect_film_grain", "effect_music_accents",
-                                                   "effect_transitions", "narrative_context_policy", "export_metadata", "publication_metadata") if key in changes}
+                                                   "effect_transitions", "visual_editing_policy", "narrative_context_policy", "export_metadata", "publication_metadata") if key in changes}
         if allowed:
             updated = normalize_options({**old, **allowed})
             job["effective_options"] = updated

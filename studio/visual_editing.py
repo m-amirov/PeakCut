@@ -9,7 +9,7 @@ import math
 
 VERSION = "reference-visual-v1"
 LEGACY = "legacy"
-REFERENCE_STATUS = "NOT_MEASURED_REFERENCE_MEDIA_UNAVAILABLE"
+REFERENCE_STATUS = "REFERENCE_SAMPLE_OBSERVED_PARAMETERS_UNCALIBRATED"
 
 # Maximum grade deltas and punch-in amplitude at 100% intensity.
 # These intentionally preserve highlight/shadow detail better than strong LUTs.

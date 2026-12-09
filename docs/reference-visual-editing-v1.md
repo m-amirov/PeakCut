@@ -1,6 +1,6 @@
 # Reference-Driven Visual Editing V1 — experimental foundation
 
-Status: implementation candidate; actual reference clips and real source renders have not been evaluated. Do not treat this as reference-style parity or a production release.
+Status: implementation candidate; four reference clips have been sampled and measured; real PeakCut source renders have not been evaluated. Do not treat this as reference-style parity or a production release.
 
 ## What changes
 
@@ -10,9 +10,9 @@ A bounded per-segment grade, restrained smooth punch-in and optional subtle musi
 
 ## Reference evidence / remaining scope
 
-Previously identified channels: DarkEd1tRus, skeles_edit, Yukimmiko, 4ESH1R. Only channel identifiers were available for this implementation; no reference video was analyzed. No numerical style setting is presented as a measured reference property. The action/hype profile is reserved until reliable motion/style evidence exists. No new speed ramps, motion blur, camera shake, flash, bloom/halation or reframe selection algorithm are implemented in this slice. These require representative footage and A/B evaluation, not automatic defaults.
+Previously identified channels: DarkEd1tRus, skeles_edit, Yukimmiko, 4ESH1R. The initial implementation used only channel identifiers. Four user-provided MP4s have now been analyzed; see [reference evidence](reference-visual-evidence-v1.md). No source-matched A/B calibration has been performed. Runtime grade/zoom settings remain editorial hypotheses, not measured reference parameters. The action/hype profile is reserved until reliable motion/style evidence exists. No new speed ramps, motion blur, camera shake, flash, bloom/halation or reframe selection algorithm are implemented in this slice. These require representative footage and A/B evaluation, not automatic defaults.
 
-Follow the project skills peakcut-reference-analysis, peakcut-cinematic-direction, peakcut-smart-reframe, and peakcut-viewer-judgment. Analyze authorized local reference clips, time-code cuts, grade, zoom and accents, distinguish measurement from inference, and calibrate profiles with a held-out sample. Re-render the same saved edit plan with visual_editing_policy legacy and reference-visual-v1 (rerender accepts this setting); preserve the baseline MP4 and artifacts outside the rerender output path first. Compare the same frames, audio, caption timing, source intervals, crop containment and full playback. A user must judge the artistic result. Never claim reference equivalence from synthetic tests.
+Follow the project skills peakcut-reference-analysis, peakcut-cinematic-direction, peakcut-smart-reframe, and peakcut-viewer-judgment. Use the four analyzed examples as a small exploratory sample. Validate additional reference clips, distinguish measured appearance from source-relative edits, and calibrate profiles with source-matched footage and a held-out sample. Re-render the same saved edit plan with visual_editing_policy legacy and reference-visual-v1 (rerender accepts this setting); preserve the baseline MP4 and artifacts outside the rerender output path first. Compare the same frames, audio, caption timing, source intervals, crop containment and full playback. A user must judge the artistic result. Never claim reference equivalence from synthetic tests.
 
 ## Verification
 

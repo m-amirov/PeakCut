@@ -17,3 +17,7 @@ Follow the project skills peakcut-reference-analysis, peakcut-cinematic-directio
 ## Verification
 
 Run python tests/test_visual_editing.py, existing Stage 6F and Story profile/integration tests, then python tests/run.py per AGENTS.md. On the user's Windows machine additionally verify real 30–60 s MP4s, FFprobe, full decode, runtime, and unchanged original speech and Signature V2.1. No paid calls needed for saved-plan re-render. Until completed, production acceptance is NOT_RUN.
+
+## V1.1
+
+See [Reference Calibration & Cinematic Finishing](reference-visual-finishing-v11.md). New adaptive Story requests select the new policy; existing explicit V1 and historical legacy markers remain stable.

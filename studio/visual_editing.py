@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import math
 
+from . import visual_finishing
+
 VERSION = "reference-visual-v1"
 LEGACY = "legacy"
 REFERENCE_STATUS = "REFERENCE_SAMPLE_OBSERVED_PARAMETERS_UNCALIBRATED"
@@ -39,7 +41,7 @@ def _level(options):
 
 
 def profile_for_plan(plan, options):
-    if (options.get("visual_editing_policy") != VERSION
+    if (options.get("visual_editing_policy") not in {VERSION, visual_finishing.POLICY}
             or options.get("product_profile") != "cinematic-story-v3"
             or options.get("edit_mode") != "cinematic_story"
             or options.get("duration_mode") != "adaptive"
@@ -64,8 +66,9 @@ def profile_for_plan(plan, options):
                          "emotional": "emotional_drama", "aura": "aura_phonk"}.get(editorial.get("name"))
             if candidate:
                 name, source = candidate, "existing_editorial_profile_proxy"
-    return {"version": VERSION, "name": name, "origin": source,
-            "reference_evidence": REFERENCE_STATUS, "artistic_acceptance": "NOT_RUN",
+    return {"version": options["visual_editing_policy"], "name": name, "origin": source,
+            "reference_evidence": (visual_finishing.EVIDENCE if options["visual_editing_policy"] == visual_finishing.POLICY
+                                   else REFERENCE_STATUS), "artistic_acceptance": "NOT_RUN",
             "intensity_percent": round(_level(options) * 100),
             "enabled": preset != "off" and _level(options) > 0,
             "new_paid_ai_calls": 0}
@@ -182,14 +185,18 @@ def segment_effects(profile, plan, segment, options, *, trajectory, render_traje
             row["micro_zoom"] = "SKIPPED_NO_SAMPLED_COMPOSITION_RESERVE"
         else:
             # One output frame per input frame, same FPS and timeline clock.
+            if profile["version"] == visual_finishing.POLICY:
+                curve = f"(1-cos(PI*min(on/{max(1, round((frames-1)*.65))},1)))/2"
+            else:
+                curve = f"sin(PI*min(on/{max(1, frames-1)},1))"
             filters.append(
-                f"zoompan=z='1+{amplitude:.4f}*sin(PI*min(on/{max(1, frames-1)},1))'"
+                f"zoompan=z='1+{amplitude:.4f}*{curve}'"
                 f":x='iw/2-iw/zoom/2':y='ih/2-ih/zoom/2':d=1:s=1080x1920:fps={fps},"
                 f"settb=1/{fps},setpts=N")
             row["micro_zoom"] = "PLANNED_SAMPLED_RESERVE"
             row["planned_filters"].append("smooth_punch_in")
             row["zoom_max"] = round(1 + amplitude, 4)
-    if options.get("effect_music_accents"):
+    if options.get("effect_music_accents") and profile["version"] != visual_finishing.POLICY:
         if (profile["name"] in {"aura_phonk", "action_hype"} and role == "action_or_object"
                 and not segment.get("required_dialogue_unit_ids")
                 and duration >= 0.6 and _aligned_marker(plan, segment, music_available)):
@@ -203,7 +210,7 @@ def segment_effects(profile, plan, segment, options, *, trajectory, render_traje
     return ",".join(filters) or "null", row
 
 
-def drop_inline_effects(filter_graph, replacements, effects_rows, light_video):
+def drop_inline_effects(filter_graph, replacements, effects_rows, light_video, reason="SKIPPED_INLINE_GRAPH_BUDGET"):
     """Drop optional effects only, before a Windows inline graph crop fallback."""
     for segment_index, optional_graph in replacements:
         suffix = f",{light_video},setsar=1[v{segment_index}]"
@@ -218,5 +225,13 @@ def drop_inline_effects(filter_graph, replacements, effects_rows, light_video):
         visual.pop("music_marker_evidence", None)
         for key in ("micro_zoom", "music_accents"):
             if str(visual.get(key, "")).startswith("PLANNED_"):
-                visual[key] = row[key] = "SKIPPED_INLINE_GRAPH_BUDGET"
+                visual[key] = row[key] = reason
+        finishing = visual.get("finishing")
+        if isinstance(finishing, dict):
+            finishing["planned_filters"] = []
+            finishing.pop("grade", None)
+            finishing["fallback_reason"] = reason
+            for key in ("semantic_impact", "music_accents"):
+                if str(finishing.get(key, "")).startswith("PLANNED_"):
+                    finishing[key] = reason
     return filter_graph

@@ -51,9 +51,11 @@ class StoryProductTests(unittest.TestCase):
         self.assertEqual(cinematic._clean_caption_display_words(word, legacy)[0]["w"], "кошмар")
 
     def test_visual_policy_is_explicit_and_saved_jobs_are_compatible(self):
-        from studio import visual_editing
+        from studio import visual_editing, visual_finishing
         new = cinematic.normalize_options(cinematic.story_product_options({"effect_micro_zoom": False}))
-        self.assertEqual(new["visual_editing_policy"], visual_editing.VERSION)
+        self.assertEqual(new["visual_editing_policy"], visual_finishing.POLICY)
+        previous = cinematic.normalize_options(cinematic.story_product_options({"visual_editing_policy": visual_editing.VERSION}))
+        self.assertEqual(previous["visual_editing_policy"], visual_editing.VERSION)
         self.assertFalse(new["effect_micro_zoom"])
         self.assertEqual(cinematic.normalize_options(new), new)
         saved = cinematic.normalize_options({"product_profile": cinematic.STORY_PRODUCT_PROFILE,

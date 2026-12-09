@@ -24,6 +24,7 @@ def _score(row):
 def rank_arcs(arcs, scores, *, director_event_ids=None):
     """Return ranked copies before diversity filtering; preserve local ties."""
     director_ids = _ids(director_event_ids)
+    scores = scores if isinstance(scores, dict) else {}
     rows = []
     for ordinal, (events, report) in enumerate(arcs or []):
         ids = _ids(report.get("event_ids"))
@@ -32,6 +33,7 @@ def rank_arcs(arcs, scores, *, director_event_ids=None):
         count = len(observed)
         mean = round(sum(observed) / count, 4) if count else None
         coverage = round(count / len(ids), 6) if ids else 0.0
+        fully_scored = bool(ids) and count == len(ids)
         exact_scope = bool(ids and director_ids and ids == director_ids)
         enriched = {**report,
                     "story_ranking_version": VERSION,
@@ -42,10 +44,11 @@ def rank_arcs(arcs, scores, *, director_event_ids=None):
                     "ai_story_score_origin": "event_score_aggregation" if count else "NOT_RETURNED",
                     "ai_director_sequence_match_count": len(ids & director_ids),
                     "ai_director_scope_exact_match": exact_scope}
-        # Prefer an exact validated Director scope, not the raw count of
-        # matching events. Unscored arcs retain their local order as fallback.
-        key = (not exact_scope, not bool(count), -(mean if mean is not None else 0.0),
-               -coverage, ordinal)
+        # Prefer an exact validated Director scope, then actual evidence.
+        # A fully scored arc must not lose to a high-mean partial arc merely
+        # because the latter has an optimistic observed subset.
+        key = (not exact_scope, not bool(count), not fully_scored,
+               -(mean if mean is not None else 0.0), -coverage, ordinal)
         rows.append((key, events, enriched))
     rows.sort(key=lambda row: row[0])
     return [(events, report) for _, events, report in rows]
@@ -53,7 +56,27 @@ def rank_arcs(arcs, scores, *, director_event_ids=None):
 
 def overlaps_consumed(start, end, exclusions) -> bool:
     """Use canonical story bounds, never the outer event reserve."""
-    return any(end > left and start < right for left, right in exclusions)
+    try:
+        start, end = float(start), float(end)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    if not math.isfinite(start) or not math.isfinite(end) or end <= start:
+        return False
+    for row in exclusions or []:
+        if isinstance(row, dict):
+            left, right = row.get("start"), row.get("end")
+        else:
+            try:
+                left, right = row
+            except (TypeError, ValueError):
+                continue
+        try:
+            left, right = float(left), float(right)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if math.isfinite(left) and math.isfinite(right) and right > left and end > left and start < right:
+            return True
+    return False
 
 
 def batch_ordinal(options: dict) -> int:

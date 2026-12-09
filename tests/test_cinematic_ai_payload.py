@@ -128,6 +128,15 @@ class CinematicAIPayloadTests(unittest.TestCase):
                 {"dir": str(root / "child-1"), "source_sha256": "source-sha"},
                 child_options, payload, [{"id": "event-1"}])
             self.assertEqual(reused["response"], response)
+            score_only = cinematic._event_recommendation_validation(
+                {"status": "available", "recommendations": response["recommendations"]},
+                [{"id": "event-1"}], allowed_event_ids=["event-1"], require_reason=False)
+            self.assertEqual(score_only["status"], "PASS")
+            director_strict = cinematic._event_recommendation_validation(
+                {"status": "available", "recommendations": response["recommendations"]},
+                [{"id": "event-1"}], allowed_event_ids=["event-1"], require_reason=True)
+            self.assertEqual(director_strict["status"], "FAIL")
+            self.assertIn("reason_required", director_strict["errors"][0])
 
     def test_director_payload_keeps_the_complete_local_story_candidate(self):
         with tempfile.TemporaryDirectory(prefix="peakcut-story-payload-") as tmp:

@@ -6188,8 +6188,11 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
                              if item[1].get("method") == "saved_source_bound_story_sequence_revalidated_with_current_dialogue"]
                     ranked_pool = story_ranking.rank_arcs(
                         candidate_pool, scores, director_event_ids=director_event_ids)
-                    conversation_candidates = saved + _select_diverse_story_arcs(
-                        ranked_pool, limit=max(15, int(options.get("batch_total") or 1)))
+                    # Re-apply canonical diversity across the saved sequence
+                    # and the ranked pool so a recovered plan cannot be
+                    # duplicated by an equivalent freshly ranked window.
+                    conversation_candidates = _select_diverse_story_arcs(
+                        saved + ranked_pool, limit=max(15, int(options.get("batch_total") or 1)))
                     if job and job.get("dir"):
                         _json_write(_job_file(job, "story-ranking.json"), {
                             "version": story_ranking.VERSION,

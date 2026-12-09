@@ -127,6 +127,21 @@ class AdaptiveDurationTests(unittest.TestCase):
         })
         selected = cinematic._select_diverse_story_arcs([saved, duplicate, distinct], limit=3)
         self.assertEqual([row[1]["event_ids"] for row in selected], [["event-saved"], ["event-other"]])
+    def test_adaptive_batch_exclusions_use_story_not_event_reserve(self):
+        events = [{"id": "event-wide", "start": 0.0, "end": 120.0}]
+        blocks = [{"id": "block-wide", "source_event_id": "event-wide",
+                   "dialogue_units": [
+                       {"id": f"unit-{index}", "start": start, "end": end,
+                        "complete": True, "text": f"turn {index}"}
+                       for index, (start, end) in enumerate(((70.0, 80.0), (81.0, 91.0), (92.0, 102.0)))]}]
+        candidates = cinematic._story_conversation_arc_candidates(
+            events, blocks, None, limit=None, min_duration=30.0, max_duration=60.0,
+            excluded_intervals=[{"start": 0.0, "end": 40.0}])
+        self.assertEqual(len(candidates), 1)
+        self.assertEqual(candidates[0][1]["source_start"], 70.0)
+        self.assertFalse(cinematic._story_conversation_arc_candidates(
+            events, blocks, None, limit=None, min_duration=30.0, max_duration=60.0,
+            excluded_intervals=[{"start": 80.0, "end": 85.0}]))
 
     def test_story_does_not_bridge_unrelated_clusters_across_long_gap(self):
         events = [

@@ -24,7 +24,7 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 
-from . import ai_budget, audience_discovery, config, ctx, load, media
+from . import ai_budget, audience_discovery, config, ctx, load, media, story_ranking
 from . import (cinematic_contract, cinematic_stage6c, cinematic_stage6d, cinematic_stage6e,
                cinematic_ai, cinematic_audio, cinematic_recovery, cinematic_stage6f, cinematic_finishing,
                cinematic_active_speaker, speech_activity, speech_index, speech_vad, light_uniquization, caption_display)
@@ -2747,7 +2747,7 @@ def _story_conversation_arc_candidates(events: list[dict], blocks: list[dict], d
         units_by_id = {}
         for right in range(left, min(len(events), left + 24)):
             event = events[right]
-            if excluded and any(float(event.get("end") or 0) > start and float(event.get("start") or 0) < end
+            if not adaptive and excluded and any(float(event.get("end") or 0) > start and float(event.get("start") or 0) < end
                                 for start, end in excluded):
                 # Do not let a candidate that starts before an already used
                 # interval bridge through it into a later story.  The source
@@ -2769,7 +2769,11 @@ def _story_conversation_arc_candidates(events: list[dict], blocks: list[dict], d
                 # instead of bridging it merely to reach 30--60 seconds.
                 break
             first = float(units[0].get("start") or 0)
-            last = float(units[-1].get("end") or first)
+            last = max(float(unit.get("end") or first) for unit in units)
+            if adaptive and story_ranking.overlaps_consumed(first, last, excluded):
+                # The event envelope may cover a distinct unused story.
+                # Only canonical story bounds are evidence of consumption.
+                break
             speech = sum(max(0.0, float(unit.get("end") or 0) - float(unit.get("start") or 0))
                          for unit in units)
             span = max(0.0, last - first)
@@ -3021,7 +3025,7 @@ def _story_conversation_arc(events: list[dict], blocks: list[dict], duration: fl
         excluded_intervals=options.get("batch_excluded_source_intervals") or [],
         **candidate_bounds)
     candidates = _select_diverse_story_arcs(candidates, limit=24)
-    ordinal = max(0, int(options.get("batch_index") or 0))
+    ordinal = story_ranking.batch_ordinal(options) if _is_adaptive_story(options) else max(0, int(options.get("batch_index") or 0))
     if ordinal and len(candidates) <= ordinal:
         return [], {"status": "NOT_FOUND", "reason": "no unused compact complete dialogue window",
                     "requested_batch_index": ordinal, "available_distinct_arcs": len(candidates)}
@@ -6045,14 +6049,15 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
             candidate_pool, limit=max(15, int(options.get("batch_total") or 1)))
         conversation_candidates = list(catalog_candidates)
         batch_index = max(0, int(options.get("batch_index") or 0))
-        if batch_index and len(conversation_candidates) > batch_index:
+        candidate_ordinal = story_ranking.batch_ordinal(options) if adaptive_story else batch_index
+        if candidate_ordinal and len(conversation_candidates) > candidate_ordinal:
             # Keep the selected story first so the existing bounded solver
             # fallback can still try the remaining diverse candidates if its
             # exact frame target is not reachable.
             conversation_candidates = (
-                conversation_candidates[batch_index:batch_index + 1] +
-                conversation_candidates[:batch_index] +
-                conversation_candidates[batch_index + 1:])
+                conversation_candidates[candidate_ordinal:candidate_ordinal + 1] +
+                conversation_candidates[:candidate_ordinal] +
+                conversation_candidates[candidate_ordinal + 1:])
         if job and job.get("dir"):
             _json_write(_job_file(job, "story-candidate-catalog.json"), {
                 "version": "cinematic-story-candidate-catalog-1",
@@ -6176,28 +6181,48 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
                 scores = validation["recommendations"]
                 director_event_ids = {str(value) for value in semantic_notes.get("director_candidate_event_ids") or []
                                       if value}
-                for _arc, report in conversation_candidates:
-                    ids = report.get("event_ids") or []
-                    report["ai_conversation_score"] = round(sum(float(scores.get(value, {}).get("score", 0))
-                                                              for value in ids) / max(1, len(ids)), 4)
-                    report["ai_director_sequence_match_count"] = len(
-                        director_event_ids.intersection(str(value) for value in ids))
-                # Validated AI scores remain the primary editorial ranking;
-                # a feasible arc intersecting the validated Director sequence
-                # is preferred before the score tie-breakers. Local audience
-                # evidence never replaces source-bound duration or dialogue
-                # constraints.
-                conversation_candidates.sort(key=lambda item: (
-                    -int(item[1].get("ai_director_sequence_match_count") or 0),
-                    -float(item[1].get("ai_conversation_score") or 0),
-                    -float((item[1].get("audience_discovery") or {}).get("score") or 0),
-                    -float(item[1].get("content_score") or 0),
-                    float(item[1].get("source_start") or 0),
-                ))
-                ai_ranking_applied = bool(conversation_candidates and
-                                         any((float(item[1].get("ai_conversation_score") or 0) > 0 or
-                                              int(item[1].get("ai_director_sequence_match_count") or 0) > 0)
-                                             for item in conversation_candidates))
+                if adaptive_story:
+                    # Rank the fitting pool first: local diversity filtering
+                    # must not discard a better AI-supported overlapping variant.
+                    saved = [item for item in conversation_candidates
+                             if item[1].get("method") == "saved_source_bound_story_sequence_revalidated_with_current_dialogue"]
+                    ranked_pool = story_ranking.rank_arcs(
+                        candidate_pool, scores, director_event_ids=director_event_ids)
+                    conversation_candidates = saved + _select_diverse_story_arcs(
+                        ranked_pool, limit=max(15, int(options.get("batch_total") or 1)))
+                    if job and job.get("dir"):
+                        _json_write(_job_file(job, "story-ranking.json"), {
+                            "version": story_ranking.VERSION,
+                            "origin": "validated_event_score_aggregation",
+                            "pool_count": len(ranked_pool),
+                            "selected": [report for _arc, report in conversation_candidates],
+                        })
+                    ai_ranking_applied = bool(conversation_candidates and any(
+                        item[1].get("ai_scored_event_count") or item[1].get("ai_director_scope_exact_match")
+                        for item in conversation_candidates))
+                else:
+                    for _arc, report in conversation_candidates:
+                        ids = report.get("event_ids") or []
+                        report["ai_conversation_score"] = round(sum(float(scores.get(value, {}).get("score", 0))
+                                                                  for value in ids) / max(1, len(ids)), 4)
+                        report["ai_director_sequence_match_count"] = len(
+                            director_event_ids.intersection(str(value) for value in ids))
+                    # Validated AI scores remain the primary editorial ranking;
+                    # a feasible arc intersecting the validated Director sequence
+                    # is preferred before the score tie-breakers. Local audience
+                    # evidence never replaces source-bound duration or dialogue
+                    # constraints.
+                    conversation_candidates.sort(key=lambda item: (
+                        -int(item[1].get("ai_director_sequence_match_count") or 0),
+                        -float(item[1].get("ai_conversation_score") or 0),
+                        -float((item[1].get("audience_discovery") or {}).get("score") or 0),
+                        -float(item[1].get("content_score") or 0),
+                        float(item[1].get("source_start") or 0),
+                    ))
+                    ai_ranking_applied = bool(conversation_candidates and
+                                             any((float(item[1].get("ai_conversation_score") or 0) > 0 or
+                                                  int(item[1].get("ai_director_sequence_match_count") or 0) > 0)
+                                                 for item in conversation_candidates))
         if product_story and not conversation_candidates:
             raise InsufficientSuitableFootage("Cinematic Story requires a complete Russian dialogue context.",
                                               diagnostics={"reason": "no_complete_dialogue_conversation"})
@@ -7214,7 +7239,11 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
             "conversation_ai_score": (conversation_report.get("ai_conversation_score")
                                       if product_story and local_story else None),
             "ai_conversation_ranking_used": bool(product_story and local_story and
-                                                  (conversation_report.get("ai_conversation_score") or 0) > 0),
+                                                  (conversation_report.get("ai_scored_event_count") or
+                                                   (conversation_report.get("ai_conversation_score") or 0) > 0)),
+            "story_ranking_version": conversation_report.get("story_ranking_version"),
+            "ai_story_score_origin": conversation_report.get("ai_story_score_origin"),
+            "ai_score_coverage": conversation_report.get("ai_score_coverage"),
             "ai_recommendations_application": (
                 "validated_director_sequence_and_scores_ranked_complete_source_bound_conversations"
                 if ai_ranking_applied else "not_applied"),
@@ -13706,11 +13735,15 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                 arcs = _story_conversation_arc_candidates(
                     events, semantic_blocks, candidate_duration, limit=None,
                     excluded_intervals=options.get("batch_excluded_source_intervals") or [], **candidate_bounds)
-                arcs = _select_diverse_story_arcs(arcs, limit=15)
-                arcs.sort(key=lambda item: -sum(float(recs.get(value, {}).get("score", 0))
-                                               for value in item[1].get("event_ids") or []) /
-                          max(1, len(item[1].get("event_ids") or [])))
-                ordinal = max(0, int(options.get("batch_index") or 0))
+                if _is_adaptive_story(options):
+                    arcs = _select_diverse_story_arcs(story_ranking.rank_arcs(arcs, recs), limit=15)
+                    ordinal = story_ranking.batch_ordinal(options)
+                else:
+                    arcs = _select_diverse_story_arcs(arcs, limit=15)
+                    arcs.sort(key=lambda item: -sum(float(recs.get(value, {}).get("score", 0))
+                                                   for value in item[1].get("event_ids") or []) /
+                              max(1, len(item[1].get("event_ids") or [])))
+                    ordinal = max(0, int(options.get("batch_index") or 0))
                 local_arc = arcs[ordinal][0] if ordinal < len(arcs) else []
             else:
                 local_arc, _local_report = _story_conversation_arc(events, semantic_blocks,

@@ -37,6 +37,12 @@ class StoryRankingTests(unittest.TestCase):
             {"a": {"score": 60}, "b": {"score": 90}, "c": {"score": 90}, "d": {"score": 90}},
         )
         self.assertEqual([row[1]["name"] for row in rows], ["strong", "weak", "partial"])
+    def test_rank_before_diversity_and_coverage_tie_break(self):
+        rows = story_ranking.rank_arcs(
+            [arc("weak", ["a"]), arc("strong", ["b", "c"]), arc("partial", ["d", "e"])],
+            {"a": {"score": 60}, "b": {"score": 90}, "c": {"score": 90}, "d": {"score": 90}},
+        )
+        self.assertEqual([row[1]["name"] for row in rows], ["strong", "weak", "partial"])
 
     def test_director_exact_scope_not_raw_overlap(self):
         rows = story_ranking.rank_arcs([arc("broader", ["a", "b", "c"]), arc("exact", ["a", "b"])],

@@ -10962,16 +10962,19 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
                       if finishing_v11 else {"version": visual_finishing.CLIMAX_MONTAGE_VERSION,
                                              "status": "NOT_APPLICABLE", "segment_indices": [],
                                              "music_sync": "NOT_PROVEN"})
+    climax_impact = False
     if (finishing_v11 and climax_montage.get("status") == "ELIGIBLE_EXISTING_SEQUENCE" and
             impact_index is None and options.get("effect_transitions")):
         # Reuse the existing V1.1 impact filter on the final source-bound cut;
         # the montage selector never inserts or repeats a segment.
         impact_index = climax_montage["segment_indices"][-1]
+        climax_impact = True
     if impact_index is not None:
         impact_segment = segments[impact_index]
-        if ((plan.get("retained_dialogue_timeline") or {}).get("all_source_audio") or
+        if (((not climax_impact and
+              (plan.get("retained_dialogue_timeline") or {}).get("all_source_audio")) or
                 _segment_dialogue_windows(plan, impact_segment, impact_index,
-                                          float(impact_segment.get("playback_speed") or 1.0))):
+                                          float(impact_segment.get("playback_speed") or 1.0)))):
             impact_index = None
     external_plan = _is_narrative_character_edit(options) and bool(plan.get("external_director"))
     target_reference = plan.get("target_subject_reference") if _is_character_edit(options) else None

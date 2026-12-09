@@ -112,28 +112,33 @@ def finishing(profile, options, segment, grade, *, index, impact_index, music_al
     filters = []
     if options.get("color_grading") and options.get("effect_color_grading"):
         contrast, saturation, lift = grade
-        # Unknown source exposure: mild baseline only, not an aggressive look.
+        # Contrast in FFmpeg is centered around mid-grey: positive contrast
+        # clips near-black detail even when mean exposure looks acceptable.
+        # The four reference stress tests exposed this on darker portrait crops.
         gamma = 1.0
         if brightness is None:
-            contrast = 1 + (contrast - 1) * .6
-            lift *= .5
-        elif brightness < .24:
-            contrast = 1 + (contrast - 1) * .30
-            lift = max(0, lift)
-            gamma = 1 + .13 * l * min(1, (.24 - brightness) / .16)
+            contrast = min(1.0, contrast)
+            lift = max(0, lift * .5)
+        elif brightness < .38:
+            contrast = min(1.0, contrast)
+            lift = max(0, lift, .008 * l)
+            gamma = 1 + .10 * l * min(1, (.38 - brightness) / .28)
         elif brightness > .62:
-            contrast = 1 + (contrast - 1) * .4
+            contrast = min(1.0, contrast)
             lift = min(0, lift)
             gamma = 1 - .06 * l * min(1, (brightness - .62) / .25)
+        else:
+            contrast = min(1.035, contrast)
+            lift = max(lift, .45 * max(0, contrast - 1))
         filters.append(f"eq=contrast={contrast:.4f}:saturation={saturation:.4f}:brightness={lift:.4f}:gamma={gamma:.4f}:gamma_weight=0.75")
         row["planned_filters"].append("exposure_guarded_grade")
         row["grade"] = [round(v, 4) for v in (contrast, saturation, lift, gamma)]
-        if brightness is not None and .10 <= brightness <= .70:
+        if brightness is not None and .38 <= brightness <= .70:
             cool, warm = _PALETTE.get(profile["name"], _PALETTE["neutral"])
             filters.append(f"colorbalance=rs={-cool*l:.4f}:bs={cool*l:.4f}:rh={warm*l:.4f}:bh={-warm*l*.6:.4f}:pl=1,format=yuv420p")
             row["planned_filters"].append("cool_shadows_warm_highlights")
         # Avoid sharpening very dark, already sharp or unmeasured footage.
-        if sharpness is not None and brightness is not None and .18 <= brightness <= .75 and 25 <= sharpness <= 450:
+        if sharpness is not None and brightness is not None and .30 <= brightness <= .75 and 25 <= sharpness <= 450:
             strength = .32 * l * max(.15, 1 - sharpness / 500)
             if strength >= .01:
                 filters.append(f"unsharp=lx=5:ly=5:la={strength:.4f}:ca=0")
@@ -151,7 +156,7 @@ def finishing(profile, options, segment, grade, *, index, impact_index, music_al
                            "blend=c0_expr='A+(max(0,235-A))*B/235':c1_expr=A:c2_expr=A:shortest=1")
             row["planned_filters"].append("highlight_luma_bloom")
             if level >= .5 and motion is not None and motion >= .10:
-                filters.append("tmix=frames=2:weights='3 1'")
+                filters.append("tmix=frames=2:weights='7 1':enable='lt(t,0.18)'")
                 row["planned_filters"].append("two_frame_motion_blend")
             filters.append(f"eq=brightness='{strength:.4f}*max(0,1-t/0.45)':eval=frame")
             row["planned_filters"].append("single_semantic_light_lift")
@@ -160,4 +165,8 @@ def finishing(profile, options, segment, grade, *, index, impact_index, music_al
                 row["music_accents"] = "PLANNED_CUT_MARKER_ACCENT"
         else:
             row["semantic_impact"] = "SKIPPED_EXPOSURE_UNKNOWN_OR_EXTREME"
+    if filters:
+        # Framesync and timeline-enabled tmix can change the negotiated clock.
+        # Reassert the Story clock; no frame duplication or dropping.
+        filters.append("settb=1/30,setpts=N")
     return ",".join(filters) or "null", row

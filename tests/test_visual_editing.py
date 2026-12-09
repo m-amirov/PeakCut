@@ -99,6 +99,26 @@ class VisualEditingTests(unittest.TestCase):
         self.assertEqual(visual["planned_filters"], [])
         self.assertNotIn("zoom_max", visual)
 
+    def test_v11_zoom_and_nested_optional_fallback(self):
+        from studio import visual_finishing as vf
+        opts, plan, seg, points = fixture()
+        opts["visual_editing_policy"] = vf.POLICY
+        profile = ve.profile_for_plan(plan, opts)
+        self.assertEqual(profile["version"], vf.POLICY)
+        graph, visual = self.effect(opts, plan, seg, points)
+        self.assertIn("1-cos", graph)
+        self.assertNotIn("sin(PI", graph)
+        visual["finishing"] = {"planned_filters": ["highlight_luma_bloom"],
+                               "grade": [1, 1, 0, 1], "semantic_impact": "PLANNED_EXISTING_SEMANTIC_CUT"}
+        rows = [{"micro_zoom": visual["micro_zoom"], "music_accents": visual["music_accents"],
+                 "visual_editing": visual}]
+        original = f"[0:v]crop=1080:1920,{graph},hflip,setsar=1[v0]"
+        result = ve.drop_inline_effects(original, [(0, graph)], rows, "hflip", reason="SKIPPED_OPTIONAL_FILTER_ERROR")
+        self.assertEqual(result, "[0:v]crop=1080:1920,hflip,setsar=1[v0]")
+        self.assertEqual(visual["finishing"]["planned_filters"], [])
+        self.assertEqual(visual["finishing"]["semantic_impact"], "SKIPPED_OPTIONAL_FILTER_ERROR")
+        self.assertNotIn("grade", visual["finishing"])
+
     @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg unavailable")
     def test_render_preserves_frames_geometry_and_changes_pixels(self):
         opts, plan, seg, points = fixture()

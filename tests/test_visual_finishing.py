@@ -19,7 +19,7 @@ def fixture():
                "visual_subject_evidence": {"dialogue_active": False}, "required_dialogue_unit_ids": [],
                "source_in": 8, "source_out": 10, "timeline_in": 24, "timeline_out": 26,
                "transition": {"duration": 0},
-               "visual_source_features": vf.scene_features({"brightness": .35, "sharpness": 130, "motion_intensity": .15})}
+               "visual_source_features": vf.scene_features({"brightness": .45, "sharpness": 130, "motion_intensity": .15})}
     plan = {"total_duration": 35, "segments": [segment], "semantic_dialogue_units": [{"start": 1, "end": 3}]}
     return profile, options, segment, plan
 
@@ -35,9 +35,16 @@ class FinishingTests(unittest.TestCase):
             segment = {**seg, "visual_source_features": vf.scene_features({"brightness": brightness, "sharpness": 100})}
             _, row = vf.finishing(profile, opts, segment, (1.10, 1.03, -.02), index=0, impact_index=None)
             c, s, b, gamma = row["grade"]
-            self.assertLess(c, 1.05)
+            self.assertLessEqual(c, 1.0)
             self.assertGreater((gamma - 1) * direction, 0)
             self.assertNotIn("bounded_luma_detail", row["planned_filters"])
+        # A low-mid exposure can still contain deep shadows in the final crop.
+        segment = {**seg, "visual_source_features": vf.scene_features({"brightness": .29, "sharpness": 100})}
+        _, row = vf.finishing(profile, opts, segment, (1.10, 1.03, -.02), index=0, impact_index=None)
+        self.assertEqual(row["grade"][0], 1.0)
+        self.assertGreaterEqual(row["grade"][2], 0)
+        self.assertNotIn("cool_shadows_warm_highlights", row["planned_filters"])
+        self.assertNotIn("bounded_luma_detail", row["planned_filters"])
         _, row = vf.finishing(profile, opts, {**seg, "visual_source_features": {}}, (1.1, 1.03, -.02), index=0, impact_index=None)
         self.assertEqual(row["planned_filters"], ["exposure_guarded_grade"])
 
@@ -74,16 +81,17 @@ class FinishingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             output = Path(d) / "out.mp4"
             # Both streams have 30 frames; concatenate with the next untouched shot.
-            filtergraph = f"[0:v]settb=1/30,setpts=N,{graph},setsar=1[v0];[1:v]settb=1/30,setpts=N,setsar=1[v1];[v0][v1]concat=n=2:v=1:a=0[v]"
+            filtergraph = f"[0:v]settb=1/30,setpts=N,{graph},setsar=1[v0];[1:v]settb=1/30,setpts=N,setsar=1[v1];[v0][v1]concat=n=2:v=1:a=0,settb=1/30,setpts=N[v]"
             subprocess.run(["ffmpeg", "-v", "error", "-y", "-filter_complex_threads", "2",
                             "-f", "lavfi", "-i", "testsrc2=s=1080x1920:r=30:d=1",
                             "-f", "lavfi", "-i", "testsrc2=s=1080x1920:r=30:d=1",
                             "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:d=2",
                             "-filter_complex", filtergraph, "-map", "[v]", "-map", "2:a",
-                            "-c:v", "libx264", "-preset", "ultrafast", "-threads", "2", "-c:a", "aac", str(output)], check=True)
+                            "-c:v", "libx264", "-preset", "ultrafast", "-threads", "2", "-r", "30", "-fps_mode", "cfr", "-c:a", "aac", str(output)], check=True)
             data = json.loads(subprocess.check_output(["ffprobe", "-v", "error", "-count_frames", "-show_streams", "-of", "json", str(output)]))
             v, a = data["streams"]
             self.assertEqual((v["width"], v["height"], v["nb_read_frames"], v["r_frame_rate"]), (1080, 1920, "60", "30/1"))
+            self.assertAlmostEqual(float(v["duration"]), 2.0, places=2)
             self.assertAlmostEqual(float(a["duration"]), 2.0, places=2)
             subprocess.run(["ffmpeg", "-v", "error", "-i", str(output), "-f", "null", "-"], check=True)
 

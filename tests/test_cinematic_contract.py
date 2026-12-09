@@ -44,6 +44,24 @@ class ContractTests(unittest.TestCase):
         self.assertTrue(c.trajectory_crop_safe(points, 1920, 1080))
         self.assertFalse(c.trajectory_crop_safe([{**points[0], "box": {"x": .0, "y": .2, "w": .5, "h": .3}}], 1920, 1080))
 
+    def test_static_fallback_rejects_subject_loss_at_first_frame(self):
+        # A centre inside the source is not safe when the first sampled face
+        # starts far to the left.  This is the exact failure mode that used to
+        # turn a moving path into an unsafe average anchor.
+        points = [{"time": 0.0, "center_x": .20, "center_y": .5,
+                   "box": {"x": .15, "y": .25, "w": .08, "h": .24}},
+                  {"time": 1.0, "center_x": .50, "center_y": .5,
+                   "box": {"x": .46, "y": .25, "w": .08, "h": .24}}]
+        self.assertFalse(c.static_crop_safe(points, .50, .50, 1920, 1080))
+        self.assertTrue(c.static_crop_safe(points[:1], .20, .50, 1920, 1080))
+        graph = ("drawbox=x=288:y=300:w=154:h=300:color=white:t=fill,"
+                 "scale=1080:1920:force_original_aspect_ratio=increase,"
+                 + c.crop_filter(.50, .50))
+        raw = subprocess.check_output(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                                       "color=black:s=1920x1080:r=1:d=1", "-vf", graph,
+                                       "-frames:v", "1", "-f", "rawvideo", "pipe:1"])
+        self.assertEqual(sum(value > 200 for value in raw), 0)
+
     def test_large_edge_face_can_use_bounded_trajectory_without_stale_fallback(self):
         points = [{"center_x": .5, "center_y": .5,
                    "box": {"x": .55, "y": .0, "w": .18, "h": .55}},

@@ -48,6 +48,15 @@ class VisualEditingTests(unittest.TestCase):
         self.assertEqual(ve.profile_for_plan(plan, {**opts, "visual_preset": "emotional"})["name"],
                          "emotional_drama")
 
+    def test_narrative_focus_maps_roles_without_inventing_identity(self):
+        self.assertEqual(ve.narrative_focus({"visual_subject_role": "speaking_subject"}), "dialogue")
+        self.assertEqual(ve.narrative_focus({"visual_subject_role": "listener_reaction"}), "reaction")
+        self.assertEqual(ve.narrative_focus({"visual_subject_role": "action_or_object",
+                                             "visual_role": "payoff"}), "payoff")
+        policy = ve.framing_policy({"visual_subject_role": "narrative_context", "visual_role": "build"})
+        self.assertEqual(policy["focus"], "dialogue")
+        self.assertIn("off_without_measured_necessity", policy["camera_motion"])
+
     def test_off_zero_and_grade(self):
         opts, plan, seg, points = fixture()
         for patch in ({"effects_intensity_percent": 0}, {"visual_preset": "off"}):
@@ -106,6 +115,12 @@ class VisualEditingTests(unittest.TestCase):
         self.assertFalse(cinematic._inline_filter_graph_fits(
             ["ffmpeg", "-filter_complex"], "x" * 32200))
 
+    @unittest.skipUnless(shutil.which("ffmpeg"), "FFmpeg unavailable")
+    def test_ffmpeg_graph_file_support_is_runtime_verified(self):
+        # FFmpeg 9 accepts -/filter_complex <file>; help text alone used to
+        # report the removed -filter_complex_script spelling incorrectly.
+        self.assertTrue(cinematic._ffmpeg_supports_filter_complex_script())
+
     def test_stale_saved_segment_frames_follow_timeline_clock(self):
         segments = [{"timeline_in": 0, "timeline_out": 8.545, "output_duration_frames": 48}]
         self.assertEqual(cinematic._segment_frame_counts(segments, 256), [256])
@@ -114,6 +129,14 @@ class VisualEditingTests(unittest.TestCase):
         stale = [{"timeline_in": 0, "timeline_out": 1, "output_duration_frames": 48},
                  {"timeline_in": 1, "timeline_out": 2, "output_duration_frames": 48}]
         self.assertEqual(cinematic._segment_frame_counts(stale, 60), [30, 30])
+
+    def test_story_segment_frames_reconcile_rounding_to_aggregate_clock(self):
+        segments = [{"timeline_in": 0, "timeline_out": 2.582},
+                    {"timeline_in": 2.582, "timeline_out": 8.109},
+                    {"timeline_in": 8.109, "timeline_out": 9.018}]
+        counts = cinematic._segment_frame_counts(segments, 271)
+        self.assertEqual(sum(counts), 271)
+        self.assertEqual(counts[-1], 28)
 
     def test_v11_zoom_and_nested_optional_fallback(self):
         from studio import visual_finishing as vf

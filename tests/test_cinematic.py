@@ -48,11 +48,13 @@ opts = cinematic.normalize_options({"duration": 15, "atmosphere": "dramatic", "e
                                     "audio_mode": "music_only", "caption_mode": "off",
                                     "keep_original_dialogue": False})
 check("options normalize to a supported cinematic contract", opts["duration"] == 15 and opts["music_source"] == "auto")
-check("reaction shots do not inherit stale face-box anchors",
+check("story crops use explicit face evidence and reject context anchors",
       cinematic._story_reference_box_for_sampling({"face_box": {"x": .4, "y": .2, "w": .1, "h": .2}}, True,
-                                                   "listener_reaction") is None and
+                                                   "listener_reaction") == {"x": .4, "y": .2, "w": .1, "h": .2} and
       cinematic._story_reference_box_for_sampling({"face_box": {"x": .4, "y": .2, "w": .1, "h": .2}}, True,
-                                                   "speaking_subject") == {"x": .4, "y": .2, "w": .1, "h": .2})
+                                                   "speaking_subject") == {"x": .4, "y": .2, "w": .1, "h": .2} and
+      cinematic._story_reference_box_for_sampling({"face_box": {"x": .4, "y": .2, "w": .1, "h": .2}}, True,
+                                                   "context_face") is None)
 check("inline crop graph keeps short paths and rejects oversized paths",
       cinematic._inline_filter_graph_fits(["ffmpeg", "-i", "source.mkv"], "x" * 1000) and
       not cinematic._inline_filter_graph_fits(["ffmpeg", "-i", "source.mkv"], "x" * 32700))

@@ -13,8 +13,11 @@ sys.path.insert(0, str(ROOT))
 from studio import cinematic, speech_activity, speech_index, speech_vad  # noqa: E402
 
 
-MODEL = ROOT / "data/models/silero_vad.onnx"
-SOURCE = ROOT / "data/users/u_local/cinematic/cin-eb7789638f9243/source.mkv"
+# Keep the mandatory regression self-contained.  This is a short PCM extract
+# from the existing production source, not a synthetic speech substitute; the
+# 7-GB user source remains an optional production check outside this suite.
+MODEL = ROOT / "tests/fixtures/silero_vad.onnx"
+SOURCE = ROOT / "tests/fixtures/speech_vad_film_fragment.wav"
 fails = []
 
 
@@ -39,7 +42,7 @@ def main() -> int:
     check("real inference on film fragment", SOURCE.is_file())
     if SOURCE.is_file():
         info = cinematic._probe(SOURCE)
-        fragment = speech_vad.infer_source(SOURCE, 0, info["duration"], MODEL, source_start=1915.66, source_end=1924.12)
+        fragment = speech_vad.infer_source(SOURCE, 0, info["duration"], MODEL, source_start=0, source_end=info["duration"])
         check("film fragment inference is real and speech-positive", fragment["status"] == "complete" and bool(fragment["segments"]))
         check("film fragment reports peak RAM", isinstance(fragment.get("peak_rss_bytes"), int) and fragment["peak_rss_bytes"] > 0)
     cancelled = speech_vad.infer_samples(np.zeros(16000, dtype=np.float32), MODEL, cancel=lambda: True)

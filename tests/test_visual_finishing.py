@@ -61,6 +61,24 @@ class FinishingTests(unittest.TestCase):
         self.assertIsNone(vf.choose_impact(plan, {**profile, "name": "emotional_drama"}, opts))
         self.assertIsNone(vf.choose_impact(plan, profile, {**opts, "effect_transitions": False}))
 
+    def test_optional_climax_montage_uses_unique_existing_source_intervals(self):
+        segments = [
+            {"source_id": "scene-1::a", "event_id": "event-1", "source_in": 90,
+             "source_out": 91.5, "timeline_in": 30, "timeline_out": 31.5,
+             "visual_role": "resolution", "visual_subject_role": "action_or_object",
+             "visual_subject_evidence": {"dialogue_active": False}, "required_dialogue_unit_ids": []},
+            {"source_id": "scene-1::b", "event_id": "event-1", "source_in": 92,
+             "source_out": 93.8, "timeline_in": 31.5, "timeline_out": 33.3,
+             "visual_role": "resolution", "visual_subject_role": "action_or_object",
+             "visual_subject_evidence": {"dialogue_active": False}, "required_dialogue_unit_ids": []},
+        ]
+        result = vf.choose_climax_montage({"total_duration": 35, "segments": segments},
+                                          {"climax_montage_enabled": True})
+        self.assertEqual(result["status"], "ELIGIBLE_EXISTING_SEQUENCE")
+        self.assertEqual(result["segment_indices"], [0, 1])
+        self.assertEqual(result["music_sync"], "NOT_PROVEN")
+        self.assertEqual(vf.choose_climax_montage({"total_duration": 35, "segments": segments}, {} )["status"], "DISABLED")
+
     def test_finishing_toggles_and_accent_provenance(self):
         profile, opts, seg, plan = fixture()
         graph, row = vf.finishing(profile, opts, seg, (1.1, 1.03, 0), index=0, impact_index=0, music_aligned=True)

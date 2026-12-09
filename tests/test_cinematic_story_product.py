@@ -66,6 +66,13 @@ class StoryProductTests(unittest.TestCase):
         self.assertEqual(disabled["visual_preset"], "off")
         self.assertFalse(disabled["effect_micro_zoom"])
 
+    def test_climax_montage_opt_in_survives_story_normalization(self):
+        options = cinematic.normalize_options(cinematic.story_product_options({
+            "climax_montage_enabled": True,
+        }))
+        self.assertTrue(options["climax_montage_enabled"])
+        self.assertTrue(cinematic.normalize_options(options)["climax_montage_enabled"])
+
     def test_explicit_audio_controls_and_batch_contract_are_preserved(self):
         o = cinematic.normalize_options(cinematic.story_product_options({
             "music_volume_db": -2.75, "ducking_depth_db": 8,

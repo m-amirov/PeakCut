@@ -118,6 +118,48 @@ def safe_face_center(boxes, width, height, output_width=1080, output_height=1920
     return (x + visible_w/2, y + visible_h/2)
 
 
+def static_crop_safe(points, center_x, center_y, source_width, source_height,
+                     output_width=1080, output_height=1920):
+    """Prove that one fixed crop contains every measured subject box.
+
+    A centre inside the source bounds is not composition evidence: a subject
+    can move across a portrait window while the centre remains valid.  This
+    check mirrors the margins used by ``safe_face_center`` and the clamped
+    FFmpeg crop origin, so static fallback is allowed only when all sampled
+    boxes remain visible.
+    """
+    rows = [point for point in (points or [])
+            if isinstance(point, dict) and isinstance(point.get("box"), dict)]
+    if not rows or source_width <= 0 or source_height <= 0:
+        return False
+    try:
+        center_x, center_y = float(center_x), float(center_y)
+    except (TypeError, ValueError):
+        return False
+    if not all(math.isfinite(value) for value in (center_x, center_y)):
+        return False
+    visible_w, visible_h = _crop_geometry(source_width, source_height, output_width, output_height)
+    left = max(0.0, min(1.0 - visible_w, center_x - visible_w / 2.0))
+    top = max(0.0, min(1.0 - visible_h, center_y - visible_h / 2.0))
+    right, bottom = left + visible_w, top + visible_h
+    for point in rows:
+        box = point["box"]
+        try:
+            x, y, w, h = (float(box[key]) for key in ("x", "y", "w", "h"))
+        except (KeyError, TypeError, ValueError):
+            return False
+        if (not all(math.isfinite(value) for value in (x, y, w, h)) or
+                w <= 0 or h <= 0 or x < 0 or y < 0 or x + w > 1.001 or y + h > 1.001):
+            return False
+        margin_x = _crop_axis_margin(x, w, visible_w)
+        margin_y = _crop_axis_margin(y, h, visible_h)
+        if (margin_x is None or margin_y is None or x - margin_x < left - 1e-6 or
+                y - margin_y < top - 1e-6 or x + w + margin_x > right + 1e-6 or
+                y + h + margin_y > bottom + 1e-6):
+            return False
+    return True
+
+
 def fit_crop_trajectory(points, source_width, source_height, output_width=1080, output_height=1920):
     """Shift tracked crop centres into the per-frame safe interval.
 

@@ -118,6 +118,8 @@ DEFAULT_OPTIONS = {
     "effect_film_grain": False,
     "effect_music_accents": True,
     "effect_transitions": True,
+    # Optional V1.2 ending annotation; it never inserts or repeats source.
+    "climax_montage_enabled": False,
     "beat_sync": True,
     "dynamic_zoom": True,
     "color_grading": True,
@@ -815,6 +817,7 @@ def story_product_options(options: dict | None) -> dict:
                                         "caption_style", "caption_color", "caption_highlight_color",
                                         "caption_display_policy",
                                         "caption_size", "caption_position", "effects_intensity_percent",
+                                        "climax_montage_enabled",
                                         "audio_mode", "audio_track_index", "speech_volume_db", "music_volume_db",
                                         "ducking_depth_db", "ducking_attack_ms", "ducking_release_ms")
               if key in raw}
@@ -924,7 +927,7 @@ def normalize_options(options: dict | None) -> dict:
         raise ValueError("Music start offset is not valid.")
     for k in ("beat_sync", "dynamic_zoom", "color_grading", "smart_reframe", "smooth_transitions", "speed_ramp",
               "keep_original_dialogue", "audio_ducking", "ai_scene_selector", "semantic_director_v3",
-              "semantic_director_only", "ai_director_required"):
+              "semantic_director_only", "ai_director_required", "climax_montage_enabled"):
         out[k] = bool(out[k])
     requested_semantic_mode = bool(raw.get("semantic_director_v3") or raw.get("semantic_director_only"))
     # The experimental automatic Narrative profile is opt-in through the
@@ -9762,19 +9765,32 @@ def _ffmpeg_cancel(cmd: list[str], cancel=None):
 
 
 def _ffmpeg_supports_filter_complex_script() -> bool:
-    """Detect the graph-file option while keeping old local FFmpeg usable."""
+    """Verify FFmpeg's runtime graph-file syntax, not only its help text.
+
+    FFmpeg 9 removed the historical ``-filter_complex_script`` spelling but
+    accepts the current option-file form ``-/filter_complex <path>``.  A tiny
+    lavfi render proves that the installed binary can actually consume the
+    graph before a production plan relies on it.
+    """
     global _FILTER_COMPLEX_SCRIPT_SUPPORT
     if _FILTER_COMPLEX_SCRIPT_SUPPORT is not None:
         return bool(_FILTER_COMPLEX_SCRIPT_SUPPORT)
+    graph_dir = None
     try:
-        completed = subprocess.run(["ffmpeg", "-hide_banner", "-h", "full"],
-                                   capture_output=True, text=True, encoding="utf-8",
-                                   errors="replace", timeout=20,
-                                   creationflags=_NO_WINDOW, check=False)
-        help_text = f"{completed.stdout}\n{completed.stderr}".lower()
-        _FILTER_COMPLEX_SCRIPT_SUPPORT = "filter_complex_script" in help_text
+        graph_dir = tempfile.TemporaryDirectory(prefix="peakcut-filter-graph-")
+        graph_path = Path(graph_dir.name) / "graph.txt"
+        graph_path.write_text("[0:v]null[v]\n", encoding="utf-8")
+        completed = subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "color=c=black:s=2x2:r=1:d=1",
+             "-/filter_complex", str(graph_path), "-map", "[v]", "-frames:v", "1", "-f", "null", "-"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20,
+            creationflags=_NO_WINDOW, check=False)
+        _FILTER_COMPLEX_SCRIPT_SUPPORT = completed.returncode == 0
     except (OSError, subprocess.SubprocessError):
         _FILTER_COMPLEX_SCRIPT_SUPPORT = False
+    finally:
+        if graph_dir is not None:
+            graph_dir.cleanup()
     return bool(_FILTER_COMPLEX_SCRIPT_SUPPORT)
 
 
@@ -9796,8 +9812,27 @@ def _segment_frame_counts(segments: list[dict], total_frames: int | None) -> lis
     Falling back to the timeline preserves the saved intervals and avoids
     truncating an otherwise renderable Story during a compatibility replay.
     """
-    expected = [max(1, int(round((float(row["timeline_out"]) - float(row["timeline_in"])) * FPS)))
-                for row in segments]
+    durations = [max(0.0, float(row["timeline_out"]) - float(row["timeline_in"]))
+                 for row in segments]
+    expected = [max(1, int(round(duration * FPS))) for duration in durations]
+    if total_frames and sum(expected) != total_frames and segments:
+        # A persisted Story timeline owns one aggregate integer-frame clock.
+        # Rounding every segment independently can lose or add a frame at
+        # boundaries (for example 1386 per-shot frames versus 1387 overall).
+        # Reconcile by cumulative timeline boundaries, matching the planner,
+        # while retaining the source intervals and their order.
+        reconciled = []
+        previous_boundary = 0
+        cumulative = 0.0
+        for index, duration in enumerate(durations):
+            cumulative += duration * FPS
+            boundary = (int(total_frames) if index == len(durations) - 1 else
+                        min(int(total_frames), int(round(cumulative))))
+            allocated = max(1, boundary - previous_boundary)
+            reconciled.append(allocated)
+            previous_boundary += allocated
+        if sum(reconciled) == int(total_frames):
+            expected = reconciled
     stored = []
     for row in segments:
         try:
@@ -10552,10 +10587,49 @@ def _trajectory_for_render(points: list[dict], maximum: int = 4) -> list[dict]:
     return [rows[index] for index in indices]
 
 
+def _reduced_trajectory_is_safe(full_points: list[dict], reduced_points: list[dict],
+                                source_width: int, source_height: int) -> bool:
+    """Check a reduced path against all measured boxes using interpolation."""
+    full = sorted([row for row in (full_points or []) if isinstance(row, dict)],
+                  key=lambda row: float(row.get("time") or 0))
+    reduced = sorted([row for row in (reduced_points or []) if isinstance(row, dict)],
+                     key=lambda row: float(row.get("time") or 0))
+    if len(reduced) < 2 or not full:
+        return False
+    try:
+        reduced_times = [float(row["time"]) for row in reduced]
+        reduced_centres = [(float(row["center_x"]), float(row["center_y"])) for row in reduced]
+    except (KeyError, TypeError, ValueError):
+        return False
+    if any(not all(math.isfinite(value) for value in (*centre, reduced_times[index]))
+           for index, centre in enumerate(reduced_centres)):
+        return False
+    checked = []
+    for row in full:
+        try:
+            timestamp = float(row["time"])
+        except (KeyError, TypeError, ValueError):
+            return False
+        if timestamp <= reduced_times[0]:
+            centre = reduced_centres[0]
+        elif timestamp >= reduced_times[-1]:
+            centre = reduced_centres[-1]
+        else:
+            right = next(index for index, value in enumerate(reduced_times[1:], 1) if timestamp <= value)
+            left = right - 1
+            fraction = ((timestamp - reduced_times[left]) /
+                        max(1e-9, reduced_times[right] - reduced_times[left]))
+            centre = tuple(reduced_centres[left][axis] + fraction *
+                           (reduced_centres[right][axis] - reduced_centres[left][axis])
+                           for axis in (0, 1))
+        checked.append({**row, "center_x": centre[0], "center_y": centre[1]})
+    return cinematic_contract.trajectory_crop_safe(checked, source_width, source_height)
+
+
 def _story_reference_box_for_sampling(crop_meta: dict, story_visual_contract: bool,
                                       anchor_class: str) -> dict | None:
-    """Do not pin a reaction/context shot to a stale scene face box."""
-    if not story_visual_contract or anchor_class in {"listener_reaction", "context_face"}:
+    """Bind sampling to an explicit saved face box, never to a random face."""
+    if not story_visual_contract or anchor_class == "context_face":
         return None
     face_box = crop_meta.get("face_box") if isinstance(crop_meta, dict) else None
     return face_box if isinstance(face_box, dict) else None
@@ -10721,13 +10795,49 @@ def _intentional_empty_caption_display(plan: dict, options: dict, caption_data: 
                 and not cinematic_contract.ass_dialogue_count(captions_ass))
 
 
-def _require_dialogue_and_captions(plan: dict, options: dict, captions_ass: Path | None):
+def _stage_render_caption_timeline(plan: dict, options: dict, captions_ass: Path | None, output: Path) -> Path:
+    """Place the exact caption timeline beside an A/B or production render."""
+    output.parent.mkdir(parents=True, exist_ok=True)
+    target = output.parent / "captions-timeline.json"
+    if target.is_file():
+        return target
+    source = captions_ass.with_name("captions-timeline.json") if captions_ass else None
+    if source and source.is_file():
+        shutil.copyfile(source, target)
+        return target
+    # Direct render_plan callers may provide only an ASS file.  Reconstruct
+    # the timeline from the persisted source-bound plan, never from decoded
+    # pixels or guessed word timings.
+    dialogue = plan.get("retained_dialogue_timeline") or {}
+    words = dialogue.get("words") or []
+    _json_write(target, {
+        "version": "cinematic-captions-3",
+        "mode": options.get("caption_mode"),
+        **_caption_render_metadata(plan, options),
+        "language": options.get("caption_language"),
+        "audio_mode": options.get("audio_mode"),
+        "source": "persisted-plan-retained-dialogue",
+        "source_words": words,
+        "words": words,
+        "display_filter_version": _caption_display_version(options),
+        "phrases": dialogue.get("phrases") or [],
+        "audio_windows": dialogue.get("audio_windows") or [],
+        "retained_dialogue": dialogue,
+        "source_bound_recheck": plan.get("caption_source_bound_recheck") or {},
+        "warnings": ["caption timeline was staged from the persisted source-bound plan"],
+    })
+    return target
+
+
+def _require_dialogue_and_captions(plan: dict, options: dict, captions_ass: Path | None,
+                                   captions_timeline: Path | None = None):
     mode = options.get("audio_mode")
     dialogue = plan.get("retained_dialogue_timeline") or {}
     if mode in {"dialogue_intro_music", "music_key_dialogue", "dialogue_music"} and (not dialogue.get("words") or not dialogue.get("windows")):
         raise ValueError("No retained dialogue was found. Choose another focus or explicitly select Music Only.")
     if mode != "music_only" and options.get("caption_mode") != "off":
-        caption_data = _json_read(captions_ass.with_name("captions-timeline.json"), {}) if captions_ass else {}
+        timeline = captions_timeline or (captions_ass.with_name("captions-timeline.json") if captions_ass else None)
+        caption_data = _json_read(timeline, {}) if timeline else {}
         intentionally_empty = _intentional_empty_caption_display(plan, options, caption_data, captions_ass)
         if not dialogue.get("words") or (not cinematic_contract.ass_dialogue_count(captions_ass) and not intentionally_empty):
             raise ValueError("Requested subtitles are missing: no recognized dialogue or ASS Dialogue events.")
@@ -10807,7 +10917,8 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
     source_has_audio = bool(source_info.get("has_audio"))
     selected_audio = _selected_audio_stream(source_info, options)
     audio_ordinal = int((selected_audio or {}).get("audio_ordinal") or 0)
-    _require_dialogue_and_captions(plan, options, captions_ass)
+    caption_timeline_path = _stage_render_caption_timeline(plan, options, captions_ass, output)
+    _require_dialogue_and_captions(plan, options, captions_ass, caption_timeline_path)
     planned_duration = float(plan.get("total_duration") or 0)
     active_speaker_plan = bool(plan.get("active_speaker_vertical_required") or
                                _is_active_speaker_vertical_story(options))
@@ -10847,6 +10958,15 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
     visual_profile = visual_editing.profile_for_plan(plan, options) if story_visual_contract else None
     finishing_v11 = bool(visual_profile and visual_profile["version"] == visual_finishing.POLICY)
     impact_index = visual_finishing.choose_impact(plan, visual_profile, options) if finishing_v11 else None
+    climax_montage = (visual_finishing.choose_climax_montage(plan, options)
+                      if finishing_v11 else {"version": visual_finishing.CLIMAX_MONTAGE_VERSION,
+                                             "status": "NOT_APPLICABLE", "segment_indices": [],
+                                             "music_sync": "NOT_PROVEN"})
+    if (finishing_v11 and climax_montage.get("status") == "ELIGIBLE_EXISTING_SEQUENCE" and
+            impact_index is None and options.get("effect_transitions")):
+        # Reuse the existing V1.1 impact filter on the final source-bound cut;
+        # the montage selector never inserts or repeats a segment.
+        impact_index = climax_montage["segment_indices"][-1]
     if impact_index is not None:
         impact_segment = segments[impact_index]
         if ((plan.get("retained_dialogue_timeline") or {}).get("all_source_audio") or
@@ -10995,7 +11115,9 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
                 render_trajectory, source_in=float(seg.get("source_in") or 0), playback_speed=speed)
                     if render_trajectory else static_crop)
             if render_trajectory and not filter_script_supported:
-                dynamic_crop_replacements.append((crop, static_crop, i))
+                dynamic_crop_replacements.append((crop, static_crop, i, render_trajectory,
+                                                  float(seg.get("source_in") or 0), speed,
+                                                  source_info["width"], source_info["height"]))
         crop_mode = ("speaker_vertical" if active_speaker_plan else
                      "adaptive_foreground" if adaptive_foreground else
                      "letterbox_safe" if safe_letterbox else
@@ -11035,6 +11157,8 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
                                                        if cinematic_story_plan else anchor_class != "context_face"),
                                   "active_speaker_required": active_speaker_plan,
                                   "visual_subject_role": seg.get("visual_subject_role"),
+                                  "narrative_focus": visual_editing.narrative_focus(seg),
+                                  "framing_policy": visual_editing.framing_policy(seg),
                                   "visual_subject_evidence": seg.get("visual_subject_evidence"),
                                   "speaker_id": crop_meta.get("speaker_id") or saved_anchor.get("speaker_id"),
                                  "face_track_id": crop_meta.get("face_track_id") or saved_anchor.get("face_track_id"),
@@ -11250,28 +11374,70 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
         filters.append(f"[{audio}]{light_uniquization.audio_filter(light_profile)}[light_program_audio]")
         audio = "light_program_audio"
     filter_graph = ";".join(filters)
-    # On FFmpeg builds without the script option, reduce the existing
-    # source-bound crop trajectory before dropping the new optional visual
-    # unit.  A static anchor is already checked against the optional punch-in
-    # reserve, so this preserves V1.1 finishing whenever the shorter graph
-    # fits.  Only the optional unit is removed as a last resort.
-    if (not filter_script_supported and dynamic_crop_replacements and
-            not _inline_filter_graph_fits(cmd + ["-filter_complex"], filter_graph)):
-        for dynamic_crop, static_crop, segment_index in dynamic_crop_replacements:
-            filter_graph = filter_graph.replace(dynamic_crop, static_crop, 1)
-            row = crop_diagnostics[segment_index]
-            row["inline_trajectory_points"] = 0
-            row["full_trajectory_points"] = len(row.get("trajectory") or [])
-            row["inline_trajectory_reduced_for_command_line"] = True
-            row["inline_trajectory_render_mode"] = "static_safe_anchor"
-            row["trajectory_applied"] = False
-        crop_diagnostics_note = "inline graph exceeded Windows command-line budget; static anchors retained"
+    graph_input = "runtime_verified_file" if filter_script_supported else "inline_command_line"
+    if not filter_script_supported:
+        graph_fits = _inline_filter_graph_fits(cmd + ["-filter_complex"], filter_graph)
+        # Optional finishing is the lowest-priority degradation.  Preserve
+        # the source-bound crop trajectory whenever a shorter graph permits it.
+        if not graph_fits and optional_visual_replacements:
+            reduced_graph = visual_editing.drop_inline_effects(
+                filter_graph, optional_visual_replacements, effects_rows, light_video)
+            if reduced_graph != filter_graph:
+                filter_graph = reduced_graph
+                graph_fits = _inline_filter_graph_fits(cmd + ["-filter_complex"], filter_graph)
+        if not graph_fits and dynamic_crop_replacements:
+            # First try fewer dynamic keyframes.  The interpolation is checked
+            # against every full sampled subject box; no blind average anchor.
+            for dynamic_crop, static_crop, segment_index, render_points, source_in, speed, width, height in dynamic_crop_replacements:
+                if graph_fits:
+                    break
+                row = crop_diagnostics[segment_index]
+                full_points = row.get("trajectory") or []
+                current_crop = dynamic_crop
+                for maximum in (3, 2):
+                    reduced_points = _trajectory_for_render(full_points, maximum=maximum)
+                    if len(reduced_points) >= len(render_points) or not _reduced_trajectory_is_safe(
+                            full_points, reduced_points, width, height):
+                        continue
+                    reduced_crop = cinematic_contract.crop_filter_trajectory(
+                        reduced_points, source_in=source_in, playback_speed=speed)
+                    filter_graph = filter_graph.replace(current_crop, reduced_crop, 1)
+                    current_crop = reduced_crop
+                    row["inline_trajectory_points"] = len(reduced_points)
+                    row["full_trajectory_points"] = len(full_points)
+                    row["inline_trajectory_reduced_for_command_line"] = True
+                    row["inline_trajectory_render_mode"] = f"reduced_dynamic_{len(reduced_points)}"
+                    row["trajectory_applied"] = True
+                    graph_fits = _inline_filter_graph_fits(cmd + ["-filter_complex"], filter_graph)
+                    break
+                if graph_fits:
+                    continue
+                # A static anchor is acceptable only after containment of the
+                # complete measured trajectory has been proven explicitly.
+                if cinematic_contract.static_crop_safe(
+                        full_points, row.get("center_x"), row.get("center_y"), width, height):
+                    filter_graph = filter_graph.replace(current_crop, static_crop, 1)
+                    row["inline_trajectory_points"] = 0
+                    row["full_trajectory_points"] = len(full_points)
+                    row["inline_trajectory_reduced_for_command_line"] = True
+                    row["inline_trajectory_render_mode"] = "static_safe_anchor"
+                    row["trajectory_applied"] = False
+                    graph_fits = _inline_filter_graph_fits(cmd + ["-filter_complex"], filter_graph)
+            if not graph_fits:
+                raise RuntimeError("FFmpeg command-line graph exceeded Windows limit and no subject-safe trajectory reduction was proven")
+        crop_diagnostics_note = ("inline graph fallback: optional effects dropped before subject-safe trajectory reduction"
+                                 if not _inline_filter_graph_fits(cmd + ["-filter_complex"], filter_graph)
+                                 else "inline graph applied after subject-safe fallback policy")
     else:
-        crop_diagnostics_note = "inline trajectory applied"
-    if (not filter_script_supported and optional_visual_replacements and
-            not _inline_filter_graph_fits(cmd + ["-filter_complex"], filter_graph)):
-        filter_graph = visual_editing.drop_inline_effects(
-            filter_graph, optional_visual_replacements, effects_rows, light_video)
+        for row in crop_diagnostics:
+            trajectory = row.get("trajectory") or []
+            if row.get("mode") == "crop_dynamic" and trajectory:
+                row["inline_trajectory_points"] = min(4, len(trajectory))
+                row["full_trajectory_points"] = len(trajectory)
+                row["inline_trajectory_reduced_for_command_line"] = len(trajectory) > 4
+                row["inline_trajectory_render_mode"] = "file_dynamic"
+                row["trajectory_applied"] = True
+        crop_diagnostics_note = "runtime-verified graph file via -/filter_complex; dynamic trajectories preserved"
     (output.parent / "render-filter-graph.txt").write_text(filter_graph, encoding="utf-8")
     # Keep the filter graph out of the Windows command line. Full-source
     # Active Speaker plans can contain hundreds of source-bound segments;
@@ -11279,7 +11445,7 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
     # 206. The persisted graph is the exact same bytes used by FFmpeg.
     filter_graph_path = output.parent / "render-filter-graph.txt"
     if filter_script_supported:
-        cmd += ["-filter_complex_script", str(filter_graph_path.resolve())]
+        cmd += ["-/filter_complex", str(filter_graph_path.resolve())]
     else:
         # Older system FFmpeg builds used by the local regression harness do
         # not expose the graph-file option. Their fixtures are intentionally
@@ -11304,6 +11470,7 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
                        "forbidden_render_modes": (["letterbox_safe", "adaptive_foreground", "blur_background", "pad", "horizontal_passthrough"]
                                                      if active_speaker_plan or cinematic_story_plan else []),
                        "visual_subject_roles": sorted(STORY_VISUAL_SUBJECT_ROLES) if story_visual_contract else [],
+                       "climax_montage": climax_montage,
                        "output_trim": round(planned_duration, 3),
                        "crop_diagnostics": crop_diagnostics,
                        "audio_selection": selected_audio,
@@ -11328,6 +11495,7 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
         "rows": effects_rows, "random_distortions": False, "subtitle_filter_isolated": True,
         "visual_editing_profile": visual_profile,
         "semantic_impact_segment_index": impact_index,
+        "climax_montage": climax_montage,
         "visual_editing_evidence": "PLANNED_FILTER_GRAPH_NOT_ARTISTIC_ACCEPTANCE" if visual_profile else "LEGACY",
         "light_uniquization": {**light_profile, "audio_applied": bool(audio)},
         "quality_policy": {"micro_zoom": "only_with_saved_or_measured_strict_crop",

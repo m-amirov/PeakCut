@@ -12,6 +12,7 @@ from . import visual_finishing
 VERSION = "reference-visual-v1"
 LEGACY = "legacy"
 REFERENCE_STATUS = "REFERENCE_SAMPLE_OBSERVED_PARAMETERS_UNCALIBRATED"
+NARRATIVE_FOCUS_VERSION = "narrative-focus-v1"
 
 # Maximum grade deltas and punch-in amplitude at 100% intensity.
 # These intentionally preserve highlight/shadow detail better than strong LUTs.
@@ -38,6 +39,37 @@ def _number(value):
 def _level(options):
     v = _number(options.get("effects_intensity_percent"))
     return min(1.0, max(0.0, (v or 0.0) / 100.0))
+
+
+def narrative_focus(segment):
+    """Map existing semantic evidence to a bounded framing intent."""
+    role = str(segment.get("visual_subject_role") or "").strip().lower()
+    visual_role = str(segment.get("visual_role") or segment.get("phase") or "").strip().lower()
+    if role == "action_or_object":
+        return "payoff" if visual_role in {"climax", "payoff", "resolution"} else "reveal"
+    if role == "listener_reaction":
+        return "reaction"
+    if role == "speaking_subject":
+        return "dialogue"
+    if visual_role in {"climax", "payoff", "resolution"}:
+        return "payoff"
+    if visual_role in {"build", "escalation"}:
+        return "dialogue"
+    return "setup"
+
+
+def framing_policy(segment):
+    """Describe shot scale and whether camera motion has an editorial cue."""
+    focus = narrative_focus(segment)
+    return {
+        "version": NARRATIVE_FOCUS_VERSION,
+        "focus": focus,
+        "scale": {"setup": "context", "dialogue": "natural", "reaction": "close",
+                   "reveal": "emphasis", "payoff": "expressive_safe"}[focus],
+        "camera_motion": ("allowed_only_with_measured_containment"
+                          if focus in {"reaction", "reveal", "payoff"}
+                          else "off_without_measured_necessity"),
+    }
 
 
 def profile_for_plan(plan, options):
@@ -82,6 +114,8 @@ def segment_grade(profile, options, segment):
     # Keep speaking faces and narrative context more natural.
     role = segment.get("visual_subject_role")
     weight = 0.65 if role in {"speaking_subject", "narrative_context"} else 1.0
+    if narrative_focus(segment) == "setup":
+        weight *= 0.85
     level = _level(options) * weight
     return 1 + contrast * level, 1 + saturation * level, brightness * level
 
@@ -160,7 +194,9 @@ def _aligned_marker(plan, segment, music_available):
 def segment_effects(profile, plan, segment, options, *, trajectory, render_trajectory,
                     width, height, fps, base_crop_safe, music_available):
     """Return post-crop filters and honest per-segment decisions."""
+    focus_policy = framing_policy(segment)
     row = {"profile": profile["name"], "role": segment.get("visual_subject_role"),
+           "narrative_focus": focus_policy["focus"], "framing_policy": focus_policy,
            "reference_evidence": REFERENCE_STATUS, "planned_filters": [],
            "micro_zoom": "SKIPPED_DISABLED", "music_accents": "SKIPPED_DISABLED"}
     if not profile["enabled"]:
@@ -174,7 +210,8 @@ def segment_effects(profile, plan, segment, options, *, trajectory, render_traje
     if stored_frames is not None and stored_frames >= 1:
         frames = int(stored_frames)
     filters = []
-    if options.get("effect_micro_zoom") and options.get("dynamic_zoom"):
+    if (options.get("effect_micro_zoom") and options.get("dynamic_zoom") and
+            focus_policy["focus"] in {"reaction", "reveal", "payoff"}):
         amplitude = _STYLES[profile["name"]][3] * level
         if profile["name"] == "neutral" and role != "listener_reaction":
             amplitude *= 0.5
@@ -196,6 +233,8 @@ def segment_effects(profile, plan, segment, options, *, trajectory, render_traje
             row["micro_zoom"] = "PLANNED_SAMPLED_RESERVE"
             row["planned_filters"].append("smooth_punch_in")
             row["zoom_max"] = round(1 + amplitude, 4)
+    elif options.get("effect_micro_zoom") and options.get("dynamic_zoom"):
+        row["micro_zoom"] = "SKIPPED_NARRATIVE_FOCUS_NO_CAMERA_MOTION"
     if options.get("effect_music_accents") and profile["version"] != visual_finishing.POLICY:
         if (profile["name"] in {"aura_phonk", "action_hype"} and role == "action_or_object"
                 and not segment.get("required_dialogue_unit_ids")

@@ -9,6 +9,7 @@ import math
 
 POLICY = "reference-visual-v1.1"
 EVIDENCE = "FOUR_REFERENCE_MP4S_OBSERVED_SOURCE_MATCHED_CALIBRATION_NOT_RUN"
+CLIMAX_MONTAGE_VERSION = "climax-montage-v1"
 PEAK_ROLES = {"climax", "payoff", "resolution"}
 # Cool shadow / warm highlight bias; deliberately not fitted to output luma.
 _PALETTE = {
@@ -88,6 +89,72 @@ def choose_impact(plan, profile, options):
                   if isinstance(s, dict) and _eligible_impact(plan, s)]
     return max(candidates, key=lambda x: ({"payoff": 3, "climax": 2, "resolution": 1}[x[1]["visual_role"]],
                                            number(x[1]["timeline_in"]), x[0]))[0] if candidates else None
+
+
+def choose_climax_montage(plan, options):
+    """Select an existing, source-bound ending sequence; never invent shots.
+
+    The feature is opt-in.  A selected sequence is only a plan annotation: the
+    renderer keeps the existing intervals and cuts, so no frame, dialogue unit
+    or audio clock is duplicated or shortened.
+    """
+    if not bool(options.get("climax_montage_enabled")):
+        return {"version": CLIMAX_MONTAGE_VERSION, "status": "DISABLED",
+                "segment_indices": [], "music_sync": "NOT_PROVEN"}
+    segments = plan.get("segments") or []
+    total = number(plan.get("total_duration"))
+    if total is None or total < 1:
+        return {"version": CLIMAX_MONTAGE_VERSION, "status": "NO_ELIGIBLE_SOURCE_SEQUENCE",
+                "segment_indices": [], "music_sync": "NOT_PROVEN"}
+    candidates = []
+    for index, segment in enumerate(segments):
+        if not isinstance(segment, dict) or segment.get("visual_role") not in PEAK_ROLES:
+            continue
+        evidence = segment.get("visual_subject_evidence")
+        if (segment.get("visual_subject_role") not in {"action_or_object", "listener_reaction"} or
+                not isinstance(evidence, dict) or evidence.get("dialogue_active") is not False or
+                segment.get("required_dialogue_unit_ids")):
+            continue
+        start, end, source_start, source_end = map(number, (segment.get("timeline_in"),
+                                                             segment.get("timeline_out"),
+                                                             segment.get("source_in"),
+                                                             segment.get("source_out")))
+        if (None in (start, end, source_start, source_end) or start < total * .60 or
+                end <= start or end - start < .25 or source_end <= source_start):
+            continue
+        candidates.append((index, segment, start, end))
+    # Only use a short late run from one existing scene/event.  This prevents
+    # unrelated late shots from being presented as a climax montage.
+    groups = []
+    for item in candidates:
+        index, segment, start, end = item
+        # Source scene is the stable relation for dialogue gaps and object
+        # inserts; event IDs may legitimately differ between adjacent shots.
+        related = str(segment.get("source_id") or segment.get("event_id") or "").split("::", 1)[0]
+        if groups and groups[-1]["related"] == related and index == groups[-1]["last_index"] + 1 and start <= groups[-1]["end"] + .08:
+            groups[-1]["items"].append(item)
+            groups[-1]["last_index"] = index
+            groups[-1]["end"] = end
+        else:
+            groups.append({"related": related, "items": [item], "last_index": index, "end": end})
+    eligible = []
+    for group in groups:
+        items = group["items"]
+        duration = group["end"] - items[0][2]
+        source_ids = [str(item[1].get("source_id") or "") for item in items]
+        if (len(items) >= 2 and 2.0 <= duration <= 5.0 and len(source_ids) == len(set(source_ids))):
+            eligible.append((items, duration))
+    if not eligible:
+        return {"version": CLIMAX_MONTAGE_VERSION, "status": "NO_ELIGIBLE_SOURCE_SEQUENCE",
+                "segment_indices": [], "music_sync": "NOT_PROVEN",
+                "reason": "late related non-dialogue source intervals did not form a unique 2-5 second run"}
+    items, duration = max(eligible, key=lambda pair: (pair[0][-1][2], pair[1]))
+    return {"version": CLIMAX_MONTAGE_VERSION, "status": "ELIGIBLE_EXISTING_SEQUENCE",
+            "segment_indices": [item[0] for item in items],
+            "source_ids": [str(item[1].get("source_id") or "") for item in items],
+            "timeline_in": round(items[0][2], 6), "timeline_out": round(items[-1][3], 6),
+            "duration": round(duration, 6), "music_sync": "NOT_PROVEN",
+            "effect_contract": "reuse_v1.1_effects_only", "source_contract": "existing_unique_source_intervals"}
 
 
 def finishing(profile, options, segment, grade, *, index, impact_index, music_aligned=False):

@@ -393,7 +393,7 @@ def hook_font(text, requested):
 
 
 def build_ass(words, start, end, hook, style_name, highlight, hook_y, cap_y, note="", info=None, show_hook=True, hook_look=None,
-              script="") -> str:
+              script="", ru_group_words=None, ru_group_chars=None) -> str:
     """style_name: a template's caption settings (dict), or one of the old style names. script: "ur" or "hi" when the
     captions are in Urdu or Hindi script."""
     st = _cap_style(style_name)
@@ -433,7 +433,12 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     for i, w in enumerate(inside[:-1]):
         w["e"] = max(w["s"], min(w["e"], inside[i + 1]["s"]))
     # Russian dialogue needs slightly more room than short highlight captions.
-    groups = _groups(inside, max(st["per"], 5), max_chars=28) if script == "ru" else _groups(inside, st["per"])
+    if script == "ru":
+        per = max(st["per"], 5) if ru_group_words is None else max(1, min(5, int(ru_group_words)))
+        max_chars = 28 if ru_group_chars is None else max(16, min(28, int(ru_group_chars)))
+        groups = _groups(inside, per, max_chars=max_chars)
+    else:
+        groups = _groups(inside, st["per"])
     if script in SCRIPT_FONTS:                           # a whole line at a time: the word being said in its colour
         for gi, g in enumerate(groups):
             g_start = max(0.0, g[0]["s"] - start)

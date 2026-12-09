@@ -24,7 +24,7 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 
-from . import ai_budget, audience_discovery, config, ctx, load, media
+from . import ai_budget, audience_discovery, config, ctx, load, media, editing_profile
 from . import (cinematic_contract, cinematic_stage6c, cinematic_stage6d, cinematic_stage6e,
                cinematic_ai, cinematic_audio, cinematic_recovery, cinematic_stage6f, cinematic_finishing,
                cinematic_active_speaker, speech_activity, speech_index, speech_vad, light_uniquization, caption_display)
@@ -161,6 +161,7 @@ DEFAULT_OPTIONS = {
     # Internal display-policy marker.  New public Story options preserve the
     # recognized profanity; historical saved options keep the old filter.
     "caption_display_policy": "legacy_censored",
+    "profile_editing_policy": editing_profile.LEGACY_POLICY,
     "caption_style": "cinematic",
     "caption_language": "ru",
     "caption_size": 104,
@@ -850,6 +851,7 @@ def story_product_options(options: dict | None) -> dict:
         "ducking_release_ms": raw.get("ducking_release_ms", 350),
         "caption_mode": "all_dialogue", "caption_language": "ru",
         "caption_display_policy": str(raw.get("caption_display_policy") or "story_preserve_profanity").strip().lower(),
+        "profile_editing_policy": str(raw.get("profile_editing_policy") or editing_profile.AUTO_POLICY).strip().lower(),
         "publication_metadata": {"enabled": True}, "export_metadata": {"language": "ru"},
     })
     return choice
@@ -868,7 +870,8 @@ def normalize_options(options: dict | None) -> dict:
         # story_product_options() with the explicit preserve marker.
         policy = raw.get("caption_display_policy") or "legacy_censored"
         raw = story_product_options({**raw, "duration_mode": "fixed" if legacy_story else raw.get("duration_mode"),
-                                     "caption_display_policy": policy})
+                                     "caption_display_policy": policy,
+                                     "profile_editing_policy": raw.get("profile_editing_policy") or editing_profile.LEGACY_POLICY})
         raw["audio_track_index"] = ordinal
     out = dict(DEFAULT_OPTIONS)
     out.update({k: raw[k] for k in DEFAULT_OPTIONS if k in raw})
@@ -1008,6 +1011,9 @@ def normalize_options(options: dict | None) -> dict:
     out["caption_mode"] = str(out.get("caption_mode") or "off").lower()
     if out["caption_mode"] not in CAPTION_MODES:
         raise ValueError("Choose a supported cinematic caption mode.")
+    out["profile_editing_policy"] = str(out.get("profile_editing_policy") or editing_profile.LEGACY_POLICY).strip().lower()
+    if out["profile_editing_policy"] not in {editing_profile.LEGACY_POLICY, editing_profile.AUTO_POLICY}:
+        raise ValueError("Choose a supported profile editing policy.")
     out["caption_display_policy"] = str(out.get("caption_display_policy") or "legacy_censored").strip().lower()
     if out["caption_display_policy"] not in {"legacy_censored", "story_preserve_profanity"}:
         raise ValueError("Choose a supported caption display policy.")
@@ -7292,8 +7298,13 @@ def make_plan(source: Path, source_info: dict, scenes: list[dict], options: dict
         raise InsufficientSuitableFootage("Cinematic Story requires a source-bound dialogue event index.",
                                           diagnostics={"reason": "missing_event_index"})
     if events:
-        return _make_semantic_plan(source, source_info, scenes, events, options, music, music_analysis, reason, warnings,
+        plan = _make_semantic_plan(source, source_info, scenes, events, options, music, music_analysis, reason, warnings,
                                    ai_notes, cancel=cancel, progress=progress, search_limits=search_limits, job=job)
+        # Bind finishing to the actual selected story, after any solver fallback.
+        profile = editing_profile.build_profile(plan, options, audience_discovery.assess_dialogue)
+        if profile is not None:
+            plan["editing_profile"] = profile
+        return plan
     duration = float(options["duration"])
     usable = [dict(s) for s in scenes if not s.get("excluded") and float(s.get("duration") or 0) >= 0.65]
     if not usable:
@@ -8373,8 +8384,9 @@ def prepare_captions(job: dict, source: Path, plan: dict, options: dict, existin
         from . import render as caption_render
         caption_render.install_fonts()
         ass = caption_render.build_ass(remapped, 0.0, float(plan.get("total_duration") or 0), "", _caption_style(options),
-                                       [x["w"] for x in remapped if len(str(x["w"])) >= 6][:3], 300, _caption_y(options.get("caption_position")),
-                                       show_hook=False, script="ru" if options.get("caption_language") == "ru" else "")
+                                       editing_profile.caption_highlights(remapped, plan), 300, _caption_y(options.get("caption_position")),
+                                       show_hook=False, script="ru" if options.get("caption_language") == "ru" else "",
+                                       **editing_profile.caption_grouping(plan))
     except Exception as e:  # noqa: BLE001
         warnings.append(f"Caption ASS generation failed: {str(e)[:160]}")
         ass = ""
@@ -10218,8 +10230,9 @@ def _music_filter(plan: dict, options: dict, music_index: int, planned_duration:
     content_duration = max(0.01, planned_duration - delay)
     chain = f"[{music_index}:a]{cinematic_contract.canonical_audio()},atrim=duration={content_duration:.3f}"
     ducking = _ducking_volume_expression(plan, options)
-    chain += (f",afade=t=in:st=0:d={min(0.35, content_duration):.3f},"
-              f"afade=t=out:st={max(0.0, content_duration - 0.5):.3f}:d={min(0.5, content_duration):.3f}"
+    fade_in, fade_out = editing_profile.music_fades(plan)
+    chain += (f",afade=t=in:st=0:d={min(fade_in, content_duration):.3f},"
+              f"afade=t=out:st={max(0.0, content_duration - fade_out):.3f}:d={min(fade_out, content_duration):.3f}"
               + (f",adelay={int(round(delay * 1000))}:all=1" if delay > 0.0 else "") +
               f",atrim=duration={planned_duration:.3f},"
               "aresample=192000,aformat=sample_fmts=dbl:sample_rates=192000:channel_layouts=stereo,"
@@ -11630,6 +11643,8 @@ def public_job(job: dict) -> dict:
         out["edit_concept"] = plan.get("semantic_concept", "")
         out["target_character"] = plan.get("target_character", "")
         out["pacing_profile"] = plan.get("pacing_profile", {})
+        if isinstance(plan.get("editing_profile"), dict):
+            out["editing_profile"] = plan["editing_profile"]
     cached_summary = error_data.get("duration_summary") if isinstance(error_data, dict) and isinstance(error_data.get("duration_summary"), dict) else None
     active_without_plan = job.get("status") in {"queued", "running", "interrupted", "cancelled"} and not plan
     out["duration_summary"] = _duration_summary(job, plan, gate) if active_without_plan or not cached_summary else cached_summary
@@ -11916,9 +11931,10 @@ def rerender(uid: str, jid: str, changes: dict | None = None) -> dict:
                 from . import render as caption_render
                 caption_render.install_fonts()
                 ass = caption_render.build_ass(timeline_words, 0.0, float(plan.get("total_duration") or 0), "", _caption_style(job["effective_options"]),
-                                               [x["w"] for x in timeline_words if len(str(x["w"])) >= 6][:3], 300,
+                                               editing_profile.caption_highlights(timeline_words, plan), 300,
                                                _caption_y(job["effective_options"].get("caption_position")), show_hook=False,
-                                               script="ru" if job["effective_options"].get("caption_language") == "ru" else "")
+                                               script="ru" if job["effective_options"].get("caption_language") == "ru" else "",
+                                               **editing_profile.caption_grouping(plan))
                 _job_file(job, "captions.ass").write_text(ass, encoding="utf-8")
                 _write_captions_srt(_job_file(job, "captions.srt"), timeline_words)
                 timeline["mode"] = job["effective_options"].get("caption_mode")
@@ -14904,9 +14920,10 @@ def _run_job(job: dict):
                 display_words = _clean_caption_display_words(
                     _caption_words_for_mode(saved_dialogue["words"], plan, options), options)
                 ass = caption_render.build_ass(display_words, 0.0, float(plan.get("total_duration") or 0), "",
-                    _caption_style(options), [x["w"] for x in display_words if len(str(x["w"])) >= 6][:3],
+                    _caption_style(options), editing_profile.caption_highlights(display_words, plan),
                     300, _caption_y(options.get("caption_position")), show_hook=False,
-                    script="ru" if options.get("caption_language") == "ru" else "")
+                    script="ru" if options.get("caption_language") == "ru" else "",
+                    **editing_profile.caption_grouping(plan))
                 _job_file(job, "captions.ass").write_text(ass, encoding="utf-8")
                 _write_captions_srt(_job_file(job, "captions.srt"), display_words)
                 caption_data.update(words=display_words, display_filter_version=_caption_display_version(options))

@@ -18,7 +18,7 @@ class SignatureV21RenderTests(unittest.TestCase):
         font = ImageFont.truetype(str(font_path), 200)
         measure = lambda text, size: font.getlength(text) * size / 200
         words = [{"w": "Придётся", "s": .2, "e": .65},
-                 {"w": "уйти", "s": .8, "e": 1.4}]
+                 {"w": "моё", "s": .8, "e": 1.4}]
         ass = sig.build_ass(words, 2, measure)
         with tempfile.TemporaryDirectory(prefix="peakcut-sig21-") as directory:
             root = Path(directory)
@@ -27,8 +27,8 @@ class SignatureV21RenderTests(unittest.TestCase):
             (root / "captions.ass").write_text(ass, encoding="utf-8")
             result = subprocess.run(
                 ["ffmpeg", "-v", "verbose", "-f", "lavfi", "-i", "color=black:s=1080x1920:r=30:d=1.5",
-                 "-vf", "ass=filename=captions.ass:fontsdir=fonts,select='eq(n,3)+eq(n,18)+eq(n,36)',format=gray",
-                 "-vsync", "0", "-threads", "1", "-f", "rawvideo", "-pix_fmt", "gray", "pipe:1"],
+                "-vf", "ass=filename=captions.ass:fontsdir=fonts,select='eq(n,3)+eq(n,18)+eq(n,36)',format=gray",
+                "-fps_mode", "passthrough", "-threads", "1", "-f", "rawvideo", "-pix_fmt", "gray", "pipe:1"],
                 cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60, check=True)
         self.assertIn("Montserrat-Black", result.stderr.decode("utf-8", errors="replace"))
         self.assertEqual(len(result.stdout), 3 * 1080 * 1920)

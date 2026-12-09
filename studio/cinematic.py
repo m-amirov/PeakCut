@@ -10799,6 +10799,7 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
     effects_rows = []
     filter_script_supported = _ffmpeg_supports_filter_complex_script()
     dynamic_crop_replacements = []
+    optional_visual_replacements = []
     # Keep the legacy shot-only renderer compatible with persisted/test plans
     # that predate the source-bound Story visual contract.  New semantic Story
     # plans carry dialogue/role provenance and are held to the no-fallback
@@ -10843,6 +10844,8 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
                 scale = f"scale=1080*{zoom:.4f}:1920*{zoom:.4f}:force_original_aspect_ratio=increase:flags=lanczos"
         else:
             scale = "scale=1080:1920:force_original_aspect_ratio=increase:flags=lanczos"
+        if visual_profile is not None:
+            scale = "scale=1080:1920:force_original_aspect_ratio=increase:force_divisible_by=2:flags=lanczos"
         center_x = float(crop_meta.get("center_x") or 0.5)
         center_y = float(crop_meta.get("center_y") or 0.5)
         if active_speaker_plan and str(crop_meta.get("mode") or "") in {"letterbox_safe", "adaptive_foreground"}:
@@ -11010,13 +11013,15 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
             new_graph, visual_row = visual_editing.segment_effects(
                 visual_profile, plan, seg, options, trajectory=trajectory,
                 render_trajectory=render_trajectory, width=source_info["width"], height=source_info["height"],
-                fps=FPS, base_crop_safe=bool(render_trajectory and filter_script_supported
+                fps=FPS, base_crop_safe=bool(render_trajectory and crop_meta.get("zoom_safe", True)
                     and not safe_letterbox and not adaptive_foreground
                     and not crop_details.get("source_letterbox_detected")
                     and cinematic_contract.trajectory_crop_safe(trajectory, source_info["width"], source_info["height"])),
                 music_available=music_path is not None)
             if visual_profile["enabled"]:
                 effect_graph = ",".join(f for f in (effect_graph, new_graph) if f != "null") or "null"
+                if new_graph != "null":
+                    optional_visual_replacements.append((i, new_graph))
             else:
                 effect_graph = "null"
                 effect_row["applied"] = []
@@ -11184,6 +11189,25 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
         filters.append(f"[{audio}]{light_uniquization.audio_filter(light_profile)}[light_program_audio]")
         audio = "light_program_audio"
     filter_graph = ";".join(filters)
+    # On FFmpeg builds without the script option, drop optional post-crop
+    # filters before ever reducing an existing source-bound crop trajectory.
+    # This also ensures a punch-in cannot survive a static-crop fallback.
+    if (not filter_script_supported and optional_visual_replacements and
+            not _inline_filter_graph_fits(cmd + ["-filter_complex"], filter_graph)):
+        for segment_index, optional_graph in optional_visual_replacements:
+            suffix = f",{light_video},setsar=1[v{segment_index}]"
+            original = f",{optional_graph}{suffix}"
+            if original not in filter_graph:
+                continue
+            filter_graph = filter_graph.replace(original, suffix, 1)
+            row = effects_rows[segment_index]
+            visual = row["visual_editing"]
+            visual["planned_filters"] = []
+            visual.pop("zoom_max", None)
+            visual.pop("music_marker_evidence", None)
+            for key in ("micro_zoom", "music_accents"):
+                if str(visual.get(key, "")).startswith("PLANNED_"):
+                    visual[key] = row[key] = "SKIPPED_INLINE_GRAPH_BUDGET"
     if (not filter_script_supported and dynamic_crop_replacements and
             not _inline_filter_graph_fits(cmd + ["-filter_complex"], filter_graph)):
         for dynamic_crop, static_crop, segment_index in dynamic_crop_replacements:

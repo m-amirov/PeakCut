@@ -25,7 +25,7 @@ import numpy as np
 import soundfile as sf
 
 from . import ai_budget, audience_discovery, config, ctx, load, media, story_ranking, editing_profile, signature_captions
-from . import narrative_pacing, signature_captions_v2, signature_captions_v21
+from . import narrative_pacing, signature_captions_v2, signature_captions_v21, publishing_intelligence
 from . import (cinematic_contract, cinematic_stage6c, cinematic_stage6d, cinematic_stage6e,
                cinematic_ai, cinematic_audio, cinematic_recovery, cinematic_stage6f, cinematic_finishing,
                cinematic_active_speaker, speech_activity, speech_index, speech_vad, light_uniquization, caption_display)
@@ -855,7 +855,10 @@ def story_product_options(options: dict | None) -> dict:
         "caption_display_policy": str(raw.get("caption_display_policy") or "story_preserve_profanity").strip().lower(),
         "caption_render_policy": str(raw.get("caption_render_policy") or signature_captions_v21.VERSION).strip().lower(),
         "profile_editing_policy": str(raw.get("profile_editing_policy") or editing_profile.PACING_POLICY).strip().lower(),
-        "publication_metadata": {"enabled": True}, "export_metadata": {"language": "ru"},
+        "publication_metadata": {**(raw.get("publication_metadata") if isinstance(raw.get("publication_metadata"), dict) else {}),
+                                 "enabled": (raw.get("publication_metadata") or {}).get("enabled", True)
+                                 if isinstance(raw.get("publication_metadata"), dict) else True},
+        "export_metadata": {"language": "ru"},
     })
     return choice
 
@@ -11516,8 +11519,11 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
             source={**source_info, "name": source.name}, source_sha256=str(plan.get("source_sha256") or "NOT_RECORDED"),
             music={"track_id": plan.get("track_id") or options.get("music_track_id") or ""},
             license_data=plan.get("license") or {}, external_director=plan.get("external_director")))
-        _json_write(output.parent / "publication-metadata.json", cinematic_finishing.publication_package(
-            metadata=requested_metadata, plan=plan, license_data=plan.get("license") or {}, output_name=output.name))
+        # New Story packages must be bound to the successfully promoted final
+        # result, not a render candidate that may still fail the Quality Gate.
+        if options.get("product_profile") != STORY_PRODUCT_PROFILE:
+            _json_write(output.parent / "publication-metadata.json", cinematic_finishing.publication_package(
+                metadata=requested_metadata, plan=plan, license_data=plan.get("license") or {}, output_name=output.name))
         foreground_pixels = _foreground_pixel_verification(candidate, plan, crop_diagnostics)
         for item in foreground_pixels.get("segments") or []:
             index = int(item.get("segment_index") or 0)
@@ -11871,6 +11877,7 @@ def public_job(job: dict) -> dict:
                               ("effects-report.json", "effects_report"), ("metadata-report.json", "metadata_report"),
                               ("story-candidate-catalog.json", "story_candidate_catalog"),
                               ("source-provenance.json", "source_provenance"), ("publication-metadata.json", "publication_metadata"),
+                              ("publication.txt", "publication_text"), ("publication-cover.jpg", "publication_cover"),
                               ("global-discovery.json", "global_discovery"), ("director-shot-report.json", "director_shot_report"),
                               ("selection-audit.json", "selection_audit"), ("target-material-blocker.json", "target_material_blocker"),
                               ("character-coverage.json", "character_coverage"), ("crop-trajectory.json", "crop_trajectory"),
@@ -11889,8 +11896,16 @@ def public_job(job: dict) -> dict:
                               ("final-mix.wav", "final_mix"),
                               ("render-filter-graph.txt", "render_filter_graph"),
                               ("source-dialogue-excerpts.json", "source_dialogue_excerpts")):
+        if public_name in {"publication_metadata", "publication_text", "publication_cover"} and job.get("status") != "done":
+            continue
         if _job_file(job, name).is_file():
             out["files"][public_name] = f"/media/cinematic/{job['id']}/{name}"
+    if job.get("status") == "done" and out["files"].get("publication_metadata"):
+        package = _json_read(_job_file(job, "publication-metadata.json"), {})
+        if package.get("version") == publishing_intelligence.VERSION:
+            out["publication_draft"] = {key: package.get(key) for key in
+                                        ("title", "description", "hashtags", "pinned_comment", "title_candidates",
+                                         "proposed_thumbnail", "editorial_review")}
     return out
 
 
@@ -14754,6 +14769,32 @@ def _persist_plan_only_reports(job: dict, plan: dict, source_duration: float) ->
     return gate
 
 
+def _prepare_story_publication(job: dict, plan: dict, options: dict, gate: dict):
+    """Publication sidecars are optional and cannot fail a validated render."""
+    if options.get("product_profile") != STORY_PRODUCT_PROFILE:
+        return
+    names = (publishing_intelligence.PACKAGE, publishing_intelligence.TEXT, publishing_intelligence.COVER)
+    try:
+        # A previous package is not evidence about the newly promoted asset.
+        for name in names:
+            _job_file(job, name).unlink(missing_ok=True)
+        if (options.get("publication_metadata") or {}).get("enabled") is False:
+            job["publication_status"] = "DISABLED"
+            return
+        rights = (_json_read(_job_file(job, "license.json"), {}) or {}).get("license") or {}
+        publication = publishing_intelligence.prepare(
+            Path(job["dir"]), plan, options, job, gate, license_data=rights)
+        job["publication_status"] = publication["status"]
+    except Exception as exc:  # noqa: BLE001 - publication preparation is not a render gate
+        job["publication_status"] = "NOT_AVAILABLE"
+        for name in names:
+            try:
+                _job_file(job, name).unlink(missing_ok=True)
+            except OSError:
+                pass
+        print(f"[PeakCut] publication preparation deferred for {job.get('id', '')}: {type(exc).__name__}", flush=True)
+
+
 def _run_job(job: dict):
     uid = job["user"]
     source = Path(job["source_path"])
@@ -15429,6 +15470,7 @@ def _run_job(job: dict):
         if previous_render is not None:
             job["previous_render_path"] = previous_render.relative_to(Path(job["dir"])).as_posix()
         render_candidate = None
+        _prepare_story_publication(job, plan, options, gate)
         _update(job, status="done", stage="Ready", progress=1.0, error="", repeat=False, finished_at=_now())
         _storage_cleanup(job, "success")
     except cinematic_stage6d.SearchCancelled:

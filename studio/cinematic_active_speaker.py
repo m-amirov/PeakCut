@@ -1222,6 +1222,10 @@ def _build_eligibility(source: Path, source_info: dict, speech_ranges: list[tupl
                                    "center_y": round(float(obs["box"]["y"]) + float(obs["box"]["h"]) / 2, 6),
                                    "confidence": obs.get("confidence", 0.0)})
         points = cinematic_stage6c.smooth_subject_trajectory(points) if points else []
+        fitted = cinematic_contract.fit_crop_trajectory(
+            points, int(source_info.get("width") or 0), int(source_info.get("height") or 0))
+        if fitted:
+            points = fitted
         crop_ok = len(points) >= 2 and cinematic_contract.trajectory_crop_safe(
             points, int(source_info.get("width") or 0), int(source_info.get("height") or 0), 1080, 1920)
         face_sizes = [float(point["box"]["h"]) for point in points]
@@ -1372,6 +1376,8 @@ def _extend_row_over_natural_pause(row: dict, unit: dict, track: dict,
            for other in competing_rows):
         return None
     supported, points = _track_supports_interval(track, unit_start, unit_end)
+    if supported:
+        points = cinematic_contract.fit_crop_trajectory(points, width, height) or points
     if not supported or len(points) < 2 or not cinematic_contract.trajectory_crop_safe(
             points, width, height, 1080, 1920):
         return None

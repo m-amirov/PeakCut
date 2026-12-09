@@ -24,7 +24,7 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 
-from . import ai_budget, audience_discovery, config, ctx, load, media, story_ranking, editing_profile, signature_captions, visual_editing, visual_finishing
+from . import ai_budget, audience_discovery, config, ctx, load, media, story_ranking, editing_profile, signature_captions, visual_editing, visual_finishing, music_payoff
 from . import narrative_pacing, signature_captions_v2, signature_captions_v21, publishing_intelligence
 from . import (cinematic_contract, cinematic_stage6c, cinematic_stage6d, cinematic_stage6e,
                cinematic_ai, cinematic_audio, cinematic_recovery, cinematic_stage6f, cinematic_finishing,
@@ -120,6 +120,7 @@ DEFAULT_OPTIONS = {
     "effect_transitions": True,
     # Optional V1.2 ending annotation; it never inserts or repeats source.
     "climax_montage_enabled": False,
+    "sound_design_policy": music_payoff.LEGACY,
     "beat_sync": True,
     "dynamic_zoom": True,
     "color_grading": True,
@@ -860,6 +861,7 @@ def story_product_options(options: dict | None) -> dict:
         "caption_render_policy": str(raw.get("caption_render_policy") or signature_captions_v21.VERSION).strip().lower(),
         "profile_editing_policy": str(raw.get("profile_editing_policy") or editing_profile.PACING_POLICY).strip().lower(),
         "visual_editing_policy": str(raw.get("visual_editing_policy") or visual_finishing.POLICY).strip().lower(),
+        "sound_design_policy": str(raw.get("sound_design_policy") or music_payoff.VERSION).strip().lower(),
         "publication_metadata": {**(raw.get("publication_metadata") if isinstance(raw.get("publication_metadata"), dict) else {}),
                                  "enabled": (raw.get("publication_metadata") or {}).get("enabled", True)
                                  if isinstance(raw.get("publication_metadata"), dict) else True},
@@ -887,7 +889,8 @@ def normalize_options(options: dict | None) -> dict:
                                      "caption_display_policy": policy,
                                      "caption_render_policy": raw.get("caption_render_policy") or signature_captions.LEGACY,
                                      "profile_editing_policy": raw.get("profile_editing_policy") or editing_profile.LEGACY_POLICY,
-                                     "visual_editing_policy": raw.get("visual_editing_policy") or visual_editing.LEGACY})
+                                     "visual_editing_policy": raw.get("visual_editing_policy") or visual_editing.LEGACY,
+                                     "sound_design_policy": raw.get("sound_design_policy") or music_payoff.LEGACY})
         raw["audio_track_index"] = ordinal
     out = dict(DEFAULT_OPTIONS)
     out.update({k: raw[k] for k in DEFAULT_OPTIONS if k in raw})
@@ -1036,6 +1039,9 @@ def normalize_options(options: dict | None) -> dict:
     out["visual_editing_policy"] = str(out.get("visual_editing_policy") or visual_editing.LEGACY).strip().lower()
     if out["visual_editing_policy"] not in {visual_editing.LEGACY, visual_editing.VERSION, visual_finishing.POLICY}:
         raise ValueError("Choose a supported visual editing policy.")
+    out["sound_design_policy"] = str(out.get("sound_design_policy") or music_payoff.LEGACY).strip().lower()
+    if out["sound_design_policy"] not in {music_payoff.LEGACY, music_payoff.VERSION}:
+        raise ValueError("Choose a supported sound design policy.")
     out["caption_display_policy"] = str(out.get("caption_display_policy") or "legacy_censored").strip().lower()
     if out["caption_display_policy"] not in {"legacy_censored", "story_preserve_profanity"}:
         raise ValueError("Choose a supported caption display policy.")
@@ -10471,6 +10477,8 @@ def _music_filter(plan: dict, options: dict, music_index: int, planned_duration:
     content_duration = max(0.01, planned_duration - delay)
     chain = f"[{music_index}:a]{cinematic_contract.canonical_audio()},atrim=duration={content_duration:.3f}"
     ducking = _ducking_volume_expression(plan, options)
+    payoff_gain = (music_payoff.volume_filter(plan.get("_music_payoff_design") or {})
+                   if music_payoff.enabled(plan, options) else "")
     fade_in, fade_out = editing_profile.music_fades(plan)
     chain += (f",afade=t=in:st=0:d={min(fade_in, content_duration):.3f},"
               f"afade=t=out:st={max(0.0, content_duration - fade_out):.3f}:d={min(fade_out, content_duration):.3f}"
@@ -10479,6 +10487,7 @@ def _music_filter(plan: dict, options: dict, music_index: int, planned_duration:
               "aresample=192000,aformat=sample_fmts=dbl:sample_rates=192000:channel_layouts=stereo,"
               "loudnorm=I=-16:TP=-3:print_format=none,"
               f"volume={float(options.get('music_volume_db', -8.0)):.2f}dB," +
+              ("asetpts=N/SR/TB," + payoff_gain + "," if payoff_gain else "") +
               (ducking + "," if ducking else "") +
               "aresample=48000,aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[music]")
     return chain
@@ -10624,6 +10633,15 @@ def _reduced_trajectory_is_safe(full_points: list[dict], reduced_points: list[di
                            for axis in (0, 1))
         checked.append({**row, "center_x": centre[0], "center_y": centre[1]})
     return cinematic_contract.trajectory_crop_safe(checked, source_width, source_height)
+
+
+def _story_render_trajectory(points, width, height):
+    """Use a compact path only when all original measured boxes still fit."""
+    rows = list(points or [])
+    if len(rows) <= 24:
+        return rows
+    compact = _trajectory_for_render(rows, maximum=24)
+    return compact if _reduced_trajectory_is_safe(rows, compact, width, height) else rows
 
 
 def _story_reference_box_for_sampling(crop_meta: dict, story_visual_contract: bool,
@@ -10906,6 +10924,10 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
     duration_errors = validate_duration_contract(plan, music_duration)
     if duration_errors:
         raise ValueError("Invalid duration contract: " + " ".join(duration_errors))
+    # Renderer-local design is derived from the exact selected track. Never
+    # trust a persisted private report or mutate the saved source edit plan.
+    plan = dict(plan)
+    plan.pop("_music_payoff_design", None)
     segments = plan["segments"]
     options = normalize_options(options)
     light_profile = light_uniquization.profile_for_plan(plan, force_mirror=options.get("mirror_video") is True)
@@ -10957,6 +10979,32 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
         if cinematic_story_plan else None)
     visual_profile = visual_editing.profile_for_plan(plan, options) if story_visual_contract else None
     finishing_v11 = bool(visual_profile and visual_profile["version"] == visual_finishing.POLICY)
+    payoff_active = bool(music_path and music_payoff.enabled(plan, options))
+    payoff_design = None
+    measured_accent = ""
+    if payoff_active:
+        if cancel and cancel():
+            raise Cancelled()
+        selected_pcm = None
+        try:
+            # One bounded decode of the selected music window, never the film.
+            selected_pcm = cinematic_audio.samples(
+                music_path, float(plan.get("music_offset") or 0), min(planned_duration, 60.04))
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+            pass  # An optional cue must not block an otherwise renderable clip.
+        if cancel and cancel():
+            raise Cancelled()
+        payoff_design = music_payoff.build(
+            plan, options, selected_pcm, cinematic_audio.SAMPLE_RATE,
+            bounds=music_payoff.frame_bounds(plan, story_segment_frames))
+        del selected_pcm
+        plan["_music_payoff_design"] = payoff_design
+        cue = payoff_design.get("cue")
+        if cue and finishing_v11:
+            cue_index = cue["segment_index"]
+            measured_accent = music_payoff.accent_filter(
+                payoff_design, visual_profile, music_payoff.phase_options(options, segments[cue_index]),
+                segments[cue_index], cue_index)
     impact_index = visual_finishing.choose_impact(plan, visual_profile, options) if finishing_v11 else None
     climax_montage = (visual_finishing.choose_climax_montage(plan, options)
                       if finishing_v11 else {"version": visual_finishing.CLIMAX_MONTAGE_VERSION,
@@ -10976,6 +11024,10 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
                 _segment_dialogue_windows(plan, impact_segment, impact_index,
                                           float(impact_segment.get("playback_speed") or 1.0)))):
             impact_index = None
+    if measured_accent:
+        # A single measured musical lift replaces, rather than stacks with,
+        # the previous optional semantic light pulse.
+        impact_index = None
     external_plan = _is_narrative_character_edit(options) and bool(plan.get("external_director"))
     target_reference = plan.get("target_subject_reference") if _is_character_edit(options) else None
     require_target = _is_character_edit(options) and bool(target_reference)
@@ -11057,13 +11109,14 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
                     static_center = cinematic_contract.safe_face_center(
                         [point.get("box") for point in partial_trajectory],
                         source_info["width"], source_info["height"])
-                    if static_center is None and crop_meta.get("face_box"):
+                    if static_center is None and not partial_trajectory and crop_meta.get("face_box"):
                         static_center = cinematic_contract.safe_face_center(
                             [crop_meta.get("face_box")], source_info["width"], source_info["height"])
                 if static_center is not None:
                     center_x, center_y = static_center
-                    crop_reason = "verified static face anchor; moving path not proven"
-                    crop_details["composition_status"] = "STATIC_CONFIRMED"
+                    crop_reason = "static face anchor; moving path not proven"
+                    crop_details["composition_status"] = (
+                        "STATIC_CONFIRMED_FOR_SAMPLES" if partial_trajectory else "SAVED_ANCHOR_NOT_PROVEN_OVER_INTERVAL")
                     crop_details["static_anchor_source"] = (
                         "partial_yunet_trajectory" if partial_trajectory else "saved_face_box")
                     trajectory = []
@@ -11111,8 +11164,8 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
             scale = "scale=1080:1920:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos"
             crop = "pad=1080:1920:(ow-iw)/2:(oh-ih)/2:color=black"
         else:
-            render_trajectory = (trajectory if story_visual_contract and len(trajectory) <= 24
-                                 else _trajectory_for_render(trajectory))
+            render_trajectory = (_story_render_trajectory(trajectory, source_info["width"], source_info["height"])
+                                 if story_visual_contract else _trajectory_for_render(trajectory))
             static_crop = cinematic_contract.crop_filter(center_x, center_y)
             crop = (cinematic_contract.crop_filter_trajectory(
                 render_trajectory, source_in=float(seg.get("source_in") or 0), playback_speed=speed)
@@ -11178,7 +11231,9 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
             effect_row.setdefault("requested", {})["micro_zoom"] = True
             effect_row["micro_zoom"] = "BLOCKED_NO_COMPOSITION_RESERVE"
         if visual_profile is not None:
-            segment_grade = visual_editing.segment_grade(visual_profile, options, seg)
+            segment_options = (music_payoff.phase_options(options, seg)
+                               if finishing_v11 and payoff_design and payoff_design.get("gain_points") else options)
+            segment_grade = visual_editing.segment_grade(visual_profile, segment_options, seg)
             eq = (f"eq=contrast={segment_grade[0]:.3f}:saturation={segment_grade[1]:.3f}:brightness={segment_grade[2]:.3f}"
                   if segment_grade != (1.0, 1.0, 0.0) else "null")
             # Inline builds may fall back to the existing static anchor.
@@ -11187,7 +11242,7 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
             if render_trajectory and not filter_script_supported:
                 reserve_trajectory = [*render_trajectory, {"center_x": center_x, "center_y": center_y}]
             new_graph, visual_row = visual_editing.segment_effects(
-                visual_profile, plan, seg, options, trajectory=trajectory,
+                visual_profile, plan, seg, segment_options, trajectory=trajectory,
                 render_trajectory=reserve_trajectory, width=source_info["width"], height=source_info["height"],
                 fps=FPS, base_crop_safe=bool(render_trajectory and crop_meta.get("zoom_safe", True)
                     and not safe_letterbox and not adaptive_foreground
@@ -11196,12 +11251,17 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
                 music_available=music_path is not None)
             if finishing_v11:
                 finish_graph, finish_row = visual_finishing.finishing(
-                    visual_profile, options, seg, segment_grade, index=i, impact_index=impact_index,
-                    music_aligned=visual_editing._aligned_marker(plan, seg, music_path is not None))
+                    visual_profile, segment_options, seg, segment_grade, index=i, impact_index=impact_index,
+                    music_aligned=(not payoff_active and visual_editing._aligned_marker(plan, seg, music_path is not None)))
                 # All V1.1 finishing is optional and removed as a single unit
                 # before changing the established crop/audio/caption contract.
                 eq = "null"
-                new_graph = ",".join(g for g in (finish_graph, new_graph) if g != "null") or "null"
+                accent = (measured_accent if measured_accent and payoff_design["cue"]["segment_index"] == i else "")
+                new_graph = ",".join(g for g in (finish_graph, new_graph, accent) if g and g != "null") or "null"
+                if accent:
+                    finish_row["planned_filters"].append("measured_music_attack_light_lift")
+                    finish_row["music_accents"] = "PLANNED_MEASURED_ONSET_ACCENT"
+                finish_row["intensity_percent"] = segment_options.get("effects_intensity_percent")
                 visual_row["finishing"] = finish_row
                 visual_row["reference_evidence"] = visual_profile["reference_evidence"]
                 visual_row["music_accents"] = finish_row["music_accents"]
@@ -11498,6 +11558,7 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
         "rows": effects_rows, "random_distortions": False, "subtitle_filter_isolated": True,
         "visual_editing_profile": visual_profile,
         "semantic_impact_segment_index": impact_index,
+        "music_payoff": payoff_design,
         "climax_montage": climax_montage,
         "visual_editing_evidence": "PLANNED_FILTER_GRAPH_NOT_ARTISTIC_ACCEPTANCE" if visual_profile else "LEGACY",
         "light_uniquization": {**light_profile, "audio_applied": bool(audio)},
@@ -11766,6 +11827,26 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
             music_verification = None
         if music_path and music_verification.get("status") != "present":
             raise RuntimeError("The selected music could not be confirmed in the rendered audio; the edit was not published as ready.")
+        if payoff_design is not None:
+            # Report a measured source attack and its independently decoded
+            # stem separately. Neither is proof of musical beat phase.
+            cue = payoff_design.get("cue")
+            accent_applied = bool(cue and effects_rows[cue["segment_index"]].get("music_accents") ==
+                                  "PLANNED_MEASURED_ONSET_ACCENT")
+            stem_pcm = None
+            if cue and accent_applied and music_stem.is_file():
+                try:
+                    stem_pcm = cinematic_audio.samples(music_stem, 0, min(planned_duration, 60.04))
+                except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                    pass
+            payoff_design["stem_verification"] = music_payoff.verify_stem(
+                payoff_design, stem_pcm, cinematic_audio.SAMPLE_RATE, accent_applied)
+            payoff_design["execution"] = "ENCODE_COMPLETED"
+            del stem_pcm
+            report_path = output.parent / "effects-report.json"
+            effect_report = _json_read(report_path, {})
+            effect_report["music_payoff"] = payoff_design
+            _json_write(report_path, effect_report)
         output_info = _probe(candidate)
         actual_duration = float(output_info.get("duration") or 0)
         expected_video_frames = int((plan.get("semantic_timeline") or {}).get("total_frames") or 0)
@@ -12394,7 +12475,7 @@ def rerender(uid: str, jid: str, changes: dict | None = None) -> dict:
                                                    "caption_color", "caption_highlight_color", "audio_mode", "keep_original_dialogue",
                                                    "audio_ducking", "visual_preset", "effects_intensity_percent", "effect_color_grading",
                                                    "effect_micro_zoom", "effect_vignette", "effect_film_grain", "effect_music_accents",
-                                                   "effect_transitions", "visual_editing_policy", "narrative_context_policy", "export_metadata", "publication_metadata") if key in changes}
+                                                   "effect_transitions", "visual_editing_policy", "sound_design_policy", "narrative_context_policy", "export_metadata", "publication_metadata") if key in changes}
         if allowed:
             updated = normalize_options({**old, **allowed})
             job["effective_options"] = updated

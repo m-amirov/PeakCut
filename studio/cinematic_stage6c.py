@@ -627,10 +627,10 @@ def smooth_subject_trajectory(points, window=3, max_step=0.12):
         limited = (previous[0] + max(-float(max_step), min(float(max_step), target[0] - previous[0])),
                    previous[1] + max(-float(max_step), min(float(max_step), target[1] - previous[1])))
         row = dict(rows[index])
-        box = dict(row["box"])
-        box["x"] = round(max(0.0, min(1.0, limited[0] - float(box.get("w") or 0) / 2)), 6)
-        box["y"] = round(max(0.0, min(1.0, limited[1] - float(box.get("h") or 0) / 2)), 6)
-        row["box"] = box
+        # A detector box is immutable measurement evidence. Moving it with
+        # the smoothed camera made containment checks pass for a face that
+        # was actually outside the crop.
+        row["box"] = dict(row["box"])
         row["center_x"] = round(limited[0], 6)
         row["center_y"] = round(limited[1], 6)
         smoothed.append(row)

@@ -17,3 +17,18 @@ Local exact module/test blob checks: tests/test_visual_editing.py and tests/test
 ## Exposure and timing regression found during reference stress tests
 
 Four 1.5-second excerpts from the supplied, already-edited reference videos were processed with identical center crops at 1080x1920, 30 fps. This is a filter stress test, not a reconstruction of the reference style or a production reframe. The first implementation increased near-black pixels on dark source material; the worst case was a cheeseburger insert (12.88% to 26.54% of sampled center ROI pixels below normalized luma 0.025). Corrected the midpoint-contrast root cause: no positive contrast at source proxy brightness below 0.38, conservative positive lift/gamma, split-tone only at 0.38–0.70, sharpness only when measured and not too dark. The final short temporal blend uses 7:1 weights and only the first 0.18 seconds of the single selected accent. Reassert 1/30 clock and consecutive PTS after optional filters to prevent framesync/tmix timestamp drift. Full regression and exact source-matched A/B remain outstanding.
+
+### Final repeated stress test (exact tested V1.1 module blobs)
+
+FFmpeg 7.1.5, 70% intensity, 1.5s per excerpt. Baseline and processed crops identical; 8/8 outputs decoded successfully, each 45 frames at 1080x1920, 30 fps. Sampled center ROI at 2 fps, luma threshold <0.025 for near-black and >0.97 for near-white. These are descriptive pixel fractions, not proof of recovered detail or clipping-free imagery.
+
+| Reference / source time | Near-black baseline | Initial V1.1 | Final V1.1 | Near-white baseline → final |
+|---|---:|---:|---:|---:|
+| One more lie / 89.8s | 11.04% | 12.27% | 9.34% | 0.07% → 0.09% |
+| Friendship / 68.0s | 14.86% | 15.09% | 14.46% | 0.91% → 1.00% |
+| Mentalist / 87.0s | 21.91% | 26.89% | 13.45% | 0.00% → 0.00% |
+| Cheeseburger / 39.0s | 12.88% | 26.54% | 6.39% | 0.26% → 0.45% |
+
+The dark-scene guard prevented the observed near-black increase in all four excerpts; tiny near-white increases remain measurable. The excerpts already contain creator text, crop and black bars, not produced by PeakCut. For this isolated stress test the cheeseburger accent was explicitly selected to exercise bloom and temporal blend (not a claim that the full planner selected it). Inputs emitted H.264 mmco warnings during source seeks; every final output full decode exited zero. No audio in these previews. No human acceptance, unedited source-matched A/B, full suite or Windows validation. The synthetic render separately verified 60 frames and 2.000s video/audio.
+
+Commands actually run in an isolated temporary module directory: python -m unittest discover -s tests -p 'test_visual*.py' -v (12 tests); python -m compileall -q studio tests (only the two visual modules and two test files); FFmpeg/FFprobe on the eight local preview files. Tested blob SHAs: visual_editing.py e45fd8b50020098dcb55392a2eb1ebd4a7bddc61; visual_finishing.py 618ea1766a625923f48ced0b89cf27cae46ec858; test_visual_editing.py b64b9104f594e02c5cded0864cab614cc76f5b93; test_visual_finishing.py 549cc65eac37dd36aafb854ddde64db374af0572.

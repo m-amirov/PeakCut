@@ -25,7 +25,7 @@ import numpy as np
 import soundfile as sf
 
 from . import ai_budget, audience_discovery, config, ctx, load, media, story_ranking, editing_profile, signature_captions
-from . import narrative_pacing, signature_captions_v2
+from . import narrative_pacing, signature_captions_v2, signature_captions_v21
 from . import (cinematic_contract, cinematic_stage6c, cinematic_stage6d, cinematic_stage6e,
                cinematic_ai, cinematic_audio, cinematic_recovery, cinematic_stage6f, cinematic_finishing,
                cinematic_active_speaker, speech_activity, speech_index, speech_vad, light_uniquization, caption_display)
@@ -853,7 +853,7 @@ def story_product_options(options: dict | None) -> dict:
         "ducking_release_ms": raw.get("ducking_release_ms", 350),
         "caption_mode": "all_dialogue", "caption_language": "ru",
         "caption_display_policy": str(raw.get("caption_display_policy") or "story_preserve_profanity").strip().lower(),
-        "caption_render_policy": str(raw.get("caption_render_policy") or signature_captions_v2.VERSION).strip().lower(),
+        "caption_render_policy": str(raw.get("caption_render_policy") or signature_captions_v21.VERSION).strip().lower(),
         "profile_editing_policy": str(raw.get("profile_editing_policy") or editing_profile.PACING_POLICY).strip().lower(),
         "publication_metadata": {"enabled": True}, "export_metadata": {"language": "ru"},
     })
@@ -1016,7 +1016,7 @@ def normalize_options(options: dict | None) -> dict:
     if out["caption_mode"] not in CAPTION_MODES:
         raise ValueError("Choose a supported cinematic caption mode.")
     out["caption_render_policy"] = str(out.get("caption_render_policy") or signature_captions.LEGACY).strip().lower()
-    if out["caption_render_policy"] not in {signature_captions.LEGACY, signature_captions.VERSION, signature_captions_v2.VERSION}:
+    if out["caption_render_policy"] not in {signature_captions.LEGACY, signature_captions.VERSION, signature_captions_v2.VERSION, signature_captions_v21.VERSION}:
         raise ValueError("Choose a supported caption rendering policy.")
     out["profile_editing_policy"] = str(out.get("profile_editing_policy") or editing_profile.LEGACY_POLICY).strip().lower()
     if out["profile_editing_policy"] not in {editing_profile.LEGACY_POLICY, editing_profile.AUTO_POLICY, editing_profile.PACING_POLICY}:
@@ -7434,7 +7434,7 @@ def make_plan(source: Path, source_info: dict, scenes: list[dict], options: dict
         profile = editing_profile.build_profile(plan, options, audience_discovery.assess_dialogue)
         if profile is not None:
             plan["editing_profile"] = profile
-        if adaptive_story and options.get("caption_render_policy") in {signature_captions.VERSION, signature_captions_v2.VERSION}:
+        if adaptive_story and options.get("caption_render_policy") in {signature_captions.VERSION, signature_captions_v2.VERSION, signature_captions_v21.VERSION}:
             plan["caption_render_policy"] = options["caption_render_policy"]
         if adaptive_story and options.get("profile_editing_policy") == editing_profile.PACING_POLICY:
             plan["narrative_pacing"] = narrative_pacing.report(plan)
@@ -7681,7 +7681,7 @@ def _caption_y(position: str) -> int:
 
 def _caption_render_metadata(plan: dict, options: dict) -> dict:
     policy = plan.get("caption_render_policy")
-    if (policy in {signature_captions.VERSION, signature_captions_v2.VERSION} and
+    if (policy in {signature_captions.VERSION, signature_captions_v2.VERSION, signature_captions_v21.VERSION} and
             options.get("caption_language") == "ru"):
         return {"style": policy, "position": "signature", "render_policy": policy}
     return {"style": options.get("caption_style"), "position": options.get("caption_position") or "bottom",
@@ -7693,6 +7693,9 @@ def _build_story_caption_ass(words: list[dict], plan: dict, options: dict) -> st
     caption_render.install_fonts()
     duration = float(plan.get("total_duration") or 0)
     policy = _caption_render_metadata(plan, options)["render_policy"]
+    if policy == signature_captions_v21.VERSION:
+        font = caption_render._Font.get(signature_captions_v21.FONT)
+        return signature_captions_v21.build_ass(words, duration, font.hook_width)
     if policy == signature_captions_v2.VERSION:
         font = caption_render._Font.get(signature_captions_v2.FONT)
         return signature_captions_v2.build_ass(words, duration, font.hook_width)
@@ -11806,7 +11809,7 @@ def public_job(job: dict) -> dict:
         out["pacing_profile"] = plan.get("pacing_profile", {})
         if isinstance(plan.get("editing_profile"), dict):
             out["editing_profile"] = plan["editing_profile"]
-        if plan.get("caption_render_policy") in {signature_captions.VERSION, signature_captions_v2.VERSION}:
+        if plan.get("caption_render_policy") in {signature_captions.VERSION, signature_captions_v2.VERSION, signature_captions_v21.VERSION}:
             out["caption_render_policy"] = plan["caption_render_policy"]
         if isinstance(plan.get("narrative_pacing"), dict):
             out["narrative_pacing"] = plan["narrative_pacing"]

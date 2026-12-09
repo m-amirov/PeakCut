@@ -26,7 +26,8 @@ HOOK = {"font": "Poppins ExtraBold", "size": 96, "ink": "14100E", "box": "FFFFFF
 SCRIPT_FONTS = {"ur": ("Noto Nastaliq Urdu", "NotoNastaliqUrdu-Bold.ttf", 1.3), "hi": ("Noto Sans Devanagari", "NotoSansDevanagari-Bold.ttf", 1.05),
                 "ru": ("Noto Sans", "NotoSans-Bold.ttf", 1.0)}
 FONT_FILES = {**templates.FONTS, **{n: f for n, f, _ in SCRIPT_FONTS.values()},
-              "Montserrat ExtraBold": "Montserrat-ExtraBold.ttf"}
+              "Montserrat ExtraBold": "Montserrat-ExtraBold.ttf",
+              "Montserrat Black": "Montserrat-Black.ttf"}
 CAP_MAX_W = 960   # captions never run wider than this, whatever is said
 
 

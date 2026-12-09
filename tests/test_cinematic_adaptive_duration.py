@@ -112,6 +112,22 @@ class AdaptiveDurationTests(unittest.TestCase):
         self.assertEqual(len(selected), 2)
         self.assertEqual([row[1]["source_start"] for row in selected], [0.0, 70.0])
 
+    def test_saved_story_arc_is_not_duplicated_by_ranked_pool(self):
+        saved = ([{"id": "event-saved"}], {
+            "source_start": 10.0, "source_end": 40.0,
+            "complete_unit_ids": ["unit-saved"], "event_ids": ["event-saved"],
+        })
+        duplicate = ([{"id": "event-saved"}], {
+            "source_start": 10.0, "source_end": 40.0,
+            "complete_unit_ids": ["unit-saved"], "event_ids": ["event-saved"],
+        })
+        distinct = ([{"id": "event-other"}], {
+            "source_start": 100.0, "source_end": 130.0,
+            "complete_unit_ids": ["unit-other"], "event_ids": ["event-other"],
+        })
+        selected = cinematic._select_diverse_story_arcs([saved, duplicate, distinct], limit=3)
+        self.assertEqual([row[1]["event_ids"] for row in selected], [["event-saved"], ["event-other"]])
+
     def test_story_does_not_bridge_unrelated_clusters_across_long_gap(self):
         events = [
             {"id": "event-left", "start": 0.0, "end": 20.0},

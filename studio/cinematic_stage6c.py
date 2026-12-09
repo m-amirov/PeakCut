@@ -207,7 +207,15 @@ def assign_subject_tracks(frames, iou_weight=0.55, appearance_weight=0.45):
     """
     active = []
     tracks = []
+    previous_shot_id = ""
     for frame in sorted(frames or [], key=lambda x: float(x.get("time") or 0)):
+        shot_id = str(frame.get("shot_id") or "")
+        if shot_id and previous_shot_id and shot_id != previous_shot_id:
+            # Track IDs are local evidence.  A shot cut must not make a new
+            # face inherit the crop state of the preceding shot.
+            active = []
+        if shot_id:
+            previous_shot_id = shot_id
         detections = frame.get("detections") or []
         used = set()
         for detection in detections:

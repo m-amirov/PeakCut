@@ -76,6 +76,14 @@ frames = [{"time": 0.0, "detections": [{"x": .10, "y": .10, "w": .20, "h": .30, 
           {"time": 1.0, "detections": [{"x": .70, "y": .10, "w": .20, "h": .30, "confidence": .9, "appearance": [0, 1]}]}]
 tracks = c.assign_subject_tracks(frames)
 check("temporal tracking distinguishes a new subject", len(tracks) == 2 and tracks[0]["observation_count"] == 2)
+cut_tracks = c.assign_subject_tracks([
+    {"time": 0.0, "shot_id": "shot-a", "detections": [{"x": .20, "y": .10, "w": .20, "h": .30,
+                                                            "confidence": .9, "appearance": [1, 0]}]},
+    {"time": 0.5, "shot_id": "shot-b", "detections": [{"x": .20, "y": .10, "w": .20, "h": .30,
+                                                            "confidence": .9, "appearance": [1, 0]}]},
+])
+check("shot change resets local tracking state", len(cut_tracks) == 2 and
+      all(row["observation_count"] == 1 for row in cut_tracks))
 
 cross_event = [
     {"id": "e1", "subject_tracks": [{"id": "subject-001", "observations": [

@@ -9593,6 +9593,11 @@ def _ffmpeg_supports_filter_complex_script() -> bool:
     return bool(_FILTER_COMPLEX_SCRIPT_SUPPORT)
 
 
+def _inline_filter_graph_fits(command: list[str], filter_graph: str, limit: int = 32767) -> bool:
+    """Keep inline FFmpeg graphs below the Windows command-line ceiling."""
+    return sum(len(str(arg)) + 1 for arg in command) + len(filter_graph) + 512 <= limit
+
+
 _audio_samples = cinematic_audio.samples
 _speed_adjusted_audio_samples = cinematic_audio.speed_adjusted_samples
 _audio_stereo_samples = cinematic_audio.stereo_samples
@@ -10328,6 +10333,15 @@ def _trajectory_for_render(points: list[dict], maximum: int = 4) -> list[dict]:
     return [rows[index] for index in indices]
 
 
+def _story_reference_box_for_sampling(crop_meta: dict, story_visual_contract: bool,
+                                      anchor_class: str) -> dict | None:
+    """Do not pin a reaction/context shot to a stale scene face box."""
+    if not story_visual_contract or anchor_class in {"listener_reaction", "context_face"}:
+        return None
+    face_box = crop_meta.get("face_box") if isinstance(crop_meta, dict) else None
+    return face_box if isinstance(face_box, dict) else None
+
+
 def _sample_segment_crop(source: Path, segment: dict, info: dict, cancel=None, target_reference: dict | None = None,
                          require_target: bool = False, reference_box: dict | None = None):
     """Build a frequent, smoothed YuNet trajectory tied to the target reference."""
@@ -10361,7 +10375,12 @@ def _sample_segment_crop(source: Path, segment: dict, info: dict, cancel=None, t
                 if image is None:
                     continue
                 source_bars = source_bars or _source_has_cinematic_bars(image)
-                detections = _detect_face_boxes(image)
+                detections = [detection for detection in _detect_face_boxes(image)
+                              if isinstance(detection, dict) and
+                              all(float(detection.get(key) or 0) >= 0 for key in ("x", "y", "w", "h")) and
+                              float(detection.get("w") or 0) > 0 and float(detection.get("h") or 0) > 0 and
+                              float(detection.get("x") or 0) + float(detection.get("w") or 0) <= 1.001 and
+                              float(detection.get("y") or 0) + float(detection.get("h") or 0) <= 1.001]
                 point_time = a + min(duration, (index + 0.5) / max(1.0, len(frames)) * duration)
                 selected, reason = cinematic_stage6c.match_reference_detections(detections, target_reference)
                 if target_reference:
@@ -10401,6 +10420,10 @@ def _sample_segment_crop(source: Path, segment: dict, info: dict, cancel=None, t
             if source_bars:
                 return None, "source cinematic bars detected; preserve content-safe composition", all_observations, details
             composition = cinematic_contract.merge_tracking_boxes(all_observations)
+            fitted_composition = cinematic_contract.fit_crop_trajectory(
+                composition, info["width"], info["height"])
+            if fitted_composition:
+                composition = fitted_composition
             if composition:
                 centers = [point["box"] for point in composition]
                 center = cinematic_contract.safe_face_center(centers, info["width"], info["height"])
@@ -10413,12 +10436,42 @@ def _sample_segment_crop(source: Path, segment: dict, info: dict, cancel=None, t
                                     "trajectory_points": len(composition),
                                     "smoothing": "union-of-simultaneous-yunet-tracks"})
                     return center, "YuNet multi-subject composition trajectory applied", composition, details
+            # If a union of simultaneous faces is too wide for 9:16, keep the
+            # strongest source-visible face track as a visual subject.  This
+            # is deliberately not Active Speaker or identity credit.
+            def track_weight(track):
+                return sum(float(row.get("confidence") or 0) *
+                           float((row.get("box") or {}).get("w") or 0) *
+                           float((row.get("box") or {}).get("h") or 0)
+                           for row in track.get("observations") or [])
+            for candidate in sorted(tracks, key=track_weight, reverse=True):
+                candidate_points = cinematic_stage6c.smooth_subject_trajectory([
+                    {"time": row["time"], "box": row["box"], "confidence": row["confidence"]}
+                    for row in candidate.get("observations") or []])
+                candidate_points = cinematic_contract.fit_crop_trajectory(
+                    candidate_points, info["width"], info["height"])
+                if not candidate_points:
+                    continue
+                candidate_center = cinematic_contract.safe_face_center(
+                    [point["box"] for point in candidate_points], info["width"], info["height"])
+                if candidate_center is None:
+                    candidate_center = (round(float(np.median([point["center_x"] for point in candidate_points])), 6),
+                                        round(float(np.median([point["center_y"] for point in candidate_points])), 6))
+                details.update({"composition_mode": "dominant_visual_subject",
+                                "composition_track_id": candidate.get("id"),
+                                "trajectory_points": len(candidate_points),
+                                "smoothing": "moving-average-window-3-bounded-step-0.12"})
+                return candidate_center, "YuNet visual-subject trajectory applied; identity not confirmed", candidate_points, details
             return None, "multiple subject tracks without identity confirmation", all_observations, details
         chosen_observations = tracks[0].get("observations") or []
     details["matched_count"] = len(chosen_observations)
     details["coverage"] = round(len(chosen_observations) / max(1, len(frames)), 4)
     trajectory = cinematic_stage6c.smooth_subject_trajectory([
         {"time": x["time"], "box": x["box"], "confidence": x["confidence"]} for x in chosen_observations])
+    fitted_trajectory = cinematic_contract.fit_crop_trajectory(trajectory, info["width"], info["height"])
+    if fitted_trajectory:
+        trajectory = fitted_trajectory
+        details["trajectory_fit"] = "bounded_per_frame_crop_center"
     details["trajectory_points"] = len(trajectory)
     details["smoothing"] = "moving-average-window-3-bounded-step-0.12"
     if target_reference and details["coverage"] < 0.70:
@@ -10558,6 +10611,8 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
     audio_filter_parts = []
     crop_diagnostics = []
     effects_rows = []
+    filter_script_supported = _ffmpeg_supports_filter_complex_script()
+    dynamic_crop_replacements = []
     # Keep the legacy shot-only renderer compatible with persisted/test plans
     # that predate the source-bound Story visual contract.  New semantic Story
     # plans carry dialogue/role provenance and are held to the no-fallback
@@ -10627,7 +10682,7 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
                 source, seg, source_info, cancel=cancel,
                 target_reference=None if context_anchor else target_reference,
                 require_target=require_target and not context_anchor,
-                reference_box=(crop_meta.get("face_box") if story_visual_contract and not context_anchor else None))
+                reference_box=_story_reference_box_for_sampling(crop_meta, story_visual_contract, anchor_class))
             if strict_vertical and sampled_center is None:
                 raise ValueError(f"Strict vertical crop unavailable for segment {seg.get('source_id')}: {crop_reason}")
             safe_letterbox = sampled_center is None and not strict_vertical and not story_visual_contract
@@ -10698,24 +10753,12 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
         else:
             render_trajectory = (trajectory if story_visual_contract and len(trajectory) <= 24
                                  else _trajectory_for_render(trajectory))
-            if (story_visual_contract and render_trajectory and
-                    not _ffmpeg_supports_filter_complex_script()):
-                # Keep the source-bound trajectory in diagnostics and the
-                # render contract, but use the already verified static anchor
-                # for older Windows builds without -filter_complex_script.
-                # A 27-segment graph with even a two-anchor crop expression
-                # can still exceed Win32's command-line limit. Static output
-                # is the safe fallback here: it cannot invent camera motion,
-                # and the full trajectory remains available for capable
-                # FFmpeg builds and for audit.
-                crop_details["inline_trajectory_points"] = 0
-                crop_details["full_trajectory_points"] = len(render_trajectory)
-                crop_details["inline_trajectory_reduced_for_command_line"] = True
-                crop_details["inline_trajectory_render_mode"] = "static_safe_anchor"
-                render_trajectory = []
+            static_crop = cinematic_contract.crop_filter(center_x, center_y)
             crop = (cinematic_contract.crop_filter_trajectory(
                 render_trajectory, source_in=float(seg.get("source_in") or 0), playback_speed=speed)
-                    if render_trajectory else cinematic_contract.crop_filter(center_x, center_y))
+                    if render_trajectory else static_crop)
+            if render_trajectory and not filter_script_supported:
+                dynamic_crop_replacements.append((crop, static_crop, i))
         crop_mode = ("speaker_vertical" if active_speaker_plan else
                      "adaptive_foreground" if adaptive_foreground else
                      "letterbox_safe" if safe_letterbox else
@@ -10929,13 +10972,26 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
         filters.append(f"[{audio}]{light_uniquization.audio_filter(light_profile)}[light_program_audio]")
         audio = "light_program_audio"
     filter_graph = ";".join(filters)
+    if (not filter_script_supported and dynamic_crop_replacements and
+            not _inline_filter_graph_fits(cmd + ["-filter_complex"], filter_graph)):
+        for dynamic_crop, static_crop, segment_index in dynamic_crop_replacements:
+            filter_graph = filter_graph.replace(dynamic_crop, static_crop, 1)
+            row = crop_diagnostics[segment_index]
+            row["inline_trajectory_points"] = 0
+            row["full_trajectory_points"] = len(row.get("trajectory") or [])
+            row["inline_trajectory_reduced_for_command_line"] = True
+            row["inline_trajectory_render_mode"] = "static_safe_anchor"
+            row["trajectory_applied"] = False
+        crop_diagnostics_note = "inline graph exceeded Windows command-line budget; static anchors retained"
+    else:
+        crop_diagnostics_note = "inline trajectory applied"
     (output.parent / "render-filter-graph.txt").write_text(filter_graph, encoding="utf-8")
     # Keep the filter graph out of the Windows command line. Full-source
     # Active Speaker plans can contain hundreds of source-bound segments;
     # passing the graph inline then fails before FFmpeg starts with WinError
     # 206. The persisted graph is the exact same bytes used by FFmpeg.
     filter_graph_path = output.parent / "render-filter-graph.txt"
-    if _ffmpeg_supports_filter_complex_script():
+    if filter_script_supported:
         cmd += ["-filter_complex_script", str(filter_graph_path.resolve())]
     else:
         # Older system FFmpeg builds used by the local regression harness do
@@ -10955,6 +11011,7 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
                        "light_uniquization": {**light_profile, "audio_applied": bool(audio)},
                        "product_profile": options.get("product_profile", ""),
                        "transition_source": "edit-plan.json",
+                       "crop_diagnostics_note": crop_diagnostics_note,
                        "strict_vertical_required": bool(strict_vertical),
                        "active_speaker_vertical_required": bool(active_speaker_plan),
                        "forbidden_render_modes": (["letterbox_safe", "adaptive_foreground", "blur_background", "pad", "horizontal_passthrough"]
@@ -12139,7 +12196,7 @@ def _seed_source_bound_cache(job: dict) -> tuple[dict | None, str]:
     source_dir = Path(str(source_job.get("dir") or ""))
     copied = []
     artifact_refs = []
-    for name in ("scene-analysis.json", "event-analysis.json", "semantic-blocks.json",
+    for name in ("scene-analysis.json", "event-analysis.json", "semantic-blocks.json", "dialogue-search.json",
                  "caption-asr-cache.json", "source-reference.json", "stage6e-narrative-candidates.json",
                  "strict-vertical-preflight.json", "global-discovery.json", "music-analysis.json"):
         source = source_dir / name

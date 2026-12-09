@@ -55,6 +55,31 @@ def merge_speech_windows(windows, limit, gap=0.35, padding=0.08):
     return out
 
 
+def _crop_axis_margin(position, size, visible_span):
+    """Keep a small margin when the crop can afford it.
+
+    A portrait crop may be narrower than a close-up face.  Requiring the old
+    fixed margin in that case rejected an otherwise source-safe detection and
+    sent Story rendering back to a stale scene anchor.  At the frame edge the
+    available margin is naturally zero; the subject itself still has to fit.
+    """
+    try:
+        position, size, visible_span = float(position), float(size), float(visible_span)
+    except (TypeError, ValueError):
+        return None
+    if not all(math.isfinite(value) for value in (position, size, visible_span)) or size <= 0:
+        return None
+    room = max(0.0, (visible_span - size) / 2.0 - 0.002)
+    edge_room = min(max(0.0, position), max(0.0, 1.0 - position - size))
+    return max(0.0, min(max(0.012, size * 0.22), room, edge_room))
+
+
+def _crop_geometry(width, height, output_width, output_height):
+    aspect = output_width / output_height
+    return (min(1.0, aspect * height / width),
+            min(1.0, width / (aspect * height)))
+
+
 def safe_face_center(boxes, width, height, output_width=1080, output_height=1920):
     """Conservative static crop for every sampled face box, not identity tracking.
 
@@ -63,9 +88,7 @@ def safe_face_center(boxes, width, height, output_width=1080, output_height=1920
     """
     if not boxes or width <= 0 or height <= 0:
         return None
-    aspect = output_width / output_height
-    visible_w = min(1.0, aspect * height / width)
-    visible_h = min(1.0, width / (aspect * height))
+    visible_w, visible_h = _crop_geometry(width, height, output_width, output_height)
     rects = []
     for box in boxes:
         try:
@@ -74,8 +97,12 @@ def safe_face_center(boxes, width, height, output_width=1080, output_height=1920
             return None
         if not all(math.isfinite(v) for v in (x, y, w, h)) or min(x, y) < 0 or min(w, h) <= 0 or x+w > 1.001 or y+h > 1.001:
             return None
-        # Headroom and a small rounding reserve; fall back rather than cut it.
-        mx, my = max(0.012, w * 0.22), max(0.012, h * 0.28)
+        # Headroom is reduced only when the portrait window or frame edge
+        # leaves no room for the historical fixed reserve.
+        mx = _crop_axis_margin(x, w, visible_w)
+        my = _crop_axis_margin(y, h, visible_h)
+        if mx is None or my is None:
+            return None
         rects.append((max(0.0, x-mx), max(0.0, y-my), min(1.0, x+w+mx), min(1.0, y+h+my)))
     left, top = min(r[0] for r in rects), min(r[1] for r in rects)
     right, bottom = max(r[2] for r in rects), max(r[3] for r in rects)
@@ -89,6 +116,45 @@ def safe_face_center(boxes, width, height, output_width=1080, output_height=1920
     if x is None or y is None:
         return None
     return (x + visible_w/2, y + visible_h/2)
+
+
+def fit_crop_trajectory(points, source_width, source_height, output_width=1080, output_height=1920):
+    """Shift tracked crop centres into the per-frame safe interval.
+
+    Detection boxes remain source evidence; only the crop centre is adjusted.
+    Returning ``None`` means at least one box cannot fit the requested output
+    geometry, so callers retain their existing fail-closed fallback.
+    """
+    if source_width <= 0 or source_height <= 0:
+        return None
+    visible_w, visible_h = _crop_geometry(source_width, source_height, output_width, output_height)
+    fitted = []
+    for point in points or []:
+        if not isinstance(point, dict) or not isinstance(point.get("box"), dict):
+            return None
+        box = point["box"]
+        try:
+            x, y, w, h = (float(box[key]) for key in ("x", "y", "w", "h"))
+        except (KeyError, TypeError, ValueError):
+            return None
+        if (not all(math.isfinite(value) for value in (x, y, w, h)) or
+                min(x, y, w, h) < 0 or x + w > 1.001 or y + h > 1.001):
+            return None
+        mx = _crop_axis_margin(x, w, visible_w)
+        my = _crop_axis_margin(y, h, visible_h)
+        if mx is None or my is None:
+            return None
+        low_x = max(visible_w / 2, x + w + mx - visible_w / 2)
+        high_x = min(1.0 - visible_w / 2, x - mx + visible_w / 2)
+        low_y = max(visible_h / 2, y + h + my - visible_h / 2)
+        high_y = min(1.0 - visible_h / 2, y - my + visible_h / 2)
+        if low_x > high_x + 1e-9 or low_y > high_y + 1e-9:
+            return None
+        row = dict(point)
+        row["center_x"] = max(low_x, min(high_x, float(point.get("center_x") or x + w / 2)))
+        row["center_y"] = max(low_y, min(high_y, float(point.get("center_y") or y + h / 2)))
+        fitted.append(row)
+    return fitted if fitted and trajectory_crop_safe(fitted, source_width, source_height, output_width, output_height) else None
 
 
 def merge_tracking_boxes(observations, time_precision=3):
@@ -145,9 +211,7 @@ def trajectory_crop_safe(points, source_width, source_height, output_width=1080,
     rows = [point for point in (points or []) if isinstance(point, dict) and isinstance(point.get("box"), dict)]
     if not rows or source_width <= 0 or source_height <= 0:
         return False
-    aspect = output_width / output_height
-    visible_w = min(1.0, aspect * source_height / source_width)
-    visible_h = min(1.0, source_width / (aspect * source_height))
+    visible_w, visible_h = _crop_geometry(source_width, source_height, output_width, output_height)
     for point in rows:
         box = point["box"]
         try:
@@ -164,7 +228,10 @@ def trajectory_crop_safe(points, source_width, source_height, output_width=1080,
         crop_cy = max(visible_h / 2, min(1.0 - visible_h / 2, cy))
         left, top = crop_cx - visible_w / 2, crop_cy - visible_h / 2
         right, bottom = left + visible_w, top + visible_h
-        mx, my = max(0.012, w * 0.22), max(0.012, h * 0.28)
+        mx = _crop_axis_margin(x, w, visible_w)
+        my = _crop_axis_margin(y, h, visible_h)
+        if mx is None or my is None:
+            return False
         if x - mx < left - 1e-6 or y - my < top - 1e-6 or x + w + mx > right + 1e-6 or y + h + my > bottom + 1e-6:
             return False
     return True

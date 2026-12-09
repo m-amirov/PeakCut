@@ -44,6 +44,16 @@ class ContractTests(unittest.TestCase):
         self.assertTrue(c.trajectory_crop_safe(points, 1920, 1080))
         self.assertFalse(c.trajectory_crop_safe([{**points[0], "box": {"x": .0, "y": .2, "w": .5, "h": .3}}], 1920, 1080))
 
+    def test_large_edge_face_can_use_bounded_trajectory_without_stale_fallback(self):
+        points = [{"center_x": .5, "center_y": .5,
+                   "box": {"x": .55, "y": .0, "w": .18, "h": .55}},
+                  {"center_x": .35, "center_y": .5,
+                   "box": {"x": .32, "y": .02, "w": .16, "h": .52}}]
+        fitted = c.fit_crop_trajectory(points, 1280, 536)
+        self.assertIsNotNone(fitted)
+        self.assertTrue(c.trajectory_crop_safe(fitted, 1280, 536))
+        self.assertNotEqual(fitted[0]["center_x"], points[0]["center_x"])
+
     def test_safe_crop_union(self):
         boxes = [{"x": x, "y": .25, "w": .08, "h": .16} for x in (.12, .17, .20)]
         center = c.safe_face_center(boxes, 1920, 1080)

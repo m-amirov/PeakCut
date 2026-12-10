@@ -11010,11 +11010,16 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
                       if finishing_v11 else {"version": visual_finishing.CLIMAX_MONTAGE_VERSION,
                                              "status": "NOT_APPLICABLE", "segment_indices": [],
                                              "music_sync": "NOT_PROVEN"})
+    climax_indices = ({int(value) for value in climax_montage.get("segment_indices") or []
+                       if isinstance(value, int)}
+                      if climax_montage.get("status") in {"SELECTED_SOURCE_BOUND_MONTAGE",
+                                                           "ELIGIBLE_EXISTING_SEQUENCE"}
+                      else set())
     climax_impact = False
-    if (finishing_v11 and climax_montage.get("status") == "ELIGIBLE_EXISTING_SEQUENCE" and
+    if (finishing_v11 and climax_indices and
             impact_index is None and options.get("effect_transitions")):
-        # Reuse the existing V1.1 impact filter on the final source-bound cut;
-        # the montage selector never inserts or repeats a segment.
+        # Reuse the existing V1.1 impact filter on every selected source-bound
+        # montage cut; the selector never inserts or repeats a segment.
         impact_index = climax_montage["segment_indices"][-1]
         climax_impact = True
     if impact_index is not None:
@@ -11252,7 +11257,8 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
             if finishing_v11:
                 finish_graph, finish_row = visual_finishing.finishing(
                     visual_profile, segment_options, seg, segment_grade, index=i, impact_index=impact_index,
-                    music_aligned=(not payoff_active and visual_editing._aligned_marker(plan, seg, music_path is not None)))
+                    music_aligned=(not payoff_active and visual_editing._aligned_marker(plan, seg, music_path is not None)),
+                    impact_indices=climax_indices)
                 # All V1.1 finishing is optional and removed as a single unit
                 # before changing the established crop/audio/caption contract.
                 eq = "null"

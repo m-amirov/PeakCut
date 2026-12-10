@@ -54,7 +54,7 @@ check("only current Story signature is shown", "PeakCut Signature V2.1" in form 
       'data-ce="signature-preview"' in form and 'data-ce="caption-style"' not in HTML)
 payload = HTML.split("function ceFormOptions() {", 1)[1].split("async function cePreviewCaption()", 1)[0]
 for removed in ("caption_style", "caption_size", "caption_position", "caption_color", "caption_highlight_color"):
-    check(f"obsolete Story payload key removed: {removed}", not re.search(r"\\b" + removed + r"\\s*:", payload))
+    check(f"obsolete Story payload key removed: {removed}", not re.search(r"\b" + removed + r"\s*:", payload))
 check("Signature preview uses bundled font", 'url("/fonts/Montserrat-Black.ttf")' in HTML and
       'document.fonts.load' in HTML and '56.9792%' in HTML)
 check("Signature preview has progressive reveal and reduced-motion behavior",

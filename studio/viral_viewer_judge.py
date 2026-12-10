@@ -100,8 +100,12 @@ def prepare(root):
     video = root / "result.mp4"
     asset = sha256(video)
     previous = root / "viral-scene-report.json"
-    if previous.is_file() and _read(previous).get("asset_sha256") != asset:
-        raise ValueError("Current MP4 does not match persisted editorial report")
+    prior_report = _read(previous) if previous.is_file() else None
+    prior_report_status = "NOT_PRESENT"
+    prior_report_asset = None
+    if isinstance(prior_report, dict):
+        prior_report_asset = str(prior_report.get("asset_sha256") or "")
+        prior_report_status = "MATCH" if prior_report_asset == asset else "STALE_PRIOR_ASSET"
     times = sorted({round(min(duration - .1, t), 3) for t in (.3, 1.5, 2.8, duration * .4, duration * .75, duration - .8)})
     phrases = (plan.get("retained_dialogue_timeline") or {}).get("phrases") or []
     prompt = build_prompt(asset, duration, phrases, times)
@@ -115,7 +119,11 @@ def prepare(root):
         images.append((p.stdout, "image/jpeg"))
     if sha256(video) != asset:
         raise ValueError("Asset changed during review preparation")
-    return job, asset, prompt, images
+    return job, asset, prompt, images, {
+        "status": prior_report_status,
+        "previous_asset_sha256": prior_report_asset,
+        "current_asset_sha256": asset,
+    }
 
 
 def main():
@@ -127,14 +135,15 @@ def main():
                         help="Confirm that no PeakCut worker/server or other ledger writer is running")
     args = parser.parse_args()
     root = args.job_dir.resolve()
-    job, asset, prompt, images = prepare(root)
+    job, asset, prompt, images, report_provenance = prepare(root)
     if not args.authorize_paid:
         folder = root / ("viewer-preview-" + asset[:16])
         folder.mkdir(exist_ok=True)
         for i, (raw, _) in enumerate(images):
             (folder / f"frame-{i + 1:02d}.jpg").write_bytes(raw)
         _write(folder / "request.json", {"version": VERSION, "status": "PREVIEW_NO_CALL",
-               "asset_sha256": asset, "prompt": prompt, "schema": SCHEMA, "retention_measured": False})
+               "asset_sha256": asset, "prompt": prompt, "schema": SCHEMA, "retention_measured": False,
+               "prior_report_provenance": report_provenance})
         print(str(folder))
         return
     if not args.server_stopped:
@@ -164,6 +173,7 @@ def main():
         raise ValueError("Truncated viewer response; no estimate accepted")
     result = validate(answer, asset, model)
     result["provider_cost_usd"] = audit.get("provider_cost_usd")
+    result["prior_report_provenance"] = report_provenance
     if sha256(root / "result.mp4") != asset:
         raise ValueError("Asset changed during review; do not attach stale score")
     _write(root / "viral-viewer-review.json", result)

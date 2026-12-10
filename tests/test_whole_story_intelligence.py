@@ -61,6 +61,10 @@ class WholeStoryTests(unittest.TestCase):
         self.assertEqual(v.catalog([self.arc], [self.block, changed], source_sha256=SOURCE,
                                    allowed_event_ids=self.arc[1]["event_ids"]), [])
 
+    def test_explicit_unit_event_provenance_must_match_story_scope(self):
+        scoped = {**self.block, "source_event_ids": ["different-event"]}
+        self.assertEqual(make_catalog(self.arc, scoped), [])
+
     def test_valid_whole_story_score(self):
         review = self.review()
         self.assertEqual(review["status"], "AI_ESTIMATE")

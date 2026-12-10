@@ -89,7 +89,10 @@ def catalog(arcs, blocks, *, source_sha256, allowed_event_ids, speed=1.0,
             if a is None or b is None or not 0 <= a < b:
                 continue
             # Preserve the whole utterance and treat JSON as data; do not strip words.
-            entry = [uid, round(a, 3), round(b, 3), " ".join(text.split())]
+            block_event_ids = {str(value) for value in (
+                list(block.get("source_event_ids") or []) + [block.get("source_event_id")]
+            ) if value}
+            entry = [uid, round(a, 3), round(b, 3), " ".join(text.split()), block_event_ids]
             if uid in index and index[uid] != entry:
                 conflicts.add(uid)
             index[uid] = entry
@@ -104,6 +107,12 @@ def catalog(arcs, blocks, *, source_sha256, allowed_event_ids, speed=1.0,
             uid = interval["unit_id"]
             unit = index.get(uid)
             if not unit or uid in conflicts or abs(unit[1] - interval["start"]) > .002 or abs(unit[2] - interval["end"]) > .002:
+                break
+            # Real semantic blocks carry explicit source-event provenance. If
+            # it is present, every admitted dialogue unit must belong to this
+            # exact candidate event scope. Legacy fixtures without that field
+            # remain supported, but never gain a fabricated mapping.
+            if unit[4] and not unit[4].intersection(str(value) for value in ids):
                 break
             units.append(unit)
         if len(units) != len(report["required_dialogue_unit_intervals"]):

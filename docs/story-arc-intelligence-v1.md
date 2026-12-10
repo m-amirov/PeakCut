@@ -73,3 +73,45 @@ production batch with at least two distinct story concepts when the source
 supports them, actual 30–60 second 1080x1920 MP4s, ffprobe and full decode,
 and human listening/artistic review. Do not declare production ready on
 synthetic tests alone. Existing V2 gates and user data must be preserved.
+
+## Movie Story Graph & Semantic Link Discovery (implemented offline adapter)
+
+`studio/movie_story_graph.py` provides three deterministic steps:
+
+- `build_movie_graph(blocks, canonical_units, source_sha256=..., source_duration=...)`
+  consumes current source-connected semantic blocks and canonical dialogue units.
+  The caller must validate full-source provenance with the existing cache/speech
+  index checks and supply all units, including incomplete ones. The full-source
+  cache's top-level complete-unit list alone is not sufficient. Moment candidates
+  preserve complete utterances, reject conflicting/partial speech and uncovered
+  intervals, and include text in their identity. Defaults: 4–25 seconds per moment,
+  at most 3 seconds of internal dialogue gap, short and long alternatives per
+  starting unit. Analysis coverage is NOT render approval.
+- `discovery_packets(graph, ...)` creates bounded JSON payloads and response
+  schemas; no network call. The default packet limit is 12, 20 moments per packet,
+  14,000 compact JSON bytes including schema, 24 links per response. These are
+  prototype upper bounds, not a budget recommendation or provider token estimate.
+  Sparse lexical retrieval and eight time buckets favor cross-film coverage.
+  Whole utterances are never truncated. Coverage and omitted IDs are reported;
+  sampling is not an exhaustive semantic search.
+- `collect_links(graph, discovery, responses)` accepts responses indexed by
+  request ID. It checks request digest, source graph, exact packet membership,
+  chronological non-overlap, distinct events, allowed relation type and evidence
+  IDs. Duplicate rows within a packet are rejected. Conflicting links across
+  packets are discarded; consistent repeated estimates retain the lower score.
+  It returns the existing arc planner's review contract. Missing responses do
+  not create links. Evidence references prove membership, not semantic truth.
+
+The isolated test suite exercises catalog -> mocked discovery -> accepted links ->
+multi-moment arc candidate (35 seconds assembled across a 2,010-second source
+envelope), invalid/cross-packet evidence, incomplete speech, bounds, digest
+binding, coverage and conflicting links. Run:
+`python -m unittest discover -s tests -p 'test_movie_story_graph.py' -v`.
+
+Remaining integration: current full-source provenance adapter, visual-only
+moments with independently grounded evidence, existing transport estimator,
+budget ledger and batch cache reuse, authorized provider invocation, global
+whole-arc editorial ranking and exact-interval Director/solver adapter.
+Do not use the 12-packet ceiling as a default paid request count; select the
+actual number from the user's remaining budget and existing provider constraints.
+No production behavior changes until V2 is verified and the new mode is wired.

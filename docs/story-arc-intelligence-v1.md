@@ -115,3 +115,49 @@ whole-arc editorial ranking and exact-interval Director/solver adapter.
 Do not use the 12-packet ceiling as a default paid request count; select the
 actual number from the user's remaining budget and existing provider constraints.
 No production behavior changes until V2 is verified and the new mode is wired.
+
+## Visual moment evidence and whole-arc ranking (offline)
+
+- `story_arc_review.visual_moments` admits a visual moment only from an explicit
+  source-bound VAD-safe interval with no overlapping canonical utterance and no
+  contradictory speech-active/uncertain evidence. A caller supplies source-verified
+  frame references and an observation with 2–8 frames spanning at least half the
+  interval. The interval is 1–25 seconds. Frame hashes and descriptions are
+  included in the visual moment identity. This is reference validation; visual
+  interpretation, actual frame extraction/verification and full-source VAD
+  provenance remain production integration work.
+- `movie_story_graph.extend_with_visual_moments` adds these moments to the same
+  source graph without fake transcript units. Existing discovery packets include
+  visual descriptions and frame references alongside dialogue. They are text
+  evidence packets, not multimodal frame uploads. Old graph reviews cannot be
+  reused against a changed catalog. Absence of speech is not a visual description.
+- `plan_arcs(..., disjoint=False)` retains overlapping candidate alternatives
+  for whole-arc review; default behavior remains unchanged.
+- `story_arc_review.review_packet` binds ordered moment IDs and exact source
+  intervals to the graph digest and review request. Six editorial dimensions:
+  hook (20%), context (15%), coherence (25%), development (15%), payoff (20%),
+  emotion (5%). These weights are initial heuristic defaults, not calibrated
+  audience behavior. Missing or misplaced hook/payoff anchors cap only their
+  editorial scores. The packet does not measure exact output-second hook timing.
+- `select_ranked_arcs` checks exact packet and candidate scope, ranks reviewed
+  candidates first, and only then applies disjoint source interval selection.
+  Unknown whole-arc reviews retain separately labelled link-score fallback.
+  Scores are not render gates; the output is still a candidate, not an edit plan.
+
+Regression file: `tests/test_story_arc_review.py` (9 integration-style offline
+tests). Run all three isolated files with:
+`python -m unittest discover -s tests -p 'test_story_arc*.py' -v` and
+`python -m unittest discover -s tests -p 'test_movie_story_graph.py' -v`.
+The actual published story_arc_review.py blob
+d1bb8845a35ad641863457924f7508a913a7a493 was independently extracted, SHA-checked,
+compiled and exercised in nine standalone synthetic smoke tests. The repository
+test files and full suite have not been run in the current environment; network
+clone and production Windows workspace are unavailable. Do not equate this
+smoke result with integration or production acceptance.
+
+Next: validate the existing source-wide semantic artifact and VAD evidence in
+a production adapter, extract/verify source frames, connect visual/semantic
+observations and whole-arc reviews to the existing transport estimator,
+manual budget ledger and batch cache, then map only exact selected source
+intervals to Director/solver. No paid calls or render in this stage. V2 must
+finish production verification before integration into main.

@@ -39,18 +39,37 @@ with ctx.as_user("u_local"):
         invalid_rejected = False
     check("unsupported locale values are rejected", invalid_rejected)
 
-required_controls = ["ce_video", "ce_track", "ce_duration", "ce_visual_preset", "ce_caption_style",
-                     "ce_caption_preview", "ce_caption_color", "ce_caption_highlight", "ce_lib_file"]
+required_controls = ["ce_video", "ce_track", "ce_duration", "ce_visual_preset", "ce_budget",
+                     "ce_batch_count", "ce_caption_preview", "ce_signature_status", "ce_lib_file"]
 for control in required_controls:
     check(f"Cinematic control is present: {control}", f'id="{control}"' in HTML)
 form = HTML.split("function drawCinematic(", 1)[1].split("function ceMessage(", 1)[0]
 for removed in ("ce_edit_mode", "ce_planning_mode", "ce_focus", "ce_ai_mode", "ce_audio_mode",
-                "ce_caption_mode", "ce_caption_language", "ce_hard_cut", "ce_genre", "ce_lib_genre"):
+                "ce_caption_mode", "ce_caption_language", "ce_hard_cut", "ce_genre", "ce_lib_genre",
+                "ce_caption_style", "ce_caption_size", "ce_caption_position", "ce_caption_color",
+                "ce_caption_highlight", "ce_style_cards"):
     check(f"obsolete control removed: {removed}", f'id="{removed}"' not in form)
 check("no Cinematic checkboxes", 'type="checkbox"' not in form)
-check("interactive colour pickers", 'id="ce_caption_color" type="color"' in form and
-      'id="ce_caption_highlight" type="color"' in form)
-check("caption style cards", 'data-ce="caption-style"' in form and 'data-selected=' in form)
+check("only current Story signature is shown", "PeakCut Signature V2.1" in form and
+      'data-ce="signature-preview"' in form and 'data-ce="caption-style"' not in HTML)
+payload = HTML.split("function ceFormOptions() {", 1)[1].split("async function cePreviewCaption()", 1)[0]
+for removed in ("caption_style", "caption_size", "caption_position", "caption_color", "caption_highlight_color"):
+    check(f"obsolete Story payload key removed: {removed}", not re.search(r"\\b" + removed + r"\\s*:", payload))
+check("Signature preview uses bundled font", 'url("/fonts/Montserrat-Black.ttf")' in HTML and
+      'document.fonts.load' in HTML and '56.9792%' in HTML)
+check("Signature preview has progressive reveal and reduced-motion behavior",
+      "delay:i*400" in HTML and 'prefers-reduced-motion: reduce' in HTML)
+font_response = server.caption_font("Montserrat-Black.ttf")
+check("bundled Signature font is served by existing allowlisted route",
+      Path(font_response.path).name == "Montserrat-Black.ttf" and Path(font_response.path).is_file()
+      and font_response.media_type == "font/ttf")
+try:
+    server.caption_font("unknown.ttf")
+except Exception as exc:
+    check("unknown font remains denied", getattr(exc, "status_code", None) == 404)
+else:
+    check("unknown font remains denied", False)
+
 check("translation helper has an English fallback", "UI_LOCALE === \"ru\"" in HTML and "fallback = key" in HTML)
 check("interface locale is separate from media language contracts", "ui_locale" in HTML and 'caption_language: "ru"' in HTML and "o_lang" in HTML)
 check("single cinematic profile", 'edit_mode: "cinematic_story", planning_mode: "stage6c5"' in HTML and

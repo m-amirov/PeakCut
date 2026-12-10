@@ -1933,7 +1933,8 @@ def creator_cam_find(cid: str):
 @app.get("/fonts/{name}")
 def caption_font(name: str):
     """The caption fonts, so the template preview draws with the same letters as the clips."""
-    if name not in templates.FONTS.values():
+    # Story uses a fixed bundled face, not an additional editable template font.
+    if name != "Montserrat-Black.ttf" and name not in templates.FONTS.values():
         raise HTTPException(404, "No such font")
     return FileResponse(Path(render.__file__).resolve().parent / "fonts" / name, media_type="font/ttf",
                         headers={"Cache-Control": "public, max-age=604800"})

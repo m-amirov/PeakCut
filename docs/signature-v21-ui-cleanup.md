@@ -1,0 +1,5 @@
+# Signature V2.1 UI cleanup
+
+Cinematic Story no longer presents or sends obsolete editable caption style, size, position, color or highlight controls. One fixed Signature V2.1 demo uses the bundled Montserrat Black font served by the existing narrow font allowlist. It shows a Russian sample with a semantic denial accent, stable word positions and staggered 200ms entrances; reduced-motion users see the static sample. This browser approximation is explicitly not an ASS render, ASR preview or Smart Reframe result. Other clip/template modes remain unchanged. The source-video preview is illustrative and mirrored as before. No renderer, audio, ASR or AI changes. Existing artifacts untouched.
+
+Updated UI locale/provenance checks remove assertions that required obsolete controls and check the new UI/payload and font route. Full workspace tests and browser validation against the running Windows server are required before merge.

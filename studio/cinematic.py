@@ -858,7 +858,7 @@ def story_product_options(options: dict | None) -> dict:
         "ducking_release_ms": raw.get("ducking_release_ms", 350),
         "caption_mode": "all_dialogue", "caption_language": "ru",
         "caption_display_policy": str(raw.get("caption_display_policy") or "story_preserve_profanity").strip().lower(),
-        "caption_render_policy": str(raw.get("caption_render_policy") or signature_captions_v21.VERSION).strip().lower(),
+        "caption_render_policy": signature_captions_v21.VERSION,
         "profile_editing_policy": str(raw.get("profile_editing_policy") or editing_profile.PACING_POLICY).strip().lower(),
         "visual_editing_policy": str(raw.get("visual_editing_policy") or visual_finishing.POLICY).strip().lower(),
         "sound_design_policy": str(raw.get("sound_design_policy") or music_payoff.VERSION).strip().lower(),
@@ -887,7 +887,7 @@ def normalize_options(options: dict | None) -> dict:
         policy = raw.get("caption_display_policy") or "legacy_censored"
         raw = story_product_options({**raw, "duration_mode": "fixed" if legacy_story else raw.get("duration_mode"),
                                      "caption_display_policy": policy,
-                                     "caption_render_policy": raw.get("caption_render_policy") or signature_captions.LEGACY,
+                                     "caption_render_policy": signature_captions_v21.VERSION,
                                      "profile_editing_policy": raw.get("profile_editing_policy") or editing_profile.LEGACY_POLICY,
                                      "visual_editing_policy": raw.get("visual_editing_policy") or visual_editing.LEGACY,
                                      "sound_design_policy": raw.get("sound_design_policy") or music_payoff.LEGACY})
@@ -1033,6 +1033,8 @@ def normalize_options(options: dict | None) -> dict:
     out["caption_render_policy"] = str(out.get("caption_render_policy") or signature_captions.LEGACY).strip().lower()
     if out["caption_render_policy"] not in {signature_captions.LEGACY, signature_captions.VERSION, signature_captions_v2.VERSION, signature_captions_v21.VERSION}:
         raise ValueError("Choose a supported caption rendering policy.")
+    if _requires_story_signature({}, out):
+        out["caption_render_policy"] = signature_captions_v21.VERSION
     out["profile_editing_policy"] = str(out.get("profile_editing_policy") or editing_profile.LEGACY_POLICY).strip().lower()
     if out["profile_editing_policy"] not in {editing_profile.LEGACY_POLICY, editing_profile.AUTO_POLICY, editing_profile.PACING_POLICY}:
         raise ValueError("Choose a supported profile editing policy.")
@@ -7456,8 +7458,8 @@ def make_plan(source: Path, source_info: dict, scenes: list[dict], options: dict
         profile = editing_profile.build_profile(plan, options, audience_discovery.assess_dialogue)
         if profile is not None:
             plan["editing_profile"] = profile
-        if adaptive_story and options.get("caption_render_policy") in {signature_captions.VERSION, signature_captions_v2.VERSION, signature_captions_v21.VERSION}:
-            plan["caption_render_policy"] = options["caption_render_policy"]
+        if _requires_story_signature(plan, options):
+            plan["caption_render_policy"] = signature_captions_v21.VERSION
         if adaptive_story and options.get("profile_editing_policy") == editing_profile.PACING_POLICY:
             plan["narrative_pacing"] = narrative_pacing.report(plan)
         return plan
@@ -7701,11 +7703,20 @@ def _caption_y(position: str) -> int:
     return {"top": 360, "middle": 1010, "bottom": 1510}.get(position, 1510)
 
 
+def _requires_story_signature(plan: dict, options: dict) -> bool:
+    """A saved policy is migration input, never a choice of old Story style."""
+    return (options.get("product_profile") == STORY_PRODUCT_PROFILE or
+            plan.get("product_profile") == STORY_PRODUCT_PROFILE or
+            (options.get("caption_language") == "ru" and
+             ((plan.get("edit_mode") or options.get("edit_mode")) == "cinematic_story" or
+              (plan.get("caption_render_policy") or options.get("caption_render_policy")) in
+              {signature_captions.VERSION, signature_captions_v2.VERSION, signature_captions_v21.VERSION})))
+
+
 def _caption_render_metadata(plan: dict, options: dict) -> dict:
-    policy = plan.get("caption_render_policy")
-    if (policy in {signature_captions.VERSION, signature_captions_v2.VERSION, signature_captions_v21.VERSION} and
-            options.get("caption_language") == "ru"):
-        return {"style": policy, "position": "signature", "render_policy": policy}
+    if _requires_story_signature(plan, options):
+        return {"style": signature_captions_v21.VERSION, "position": "signature",
+                "render_policy": signature_captions_v21.VERSION}
     return {"style": options.get("caption_style"), "position": options.get("caption_position") or "bottom",
             "render_policy": signature_captions.LEGACY}
 
@@ -7718,12 +7729,6 @@ def _build_story_caption_ass(words: list[dict], plan: dict, options: dict) -> st
     if policy == signature_captions_v21.VERSION:
         font = caption_render._Font.get(signature_captions_v21.FONT)
         return signature_captions_v21.build_ass(words, duration, font.hook_width)
-    if policy == signature_captions_v2.VERSION:
-        font = caption_render._Font.get(signature_captions_v2.FONT)
-        return signature_captions_v2.build_ass(words, duration, font.hook_width)
-    if policy == signature_captions.VERSION:
-        font = caption_render._Font.get(signature_captions.FONT)
-        return signature_captions.build_ass(words, duration, font.hook_width)
     return caption_render.build_ass(
         words, 0.0, duration, "", _caption_style(options),
         [x["w"] for x in words if len(str(x["w"])) >= 6][:3], 300,
@@ -10847,6 +10852,48 @@ def _stage_render_caption_timeline(plan: dict, options: dict, captions_ass: Path
     return target
 
 
+def _stage_current_render_captions(plan: dict, options: dict, captions_ass: Path | None,
+                                   output: Path) -> tuple[Path | None, Path]:
+    """Stage the actual ASS consumed by FFmpeg; Story never reuses cached ASS."""
+    if (not _requires_story_signature(plan, options) or options.get("caption_mode") == "off" or
+            options.get("audio_mode") == "music_only"):
+        return captions_ass, _stage_render_caption_timeline(plan, options, captions_ass, output)
+    dialogue = plan.get("retained_dialogue_timeline") or {}
+    retained = dialogue.get("words") or []
+    display_words = _clean_caption_display_words(_caption_words_for_mode(retained, plan, options), options)
+    ass = _build_story_caption_ass(display_words, plan, options)
+    metadata = _caption_render_metadata(plan, options)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    source_timeline = captions_ass.with_name("captions-timeline.json") if captions_ass else None
+    previous = _json_read(source_timeline, {}) if source_timeline and source_timeline.is_file() else {}
+    previous = previous if isinstance(previous, dict) else {}
+    target_ass = output.parent / "captions.ass"
+    target_timeline = output.parent / "captions-timeline.json"
+    payload = ass.encode("utf-8")
+    target_ass.write_bytes(payload)
+    # Keep source word provenance, not stale display words or stale ASS.
+    original_words = previous.get("source_words")
+    if not isinstance(original_words, list) or not original_words:
+        original_words = retained
+    _json_write(target_timeline, {
+        **previous,
+        "version": "cinematic-captions-3", "mode": options.get("caption_mode"),
+        **metadata, "language": options.get("caption_language"), "audio_mode": options.get("audio_mode"),
+        "source": "render-time-source-bound-signature",
+        "source_words": original_words, "words": display_words,
+        "display_filter_version": _caption_display_version(options),
+        "phrases": dialogue.get("phrases") or [], "audio_windows": dialogue.get("audio_windows") or [],
+        "retained_dialogue": dialogue, "source_bound_recheck": plan.get("caption_source_bound_recheck") or {},
+        "ass_sha256": hashlib.sha256(payload).hexdigest(),
+    })
+    # The caller owns a local plan copy; do not mutate a saved source plan or its nested captions.
+    plan["caption_render_policy"] = signature_captions_v21.VERSION
+    plan["captions"] = {**(plan.get("captions") or {}), **metadata,
+                        "mode": options.get("caption_mode"), "audio_mode": options.get("audio_mode"),
+                        "language": options.get("caption_language"), "word_count": len(display_words)}
+    return target_ass, target_timeline
+
+
 def _require_dialogue_and_captions(plan: dict, options: dict, captions_ass: Path | None,
                                    captions_timeline: Path | None = None):
     mode = options.get("audio_mode")
@@ -10939,7 +10986,7 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
     source_has_audio = bool(source_info.get("has_audio"))
     selected_audio = _selected_audio_stream(source_info, options)
     audio_ordinal = int((selected_audio or {}).get("audio_ordinal") or 0)
-    caption_timeline_path = _stage_render_caption_timeline(plan, options, captions_ass, output)
+    captions_ass, caption_timeline_path = _stage_current_render_captions(plan, options, captions_ass, output)
     _require_dialogue_and_captions(plan, options, captions_ass, caption_timeline_path)
     planned_duration = float(plan.get("total_duration") or 0)
     active_speaker_plan = bool(plan.get("active_speaker_vertical_required") or
@@ -12210,7 +12257,11 @@ def public_job(job: dict) -> dict:
         out["pacing_profile"] = plan.get("pacing_profile", {})
         if isinstance(plan.get("editing_profile"), dict):
             out["editing_profile"] = plan["editing_profile"]
-        if plan.get("caption_render_policy") in {signature_captions.VERSION, signature_captions_v2.VERSION, signature_captions_v21.VERSION}:
+        actual_caption_data = _json_read(_job_file(job, "captions-timeline.json"), {})
+        actual_policy = actual_caption_data.get("render_policy") if isinstance(actual_caption_data, dict) else None
+        if actual_policy:
+            out["caption_render_policy"] = actual_policy
+        elif plan.get("caption_render_policy"):
             out["caption_render_policy"] = plan["caption_render_policy"]
         if isinstance(plan.get("narrative_pacing"), dict):
             out["narrative_pacing"] = plan["narrative_pacing"]
@@ -12495,7 +12546,7 @@ def rerender(uid: str, jid: str, changes: dict | None = None) -> dict:
             rebuild_captions = bool(caption_active and (
                 old.get("caption_language") != updated.get("caption_language") or
                 old.get("caption_mode") == "off" or old.get("audio_mode") == "music_only" or
-                not timeline_path.is_file() or
+                (not timeline_path.is_file() and not source_words) or
                 (old.get("audio_mode") != updated.get("audio_mode") and not source_words)))
             job["rebuild_captions"] = rebuild_captions
             if not rebuild_captions and timeline_path.is_file() and isinstance(timeline, dict) and isinstance(plan, dict):
@@ -14819,6 +14870,15 @@ def quality_gate(plan: dict, output: Path, captions_timeline: Path | None = None
     music_duration = float(plan.get("music_duration") or 0)
     checks["music_duration"] = not music_segment or not music_duration or float(music_segment.get("end") or 0) <= music_duration + DURATION_TOLERANCE
     caption_meta = plan.get("captions") or {}
+    staged_timeline = output.parent / "captions-timeline.json"
+    staged_data = _json_read(staged_timeline, {}) if staged_timeline.is_file() else {}
+    staged_signature = (isinstance(staged_data, dict) and
+                        staged_data.get("source") == "render-time-source-bound-signature")
+    if staged_signature:
+        captions_timeline = staged_timeline
+        captions_ass = output.parent / "captions.ass"
+        caption_meta = {**caption_meta, **{key: staged_data.get(key) for key in
+                        ("mode", "audio_mode", "language", "position", "render_policy")}}
     has_timeline = bool(captions_timeline and captions_timeline.is_file())
     has_ass = bool(captions_ass and captions_ass.is_file())
     captions_disabled = (caption_meta.get("mode") in {None, "off"} and not has_timeline and not has_ass) or \
@@ -14829,6 +14889,10 @@ def quality_gate(plan: dict, output: Path, captions_timeline: Path | None = None
         "caption_language": caption_meta.get("language")}, caption_data, captions_ass)
     checks["caption_artifacts"] = captions_disabled or intentionally_empty or bool(has_timeline and has_ass and
         isinstance(caption_data, dict) and caption_data.get("words") and cinematic_contract.ass_dialogue_count(captions_ass))
+    if staged_signature and not captions_disabled:
+        checks["caption_artifacts"] = bool(checks["caption_artifacts"] and has_ass and
+            staged_data.get("render_policy") == signature_captions_v21.VERSION and
+            hashlib.sha256(captions_ass.read_bytes()).hexdigest() == staged_data.get("ass_sha256"))
     render_contract = _json_read(output.parent / "render-contract.json", {}) if output else {}
     crop_rows = render_contract.get("crop_diagnostics") if isinstance(render_contract, dict) else None
     crop_valid = _crop_trajectory_valid(crop_rows)

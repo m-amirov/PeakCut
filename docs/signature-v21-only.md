@@ -1,0 +1,7 @@
+# Signature V2.1 only — retire old Story subtitle renderers
+
+Baseline a6dfaba5b0929b2bd02c27022876088d40485d41. User reported all three d36 V1.3 outputs visibly used the old mixed-case, bottom-positioned style.
+
+Root cause: saved edit-plan caption_render_policy overrode new options; saved ASS files and even a stale destination timeline were trusted by direct render_plan; regression tests explicitly required the old renderer. This change forces V2.1 for public/Russian Story and old Signature policy tokens, replaces obsolete V1/V2 drawing implementations with V2.1 compatibility imports, and regenerates the ASS at the renderer boundary from retained source-bound words. It stages the exact ASS and timeline and records the actual ASS byte SHA-256. The existing quality gate uses staged caption geometry and checks hash consistency. No new ASR or AI call. Generic captions for unrelated non-Story modes are deliberately not deleted. Existing files and historical MP4 are not retroactively restyled.
+
+Full workspace tests and source render have not been run in the remote review environment. Before merge run the full project suite, current Signature V2.1 real libass render tests, and a production saved-plan rerender with an intentionally stale ASS/timeline and actual output frame inspection. Verify no source interval, dialogue or source plan mutation in direct render. Existing subtitle tests now assert current style instead of enforcing retired visual behavior. Human acceptance is separate.

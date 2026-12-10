@@ -75,34 +75,13 @@ class V2Tests(unittest.TestCase):
         self.assertEqual(report["scored_variant_count"], 1)
         self.assertEqual(report["selected_pause_variants"][0]["actual_output_seconds_for_block"], 0.7)
 
-    def test_v2_animation_and_v1_unchanged(self):
+    def test_retired_caption_imports_delegate_to_current_signature(self):
+        from studio import signature_captions_v21 as current
         words = [{"w": "Ответ", "s": .101, "e": .5}, {"w": "нет", "s": .7, "e": .9}]
-        ass = sig.build_ass(words, 2, measure)
-        rows = foreground(ass)
-        self.assertIn("Montserrat ExtraBold", ass)
-        self.assertIn("\\move(", rows[0])
-        self.assertIn("\\t(0,100,", rows[0])
-        self.assertEqual(rows[0].split(",")[1], "0:00:00.11")
-        self.assertEqual(rows[1].split(",")[1], "0:00:00.70")
-        self.assertIn("Noto Sans", old.build_ass(words, 2, measure))
-        self.assertNotIn("\\move(", old.build_ass(words, 2, measure))
-
-    def test_short_word_and_simultaneous_boundary_not_lost(self):
-        words = [{"w": "да", "s": .1, "e": .13}] + [
-            {"w": "слово", "s": .5, "e": .8} for _ in range(6)]
-        rows = foreground(sig.build_ass(words, 2, measure))
-        self.assertEqual(len(rows), len(words))
-        self.assertIn("\\pos(", rows[0])
-        self.assertNotIn("\\move(", rows[0])
-        self.assertTrue(all(row.split(",")[1] == "0:00:00.50" for row in rows[1:]))
-
-    def test_long_word_and_profanity_preserved(self):
-        words = [{"w": "сверхдлинноеслово" * 8, "s": .1, "e": .7},
-                 {"w": "блядь", "s": .8, "e": 1}]
-        rows = foreground(sig.build_ass(words, 2, measure))
-        self.assertEqual(len(rows), 2)
-        self.assertTrue(rows[0].endswith(words[0]["w"].upper()))
-        self.assertTrue(rows[1].endswith("БЛЯДЬ"))
+        expected = current.build_ass(words, 2, measure)
+        self.assertEqual(sig.build_ass(words, 2, measure), expected)
+        self.assertEqual(old.build_ass(words, 2, measure), expected)
+        self.assertIn("Montserrat Black", expected)
 
 
 if __name__ == "__main__":

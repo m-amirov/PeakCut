@@ -68,7 +68,8 @@ def build_catalog(moments, *, source_sha256, source_duration):
 
 
 def plan_arcs(catalog, review, *, excluded_intervals=(), minimum=30., maximum=60.,
-              limit=5, beam_width=64, max_expansions=20000, max_moments=8):
+              limit=5, beam_width=64, max_expansions=20000, max_moments=8,
+              disjoint=True):
     """Select disjoint chronological paths. Time is summed, not envelope length.
 
     Reviews must reference this exact catalog, with source evidence on both
@@ -152,6 +153,7 @@ def plan_arcs(catalog, review, *, excluded_intervals=(), minimum=30., maximum=60
         following.sort(key=rank)
         result["beam_pruned"] |= len(following) > beam_width
         frontier = following[:beam_width]
+    # Whole-arc review may need overlapping alternatives before final diversity selection.
     consumed = list(exclusions)
     for ids, total, scores, relations in sorted(candidates, key=rank):
         intervals = [_interval(by_id[k]) for k in ids]
@@ -166,7 +168,8 @@ def plan_arcs(catalog, review, *, excluded_intervals=(), minimum=30., maximum=60
                                "link_evidence": [dict(link_evidence[a, b]) for a, b in zip(ids, ids[1:])],
                                "editorial_link_score": round(sum(scores) / len(scores), 4),
                                "score_origin": "editorial_link_estimate", "status": "CANDIDATE_ONLY"})
-        consumed.extend(intervals)
+        if disjoint:
+            consumed.extend(intervals)
         if len(result["arcs"]) >= limit:
             break
     return {**result, "status": ("CANDIDATES_AVAILABLE" if result["arcs"] else

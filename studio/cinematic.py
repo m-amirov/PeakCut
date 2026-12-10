@@ -26,7 +26,7 @@ import numpy as np
 import soundfile as sf
 
 from . import ai_budget, audience_discovery, config, ctx, load, media, story_ranking, editing_profile, signature_captions, visual_editing, visual_finishing, music_payoff
-from . import narrative_pacing, signature_captions_v2, signature_captions_v21, publishing_intelligence, viral_scene_intelligence
+from . import narrative_pacing, signature_captions_v2, signature_captions_v21, publishing_intelligence, viral_scene_intelligence, whole_story_intelligence
 from . import (cinematic_contract, cinematic_stage6c, cinematic_stage6d, cinematic_stage6e,
                cinematic_ai, cinematic_audio, cinematic_recovery, cinematic_stage6f, cinematic_finishing,
                cinematic_active_speaker, speech_activity, speech_index, speech_vad, light_uniquization, caption_display)
@@ -3022,6 +3022,7 @@ def _story_conversation_arc_candidates(events: list[dict], blocks: list[dict], d
             "source_start": round(story_start, 3), "source_end": round(story_end, 3),
             "story_start": round(story_start, 3), "story_end": round(story_end, 3),
             "complete_unit_ids": [str(unit.get("id")) for unit in units],
+            "whole_story_text_digest": whole_story_intelligence.unit_text_digest(units),
             "complete_unit_count": len(units),
             "speech_seconds": round(speech, 3), "source_span_seconds": round(span, 3),
             "required_dialogue_unit_intervals": unit_intervals,
@@ -3843,6 +3844,7 @@ def _story_match_active_subject(shot: dict, start: float, end: float, asd: list[
         if not points:
             continue
         best = None
+        ranked_candidates = []
         for candidate in candidates:
             scores = [_story_box_iou(point.get("box"), candidate["box"]) for point in points]
             iou = max(scores, default=0.0)
@@ -3851,8 +3853,16 @@ def _story_match_active_subject(shot: dict, start: float, end: float, asd: list[
             distance = (math.hypot(center[0] - candidate_center[0], center[1] - candidate_center[1])
                         if center and candidate_center else 1.0)
             score = iou * 0.75 + max(0.0, 1.0 - min(1.0, distance / 0.5)) * 0.25
+            match = {"candidate": candidate, "score": score, "iou": iou, "points": points}
+            ranked_candidates.append(match)
             if best is None or score > best["score"]:
-                best = {"candidate": candidate, "score": score, "iou": iou, "points": points}
+                best = match
+        if best and any(other["candidate"]["id"] != best["candidate"]["id"] and
+                        best["score"] - other["score"] < 0.06 and
+                        _story_box_iou(best["candidate"]["box"], other["candidate"]["box"]) < 0.7
+                        for other in ranked_candidates):
+            # Similar-scoring different people are not a confirmed speaker.
+            continue
         if best and (best["iou"] >= 0.20 or best["score"] >= 0.68):
             matches.append({"row": row, **best})
     by_subject = {}
@@ -6434,6 +6444,9 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
                                                   min(left for left, _right in saved_bounds), 3) if saved_bounds else 0.0,
                     "speech_seconds": round(sum(right - left for left, right in saved_bounds), 3),
                     "method": "saved_source_bound_story_sequence_revalidated_with_current_dialogue"}))
+        whole_review = whole_story_intelligence.bound_review(
+            (semantic_notes or {}).get("whole_story_review") if isinstance(semantic_notes, dict) else None,
+            (job or {}).get("source_sha256"))
         if product_story and _final_director_response_is_valid(semantic_notes, allow_cached=True):
             # Validated AI may rank entire source-bound conversations, but
             # never splice its disjoint recommendations into the timeline.
@@ -6456,7 +6469,7 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
                     saved = [item for item in conversation_candidates
                              if item[1].get("method") == "saved_source_bound_story_sequence_revalidated_with_current_dialogue"]
                     ranked_pool = story_ranking.rank_arcs(
-                        candidate_pool, scores, director_event_ids=director_event_ids)
+                        candidate_pool, scores, director_event_ids=director_event_ids, whole_story_review=whole_review)
                     # Re-apply canonical diversity across the saved sequence
                     # and the ranked pool so a recovered plan cannot be
                     # duplicated by an equivalent freshly ranked window.
@@ -6465,12 +6478,12 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
                     if job and job.get("dir"):
                         _json_write(_job_file(job, "story-ranking.json"), {
                             "version": story_ranking.VERSION,
-                            "origin": "validated_event_score_aggregation",
+                            "origin": "whole_story_ai_and_event_score_aggregation" if whole_review.get("scores") else "validated_event_score_aggregation",
                             "pool_count": len(ranked_pool),
                             "selected": [report for _arc, report in conversation_candidates],
                         })
                     ai_ranking_applied = bool(conversation_candidates and any(
-                        item[1].get("ai_scored_event_count") or item[1].get("ai_director_scope_exact_match")
+                        item[1].get("ai_scored_event_count") or item[1].get("ai_director_scope_exact_match") or item[1].get("ai_whole_story_estimate")
                         for item in conversation_candidates))
                 else:
                     for _arc, report in conversation_candidates:
@@ -6495,6 +6508,15 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
                                              any((float(item[1].get("ai_conversation_score") or 0) > 0 or
                                                   int(item[1].get("ai_director_sequence_match_count") or 0) > 0)
                                                  for item in conversation_candidates))
+        if (product_story and adaptive_story and whole_review.get("scores") and
+                not _final_director_response_is_valid(semantic_notes, allow_cached=True)):
+            # Independently validated editorial estimates survive a failed Director.
+            # No failed Director intervals or approvals are accepted by this path.
+            ranked_pool = story_ranking.rank_arcs(candidate_pool, {}, whole_story_review=whole_review)
+            conversation_candidates = _select_diverse_story_arcs(ranked_pool, limit=max(15, int(options.get("batch_total") or 1)))
+            ordinal = story_ranking.batch_ordinal(options)
+            if ordinal and len(conversation_candidates) > ordinal:
+                conversation_candidates = conversation_candidates[ordinal:] + conversation_candidates[:ordinal]
         if product_story and not conversation_candidates:
             raise InsufficientSuitableFootage("Cinematic Story requires a complete Russian dialogue context.",
                                               diagnostics={"reason": "no_complete_dialogue_conversation"})
@@ -7764,6 +7786,7 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
                                                    (conversation_report.get("ai_conversation_score") or 0) > 0)),
             "story_ranking_version": conversation_report.get("story_ranking_version"),
             "viral_scene_intelligence": conversation_report.get("viral_scene_intelligence"),
+            "ai_whole_story_estimate": conversation_report.get("ai_whole_story_estimate"),
             "ai_editorial_rank_score": conversation_report.get("ai_editorial_rank_score"),
             "ai_story_score_origin": conversation_report.get("ai_story_score_origin"),
             "ai_score_coverage": conversation_report.get("ai_score_coverage"),
@@ -11098,7 +11121,9 @@ def _sample_segment_crop(source: Path, segment: dict, info: dict, cancel=None, t
                     ranked = sorted(((
                         _story_box_iou(detection, reference_box), detection)
                         for detection in detections), key=lambda item: item[0], reverse=True)
-                    if ranked and (ranked[0][0] >= 0.10 or len(ranked) == 1):
+                    confirmed_speaker = (segment.get("visual_subject_role") == "speaking_subject" and
+                                         (segment.get("visual_subject_evidence") or {}).get("status") == "CONFIRMED")
+                    if ranked and (ranked[0][0] >= 0.10 or (len(ranked) == 1 and not confirmed_speaker)):
                         observations.append({"time": round(point_time, 3), "detections": [ranked[0][1]],
                                              "match_reason": "scene_face_box_reference"})
                 else:
@@ -11277,7 +11302,7 @@ def _stage_current_render_captions(plan: dict, options: dict, captions_ass: Path
         "phrases": dialogue.get("phrases") or [], "audio_windows": dialogue.get("audio_windows") or [],
         "retained_dialogue": dialogue, "source_bound_recheck": plan.get("caption_source_bound_recheck") or {},
         "ass_sha256": hashlib.sha256(payload).hexdigest(),
-        "caption_placement": {"version": viral_scene_intelligence.VERSION, "status": "DEFAULT", "groups": []},
+        "caption_placement": {"version": whole_story_intelligence.VERSION, "status": "DEFAULT", "groups": []},
     })
     # The caller owns a local plan copy; do not mutate a saved source plan or its nested captions.
     plan["caption_render_policy"] = signature_captions_v21.VERSION
@@ -11336,24 +11361,33 @@ def _smart_story_caption_placement(video: Path, plan: dict, options: dict, ass: 
             if time.monotonic() - started > 8.0:
                 break
             window = windows[index]
-            timestamp = (window["start"] + window["end"]) * .5
-            frame = min(max(0, int(timestamp * FPS)), max(0, round(duration * FPS) - 1))
-            if not cap.set(cv2.CAP_PROP_POS_FRAMES, frame):
+            sample_times = [window["start"] + (window["end"] - window["start"]) * f for f in (.2, .8)]
+            frame_ids = sorted({min(max(0, int(t * FPS)), max(0, round(duration * FPS) - 1)) for t in sample_times})
+            sampled_boxes, observed_frames = [], []
+            for frame in frame_ids:
+                if (cancel and cancel()) or time.monotonic() - started > 8.0:
+                    break
+                if not cap.set(cv2.CAP_PROP_POS_FRAMES, frame):
+                    continue
+                ok, image = cap.read()
+                if not ok or image is None or abs(cap.get(cv2.CAP_PROP_POS_FRAMES) - frame - 1) > 1.5:
+                    continue
+                sample = cv2.resize(image, (270, 480), interpolation=cv2.INTER_AREA)
+                faces = detector.detect(sample)[1]
+                boxes = [{"x": max(0., float(row[0]) / 270), "y": max(0., float(row[1]) / 480),
+                          "w": float(row[2]) / 270, "h": float(row[3]) / 480}
+                         for row in faces if float(row[-1]) >= .55] if faces is not None else []
+                sampled_boxes.append(boxes)
+                observed_frames.append(frame)
+            if len(observed_frames) < 2:
                 continue
-            ok, image = cap.read()
-            if not ok or image is None or abs(cap.get(cv2.CAP_PROP_POS_FRAMES) - frame - 1) > 1.5:
-                continue
-            sample = cv2.resize(image, (270, 480), interpolation=cv2.INTER_AREA)
-            faces = detector.detect(sample)[1]
-            boxes = [{"x": max(0., float(row[0]) / 270), "y": max(0., float(row[1]) / 480),
-                      "w": float(row[2]) / 270, "h": float(row[3]) / 480}
-                     for row in faces if float(row[-1]) >= .55] if faces is not None else []
             samples += 1
-            center = viral_scene_intelligence.caption_center(boxes)
+            previous = positions.get(window["index"] - 1, signature_captions_v21.Y)
+            center = whole_story_intelligence.caption_group_center(sampled_boxes, previous)
             if center != signature_captions_v21.Y:
                 positions[window["index"]] = center
-                moved.append({**window, "center": center, "sample_time": round(timestamp, 3),
-                              "sample_face_count": len(boxes)})
+                moved.append({**window, "center": center, "sample_frames": observed_frames,
+                              "sample_face_count": sum(map(len, sampled_boxes))})
         if not positions:
             return None
         from . import render as caption_render
@@ -11369,8 +11403,8 @@ def _smart_story_caption_placement(video: Path, plan: dict, options: dict, ass: 
             cap.release()
     # Persist the actual ASS and its matching hash; never reuse stale placement.
     updated = {**data, "ass_sha256": hashlib.sha256(new_ass).hexdigest(),
-               "caption_placement": {"version": viral_scene_intelligence.VERSION,
-                                     "status": "SAMPLED_PREFERENCE", "group_count": len(windows),
+               "caption_placement": {"version": whole_story_intelligence.VERSION,
+                                     "status": "MULTI_SAMPLE_PREFERENCE", "group_count": len(windows),
                                      "sampled_group_count": samples, "groups": moved,
                                      "artistic_acceptance": "NOT_RUN"}}
     try:
@@ -14317,14 +14351,20 @@ def _ai_mode_context(options: dict, music_analysis: dict | None, music: dict | N
 
 
 def _ai_discovery_prompt(mode_context: dict, discovery_rows: list[dict], *,
-                         active_payload: dict | None = None, active_story: bool = False) -> str:
+                         active_payload: dict | None = None, active_story: bool = False,
+                         whole_stories=None) -> str:
     return (
         "You are Discovery AI for a source-backed cinematic edit. Evaluate the supplied events only. "
-        "Return at most 14 compact recommendations. Each item must contain only event_id and numeric score 0-100. "
-        "Do not include reasons, sub-scores, explanations, an edit plan, an order, invented dialogue, "
-        "or IDs not in this request. Return JSON only. "
+        + ("Return at most eight compact recommendations. Each recommendation must contain only event_id and numeric score 0-100. "
+           "Do not include reasons or sub-scores in recommendations. Do not invent dialogue, an edit plan or IDs. Return JSON only. "
+           if whole_stories else
+           "Return at most 14 compact recommendations. Each item must contain only event_id and numeric score 0-100. "
+           "Do not include reasons, sub-scores, explanations, an edit plan, an order, invented dialogue, "
+           "or IDs not in this request. Return JSON only. ") +
         "The event_id, dialogue_unit_ids and source_timestamps are canonical source-space references.\n"
         + audience_discovery.DISCOVERY_INSTRUCTION + "\n"
+        + ((whole_story_intelligence.INSTRUCTION + "\nWhole stories (unit rows = [id, source start, source end, text]):\n" +
+            json.dumps(whole_stories, ensure_ascii=False, separators=(",", ":")) + "\n") if whole_stories else "") +
         "Edit mode and constraints:\n" + json.dumps(mode_context, ensure_ascii=False, separators=(",", ":")) +
         "\nDiscovery candidates:\n" + json.dumps(discovery_rows, ensure_ascii=False, separators=(",", ":")) +
         (("\nLocally verified conversation (ordered complete unit IDs):\n" +
@@ -14351,7 +14391,7 @@ def _story_payload_candidate_ids(events: list[dict], blocks: list[dict], options
 def _compact_discovery_payload(events: list[dict], candidates: list[dict], discovery_rows: list[dict],
                                blocks: list[dict], options: dict, mode_context: dict,
                                active_payload: dict | None, active_story: bool,
-                               images: list[tuple[bytes, str]], schema: dict) -> tuple[list[dict], list[dict], str, dict]:
+                               images: list[tuple[bytes, str]], schema: dict, *, whole_stories=None) -> tuple[list[dict], list[dict], str, dict]:
     """Progressively reduce only low-priority context until the real request fits."""
     from . import ai as ai_layer
     provider_name = ai_layer.provider()
@@ -14370,7 +14410,9 @@ def _compact_discovery_payload(events: list[dict], candidates: list[dict], disco
     ]
     before = len(json.dumps(discovery_rows, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
     last_rows, last_candidates, last_prompt, last_estimate = discovery_rows, candidates, "", {}
-    for profile in profiles:
+    passes = [(profile, True) for profile in profiles] if whole_stories else []
+    passes.extend((profile, False) for profile in profiles)
+    for profile, use_whole in passes:
         chosen = None
         if profile["arc_limit"] is not None and options.get("product_profile") == STORY_PRODUCT_PROFILE:
             chosen = _story_payload_candidate_ids(events, blocks, options,
@@ -14409,11 +14451,17 @@ def _compact_discovery_payload(events: list[dict], candidates: list[dict], disco
                     compact.pop("dialogue", None)
                     compact["dialogue_omitted_for_boundary"] = True
             rows.append(compact)
-        prompt = _ai_discovery_prompt(mode_context, rows, active_payload=active_payload, active_story=active_story)
+        row_ids = {str(row.get("event_id")) for row in rows}
+        reviewed = [row for row in (whole_stories or []) if set(row["event_ids"]) <= row_ids] if use_whole else []
+        if use_whole and not reviewed:
+            continue
+        request_schema = whole_story_intelligence.schema(schema, reviewed)
+        prompt = _ai_discovery_prompt(mode_context, rows, active_payload=active_payload, active_story=active_story,
+                                      whole_stories=reviewed)
         estimate = ai_budget.estimate_request(
             model, prompt, int(options.get("ai_discovery_output_token_limit") or 1024),
             image_count=len(images), image_tokens_per_image=ai_budget.IMAGE_TOKENS_PER_IMAGE if images else None,
-            max_input_tokens=AI_DISCOVERY_MAX_TEXT_TOKENS, schema=schema, structured_mode="auto",
+            max_input_tokens=AI_DISCOVERY_MAX_TEXT_TOKENS, schema=request_schema, structured_mode="auto",
             images=images, provider=provider_name)
         last_rows, last_candidates, last_prompt, last_estimate = rows, selected_candidates, prompt, estimate
         if estimate.get("status") == "AVAILABLE":
@@ -14424,6 +14472,8 @@ def _compact_discovery_payload(events: list[dict], candidates: list[dict], disco
                 "estimate": estimate, "candidate_count_before": len(candidates),
                 "candidate_count_after": len(selected_candidates),
                 "preserves_whole_story_candidates": profile["arc_limit"] is not None,
+                "whole_story_ids": [row["story_id"] for row in reviewed],
+                "whole_story_status": "ENABLED" if reviewed else "LEGACY_OR_COMPACTED",
             }
     return last_rows, last_candidates, last_prompt, {
         "status": "NOT_AVAILABLE", "profile": profiles[-1]["name"],
@@ -14457,7 +14507,7 @@ def _build_compact_ai_payloads(job: dict, events: list[dict], options: dict,
                                music_analysis: dict | None = None, music: dict | None = None,
                                semantic_blocks: list[dict] | None = None,
                                candidate_limit: int = AI_DISCOVERY_MAX_EVENTS,
-                               selected_event_ids=None) -> dict:
+                               selected_event_ids=None, *, enable_whole_story=True) -> dict:
     """Build the exact small text/image payload shape used by both AI stages."""
     job_dir = Path(job["dir"]).resolve()
     scene_data = _json_read(job_dir / "scene-analysis.json", {})
@@ -14466,12 +14516,16 @@ def _build_compact_ai_payloads(job: dict, events: list[dict], options: dict,
     blocks = semantic_blocks if isinstance(semantic_blocks, list) else cinematic_stage6d.build_semantic_blocks(events, scenes, [])
     semantic_by_event = _semantic_block_by_event(blocks)
     candidates = _event_candidates(events, candidate_limit)
+    whole_arcs, whole_speed = [], 1.0
     if options.get("product_profile") == STORY_PRODUCT_PROFILE:
         candidate_duration, candidate_bounds, _speed = _story_ai_candidate_search_args(options, blocks)
         arcs = _story_conversation_arc_candidates(
             events, blocks, candidate_duration, limit=None,
             excluded_intervals=options.get("batch_excluded_source_intervals") or [], **candidate_bounds)
-        arcs = _select_diverse_story_arcs(arcs, limit=12)
+        distinct_arcs = _select_diverse_story_arcs(arcs, limit=12)
+        whole_arcs, whole_speed = (whole_story_intelligence.review_candidates(arcs, distinct_arcs)
+                                   if enable_whole_story and not selected_event_ids and _is_adaptive_story(options) else []), _speed
+        arcs = distinct_arcs
         chosen_ids = set()
         for arc, _report in arcs:
             ids = {str(event.get("id")) for event in arc}
@@ -14619,9 +14673,20 @@ def _build_compact_ai_payloads(job: dict, events: list[dict], options: dict,
         options["_active_speaker_payload_fingerprint"] = active_payload_fingerprint
     mode_context = _ai_mode_context(options, music_analysis, music, semantic_blocks=blocks)
     from . import brain
+    whole_stories = []
+    if (enable_whole_story and not selected_event_ids and not active_story and _is_adaptive_story(options) and
+            options.get("product_profile") == STORY_PRODUCT_PROFILE and
+            int(options.get("ai_discovery_output_token_limit") or 1024) >= 1024):
+        whole_stories = whole_story_intelligence.catalog(
+            whole_arcs, blocks, source_sha256=job.get("source_sha256"),
+            allowed_event_ids=[row["event_id"] for row in discovery_rows], speed=whole_speed,
+            safe_text=lambda value: _ai_safe_source_text(value, len(value)))
     discovery_rows, candidates, discovery_prompt, discovery_compaction = _compact_discovery_payload(
         events, candidates, discovery_rows, blocks, options, mode_context,
-        active_payload, active_story, discovery_images, brain.CINEMATIC_DISCOVERY_SCHEMA)
+        active_payload, active_story, discovery_images, brain.CINEMATIC_DISCOVERY_SCHEMA,
+        whole_stories=whole_stories)
+    whole_stories = [row for row in whole_stories if row["story_id"] in discovery_compaction.get("whole_story_ids", [])]
+    discovery_schema = whole_story_intelligence.schema(brain.CINEMATIC_DISCOVERY_SCHEMA, whole_stories)
 
     requested_ids = [str(value) for value in (selected_event_ids or [])]
     selected_scope = bool(requested_ids)
@@ -14704,6 +14769,7 @@ def _build_compact_ai_payloads(job: dict, events: list[dict], options: dict,
         "director_images": director_images, "director_prompt": director_prompt,
         "director_event_ids": requested_ids, "mode_context": mode_context,
         "discovery_compaction": discovery_compaction,
+        "whole_stories": whole_stories, "discovery_schema": discovery_schema,
     }
 
 
@@ -14725,7 +14791,7 @@ def build_cinematic_ai_previews(job: dict, events: list[dict], options: dict,
         payloads["discovery_prompt"], int(options.get("ai_discovery_output_token_limit") or 1024),
         image_count=len(payloads["discovery_images"]), images=payloads["discovery_images"],
         image_tokens_per_image=ai_budget.IMAGE_TOKENS_PER_IMAGE if payloads["discovery_images"] else None,
-        max_input_tokens=AI_DISCOVERY_MAX_TEXT_TOKENS, schema=brain.CINEMATIC_DISCOVERY_SCHEMA,
+        max_input_tokens=AI_DISCOVERY_MAX_TEXT_TOKENS, schema=payloads["discovery_schema"],
         structured_mode="auto", provider=ai_layer.provider())
     director_estimate = ai_budget.estimate_request(
         options.get("director_model") or DEFAULT_OPTIONS["director_model"],
@@ -14743,7 +14809,7 @@ def build_cinematic_ai_previews(job: dict, events: list[dict], options: dict,
                       "images": payloads["discovery_images"], "candidate_event_ids": [
                           row["event_id"] for row in payloads["discovery_rows"]],
                       "estimate": discovery_estimate, "compaction": payloads.get("discovery_compaction"),
-                      "structured_mode": "auto", "schema": brain.CINEMATIC_DISCOVERY_SCHEMA,
+                      "structured_mode": "auto", "schema": payloads["discovery_schema"],
                       "max_input_tokens": AI_DISCOVERY_MAX_TEXT_TOKENS},
         "director": {"model": options.get("director_model") or DEFAULT_OPTIONS["director_model"],
                      "purpose": "Cinematic final semantic plan", "prompt": payloads["director_prompt"],
@@ -14966,11 +15032,24 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
     prompt = payloads["discovery_prompt"]
     director_preview_prompt = payloads["director_prompt"]
     from . import brain
-    discovery_schema = brain.CINEMATIC_DISCOVERY_SCHEMA
+    discovery_schema = payloads["discovery_schema"]
     director_schema = brain.CINEMATIC_DIRECTOR_TRANSPORT_SCHEMA
     local_replay = bool(job.get("recovery_local_only"))
     shared_discovery = (None if local_replay else
                         _load_batch_discovery_shared(job, options, payloads, events))
+    if (not local_replay and not shared_discovery and payloads.get("whole_stories") and
+            int(options.get("batch_index") or 0) > 0):
+        # Child 0 may have selected the legacy transport to fit the budget.
+        # Match its exact checkpoint; never issue a second Discovery request.
+        legacy = _build_compact_ai_payloads(job, events, discovery_options, music_analysis, music,
+                                            semantic_blocks=semantic_blocks, candidate_limit=AI_DISCOVERY_MAX_EVENTS,
+                                            enable_whole_story=False)
+        shared_discovery = _load_batch_discovery_shared(job, options, legacy, events)
+        if shared_discovery:
+            payloads = legacy
+            candidates, discovery_rows, discovery_images = legacy["candidates"], legacy["discovery_rows"], legacy["discovery_images"]
+            prompt, director_preview_prompt = legacy["discovery_prompt"], legacy["director_prompt"]
+            discovery_schema = legacy["discovery_schema"]
     shared_preflight = (None if local_replay or shared_discovery else
                         _load_batch_discovery_preflight(job, options, payloads))
     if shared_discovery:
@@ -14998,9 +15077,32 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                                            "output_token_limit": options.get("ai_director_output_token_limit"),
                                           "max_input_tokens": AI_DIRECTOR_MAX_TEXT_TOKENS,
                                            "structured_mode": "json_schema", "schema": director_schema}})
+        allowed, reason, remaining = _director_budget_preflight(job, options, preflight)
+        if not allowed and not shared_discovery and payloads.get("whole_stories"):
+            # Optional semantic review must not consume the budget required
+            # by the pre-existing event Discovery/Director route.
+            legacy = _build_compact_ai_payloads(job, events, discovery_options, music_analysis, music,
+                                                semantic_blocks=semantic_blocks, candidate_limit=AI_DISCOVERY_MAX_EVENTS,
+                                                enable_whole_story=False)
+            if legacy["discovery_rows"] and legacy["discovery_images"]:
+                legacy_plan = _director_budget_plan(job, options, request_previews={
+                    "discovery": {"model": primary_model, "prompt": legacy["discovery_prompt"],
+                                  "images": legacy["discovery_images"], "output_token_limit": options.get("ai_discovery_output_token_limit"),
+                                  "max_input_tokens": AI_DISCOVERY_MAX_TEXT_TOKENS, "structured_mode": "auto",
+                                  "schema": legacy["discovery_schema"]},
+                    "director": {"model": director_model, "prompt": legacy["director_prompt"],
+                                 "images": legacy["director_images"], "output_token_limit": options.get("ai_director_output_token_limit"),
+                                 "max_input_tokens": AI_DIRECTOR_MAX_TEXT_TOKENS, "structured_mode": "json_schema", "schema": director_schema}})
+                legacy_allowed, legacy_reason, legacy_remaining = _director_budget_preflight(job, options, legacy_plan)
+                if legacy_allowed:
+                    payloads, preflight = legacy, legacy_plan
+                    candidates, discovery_rows, discovery_images = legacy["candidates"], legacy["discovery_rows"], legacy["discovery_images"]
+                    prompt, director_preview_prompt = legacy["discovery_prompt"], legacy["director_prompt"]
+                    discovery_schema = legacy["discovery_schema"]
+                    allowed, reason, remaining = legacy_allowed, legacy_reason, legacy_remaining
+                    payloads["discovery_compaction"]["whole_story_status"] = "SKIPPED_OPTIONAL_BUDGET_PREFLIGHT"
         _write_batch_discovery_preflight(job, options, payloads, preflight)
         job["_director_budget_preflight"] = preflight
-        allowed, reason, remaining = _director_budget_preflight(job, options, preflight)
         if not allowed:
             failure_kind = _ai_request_failure_kind(preflight)
             return {"status": "blocked", "model": primary_model, "director_model": director_model,
@@ -15103,6 +15205,13 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                         "error": ("The AI Discovery response was truncated by the provider (finish_reason=length); "
                                   "no Director plan or partial score set was accepted." if truncated else
                                   "The AI response did not contain valid event IDs and scores.")}
+        whole_review = whole_story_intelligence.validate(
+            answer, payloads.get("whole_stories") or [], source_sha256=job.get("source_sha256"), model=model)
+        if (not whole_review["scores"] and (options.get("semantic_director_only") or options.get("_director_retry_only"))):
+            cached_review = whole_story_intelligence.bound_review(
+                (options.get("_cached_discovery_notes") or {}).get("whole_story_review"), job.get("source_sha256"))
+            if cached_review:
+                whole_review = cached_review
         if not shared_discovery:
             _write_batch_discovery_shared(job, options, payloads, answer, model, audit,
                                           discovery_generation_status)
@@ -15154,6 +15263,7 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
         ranked_recommendations = [event_id for event_id, _ in sorted(recs.items(), key=lambda item: (-float(item[1].get("score") or 0), item[1].get("rank", 0)))]
         retrieved_events = list((global_report or {}).get("confirmed_event_ids") or [])
         local_story_ids = []
+        selected_whole_story = None
         if options.get("edit_mode") == "cinematic_story" and not _is_active_speaker_vertical_story(options):
             if options.get("product_profile") == STORY_PRODUCT_PROFILE:
                 candidate_duration, candidate_bounds, _speed = _story_ai_candidate_search_args(options, semantic_blocks)
@@ -15161,7 +15271,7 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                     events, semantic_blocks, candidate_duration, limit=None,
                     excluded_intervals=options.get("batch_excluded_source_intervals") or [], **candidate_bounds)
                 if _is_adaptive_story(options):
-                    arcs = _select_diverse_story_arcs(story_ranking.rank_arcs(arcs, recs), limit=15)
+                    arcs = _select_diverse_story_arcs(story_ranking.rank_arcs(arcs, recs, whole_story_review=whole_review), limit=15)
                     ordinal = story_ranking.batch_ordinal(options)
                 else:
                     arcs = _select_diverse_story_arcs(arcs, limit=15)
@@ -15170,6 +15280,10 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                               max(1, len(item[1].get("event_ids") or [])))
                     ordinal = max(0, int(options.get("batch_index") or 0))
                 local_arc = arcs[ordinal][0] if ordinal < len(arcs) else []
+                if ordinal < len(arcs) and _is_adaptive_story(options):
+                    selected_id = whole_story_intelligence.story_id(arcs[ordinal][1])
+                    selected_whole_story = next((row for row in payloads.get("whole_stories") or []
+                                                 if row["story_id"] == selected_id), None)
             else:
                 local_arc, _local_report = _story_conversation_arc(events, semantic_blocks,
                                                                    float(options.get("duration") or 30), options)
@@ -15217,6 +15331,9 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                                "\nValidated Discovery review (use only as candidate scores, not as the final order):\n" + \
                                json.dumps(_compact_cached_discovery_answer(answer), ensure_ascii=False,
                                            separators=(",", ":"))
+                base_final_prompt = final_prompt
+                if selected_whole_story:
+                    final_prompt += "\nSelected complete story; keep the earliest meaningful setup and end after the payoff without dropping required context:\n" + json.dumps(selected_whole_story, ensure_ascii=False, separators=(",", ":"))
                 if not local_replay:
                     preflight_options = dict(options)
                     # Discovery has either been paid and validated above or is
@@ -15234,6 +15351,16 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                     job["_director_budget_preflight"] = retry_preflight
                     retry_allowed, retry_reason, retry_remaining = _director_budget_preflight(
                         job, preflight_options, retry_preflight)
+                    if not retry_allowed and final_prompt != base_final_prompt:
+                        # Complete-transcript enrichment is optional; the same
+                        # Director request can still use its original bounded payload.
+                        final_prompt = base_final_prompt
+                        retry_preflight = _director_budget_plan(job, preflight_options, request_previews={
+                            "director": {"model": final_model, "prompt": final_prompt, "images": director_images,
+                                         "output_token_limit": options.get("ai_director_output_token_limit"),
+                                         "max_input_tokens": AI_DIRECTOR_MAX_TEXT_TOKENS, "structured_mode": "json_schema", "schema": director_schema}})
+                        job["_director_budget_preflight"] = retry_preflight
+                        retry_allowed, retry_reason, retry_remaining = _director_budget_preflight(job, preflight_options, retry_preflight)
                     retry_kind = _ai_request_failure_kind(retry_preflight)
                     budget_guard["director_preflight"] = {
                         "status": retry_preflight.get("status"),
@@ -15369,6 +15496,7 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                   "budget_guard": budget_guard,
                   "attempts": attempts, "multimodal": bool(discovery_images),
                   "discovery_candidate_event_ids": [x["event_id"] for x in discovery_rows],
+                  "whole_story_review": whole_review,
                   "director_candidate_event_ids": director_ids,
                   "candidate_event_ids": [x["id"] for x in candidates], "recommendations": (answer or {}).get("recommendations", []),
                   "structure": (answer or {}).get("structure", []), "scene_order": (answer or {}).get("scene_order", []),
@@ -16089,9 +16217,15 @@ def _prepare_viral_scene_report(job: dict, plan: dict, options: dict, gate: dict
         report = viral_scene_intelligence.output_report(plan, audience_discovery.assess_dialogue)
         report["asset_sha256"] = _sha256(_job_file(job, "result.mp4"))
         report["candidate_estimate"] = plan.get("viral_scene_intelligence")
+        report["selected_window_ai_estimate"] = plan.get("ai_whole_story_estimate")
+        report["selected_window_ai_scope"] = "candidate_only_not_final_mp4_review"
+        report["viewer_judge_status"] = "NOT_RUN"
         _json_write(_job_file(job, "viral-scene-report.json"), report)
         job["viral_scene"] = {key: report.get(key) for key in
                               ("version", "status", "score", "retention_measured", "artistic_acceptance")}
+        estimate = report.get("selected_window_ai_estimate")
+        job["viral_scene"]["candidate_ai_score"] = estimate.get("score") if isinstance(estimate, dict) else None
+        job["viral_scene"]["viewer_judge_status"] = "NOT_RUN"
         batch_id = str(options.get("batch_id") or "")
         source_hash = str(job.get("source_sha256") or "")
         if not batch_id or not source_hash:

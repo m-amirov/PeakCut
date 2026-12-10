@@ -41,6 +41,8 @@ def _artifact_path(job: dict, purpose: str) -> Path:
         name = "ai-request-discovery.json"
     elif "director" in label or "semantic plan" in label:
         name = "ai-request-director.json"
+    elif "viewer judge" in label:
+        name = "ai-request-viewer.json"
     else:
         name = "ai-request.json"
     return Path(job["dir"]) / name

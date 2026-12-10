@@ -7,9 +7,9 @@ from __future__ import annotations
 
 import math
 
-from . import viral_scene_intelligence
+from . import viral_scene_intelligence, whole_story_intelligence
 
-VERSION = "story-ranking-v2"
+VERSION = "story-ranking-v3"
 
 
 def _ids(values) -> set[str]:
@@ -23,7 +23,7 @@ def _score(row):
     return float(value) if math.isfinite(value) and 0 <= value <= 100 else None
 
 
-def rank_arcs(arcs, scores, *, director_event_ids=None):
+def rank_arcs(arcs, scores, *, director_event_ids=None, whole_story_review=None):
     """Return ranked copies before diversity filtering; preserve local ties."""
     director_ids = _ids(director_event_ids)
     scores = scores if isinstance(scores, dict) else {}
@@ -39,22 +39,30 @@ def rank_arcs(arcs, scores, *, director_event_ids=None):
         exact_scope = bool(ids and director_ids and ids == director_ids)
         delta = viral_scene_intelligence.ranking_delta(report.get("viral_scene_intelligence"), scale=8.0)
         editorial = max(0.0, min(100.0, mean + delta)) if mean is not None else None
+        whole = whole_story_intelligence.matching_score(report, whole_story_review)
+        rank_score = whole["score"] if whole is not None else editorial
         enriched = {**report,
                     "story_ranking_version": VERSION,
                     "ai_conversation_score": mean,
                     "viral_editorial_adjustment": round(delta, 4),
-                    "ai_editorial_rank_score": round(editorial, 4) if editorial is not None else None,
+                    "ai_editorial_rank_score": round(rank_score, 4) if rank_score is not None else None,
+                    "ai_whole_story_estimate": whole,
                     "ai_scored_event_count": count,
                     "ai_story_event_count": len(ids),
                     "ai_score_coverage": coverage,
-                    "ai_story_score_origin": "event_score_aggregation" if count else "NOT_RETURNED",
+                    "ai_story_score_origin": ("whole_story_ai_estimate" if whole is not None else
+                                              "event_score_aggregation" if count else "NOT_RETURNED"),
                     "ai_director_sequence_match_count": len(ids & director_ids),
                     "ai_director_scope_exact_match": exact_scope}
         # Prefer an exact validated Director scope, then actual evidence.
         # A fully scored arc must not lose to a high-mean partial arc merely
         # because the latter has an optimistic observed subset.
-        key = (not exact_scope, not bool(count), not fully_scored,
-               -(editorial if editorial is not None else 0.0), -coverage, ordinal)
+        # Whole-window evidence is independently validated. A known weak
+        # whole-story estimate may still rank below a stronger legacy score;
+        # unknown coverage remains a fallback, not an automatic rejection.
+        key = (not exact_scope, not (whole is not None or bool(count)),
+               not (whole is not None or fully_scored),
+               -(rank_score if rank_score is not None else 0.0), -coverage, ordinal)
         rows.append((key, events, enriched))
     rows.sort(key=lambda row: row[0])
     return [(events, report) for _, events, report in rows]

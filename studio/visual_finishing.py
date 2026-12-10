@@ -79,6 +79,68 @@ def _eligible_impact(plan, seg):
     return True
 
 
+def _dialogue_free(plan, segment):
+    """Keep a climax suffix outside every source or timeline speech window."""
+    source_start, source_end = number(segment.get("source_in")), number(segment.get("source_out"))
+    timeline_start, timeline_end = number(segment.get("timeline_in")), number(segment.get("timeline_out"))
+    if None in (source_start, source_end, timeline_start, timeline_end):
+        return False
+    for unit in plan.get("semantic_dialogue_units") or []:
+        if not isinstance(unit, dict):
+            return False
+        left, right = number(unit.get("start")), number(unit.get("end"))
+        if left is None or right is None or (left < source_end and right > source_start):
+            return False
+    retained = plan.get("retained_dialogue_timeline") or {}
+    for key in ("immutable_speech_intervals", "audio_windows", "windows"):
+        for row in retained.get(key) or []:
+            if not isinstance(row, dict):
+                return False
+            left = number(row.get("source_s"))
+            right = number(row.get("source_e"))
+            if left is not None and right is not None and left < source_end and right > source_start:
+                return False
+    ducking = retained.get("ducking") or {}
+    if not isinstance(ducking, dict):
+        return False
+    for row in ducking.get("windows") or []:
+        if not isinstance(row, dict):
+            return False
+        left, right = number(row.get("start")), number(row.get("end"))
+        if left is None or right is None or (left < timeline_end and right > timeline_start):
+            return False
+    return True
+
+
+def _semantic_source_bound(plan, segment):
+    """Require a selected suffix shot to remain inside its saved semantic block."""
+    block_id = str(segment.get("semantic_block_id") or "")
+    blocks = {str(row.get("id")): row for row in plan.get("semantic_blocks") or []
+              if isinstance(row, dict) and row.get("id")}
+    if not block_id or not blocks:
+        # Older plans have no semantic-block ledger; keep the existing optional
+        # behaviour, but still enforce source interval and dialogue checks.
+        return not blocks
+    block = blocks.get(block_id)
+    if not block:
+        return False
+    start, end = number(segment.get("source_in")), number(segment.get("source_out"))
+    ranges = []
+    for interval in block.get("source_intervals") or []:
+        if not isinstance(interval, dict):
+            continue
+        left = number(interval.get("start", interval.get("source_in")))
+        right = number(interval.get("end", interval.get("source_out")))
+        if left is not None and right is not None and right > left:
+            ranges.append((left, right))
+    covered = start
+    for left, right in sorted(ranges):
+        if left > covered + .06:
+            break
+        covered = max(covered, right)
+    return start is not None and end is not None and covered >= end - .06
+
+
 def choose_impact(plan, profile, options):
     """At most one accent per clip; emotional and neutral edits do not force one."""
     if (not profile.get("enabled") or _level(options) < .20
@@ -92,11 +154,11 @@ def choose_impact(plan, profile, options):
 
 
 def choose_climax_montage(plan, options):
-    """Select an existing, source-bound ending sequence; never invent shots.
+    """Select and apply a short source-bound ending sequence.
 
-    The feature is opt-in.  A selected sequence is only a plan annotation: the
-    renderer keeps the existing intervals and cuts, so no frame, dialogue unit
-    or audio clock is duplicated or shortened.
+    The feature is opt-in and never invents or repeats shots.  The returned
+    sequence is consumed by the renderer as a per-shot finishing application;
+    it is therefore an actual climax decision, not only a report annotation.
     """
     if not bool(options.get("climax_montage_enabled")):
         return {"version": CLIMAX_MONTAGE_VERSION, "status": "DISABLED",
@@ -113,7 +175,9 @@ def choose_climax_montage(plan, options):
         evidence = segment.get("visual_subject_evidence")
         if (segment.get("visual_subject_role") not in {"action_or_object", "listener_reaction"} or
                 not isinstance(evidence, dict) or evidence.get("dialogue_active") is not False or
-                segment.get("required_dialogue_unit_ids")):
+                segment.get("required_dialogue_unit_ids") or
+                number((segment.get("transition") or {}).get("duration") or 0) != 0 or
+                not _dialogue_free(plan, segment) or not _semantic_source_bound(plan, segment)):
             continue
         start, end, source_start, source_end = map(number, (segment.get("timeline_in"),
                                                              segment.get("timeline_out"),
@@ -142,22 +206,34 @@ def choose_climax_montage(plan, options):
         items = group["items"]
         duration = group["end"] - items[0][2]
         source_ids = [str(item[1].get("source_id") or "") for item in items]
-        if (len(items) >= 2 and 2.0 <= duration <= 5.0 and len(source_ids) == len(set(source_ids))):
+        interval_keys = [(source_id, round(item[2], 3), round(item[3], 3))
+                         for item, source_id in zip(items, source_ids)]
+        if (len(items) >= 2 and 2.0 <= duration <= 5.0 and len(source_ids) == len(set(source_ids))
+                and len(interval_keys) == len(set(interval_keys))):
             eligible.append((items, duration))
     if not eligible:
         return {"version": CLIMAX_MONTAGE_VERSION, "status": "NO_ELIGIBLE_SOURCE_SEQUENCE",
                 "segment_indices": [], "music_sync": "NOT_PROVEN",
                 "reason": "late related non-dialogue source intervals did not form a unique 2-5 second run"}
     items, duration = max(eligible, key=lambda pair: (pair[0][-1][2], pair[1]))
-    return {"version": CLIMAX_MONTAGE_VERSION, "status": "ELIGIBLE_EXISTING_SEQUENCE",
+    return {"version": CLIMAX_MONTAGE_VERSION, "status": "SELECTED_SOURCE_BOUND_MONTAGE",
             "segment_indices": [item[0] for item in items],
             "source_ids": [str(item[1].get("source_id") or "") for item in items],
             "timeline_in": round(items[0][2], 6), "timeline_out": round(items[-1][3], 6),
             "duration": round(duration, 6), "music_sync": "NOT_PROVEN",
+            "selection_mode": "semantic_blocks_then_existing_plan_suffix",
+            "sequence": [{"segment_index": item[0], "source_id": str(item[1].get("source_id") or ""),
+                          "semantic_block_id": str(item[1].get("semantic_block_id") or ""),
+                          "source_in": round(number(item[1].get("source_in")) or 0, 6),
+                          "source_out": round(number(item[1].get("source_out")) or 0, 6),
+                          "timeline_in": round(item[2], 6), "timeline_out": round(item[3], 6),
+                          "cut": "hard_cut"} for item in items],
+            "render_application": "existing_finishing_graph_per_selected_shot",
             "effect_contract": "reuse_v1.1_effects_only", "source_contract": "existing_unique_source_intervals"}
 
 
-def finishing(profile, options, segment, grade, *, index, impact_index, music_aligned=False):
+def finishing(profile, options, segment, grade, *, index, impact_index, music_aligned=False,
+              impact_indices=None):
     """Return an optional post-crop graph fragment and trace, before captions.
 
     The bloom uses a downscaled highlight-only luma mask, not a blurred frame
@@ -210,10 +286,17 @@ def finishing(profile, options, segment, grade, *, index, impact_index, music_al
             if strength >= .01:
                 filters.append(f"unsharp=lx=5:ly=5:la={strength:.4f}:ca=0")
                 row["planned_filters"].append("bounded_luma_detail")
-    if impact_index is not None and index == impact_index and options.get("effect_transitions"):
+    montage_indices = {int(value) for value in (impact_indices or []) if isinstance(value, int)}
+    is_impact = (impact_index is not None and index == impact_index) or index in montage_indices
+    if is_impact and options.get("effect_transitions"):
         # A single slow decay; no white frame, repeated strobe or duration change.
         strength = .035 * level
-        if brightness is not None and .12 <= brightness <= .65:
+        # A source-bound montage may be selected from a persisted plan that
+        # predates cached exposure features. The highlight-only bloom is
+        # bounded at runtime by a luma threshold, while the
+        # exposure-dependent light lift remains fail-closed.
+        montage_bloom_only = index in montage_indices and brightness is None
+        if montage_bloom_only or (brightness is not None and .12 <= brightness <= .65):
             # Keep highlight bloom weak and local: only above code value 196.
             k = .50 * level
             label = f"ve11_{index}"
@@ -225,9 +308,11 @@ def finishing(profile, options, segment, grade, *, index, impact_index, music_al
             if level >= .5 and motion is not None and motion >= .10:
                 filters.append("tmix=frames=2:weights='7 1':enable='lt(t,0.18)'")
                 row["planned_filters"].append("two_frame_motion_blend")
-            filters.append(f"eq=brightness='{strength:.4f}*max(0,1-t/0.45)':eval=frame")
-            row["planned_filters"].append("single_semantic_light_lift")
-            row["semantic_impact"] = "PLANNED_EXISTING_SEMANTIC_CUT"
+            if brightness is not None:
+                filters.append(f"eq=brightness='{strength:.4f}*max(0,1-t/0.45)':eval=frame")
+                row["planned_filters"].append("single_semantic_light_lift")
+            row["semantic_impact"] = ("PLANNED_SOURCE_BOUND_CLIMAX_MONTAGE_CUT"
+                                       if index in montage_indices else "PLANNED_EXISTING_SEMANTIC_CUT")
             if music_aligned and options.get("effect_music_accents"):
                 row["music_accents"] = "PLANNED_CUT_MARKER_ACCENT"
         else:

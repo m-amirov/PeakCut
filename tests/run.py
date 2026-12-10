@@ -72,6 +72,7 @@ def main() -> int:
                 ("cinematic Stage 6F: finishing, crop policy, metadata and AAC peak", ["tests/test_cinematic_stage6f.py"]),
                 ("reference visual editing: profiles, reserve, accents and frame clock", ["tests/test_visual_editing.py"]),
                 ("reference visual V1.1: exposure, semantic accents, FFmpeg clock", ["tests/test_visual_finishing.py"]),
+                ("V1.3 soundtrack dramaturgy, measured onset and frame clock", ["tests/test_music_payoff.py"]),
                 ("cinematic Publishing Intelligence local drafts", ["tests/test_publishing_intelligence.py"]),
                 ("cinematic Publishing Intelligence integration", ["tests/test_publishing_integration.py"]),
                 ("cinematic Stage 6F.2: automatic Narrative Director and accounting", ["tests/test_cinematic_stage6f2.py"]),

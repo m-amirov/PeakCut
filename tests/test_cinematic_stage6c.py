@@ -118,6 +118,14 @@ trajectory = c.smooth_subject_trajectory([
 ])
 check("crop trajectory is smoothed and bounded", len(trajectory) == 2 and all("center_x" in x for x in trajectory) and
       abs(trajectory[1]["center_x"] - trajectory[0]["center_x"]) <= .12 + 1e-6)
+check("smoothing preserves original detector boxes", trajectory[0]["box"]["x"] == .1 and
+      trajectory[1]["box"]["x"] == .5)
+check("containment sees real measured boxes, not invented smoothed boxes",
+      not cinematic.cinematic_contract.trajectory_crop_safe(trajectory, 1920, 1080))
+fitted_evidence = cinematic.cinematic_contract.fit_crop_trajectory(trajectory, 1920, 1080)
+check("camera fitting restores containment without moving measurements",
+      fitted_evidence is not None and fitted_evidence[1]["box"]["x"] == .5 and
+      cinematic.cinematic_contract.trajectory_crop_safe(fitted_evidence, 1920, 1080))
 
 multi_view = lambda value: {"x": .2, "y": .1, "w": .2, "h": .3, "confidence": .92,
                              "appearance": [1, 0, 0], "identity_descriptor": value,

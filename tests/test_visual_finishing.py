@@ -74,10 +74,36 @@ class FinishingTests(unittest.TestCase):
         ]
         result = vf.choose_climax_montage({"total_duration": 35, "segments": segments},
                                           {"climax_montage_enabled": True})
-        self.assertEqual(result["status"], "ELIGIBLE_EXISTING_SEQUENCE")
+        self.assertEqual(result["status"], "SELECTED_SOURCE_BOUND_MONTAGE")
         self.assertEqual(result["segment_indices"], [0, 1])
         self.assertEqual(result["music_sync"], "NOT_PROVEN")
+        self.assertEqual(result["selection_mode"], "semantic_blocks_then_existing_plan_suffix")
+        self.assertEqual([row["cut"] for row in result["sequence"]], ["hard_cut", "hard_cut"])
         self.assertEqual(vf.choose_climax_montage({"total_duration": 35, "segments": segments}, {} )["status"], "DISABLED")
+
+    def test_climax_montage_rejects_dialogue_and_duplicate_intervals(self):
+        _profile, _opts, seg, _plan = fixture()
+        sequence = [{**seg, "source_id": "scene-1::a", "timeline_in": 30, "timeline_out": 31.5,
+                     "source_in": 90, "source_out": 91.5, "visual_role": "resolution",
+                     "visual_subject_role": "action_or_object", "visual_subject_evidence": {"dialogue_active": False},
+                     "required_dialogue_unit_ids": [], "transition": {"duration": 0}},
+                    {**seg, "source_id": "scene-1::b", "timeline_in": 31.5, "timeline_out": 33.3,
+                     "source_in": 92, "source_out": 93.8, "visual_role": "resolution",
+                     "visual_subject_role": "action_or_object", "visual_subject_evidence": {"dialogue_active": False},
+                     "required_dialogue_unit_ids": [], "transition": {"duration": 0}}]
+        base = {"total_duration": 35, "segments": sequence,
+                "semantic_dialogue_units": [{"start": 1, "end": 3}],
+                "retained_dialogue_timeline": {"ducking": {"windows": [{"start": 1, "end": 3}]}}}
+        self.assertEqual(vf.choose_climax_montage(base, {"climax_montage_enabled": True})["status"],
+                         "SELECTED_SOURCE_BOUND_MONTAGE")
+        with_dialogue = {**base, "semantic_dialogue_units": [{"start": 92.5, "end": 93.0}]}
+        self.assertEqual(vf.choose_climax_montage(with_dialogue, {"climax_montage_enabled": True})["status"],
+                         "NO_ELIGIBLE_SOURCE_SEQUENCE")
+        duplicate = [sequence[0], {**sequence[1], "source_id": sequence[0]["source_id"],
+                                   "source_in": sequence[0]["source_in"], "source_out": sequence[0]["source_out"]}]
+        self.assertEqual(vf.choose_climax_montage({**base, "segments": duplicate},
+                                                   {"climax_montage_enabled": True})["status"],
+                         "NO_ELIGIBLE_SOURCE_SEQUENCE")
 
     def test_finishing_toggles_and_accent_provenance(self):
         profile, opts, seg, plan = fixture()
@@ -85,8 +111,18 @@ class FinishingTests(unittest.TestCase):
         self.assertIn("highlight_luma_bloom", row["planned_filters"])
         self.assertIn("two_frame_motion_blend", row["planned_filters"])
         self.assertEqual(row["music_accents"], "PLANNED_CUT_MARKER_ACCENT")
+        _, montage_row = vf.finishing(profile, opts, seg, (1.1, 1.03, 0), index=0, impact_index=None,
+                                      impact_indices={0})
+        self.assertEqual(montage_row["semantic_impact"], "PLANNED_SOURCE_BOUND_CLIMAX_MONTAGE_CUT")
         _, row = vf.finishing(profile, opts, seg, (1.1, 1.03, 0), index=1, impact_index=0)
         self.assertNotIn("highlight_luma_bloom", row["planned_filters"])
+        unknown = {**seg, "visual_source_features": {}}
+        graph, unknown_row = vf.finishing(profile, opts, unknown, (1.1, 1.03, 0), index=0,
+                                          impact_index=None, impact_indices={0})
+        self.assertIn("highlight_luma_bloom", unknown_row["planned_filters"])
+        self.assertNotIn("single_semantic_light_lift", unknown_row["planned_filters"])
+        self.assertEqual(unknown_row["semantic_impact"], "PLANNED_SOURCE_BOUND_CLIMAX_MONTAGE_CUT")
+        self.assertNotEqual(graph, "null")
         off, _ = vf.finishing({**profile, "enabled": False}, opts, seg, (1.1, 1, 0), index=0, impact_index=0)
         self.assertEqual(off, "null")
         off, _ = vf.finishing(profile, {**opts, "effect_color_grading": False, "effect_transitions": False}, seg, (1.1, 1, 0), index=0, impact_index=0)

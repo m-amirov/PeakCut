@@ -8,6 +8,30 @@ from studio import cinematic, cinematic_api, cinematic_finishing
 
 
 class StoryProductTests(unittest.TestCase):
+    def test_payoff_policy_compatibility_and_same_music_filter(self):
+        from studio import music_payoff
+        current = cinematic.normalize_options(cinematic.story_product_options({}))
+        self.assertEqual(current["sound_design_policy"], music_payoff.VERSION)
+        old = dict(current)
+        old.pop("sound_design_policy")
+        self.assertEqual(cinematic.normalize_options(old)["sound_design_policy"], music_payoff.LEGACY)
+        plan = {"product_profile": "cinematic-story-v3", "_music_payoff_design": {
+            "gain_points": [[0, -2], [20, -2], [30, 0], [40, 0]]}}
+        gain = music_payoff.volume_filter(plan["_music_payoff_design"])
+        self.assertIn(gain, cinematic._music_filter(plan, current, 0, 40))
+        self.assertNotIn(gain, cinematic._music_filter(plan, {**current, "sound_design_policy": "legacy"}, 0, 40))
+
+    def test_initial_trajectory_reduction_keeps_unsampled_excursion(self):
+        rows = [{"time": i / 6, "center_x": .3, "center_y": .5,
+                 "box": {"x": .26, "y": .4, "w": .08, "h": .2}} for i in range(30)]
+        compact = cinematic._trajectory_for_render(rows, maximum=24)
+        omitted = next(i for i, row in enumerate(rows) if row not in compact)
+        rows[omitted] = {**rows[omitted], "center_x": .75, "box": {"x": .71, "y": .4, "w": .08, "h": .2}}
+        self.assertEqual(cinematic._story_render_trajectory(rows, 1920, 1080), rows)
+        self.assertLess(len(cinematic._story_render_trajectory(
+            [{**row, "center_x": .3, "box": {"x": .26, "y": .4, "w": .08, "h": .2}} for row in rows],
+            1920, 1080)), len(rows))
+
     def test_fixed_profile_and_explicit_budget(self):
         o = cinematic.normalize_options(cinematic.story_product_options({
             "edit_mode": "action_edit", "audio_mode": "music_only",

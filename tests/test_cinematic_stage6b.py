@@ -91,7 +91,7 @@ caption_ass = media_dir / "captions.ass"
 caption_srt = media_dir / "captions.srt"
 check("caption preparation consumes PeakCut w/s/e timestamps", caption_result["status"] == "ready" and
       caption_result["word_count"] == 2 and caption_ass.is_file() and caption_srt.is_file())
-check("Russian ASS uses bundled glyph-capable font and SRT is written", "Noto Sans" in caption_ass.read_text(encoding="utf-8") and
+check("Russian ASS uses bundled Signature font and SRT is written", "Montserrat Black" in caption_ass.read_text(encoding="utf-8") and
       "Привет" in caption_srt.read_text(encoding="utf-8"))
 caption_output = media_dir / "captioned.mp4"
 caption_metrics = cinematic.render_plan(caption_source, None, caption_plan, caption_options, caption_output,
@@ -240,8 +240,8 @@ for style in ("cinematic", "aura_phonk", "dynamic", "movie_original"):
     b = np.asarray(Image.open(plain_frame).convert("RGB"), dtype=np.int16)
     changed = float(np.mean(np.abs(a - b)))
     ass_text = (Path(style_job["dir"]) / "captions.ass").read_text(encoding="utf-8")
-    check(f"{style} burns visible Russian captions with bounded layout", style_result["word_count"] == len(long_words) and
-          changed > 0.4 and "Noto Sans" in ass_text and ass_text.count("\\N") <= 1)
+    check(f"{style} burns visible Russian Signature captions with bounded layout", style_result["word_count"] == len(long_words) and
+          changed > 0.4 and "Montserrat Black" in ass_text and ass_text.count("\\N") <= 1)
 
 # A failing mechanical gate must not replace a previous successful MP4.
 gate_dir = media_dir / "gate-job"

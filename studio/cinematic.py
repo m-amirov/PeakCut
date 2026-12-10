@@ -7,6 +7,7 @@ scene-selector.  Music is local-only: there is no catalogue downloader and unkno
 from __future__ import annotations
 
 import hashlib
+import copy
 import gc
 import json
 import math
@@ -2377,8 +2378,104 @@ def _validated_event_recommendations(notes: dict | None, events: list[dict], *,
     return validation["recommendations"] if validation["status"] == "PASS" else {}
 
 
+def _director_candidate_scope(director_rows: list[dict] | None,
+                              semantic_blocks: list[dict] | None = None) -> dict:
+    """Build the one source-bound ID scope shared by Director and recovery.
+
+    A semantic block may own a complete utterance whose source event is the
+    immediately following event.  Therefore ``source_event_id`` is not a safe
+    transport-order key by itself.  The only admissible mapping is the exact
+    intersection between the current Director request event and the block's
+    persisted ``source_event_ids``; no numeric or nearest-ID inference is
+    allowed.
+    """
+    blocks_by_id = {str(row.get("id")): row for row in semantic_blocks or []
+                    if isinstance(row, dict) and row.get("id")}
+    rows = [row for row in director_rows or [] if isinstance(row, dict)]
+    allowed_events = [str(row.get("event_id")) for row in rows if row.get("event_id")]
+    allowed_event_set = set(allowed_events)
+    block_ids, unit_ids, shot_ids = [], [], []
+    block_event_ids, block_unit_ids, block_shot_ids = {}, {}, {}
+    for row in rows:
+        anchor = row.get("semantic_anchor") if isinstance(row.get("semantic_anchor"), dict) else {}
+        block_id = str(anchor.get("block_id") or "")
+        if not block_id:
+            continue
+        if block_id not in block_ids:
+            block_ids.append(block_id)
+        block = blocks_by_id.get(block_id) or {}
+        source_event_ids = [str(value) for value in (
+            [block.get("source_event_id")] + list(block.get("source_event_ids") or [])
+        ) if value]
+        # The request row's event is itself a confirmed source mapping only
+        # when the semantic block says it covers that event.
+        confirmed = block_event_ids.setdefault(block_id, [])
+        row_event_id = str(row.get("event_id") or "")
+        if row_event_id in allowed_event_set and row_event_id in source_event_ids and row_event_id not in confirmed:
+            confirmed.append(row_event_id)
+        for value in anchor.get("source_event_ids") or []:
+            value = str(value)
+            if value in allowed_event_set and value in source_event_ids and value not in confirmed:
+                confirmed.append(value)
+        row_units = [str(value) for value in (anchor.get("dialogue_unit_ids") or []) if value]
+        if not row_units:
+            row_units = [str(unit.get("id")) for unit in block.get("dialogue_units") or []
+                         if isinstance(unit, dict) and unit.get("id")]
+        block_unit_ids.setdefault(block_id, [])
+        for value in row_units:
+            if value not in block_unit_ids[block_id]:
+                block_unit_ids[block_id].append(value)
+                unit_ids.append(value)
+        block_shot_ids.setdefault(block_id, [])
+        for value in row.get("source_shot_ids") or []:
+            value = str(value)
+            if value not in block_shot_ids[block_id]:
+                block_shot_ids[block_id].append(value)
+                shot_ids.append(value)
+    # A block may be represented by one or more request rows, but its derived
+    # event order is deterministic and remains inside the current request.
+    source_event_for_block = {block_id: values[0] for block_id, values in block_event_ids.items() if values}
+    unmapped = [block_id for block_id in block_ids if block_id not in source_event_for_block]
+    fingerprint_payload = {
+        "event_ids": allowed_events, "block_ids": block_ids,
+        "block_event_ids": block_event_ids, "block_unit_ids": block_unit_ids,
+        "block_shot_ids": block_shot_ids,
+    }
+    fingerprint = hashlib.sha256(json.dumps(
+        fingerprint_payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")).hexdigest()
+    return {"version": "cinematic-director-candidate-scope-1",
+            "event_ids": allowed_events, "block_ids": block_ids,
+            "dialogue_unit_ids": unit_ids, "shot_ids": shot_ids,
+            "block_event_ids": block_event_ids, "source_event_for_block": source_event_for_block,
+            "block_unit_ids": block_unit_ids, "block_shot_ids": block_shot_ids,
+            "unmapped_block_ids": unmapped, "fingerprint": fingerprint}
+
+
+def _director_transport_schema(scope: dict | None) -> dict:
+    """Return the compact transport schema with enums from the exact scope."""
+    from . import brain
+    schema = copy.deepcopy(brain.CINEMATIC_DIRECTOR_TRANSPORT_SCHEMA)
+    scope = scope if isinstance(scope, dict) else {}
+    sequence = schema.get("properties", {}).get("sequence", {}).get("items", {})
+    properties = sequence.get("properties", {}) if isinstance(sequence, dict) else {}
+    if scope.get("block_ids"):
+        properties.setdefault("block_id", {})["enum"] = list(scope["block_ids"])
+    if scope.get("dialogue_unit_ids"):
+        properties.setdefault("required_dialogue_unit_ids", {}).setdefault("items", {})["enum"] = list(
+            dict.fromkeys(str(value) for value in scope["dialogue_unit_ids"])
+        )
+    for key in ("target_shot_ids", "context_shot_ids"):
+        if scope.get("shot_ids") and key in schema.get("properties", {}):
+            schema["properties"][key].setdefault("items", {})["enum"] = list(
+                dict.fromkeys(str(value) for value in scope["shot_ids"])
+            )
+    return schema
+
+
 def _compact_director_response_validation(notes: dict | None, director_rows: list[dict],
-                                          options: dict | None = None) -> dict:
+                                          options: dict | None = None,
+                                          candidate_scope: dict | None = None) -> dict:
     """Fail closed when a Final Director references anything outside its payload."""
     if not isinstance(notes, dict):
         return {"status": "FAIL", "errors": ["director_response_not_object"]}
@@ -2388,12 +2485,11 @@ def _compact_director_response_validation(notes: dict | None, director_rows: lis
                 "climax", "resolution", "caption_intent"):
         if not isinstance(notes.get(key), str) or not notes.get(key).strip():
             errors.append(f"{key}_missing")
-    allowed_events = {str(row.get("event_id")) for row in director_rows if row.get("event_id")}
-    allowed_blocks = {str((row.get("semantic_anchor") or {}).get("block_id"))
-                     for row in director_rows if (row.get("semantic_anchor") or {}).get("block_id")}
-    allowed_units = {str(unit_id) for row in director_rows
-                     for unit_id in ((row.get("semantic_anchor") or {}).get("dialogue_unit_ids") or [])}
-    allowed_shots = {str(shot_id) for row in director_rows for shot_id in (row.get("source_shot_ids") or [])}
+    scope = candidate_scope if isinstance(candidate_scope, dict) else _director_candidate_scope(director_rows)
+    allowed_events = set(str(value) for value in scope.get("event_ids") or [])
+    allowed_blocks = set(str(value) for value in scope.get("block_ids") or [])
+    allowed_units = set(str(value) for value in scope.get("dialogue_unit_ids") or [])
+    allowed_shots = set(str(value) for value in scope.get("shot_ids") or [])
 
     scene_order = notes.get("scene_order")
     if not isinstance(scene_order, list):
@@ -2437,6 +2533,10 @@ def _compact_director_response_validation(notes: dict | None, director_rows: lis
             for unit_id in required_units:
                 if str(unit_id) not in allowed_units:
                     errors.append(f"unknown_sequence_dialogue_unit_id:{unit_id}")
+                elif str(unit_id) not in set(scope.get("block_unit_ids", {}).get(block_id) or []):
+                    errors.append(f"sequence_{index}:dialogue_unit_not_in_block:{unit_id}")
+            if block_id in set(scope.get("unmapped_block_ids") or []):
+                errors.append(f"sequence_{index}:block_source_event_mapping_missing:{block_id}")
 
     shot_keys = ["approved_shot_ids"]
     if _is_character_edit(options):
@@ -2466,7 +2566,8 @@ def _compact_director_response_validation(notes: dict | None, director_rows: lis
 
 def _normalize_director_transport_response(notes: dict | None, director_rows: list[dict],
                                             semantic_blocks: list[dict], discovery_recommendations: dict,
-                                            options: dict | None = None) -> tuple[dict, dict]:
+                                            options: dict | None = None,
+                                            candidate_scope: dict | None = None) -> tuple[dict, dict]:
     """Rebind the small provider answer to the strict local Director contract.
 
     Sequence block IDs are the only ordering decision sent by the provider.
@@ -2475,8 +2576,8 @@ def _normalize_director_transport_response(notes: dict | None, director_rows: li
     missing provider fields.
     """
     raw = notes if isinstance(notes, dict) else {}
-    blocks_by_id = {str(row.get("id")): row for row in semantic_blocks or []
-                    if isinstance(row, dict) and row.get("id")}
+    scope = candidate_scope if isinstance(candidate_scope, dict) else _director_candidate_scope(
+        director_rows, semantic_blocks)
     rows_by_block = {}
     for row in director_rows or []:
         if not isinstance(row, dict):
@@ -2490,8 +2591,7 @@ def _normalize_director_transport_response(notes: dict | None, director_rows: li
         if not isinstance(item, dict):
             continue
         block_id = str(item.get("block_id") or "")
-        block = blocks_by_id.get(block_id) or {}
-        event_id = str(block.get("source_event_id") or "")
+        event_id = str((scope.get("source_event_for_block") or {}).get(block_id) or "")
         if event_id and event_id not in scene_order:
             scene_order.append(event_id)
         for row in rows_by_block.get(block_id) or []:
@@ -2518,7 +2618,21 @@ def _normalize_director_transport_response(notes: dict | None, director_rows: li
                        "target_shot_ids": raw.get("target_shot_ids", []),
                        "context_shot_ids": raw.get("context_shot_ids", []),
                        "recommendations": recommendations})
-    validation = _compact_director_response_validation(normalized, director_rows, options)
+    recovered_fields = []
+    if "scene_order" in raw and [str(value) for value in raw.get("scene_order") or []] != scene_order:
+        recovered_fields.append("scene_order")
+    if "approved_shot_ids" in raw and [str(value) for value in raw.get("approved_shot_ids") or []] != approved_shots:
+        recovered_fields.append("approved_shot_ids")
+    if recovered_fields:
+        normalized["recovery_status"] = "AI_PLAN_RECOVERED"
+        normalized["recovery_strategy"] = "DERIVE_SOURCE_FIELDS_FROM_CANONICAL_SCOPE"
+        normalized["recovered_fields"] = recovered_fields
+    validation = _compact_director_response_validation(normalized, director_rows, options, scope)
+    if recovered_fields and validation.get("status") == "PASS":
+        validation["recovery_status"] = "AI_PLAN_RECOVERED"
+        validation["recovery_strategy"] = "DERIVE_SOURCE_FIELDS_FROM_CANONICAL_SCOPE"
+        validation["recovered_fields"] = recovered_fields
+        validation["candidate_scope_fingerprint"] = scope.get("fingerprint")
     return normalized, validation
 
 
@@ -6621,6 +6735,151 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
                 "duration_selection_reason", "Natural source-bound complete dialogue span.")
         return timeline
 
+    batch_excluded_intervals = []
+    for row in options.get("batch_excluded_source_intervals") or []:
+        if not isinstance(row, dict):
+            continue
+        try:
+            left, right = float(row.get("start")), float(row.get("end"))
+        except (TypeError, ValueError):
+            continue
+        if right > left + 0.001:
+            batch_excluded_intervals.append((left, right))
+
+    def timeline_overlaps_batch_exclusion(timeline: dict) -> bool:
+        if not batch_excluded_intervals:
+            return False
+        for interval in timeline.get("source_intervals") or []:
+            try:
+                left = float(interval.get("source_in"))
+                right = float(interval.get("source_out"))
+            except (TypeError, ValueError):
+                continue
+            if any(min(right, excluded_right) - max(left, excluded_left) > 0.02
+                   for excluded_left, excluded_right in batch_excluded_intervals):
+                return True
+        return False
+
+    def reject_batch_overlap(timeline: dict) -> dict:
+        if timeline.get("status") != "PASS" or not timeline_overlaps_batch_exclusion(timeline):
+            return timeline
+        rejected = dict(timeline)
+        rejected["status"] = "BLOCKED"
+        rejected["reachability_status"] = "BATCH_SOURCE_INTERVAL_CONFLICT"
+        rejected["errors"] = list(dict.fromkeys(
+            list(rejected.get("errors") or []) + ["batch_source_interval_overlap"]))
+        rejected["recovery_status"] = "FAST_FALLBACK_BLOCKED"
+        rejected["recovery_strategy"] = "RESELECT_AFTER_BATCH_INTERVAL_CONFLICT"
+        return rejected
+
+    def fast_story_timeline(current_blocks: list[dict], sequence: dict,
+                            strategy: str, current_duration: float) -> dict:
+        """Use the bounded connected-episode planner after optimisation limits."""
+        nonlocal duration, story_source_target_duration
+        if job and job.get("id"):
+            stage_label = ("Searching an alternative story moment" if "ALTERNATIVE" in strategy else
+                           "Simplifying the edit plan")
+            _update(job, stage=stage_label, progress=0.56)
+        fallback_limits = {
+            "wall_clock_seconds": 8.0,
+            "max_states": 512,
+            "max_combinations": 10000,
+            "max_block_options": 128,
+            "max_variants_per_block": 4,
+            # Keep the fallback inside the same process memory contract; it
+            # must simplify the search, not buy more memory for it.
+            "max_memory_bytes": int(_semantic_search_limits().get("max_memory_bytes") or 0),
+        }
+        result = cinematic_stage6d.fast_connected_episode_plan(
+            current_blocks, sequence, int(round(current_duration * FPS)), fps=FPS,
+            duration_scale=(1.0 / story_playback_speed if story_playback_speed > 1.0 else 1.0),
+            preferred_target_frames=int(round(current_duration * FPS)),
+            min_target_frames=STORY_MIN_FRAMES if adaptive_story else None,
+            max_target_frames=STORY_MAX_FRAMES if adaptive_story else None,
+            limits=fallback_limits, cancel=cancel, progress=progress)
+        result = reject_batch_overlap(result)
+        result["recovery_strategy"] = strategy
+        result["recovery_status"] = "RECOVERED_FAST_FALLBACK" if result.get("status") == "PASS" else "FAST_FALLBACK_BLOCKED"
+        result["search_limit_reason_preserved"] = list(search_budget.limit_reasons)
+        if adaptive_story and result.get("status") == "PASS":
+            duration = float(result.get("total_frames") or round(current_duration * FPS)) / float(FPS)
+            story_source_target_duration = duration * story_playback_speed
+            result["duration_selection_reason"] = "Fast connected source episode selected after bounded optimisation limit."
+            result["selected_duration_seconds"] = round(duration, 3)
+        return result
+
+    # Keep the first bounded-search failure visible even when this invocation
+    # succeeds through a local recovery.  Rebuilds mutate the live diagnostic
+    # files, so consult the saved snapshot and same-source siblings before
+    # writing the new plan report.  This is evidence preservation, not a new
+    # planning input.
+    prior_search_error = {}
+    prior_search_report = {}
+    prior_director_failure = {}
+    if job and job.get("dir"):
+        diagnostic_roots = [Path(str(job["dir"]))]
+        snapshot = str(job.get("recovery_snapshot") or "")
+        if snapshot:
+            diagnostic_roots.insert(0, Path(str(job["dir"])) / snapshot)
+        history_root = Path(str(job["dir"])) / "recovery-history"
+        if history_root.is_dir():
+            diagnostic_roots.extend(sorted((row for row in history_root.iterdir() if row.is_dir()), reverse=True))
+        same_source_jobs = [row for row in _all_jobs()
+                            if row.get("id") != job.get("id") and
+                            str(row.get("source_sha256") or "") == str(job.get("source_sha256") or "")]
+        diagnostic_roots.extend(Path(str(row.get("dir"))) for row in same_source_jobs if row.get("dir"))
+        seen_roots = set()
+        for root in diagnostic_roots:
+            root = root.resolve()
+            if root in seen_roots:
+                continue
+            seen_roots.add(root)
+            error_data = _json_read(root / "error.json", {})
+            error_text = " ".join(str(error_data.get(key) or "") for key in
+                                  ("kind", "error", "resource_status")).lower()
+            if not prior_search_error and ("search_limit" in error_text or "search limit" in error_text or
+                                           str(error_data.get("resource_status") or "") == "SEARCH_LIMIT_REACHED"):
+                prior_search_error = {"kind": error_data.get("kind"), "error": error_data.get("error"),
+                                      "resource_status": error_data.get("resource_status"),
+                                      "duration_summary": error_data.get("duration_summary")}
+            report = _json_read(root / "semantic-timeline-report.json", {})
+            reachability = str(report.get("reachability_status") or "")
+            if not prior_search_report and (reachability == "SEARCH_LIMIT_REACHED" or
+                                            report.get("search_limit_reached") is True or
+                                            "SEARCH_LIMIT_REACHED" in str(report.get("errors") or [])):
+                budget_report = report.get("search_budget") if isinstance(report.get("search_budget"), dict) else {}
+                prior_search_report = {
+                    "reachability_status": reachability,
+                    "search_status": report.get("search_status"),
+                    "search_resource": report.get("search_resource"),
+                    "errors": list(report.get("errors") or []),
+                    "wall_clock_seconds": budget_report.get("wall_clock_seconds") or report.get("elapsed_seconds"),
+                    "wall_clock_limit_seconds": budget_report.get("wall_clock_limit_seconds"),
+                    "states_generated": budget_report.get("states_generated") or report.get("states_explored"),
+                    "states_pruned": budget_report.get("states_pruned"),
+                    "combinations_checked": budget_report.get("combinations_checked") or report.get("combinations_checked"),
+                    "variants_generated": budget_report.get("variants_generated") or report.get("variants_generated"),
+                    "candidate_count": report.get("candidate_count") or report.get("approved_candidate_count"),
+                    "limits": budget_report.get("limits") or {},
+                    "limit_reasons": list(budget_report.get("limit_reasons") or []),
+                }
+            ai_data = _json_read(root / "ai-scene-selection.json", {})
+            validation = ai_data.get("director_validation") if isinstance(ai_data, dict) else {}
+            if not prior_director_failure and isinstance(validation, dict) and validation.get("status") == "FAIL":
+                prior_director_failure = {
+                    "status": validation.get("status"),
+                    "errors": list(validation.get("errors") or []),
+                    "final_model_note": ai_data.get("final_model_note"),
+                }
+    planning_recovery = {"version": "cinematic-planning-recovery-v3",
+                         "algorithm_version": "cinematic-fast-connected-episode-1",
+                         "status": "NOT_NEEDED",
+                         "initial_limit_reasons": list(prior_search_report.get("limit_reasons") or []),
+                         "initial_search_failure": prior_search_error,
+                         "initial_search_diagnostics": prior_search_report,
+                         "initial_director_failure": prior_director_failure,
+                         "recovery_strategy": "NONE", "best_known_feasible_plan": False,
+                         "additional_paid_ai_calls": 0}
     strict_semantic_request = (_is_character_edit(options) and options.get("semantic_director_v3") and
                                target_identity_available and isinstance(target_reference, dict))
     if director_sequence.get("block_ids") and not strict_semantic_request:
@@ -6644,23 +6903,66 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
         if director_capacity_diagnostics.get("extension_rows"):
             warnings.append("Director sequence was preserved; ranked source-backed capacity extensions were inserted before climax/resolution.")
         if local_story:
-            semantic_block_variants = prepare_local_story_variants(semantic_blocks, solver_candidates)
+            # Feasibility comes first for local Story.  A complete connected
+            # conversation is already source-bound and needs no Cartesian
+            # variant frontier before it can be rendered.  The expensive
+            # optimiser remains available only when this predictable path
+            # cannot satisfy the hard duration/unit constraints.
+            semantic_timeline = fast_story_timeline(
+                semantic_blocks, director_sequence, "FEASIBILITY_FIRST", duration)
+            if semantic_timeline.get("status") == "PASS":
+                semantic_block_variants = semantic_timeline.get("block_variants") or []
+                director_capacity_diagnostics = {
+                    **(director_capacity_diagnostics or {}),
+                    "recovery_status": "FEASIBLE_FIRST",
+                    "recovery_strategy": "FAST_CONNECTED_EPISODE",
+                    "best_known_feasible_plan": True,
+                }
+            else:
+                semantic_block_variants = prepare_local_story_variants(semantic_blocks, solver_candidates)
+                semantic_timeline = solve_story_timeline(semantic_block_variants, director_sequence)
         else:
             semantic_block_variants = cinematic_stage6d.block_capacity_variants(
                 semantic_blocks, scenes, solver_candidates, fps=FPS, budget=search_budget,
                 require_identity_evidence=False, require_crop_evidence=False,
                 allow_visual_frame_trims=True,
                 visual_trim_steps=(1, 2, 4, 8, 16, 30, 60, 90))
-        semantic_timeline = solve_story_timeline(semantic_block_variants, director_sequence)
+            semantic_timeline = solve_story_timeline(semantic_block_variants, director_sequence)
+        semantic_timeline = reject_batch_overlap(semantic_timeline)
         if semantic_timeline.get("status") != "PASS":
-            # A high-scoring conversation can still be impossible to trim to
-            # the exact target after complete-unit and scene-frame constraints
-            # are applied.  Reuse only the bounded, already-ranked local
-            # source candidates; this is not a new solver and never invokes
-            # Discovery or a provider.
-            for alternative_arc, alternative_report in conversation_candidates[1:]:
+            # Optimisation is optional once a valid connected episode exists.
+            # The fast planner consumes only the already selected source blocks;
+            # it never re-enters the expensive interval-window generator.
+            recovery_attempts = [{"candidate_rank": 0, "event_ids": conversation_report.get("event_ids") or [],
+                                  "strategy": "FAST_CONNECTED_EPISODE",
+                                  "initial_errors": list(semantic_timeline.get("errors") or []),
+                                  "initial_search_limits": list(search_budget.limit_reasons)}]
+            fast_timeline = fast_story_timeline(semantic_blocks, director_sequence,
+                                                "FAST_CONNECTED_EPISODE", duration)
+            recovery_attempts[0].update({"status": fast_timeline.get("status"),
+                                         "errors": fast_timeline.get("errors") or [],
+                                         "search_budget": fast_timeline.get("search_budget") or {}})
+            if fast_timeline.get("status") == "PASS":
+                semantic_timeline = fast_timeline
+                semantic_block_variants = fast_timeline.get("block_variants") or semantic_block_variants
+                director_capacity_diagnostics = {
+                    **(director_capacity_diagnostics or {}),
+                    "recovery_status": "RECOVERED_FAST_FALLBACK",
+                    "recovery_strategy": "FAST_CONNECTED_EPISODE",
+                    "recovery_attempts": recovery_attempts,
+                    "best_known_feasible_plan": True,
+                }
+            # A high-scoring conversation can still be impossible even for the
+            # simple bounded planner. Try a finite set of already-ranked,
+            # source-diverse candidates, without a new Discovery/AI request.
+            for candidate_rank, (alternative_arc, alternative_report) in enumerate(conversation_candidates[1:9], 1):
+                if semantic_timeline.get("status") == "PASS":
+                    break
                 alternative_blocks = _story_solver_blocks(story_semantic_source_blocks, events, scenes, alternative_arc)
                 if not alternative_blocks:
+                    recovery_attempts.append({"candidate_rank": candidate_rank,
+                                              "event_ids": alternative_report.get("event_ids") or [],
+                                              "status": "BLOCKED", "errors": ["no_source_bound_blocks"]})
                     continue
                 alternative_blocks = _story_atomic_dialogue_blocks(alternative_blocks, scenes)
                 alternative_blocks.extend(_story_safe_gap_blocks(
@@ -6680,13 +6982,18 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
                     alternative_report["planned_output_duration_seconds"] = round(duration, 3)
                 alternative_sequence = _story_local_sequence(alternative_blocks, duration)
                 alternative_candidates = _story_solver_candidates(alternative_blocks, scenes)
-                alternative_variants = prepare_local_story_variants(alternative_blocks, alternative_candidates)
-                alternative_timeline = solve_story_timeline(alternative_variants, alternative_sequence)
+                alternative_timeline = fast_story_timeline(
+                    alternative_blocks, alternative_sequence, "ALTERNATIVE_CONNECTED_EPISODE", duration)
+                recovery_attempts.append({"candidate_rank": candidate_rank,
+                                          "event_ids": alternative_report.get("event_ids") or [],
+                                          "status": alternative_timeline.get("status"),
+                                          "errors": alternative_timeline.get("errors") or [],
+                                          "search_budget": alternative_timeline.get("search_budget") or {}})
                 if alternative_timeline.get("status") != "PASS":
                     continue
                 semantic_blocks = alternative_blocks
                 solver_candidates = alternative_candidates
-                semantic_block_variants = alternative_variants
+                semantic_block_variants = alternative_timeline.get("block_variants") or []
                 semantic_timeline = alternative_timeline
                 arc = alternative_arc
                 conversation_report = alternative_report
@@ -6705,7 +7012,11 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
                     "selected_conversation_rank": next(
                         (index for index, item in enumerate(conversation_candidates)
                          if item[1].get("event_ids") == alternative_report.get("event_ids")), 1),
-                    "selected_conversation_event_ids": alternative_report.get("event_ids") or [],
+                     "selected_conversation_event_ids": alternative_report.get("event_ids") or [],
+                     "recovery_status": "RECOVERED_ALTERNATIVE_CANDIDATE",
+                     "recovery_strategy": "ALTERNATIVE_CONNECTED_EPISODE",
+                     "recovery_attempts": recovery_attempts,
+                     "best_known_feasible_plan": True,
                 }
                 if isinstance(semantic_notes, dict):
                     semantic_notes["semantic_blocks"] = semantic_blocks
@@ -6716,6 +7027,28 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
                     for event_id in block.get("source_event_ids") or []:
                         block_by_event[str(event_id)] = block
                 break
+            if isinstance(director_capacity_diagnostics, dict):
+                director_capacity_diagnostics.setdefault("recovery_attempts", recovery_attempts)
+        planning_recovery = {
+            "version": "cinematic-planning-recovery-v3",
+            "algorithm_version": "cinematic-fast-connected-episode-1",
+            "status": (semantic_timeline.get("recovery_status") or
+                        ("SEARCH_LIMIT_REACHED" if search_budget.limit_reached else "NOT_NEEDED")),
+            "initial_limit_reasons": list(prior_search_report.get("limit_reasons") or search_budget.limit_reasons),
+            "initial_search_budget": (prior_search_report or
+                                       semantic_timeline.get("search_budget") or search_budget.report()),
+            "initial_search_failure": prior_search_error,
+            "initial_search_diagnostics": prior_search_report,
+            "initial_director_failure": prior_director_failure,
+            "recovery_strategy": semantic_timeline.get("recovery_strategy") or "NONE",
+            "best_known_feasible_plan": bool(semantic_timeline.get("status") == "PASS"),
+            "candidate_rejections": semantic_timeline.get("candidate_rejections") or [],
+            "selected_duration_seconds": semantic_timeline.get("total_seconds"),
+            "director_capacity_diagnostics": director_capacity_diagnostics or {},
+            "additional_paid_ai_calls": 0,
+        }
+        if job and job.get("dir"):
+            _json_write(_job_file(job, "planning-recovery.json"), planning_recovery)
         if semantic_timeline.get("status") != "PASS":
             diagnostics = {"semantic_block_variants": semantic_block_variants,
                            "semantic_timeline": semantic_timeline,
@@ -7382,8 +7715,9 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
                             "target_character_confirmation": semantic_notes.get("target_character_present") if isinstance(semantic_notes, dict) else None,
                             "character_capacity": character_capacity,
                             "strict_vertical_preflight": strict_vertical_preflight,
-                            "semantic_block_capacity_variants": semantic_block_variants,
-                            "semantic_timeline_solver": semantic_timeline,
+                             "semantic_block_capacity_variants": semantic_block_variants,
+                             "semantic_timeline_solver": semantic_timeline,
+                             "planning_recovery": planning_recovery,
                             "semantic_planning_mode": "block_first" if semantic_mode else "shot_legacy",
                             "director_pool_expanded": director_pool_expanded,
                             "director_intent": director_diagnostics,
@@ -12378,7 +12712,8 @@ def public_job(job: dict) -> dict:
                               ("crop-diagnostics.json", "crop_diagnostics"),
                               ("director-response.json", "director_response"), ("director-budget-report.json", "director_budget_report"),
                               ("ai-request-discovery.json", "ai_request_discovery"), ("ai-request-director.json", "ai_request_director"),
-                              ("director-input-package.json", "director_input_package"), ("cache-reuse.json", "cache_reuse"),
+                               ("director-input-package.json", "director_input_package"), ("cache-reuse.json", "cache_reuse"),
+                               ("planning-recovery.json", "planning_recovery"),
                               ("analysis-profile.json", "analysis_profile"),
                               ("recovery-plan.json", "recovery_plan"),
                               ("stage6e-narrative-candidates.json", "narrative_candidates"),
@@ -13673,6 +14008,24 @@ def _director_budget_report(job: dict, options: dict, *, status: str, source: st
                                     "NOT_RUN" if not manifest_rows else "PENDING")}
 
 
+def _local_recovery_budget_report(job: dict, options: dict, ai_notes: dict | None) -> dict:
+    """Record zero new spend while retaining historical request manifests."""
+    status = ("LOCAL_PLAN_AFTER_REBUILD"
+              if str((ai_notes or {}).get("plan_source") or "").upper() == "LOCAL_PLAN"
+              else "CACHED_RESPONSE_REUSED")
+    report = _director_budget_report(job, options, status=status, source="recovery-local-only")
+    report.update({
+        "recovery_local_only": True,
+        "paid_operations_allowed": False,
+        "new_paid_ai_calls": 0,
+        "new_paid_ai_calls_usd": 0.0,
+        "actual_usage_status": "NOT_RUN",
+        "director_response_status": (ai_notes or {}).get("director_response_status"),
+        "note": "Local recovery reused saved source-bound evidence; no provider request was made.",
+    })
+    return report
+
+
 def _director_budget_preflight(job: dict, options: dict, plan: dict) -> tuple[bool, str, float | None]:
     """Check both bounded stages before Discovery reserves or spends anything."""
     if plan.get("status") != "AVAILABLE" or plan.get("max_expected_cost_usd") is None:
@@ -13789,6 +14142,10 @@ def _compact_ai_event(event: dict, scene_by_id: dict[str, dict], semantic_by_eve
         if block.get("id"):
             row["semantic_anchor"] = {
                 "block_id": str(block.get("id")),
+                "source_event_id": str(block.get("source_event_id") or ""),
+                "source_event_ids": [str(value) for value in (
+                    block.get("source_event_ids") or [block.get("source_event_id")]
+                ) if value],
                 "dialogue_unit_ids": [str(value) for value in (block.get("dialogue_unit_ids") or [])[:32]],
             }
     return row
@@ -14342,6 +14699,17 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
         isinstance(options.get("_active_speaker_semantic_blocks"), list)) else None
     semantic_blocks = semantic_blocks or cinematic_stage6d.build_semantic_blocks(events, scenes, dialogue or [])
     target_character = str(options.get("target_character") or options.get("edit_focus_text") or "target character")[:160]
+    if job.get("recovery_local_only"):
+        # A local recovery may re-enter this function when the saved job was
+        # interrupted before its planner checkpoint.  Reuse the persisted
+        # Director outcome and let the caller decide between it and LOCAL_PLAN;
+        # never turn recovery into an implicit provider retry.
+        saved = _json_read(job_dir / "ai-scene-selection.json", {})
+        if isinstance(saved, dict) and saved.get("status"):
+            replay = dict(saved)
+            replay.update({"local_replay": True, "paid_ai_calls": 0,
+                           "new_paid_ai_calls": 0, "new_paid_ai_calls_usd": 0.0})
+            return replay
     if _is_narrative_character_edit(options):
         package = _json_read(job_dir / "director-input-package.json", {})
         if not isinstance(package, dict) or not package.get("candidates"):
@@ -14693,6 +15061,8 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
             job, events, options, music_analysis, music, semantic_blocks=semantic_blocks,
             candidate_limit=AI_DISCOVERY_MAX_EVENTS, selected_event_ids=director_ids)
         director_rows = director_payloads["director_rows"]
+        director_scope = _director_candidate_scope(director_rows, semantic_blocks)
+        director_schema = _director_transport_schema(director_scope)
         director_images = director_payloads["director_images"]
         payloads["director_rows"] = director_rows
         payloads["director_images"] = director_images
@@ -14771,7 +15141,10 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                     attempts[-1].update(status="truncated", provider_request_status="COMPLETED",
                                         generation_status="TRUNCATED", finish_reason=finish_reason)
                 final_answer, transport_validation = _normalize_director_transport_response(
-                    final_answer, director_rows, semantic_blocks, recs, options)
+                    final_answer, director_rows, semantic_blocks, recs, options,
+                    candidate_scope=director_scope)
+                if final_answer.get("recovery_status") == "AI_PLAN_RECOVERED":
+                    _update(job, stage="Restoring Director response", progress=0.46)
                 final_validation = _event_recommendation_validation(
                     {"status": "available", "recommendations": final_answer.get("recommendations")}, events,
                     # Scores are restored from validated Discovery, not emitted
@@ -14796,7 +15169,9 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                 if (final_validation["status"] == "PASS" and final_sequence.get("status") == "PASS" and
                         final_source_validation.get("status") == "PASS" and
                         director_generation_status == "COMPLETE"):
-                    director_response_status = "REUSED_SOURCE_BOUND" if local_replay else "LIVE_SOURCE_BOUND"
+                    director_response_status = (
+                        "AI_PLAN_RECOVERED" if final_answer.get("recovery_status") == "AI_PLAN_RECOVERED" else
+                        "REUSED_SOURCE_BOUND" if local_replay else "LIVE_SOURCE_BOUND")
                     answer, recs, model, spent, concept = final_answer, final_recs, final_used, spent + final_spent, str(final_answer.get("concept") or concept)[:300]
                     estimated += cost(final_audit, final_used)
                 else:
@@ -14877,12 +15252,14 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                   "director_provider_status": director_provider_status,
                   "director_generation_status": director_generation_status,
                   "director_provider_usage": director_provider_usage,
-                  "usable_edit_plan_status": "PASS" if director_response_status in {"LIVE_SOURCE_BOUND", "REUSED_SOURCE_BOUND"} else "FAIL",
+                   "usable_edit_plan_status": ("AI_PLAN_RECOVERED" if director_response_status == "AI_PLAN_RECOVERED" else
+                                               "PASS" if director_response_status in {"LIVE_SOURCE_BOUND", "REUSED_SOURCE_BOUND"} else "FAIL"),
                   "director_validation": _director_plan_validation(final_validation, final_sequence,
                                                                     final_source_validation, final_error),
                   "director_recommendation_validation": final_validation,
                   "director_transport_validation": final_source_validation,
                   "director_transport_mode": "json_schema",
+                  "director_candidate_scope": director_scope,
                   "director_transport_schema": {
                       "name": "CINEMATIC_DIRECTOR_TRANSPORT_SCHEMA",
                       "bytes": len(json.dumps(director_schema, ensure_ascii=False, sort_keys=True).encode("utf-8")),
@@ -14926,7 +15303,7 @@ def _final_director_response_is_valid(ai_notes: dict | None, allow_cached=False)
     if ai_notes.get("final_model_note"):
         return False
     response_status = str(ai_notes.get("director_response_status") or "").upper()
-    if response_status not in {"LIVE_SOURCE_BOUND", "REUSED_SOURCE_BOUND"}:
+    if response_status not in {"LIVE_SOURCE_BOUND", "REUSED_SOURCE_BOUND", "AI_PLAN_RECOVERED"}:
         return False
     if str(ai_notes.get("director_generation_status") or "").upper() in {"TRUNCATED", "NOT_AVAILABLE", "NOT_RUN"}:
         return False
@@ -14936,10 +15313,10 @@ def _final_director_response_is_valid(ai_notes: dict | None, allow_cached=False)
         return False
     if str(ai_notes.get("plan_source") or "").upper() == "LOCAL_PLAN":
         return False
-    if ai_notes.get("local_replay") and response_status == "REUSED_SOURCE_BOUND":
+    if ai_notes.get("local_replay") and response_status in {"REUSED_SOURCE_BOUND", "AI_PLAN_RECOVERED"}:
         return all(isinstance(ai_notes.get(key), dict) and ai_notes[key].get("status") == "PASS"
                    for key in ("director_validation", "director_transport_validation", "director_sequence"))
-    if allow_cached and response_status in {"LIVE_SOURCE_BOUND", "REUSED_SOURCE_BOUND"}:
+    if allow_cached and response_status in {"LIVE_SOURCE_BOUND", "REUSED_SOURCE_BOUND", "AI_PLAN_RECOVERED"}:
         validation = ai_notes.get("director_validation")
         sequence = ai_notes.get("director_sequence")
         return ((not isinstance(validation, dict) or validation.get("status") in {None, "PASS"}) and
@@ -15841,6 +16218,12 @@ def _run_job(job: dict):
                     "director_budget": report,
                     "note": "The saved provider response remains authoritative evidence; the local production planner continued without another request.",
                 })
+            if job.get("recovery_local_only"):
+                # A valid saved Director answer is also a local-only replay
+                # input.  Do not leave the previous live-run accounting as if
+                # this recovery made another provider request.
+                _json_write(_job_file(job, "director-budget-report.json"),
+                            _local_recovery_budget_report(job, options, ai_notes))
             # Keep the canonical index returned by _preplan_dialogue_context;
             # rereading the older bounded caption cache here would silently
             # discard the current Stage 6E.1 word set during a rebuild.
@@ -16197,7 +16580,7 @@ def _run_job(job: dict):
             if isinstance(ai_notes, dict) and ai_notes.get("status") == "available":
                 ai_notes["ai_cache_key"] = _ai_cache_key(options)
             _json_write(_job_file(job, "ai-scene-selection.json"), ai_notes)
-            if (ai_mode == "enabled" and not local_plan_selected and
+            if (ai_mode == "enabled" and not job.get("recovery_local_only") and not local_plan_selected and
                     str(ai_notes.get("status") or "").lower() == "available"):
                 # A successful live Director response must replace any
                 # preflight/fallback report left by an earlier attempt.  The
@@ -16213,6 +16596,9 @@ def _run_job(job: dict):
                 report["director_response_status"] = ai_notes.get("director_response_status")
                 report["failure_kind"] = ""
                 _json_write(_job_file(job, "director-budget-report.json"), report)
+            if job.get("recovery_local_only"):
+                _json_write(_job_file(job, "director-budget-report.json"),
+                            _local_recovery_budget_report(job, options, ai_notes))
             if options.get("semantic_director_v3"):
                 _json_write(_job_file(job, "semantic-blocks.json"), {
                     "version": cinematic_stage6d.SEMANTIC_VERSION,
@@ -16290,6 +16676,11 @@ def _run_job(job: dict):
             job["previous_render_path"] = previous_render.relative_to(Path(job["dir"])).as_posix()
         render_candidate = None
         _prepare_story_publication(job, plan, options, gate)
+        # A local recovery may start from a failed job whose old error.json is
+        # still present.  The failed evidence is already immutable in
+        # recovery-history; leaving it beside a successful result makes the
+        # persisted job look terminally failed to artifact readers.
+        _job_file(job, "error.json").unlink(missing_ok=True)
         _update(job, status="done", stage="Ready", progress=1.0, error="", repeat=False, finished_at=_now())
         _storage_cleanup(job, "success")
     except cinematic_stage6d.SearchCancelled:

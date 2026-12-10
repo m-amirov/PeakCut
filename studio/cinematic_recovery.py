@@ -15,7 +15,9 @@ from typing import Callable
 
 
 SNAPSHOT_FILES = ("job.json", "error.json", "director-budget-report.json", "ai-scene-selection.json",
-                  "ai-request-discovery.json", "ai-request-director.json", "global-discovery.json")
+                  "ai-request-discovery.json", "ai-request-director.json", "global-discovery.json",
+                  "semantic-timeline-report.json", "plan-only-gate.json", "capacity-audit.json",
+                  "director-report.json", "quality-gate.json")
 
 
 def preserve_snapshot(job: dict, write_json: Callable[[Path, object], None], now: Callable[[], float]) -> str:

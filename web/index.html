@@ -2466,6 +2466,11 @@ const RU = {
   "cinematic.stage_conflict_index": "Индексация конфликтов исходных интервалов",
   "cinematic.stage_frontier": "Ограничение frontier вариантов",
   "cinematic.stage_solver_search": "Ограниченный поиск semantic timeline",
+  "cinematic.stage_restore_director": "Восстановление ответа режиссуры",
+  "cinematic.stage_simplify_plan": "Упрощение монтажного плана",
+  "cinematic.stage_alternative_moment": "Поиск альтернативного момента",
+  "cinematic.stage_prepare_render": "Подготовка к рендеру",
+  "cinematic.stage_rendering": "Рендеринг",
   "cinematic.stage_plan_validation": "Проверка монтажного плана",
   "cinematic.stage_search_limit": "Поиск остановлен по лимиту",
   "cinematic.stage_interrupted": "Прервано после остановки процесса",
@@ -3923,6 +3928,11 @@ function ceStageLabel(value) {
   if (/indexing source conflicts/i.test(raw)) return tr("cinematic.stage_conflict_index", "Indexing source conflicts");
   if (/pruning bounded variant frontier/i.test(raw)) return tr("cinematic.stage_frontier", "Pruning bounded variant frontier");
   if (/searching bounded semantic timeline/i.test(raw)) return tr("cinematic.stage_solver_search", "Searching bounded semantic timeline");
+  if (/restoring director response/i.test(raw)) return tr("cinematic.stage_restore_director", "Restoring Director response");
+  if (/simplifying the edit plan/i.test(raw)) return tr("cinematic.stage_simplify_plan", "Simplifying the edit plan");
+  if (/searching an alternative story moment/i.test(raw)) return tr("cinematic.stage_alternative_moment", "Searching an alternative story moment");
+  if (/preparing (to )?render/i.test(raw)) return tr("cinematic.stage_prepare_render", "Preparing to render");
+  if (/rendering( rebuilt)? mp4/i.test(raw)) return tr("cinematic.stage_rendering", "Rendering");
   if (/validating semantic plan/i.test(raw)) return tr("cinematic.stage_plan_validation", "Validating semantic plan");
   if (/search limit reached/i.test(raw)) return tr("cinematic.stage_search_limit", "Search limit reached");
   if (/interrupted after restart/i.test(raw)) return tr("cinematic.stage_interrupted", "Interrupted after restart");

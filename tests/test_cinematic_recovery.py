@@ -360,6 +360,39 @@ class CinematicRecoveryTests(unittest.TestCase):
             self.assertEqual(report["provider_usage"][0]["provider_request_id"], "gen-test")
             self.assertAlmostEqual(report["ledger_remaining_usd"], 0.07241449, places=8)
 
+    def test_local_recovery_budget_separates_historical_manifest_from_new_calls(self):
+        with tempfile.TemporaryDirectory(prefix="peakcut-local-recovery-budget-") as tmp:
+            root = Path(tmp)
+            (root / "ai-request-director.json").write_text(json.dumps({
+                "status": "SUCCESS", "paid_call_made": True, "actual_cost_usd": 0.03,
+                "model": "google/gemini-3.1-pro-preview", "response_hash": "old-response",
+                "audit": {"provider_request_id": "old-request"},
+            }), encoding="utf-8")
+            options = cinematic.normalize_options({"edit_mode": "cinematic_story", "ai_mode": "enabled",
+                                                   "director_budget_usd": 1.0,
+                                                   "director_budget_permission": True})
+            report = cinematic._director_budget_report(
+                {"dir": str(root), "recovery_local_only": True}, options,
+                status="CACHED_RESPONSE_REUSED", source="recovery-local-only")
+            self.assertEqual(report["historical_manifest_paid_calls"], 1)
+            self.assertEqual(report["new_paid_ai_calls"], 0)
+            self.assertEqual(report["new_paid_ai_calls_usd"], 0.0)
+
+    def test_local_replay_reuses_saved_director_without_provider_request(self):
+        with tempfile.TemporaryDirectory(prefix="peakcut-local-replay-notes-") as tmp:
+            root = Path(tmp)
+            (root / "ai-scene-selection.json").write_text(json.dumps({
+                "status": "available", "director_response_status": "LIVE_SOURCE_BOUND",
+                "director_generation_status": "COMPLETE", "concept": "saved",
+            }), encoding="utf-8")
+            options = cinematic.normalize_options({"edit_mode": "cinematic_story", "ai_mode": "enabled"})
+            with patch.object(cinematic, "_ask_ai_with_budget") as request:
+                notes = cinematic._ai_scene_notes(
+                    {"dir": str(root), "recovery_local_only": True}, [], options)
+            self.assertEqual(notes["concept"], "saved")
+            self.assertEqual(notes["new_paid_ai_calls"], 0)
+            request.assert_not_called()
+
     def test_rebuild_preserves_failed_diagnostics_and_marks_ai_resume(self):
         with tempfile.TemporaryDirectory(prefix="peakcut-rebuild-") as tmp:
             root = Path(tmp)

@@ -1364,7 +1364,163 @@ def solve_semantic_timeline(block_variants, director_sequence, target_frames, fp
             "capacity_upper_bound_frames": int(capacity_upper_bound_frames), "variant_counts": variant_counts,
             "conflict_index": conflict_index_report,
             "search_budget": budget.report(),
-            "method": "bounded incremental semantic block DP; deduplicated interval-union conflict index"}
+             "method": "bounded incremental semantic block DP; deduplicated interval-union conflict index"}
+
+
+def fast_connected_episode_variants(blocks, scenes, fps=30):
+    """Build one bounded, whole-unit variant for each connected source block.
+
+    This is deliberately independent from :func:`block_capacity_variants`.
+    The normal capacity builder explores every connected interval window, which
+    is useful for optimisation but is not an acceptable production gate when a
+    source-backed conversation already has a complete, renderable episode.
+    This path only admits the block's own source intervals and never invents a
+    crop, a dialogue boundary, or a duplicate source interval.
+    """
+    by_scene = {str(row.get("id")): row for row in scenes or []
+                if isinstance(row, dict) and row.get("id")}
+    grouped = []
+    rejected = []
+    for block in blocks or []:
+        if not isinstance(block, dict) or not block.get("id"):
+            continue
+        block_id = str(block.get("id"))
+        intervals = []
+        for interval_index, raw in enumerate(block.get("source_intervals") or []):
+            if not isinstance(raw, dict):
+                continue
+            source_id = str(raw.get("source_id") or raw.get("id") or "")
+            if not source_id:
+                continue
+            scene = by_scene.get(source_id) or {}
+            try:
+                left = float(raw.get("source_in", raw.get("start", scene.get("start", 0))) or 0)
+                right = float(raw.get("source_out", raw.get("end", scene.get("end", left))) or left)
+                scene_left = float(scene.get("start", left) or left)
+                scene_right = float(scene.get("end", right) or right)
+            except (TypeError, ValueError):
+                continue
+            left, right = max(left, scene_left), min(right, scene_right)
+            if right <= left + 0.001:
+                continue
+            # A source scene may contain several complete dialogue units.  The
+            # render plan needs a unique segment identity for each bounded
+            # occurrence, while provenance and overlap checks must continue to
+            # use the immutable parent scene id.  This mirrors the existing
+            # local-story candidate convention and prevents the technical
+            # duplicate-shot gate from confusing two distinct intervals with a
+            # repeated clip.
+            render_id = f"{source_id}::story-{block_id}-{interval_index}"
+            row = dict(raw)
+            row.update({"source_id": render_id, "parent_shot_id": source_id,
+                        "source_in": round(left, 3), "source_out": round(right, 3),
+                        "start": round(left, 3), "end": round(right, 3),
+                        "anchor_class": str(raw.get("anchor_class") or "story_visual_subject"),
+                        "identity_evidence": raw.get("identity_evidence") or
+                            {"status": "not_confirmed", "identity_credited": False,
+                             "source": "fast_connected_episode"},
+                        "crop_evidence": raw.get("crop_evidence") or
+                            {"status": "not_required", "source": "cinematic_story"},
+                        "dialogue_boundary_evidence": raw.get("dialogue_boundary_evidence") or
+                            {"status": "source_bound_complete_unit",
+                             "source": "canonical_complete_dialogue_unit"}})
+            intervals.append(row)
+        intervals.sort(key=lambda row: (row["source_in"], row["source_out"], row["source_id"]))
+        if not intervals:
+            rejected.append({"block_id": block_id, "reason": "no_valid_source_interval"})
+            continue
+        if any(_source_intervals_overlap(left, right) for index, left in enumerate(intervals)
+               for right in intervals[index + 1:]):
+            rejected.append({"block_id": block_id, "reason": "source_interval_overlap"})
+            continue
+        units = [unit for unit in block.get("dialogue_units") or []
+                 if isinstance(unit, dict) and unit.get("complete") and unit.get("id")]
+        missing_units = []
+        for unit in units:
+            try:
+                unit_left = float(unit.get("start") or 0)
+                unit_right = float(unit.get("end") or unit_left)
+            except (TypeError, ValueError):
+                missing_units.append(str(unit.get("id")))
+                continue
+            if not _union_covers([(row["source_in"], row["source_out"]) for row in intervals],
+                                 unit_left, unit_right, tolerance=0.0001):
+                missing_units.append(str(unit.get("id")))
+        if missing_units:
+            rejected.append({"block_id": block_id, "reason": "complete_unit_not_covered",
+                             "dialogue_unit_ids": missing_units})
+            continue
+        duration = _interval_union_seconds(intervals)
+        required = [str(unit.get("id")) for unit in units]
+        variant = {
+            "variant_id": f"{block_id}:fast-connected-001",
+            "block_id": block_id,
+            "source_intervals": intervals,
+            "duration": round(duration, 3),
+            "duration_frames": (int(math.ceil(duration * float(fps) - 1e-6))
+                                 if required else int(round(duration * float(fps)))),
+            "required_dialogue_unit_ids": required,
+            "variant_kind": "dialogue_block" if required else "visual_interlude",
+            "complete_dialogue_atomic": bool(required),
+            "dialogue_continuity": {"status": "PASS" if required else "NOT_APPLICABLE",
+                                     "unit_ids": required,
+                                     "reason": "one source-connected interval set per canonical block"},
+            "dialogue_exclusion_evidence": {"status": "PASS" if not required else "NOT_APPLICABLE",
+                                             "reason": "source-backed connected episode"},
+            "crop_evidence": {"status": "NOT_REQUIRED", "source": "cinematic_story"},
+            "identity_evidence": {"status": "NOT_CONFIRMED", "identity_credited": False,
+                                   "source": "cinematic_story_visual_role"},
+            "anchor_classes": sorted({str(row.get("anchor_class") or "story_visual_subject")
+                                       for row in intervals}),
+            "identity_credited": False,
+            "story_visual_quality": {"score": 0.0, "source": "fast_connected_episode"},
+            "dialogue_boundary_evidence": {"status": "PASS" if required else "NOT_APPLICABLE",
+                                             "source": "canonical_complete_dialogue_unit"},
+            "allowed_edit_boundaries": sorted({value for row in intervals
+                                                for value in (row["source_in"], row["source_out"])}),
+            "allowed_transitions": ["hard_cut", "natural_pause"],
+            "semantic_relevance": str(block.get("action_or_emotion") or
+                                       block.get("block_type") or "source-backed semantic block"),
+            "dramaturgical_function": str(block.get("dramaturgical_function") or
+                                           "source-backed connected episode"),
+            "full_dialogue_text": [str(unit.get("text") or "") for unit in units],
+            "eligible": True,
+            "fast_fallback": True,
+        }
+        grouped.append({"block_id": block_id, "block_type": block.get("block_type"),
+                        "required_dialogue_unit_ids": required, "variants": [variant],
+                        "capacity_seconds": round(duration, 3), "checked_interval_count": len(intervals),
+                        "variants_before_pruning": 1, "variants_after_pruning": 1,
+                        "fast_fallback": True})
+    return grouped, rejected
+
+
+def fast_connected_episode_plan(blocks, director_sequence, target_frames, fps=30,
+                                duration_scale=1.0, preferred_target_frames=None,
+                                min_target_frames=None, max_target_frames=None,
+                                limits=None, cancel=None, progress=None):
+    """Plan one complete connected episode with predictable bounded work."""
+    grouped, rejected = fast_connected_episode_variants(blocks, [], fps=fps)
+    # ``blocks`` contain the source intervals already clipped to the source
+    # scene bounds.  The empty scene list above is intentional: this fallback
+    # must not rescan or regenerate the full approved interval table.
+    budget = SearchBudget(limits=limits or {
+        "wall_clock_seconds": 8.0, "max_states": 512,
+        "max_combinations": 10000, "max_block_options": 128,
+        "max_variants_per_block": 4,
+    }, cancel=cancel, progress=progress)
+    result = solve_semantic_timeline(
+        grouped, director_sequence, target_frames, fps=fps, beam_width=64,
+        budget=budget, duration_scale=duration_scale,
+        preferred_target_frames=preferred_target_frames,
+        min_target_frames=min_target_frames, max_target_frames=max_target_frames)
+    result["method"] = "fast_connected_episode_sliding_window_v1"
+    result["algorithm_version"] = "cinematic-fast-connected-episode-1"
+    result["fast_fallback"] = True
+    result["candidate_rejections"] = rejected
+    result["candidate_count"] = len(grouped)
+    result["block_variants"] = grouped
+    return result
 
 
 def director_sequence(notes, blocks):

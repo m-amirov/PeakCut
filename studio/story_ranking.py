@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import math
 
-VERSION = "story-ranking-v1"
+from . import viral_scene_intelligence
+
+VERSION = "story-ranking-v2"
 
 
 def _ids(values) -> set[str]:
@@ -35,9 +37,13 @@ def rank_arcs(arcs, scores, *, director_event_ids=None):
         coverage = round(count / len(ids), 6) if ids else 0.0
         fully_scored = bool(ids) and count == len(ids)
         exact_scope = bool(ids and director_ids and ids == director_ids)
+        delta = viral_scene_intelligence.ranking_delta(report.get("viral_scene_intelligence"), scale=8.0)
+        editorial = max(0.0, min(100.0, mean + delta)) if mean is not None else None
         enriched = {**report,
                     "story_ranking_version": VERSION,
                     "ai_conversation_score": mean,
+                    "viral_editorial_adjustment": round(delta, 4),
+                    "ai_editorial_rank_score": round(editorial, 4) if editorial is not None else None,
                     "ai_scored_event_count": count,
                     "ai_story_event_count": len(ids),
                     "ai_score_coverage": coverage,
@@ -48,7 +54,7 @@ def rank_arcs(arcs, scores, *, director_event_ids=None):
         # A fully scored arc must not lose to a high-mean partial arc merely
         # because the latter has an optimistic observed subset.
         key = (not exact_scope, not bool(count), not fully_scored,
-               -(mean if mean is not None else 0.0), -coverage, ordinal)
+               -(editorial if editorial is not None else 0.0), -coverage, ordinal)
         rows.append((key, events, enriched))
     rows.sort(key=lambda row: row[0])
     return [(events, report) for _, events, report in rows]

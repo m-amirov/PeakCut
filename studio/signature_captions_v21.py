@@ -44,7 +44,23 @@ def _masked_line(line, target, visible_tags, scale):
                       for i, word in enumerate(line))
 
 
-def build_ass(rows, duration, measure):
+def _group_end(groups, index, duration_cs):
+    group = groups[index]
+    latest_end = max(w[2] for w in group)
+    boundary = _begin(groups[index + 1][0]) if index + 1 < len(groups) else duration_cs
+    return min(duration_cs, boundary, max(_begin(group[-1]) + 1, math.floor((latest_end + 0.16) * 100 + 1e-8)))
+
+
+def group_windows(rows, duration):
+    """Use exactly the same group clock as the ASS renderer."""
+    groups = list(_groups(_words(rows, duration)))
+    duration_cs = math.floor(duration * 100 + 1e-8)
+    return [{"index": i, "start": _begin(group[0]) / 100,
+             "end": _group_end(groups, i, duration_cs) / 100}
+            for i, group in enumerate(groups) if _group_end(groups, i, duration_cs) > _begin(group[0])]
+
+
+def build_ass(rows, duration, measure, *, positions=None):
     header = f"""[Script Info]
 ScriptType: v4.00+
 PlayResX: 1080
@@ -64,14 +80,15 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     duration_cs = math.floor(duration * 100 + 1e-8)
     for index, group in enumerate(groups):
         latest_end = max(w[2] for w in group)
-        boundary = _begin(groups[index + 1][0]) if index + 1 < len(groups) else duration_cs
-        end = min(duration_cs, boundary, max(_begin(group[-1]) + 1, math.floor((latest_end + 0.16) * 100 + 1e-8)))
+        end = _group_end(groups, index, duration_cs)
+        center = (positions or {}).get(index, Y)
+        center = center if center in (Y, 820, 1320) else Y
         lines, size, width = _layout(group, measure)
         accent_index = next((i for i, w in enumerate(group) if _accent(w[0])), -1)
         cursor = 0
         for li, line in enumerate(lines):
             scale = min(1.0, (MAX_WIDTH - 32) / max(width(line, size), 1))
-            y = Y + (li - (len(lines) - 1) / 2) * size * 1.18
+            y = center + (li - (len(lines) - 1) / 2) * size * 1.18
             for wi, word in enumerate(line):
                 text, start, word_end = word
                 begin = _begin(word)

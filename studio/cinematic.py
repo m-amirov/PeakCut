@@ -26,7 +26,7 @@ import numpy as np
 import soundfile as sf
 
 from . import ai_budget, audience_discovery, config, ctx, load, media, story_ranking, editing_profile, signature_captions, visual_editing, visual_finishing, music_payoff
-from . import narrative_pacing, signature_captions_v2, signature_captions_v21, publishing_intelligence
+from . import narrative_pacing, signature_captions_v2, signature_captions_v21, publishing_intelligence, viral_scene_intelligence
 from . import (cinematic_contract, cinematic_stage6c, cinematic_stage6d, cinematic_stage6e,
                cinematic_ai, cinematic_audio, cinematic_recovery, cinematic_stage6f, cinematic_finishing,
                cinematic_active_speaker, speech_activity, speech_index, speech_vad, light_uniquization, caption_display)
@@ -2880,6 +2880,7 @@ def _story_conversation_arc_candidates(events: list[dict], blocks: list[dict], d
                         if unit.get("complete") and unit.get("id")}
     ranked = {}
     adaptive = duration is None
+    viral_index = viral_scene_intelligence.index_units(blocks, audience_discovery.assess_dialogue) if adaptive else {}
     target = max(1.0, float(duration or 0))
     lower_bound = max(1.0, float(min_duration or STORY_MIN_DURATION_SECONDS))
     upper_bound = max(lower_bound, float(max_duration or STORY_MAX_DURATION_SECONDS))
@@ -2960,6 +2961,7 @@ def _story_conversation_arc_candidates(events: list[dict], blocks: list[dict], d
             # humor, numbers/candidates and a response instead of only speech
             # seconds and unit count.  All cues come from the canonical,
             # source-bound transcript; no dramatic phases are invented here.
+            viral = None
             if adaptive:
                 speech_density = speech / max(0.001, span)
                 score = min(3.0, speech_density * 3.0)
@@ -2973,6 +2975,8 @@ def _story_conversation_arc_candidates(events: list[dict], blocks: list[dict], d
                 score += content_contribution
                 score += audience_contribution
                 score -= max(0.0, span - lower_bound) * 0.012
+                viral = viral_scene_intelligence.assess_window(units, viral_index, first, last)
+                score += viral_scene_intelligence.ranking_delta(viral, scale=1.5)
             else:
                 score = (min(speech, target) / target) * 4.0
                 score -= abs(speech - target) / target * 2.2
@@ -2986,6 +2990,7 @@ def _story_conversation_arc_candidates(events: list[dict], blocks: list[dict], d
             key = (round(score, 6), round(content["score"], 6), round(min(speech, target), 6),
                    round(audience["score"], 6), -round(span, 6), -left)
             content["audience"] = audience
+            content["viral_scene_intelligence"] = viral
             ranked[(left, active_right)] = (key, left, active_right, units, speech, span,
                                              content, max_dialogue_gap,
                                              content_contribution, audience_contribution)
@@ -3037,6 +3042,7 @@ def _story_conversation_arc_candidates(events: list[dict], blocks: list[dict], d
             "audience_contribution": round(audience_contribution, 4),
             "rank_score": round(float(_key[0]), 4),
             "audience_discovery": audience,
+            "viral_scene_intelligence": content.get("viral_scene_intelligence"),
             "hook": list(audience.get("hook_evidence") or []),
             "setup_payoff": list(audience.get("patterns") or []),
             "category": list(audience.get("categories") or []),
@@ -6342,7 +6348,7 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
                         "selected_source_intervals", "speech_seconds", "source_span_seconds",
                         "planned_natural_duration_seconds", "complete_unit_count", "content_score",
                         "content_contribution", "audience_score", "audience_score_origin",
-                        "audience_contribution", "rank_score", "hook", "setup_payoff", "category",
+                        "audience_contribution", "rank_score", "viral_scene_intelligence", "hook", "setup_payoff", "category",
                         "content_summary", "missing_context", "evidence_limitations", "method")}
                     for _events, report in catalog_candidates
                 ],
@@ -7757,6 +7763,8 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
                                                   (conversation_report.get("ai_scored_event_count") or
                                                    (conversation_report.get("ai_conversation_score") or 0) > 0)),
             "story_ranking_version": conversation_report.get("story_ranking_version"),
+            "viral_scene_intelligence": conversation_report.get("viral_scene_intelligence"),
+            "ai_editorial_rank_score": conversation_report.get("ai_editorial_rank_score"),
             "ai_story_score_origin": conversation_report.get("ai_story_score_origin"),
             "ai_score_coverage": conversation_report.get("ai_score_coverage"),
             "ai_recommendations_application": (
@@ -10694,7 +10702,7 @@ def _verify_caption_pixels(output: Path, captions_timeline: Path | None, positio
                 if position == "top":
                     roi = image[int(height * 0.08):int(height * 0.36)]
                 elif position == "signature":
-                    roi = image[int(height * 0.50):int(height * 0.64)]
+                    roi = image[_signature_caption_roi(data, timestamp, height)]
                 elif position == "middle":
                     roi = image[int(height * 0.38):int(height * 0.72)]
                 else:
@@ -10743,7 +10751,7 @@ def _compare_caption_frames(with_captions: Path, without_captions: Path | None,
                 if position == "top":
                     roi = slice(int(height * 0.08), int(height * 0.36))
                 elif position == "signature":
-                    roi = slice(int(height * 0.50), int(height * 0.64))
+                    roi = _signature_caption_roi(data, max(0.05, timestamp), height)
                 elif position == "middle":
                     roi = slice(int(height * 0.38), int(height * 0.72))
                 else:
@@ -11269,6 +11277,7 @@ def _stage_current_render_captions(plan: dict, options: dict, captions_ass: Path
         "phrases": dialogue.get("phrases") or [], "audio_windows": dialogue.get("audio_windows") or [],
         "retained_dialogue": dialogue, "source_bound_recheck": plan.get("caption_source_bound_recheck") or {},
         "ass_sha256": hashlib.sha256(payload).hexdigest(),
+        "caption_placement": {"version": viral_scene_intelligence.VERSION, "status": "DEFAULT", "groups": []},
     })
     # The caller owns a local plan copy; do not mutate a saved source plan or its nested captions.
     plan["caption_render_policy"] = signature_captions_v21.VERSION
@@ -11276,6 +11285,102 @@ def _stage_current_render_captions(plan: dict, options: dict, captions_ass: Path
                         "mode": options.get("caption_mode"), "audio_mode": options.get("audio_mode"),
                         "language": options.get("caption_language"), "word_count": len(display_words)}
     return target_ass, target_timeline
+
+
+def _signature_caption_roi(data: dict, timestamp: float, height: int) -> slice:
+    """Check pixels at the actual selected group band, not the legacy band."""
+    placement = data.get("caption_placement") or {}
+    for row in placement.get("groups") or []:
+        if not isinstance(row, dict):
+            continue
+        start, end = row.get("start"), row.get("end")
+        if isinstance(start, (int, float)) and isinstance(end, (int, float)) and start <= timestamp < end:
+            center = row.get("center")
+            if center in (820, 1320):
+                return slice(max(0, int(height * (center - 135) / 1920)),
+                             min(height, int(height * (center + 135) / 1920)))
+    return slice(int(height * 0.50), int(height * 0.64))
+
+
+def _smart_story_caption_placement(video: Path, plan: dict, options: dict, ass: Path,
+                                   timeline: Path, cancel=None):
+    """Optional bounded sampling of the actual caption-free vertical render."""
+    if not _is_adaptive_story(options) or not _requires_story_signature(plan, options):
+        return None
+    data = _json_read(timeline, {})
+    if not isinstance(data, dict) or not data.get("words") or not FACE_MODEL_PATH.is_file():
+        return None
+    try:
+        original = ass.read_bytes()
+        duration = float(plan.get("total_duration") or 0)
+        windows = signature_captions_v21.group_windows(data["words"], duration)
+    except (OSError, ValueError, TypeError, OverflowError):
+        return None
+    if not windows:
+        return None
+    count = min(24, len(windows))
+    indices = sorted({round(i * (len(windows) - 1) / max(1, count - 1)) for i in range(count)})
+    positions, moved = {}, []
+    samples = 0
+    started = time.monotonic()
+    cap = None
+    try:
+        import cv2
+        cap = cv2.VideoCapture(str(video))
+        if not cap.isOpened():
+            return None
+        detector = cv2.FaceDetectorYN.create(str(FACE_MODEL_PATH), "", (270, 480), .55, .3, 5000)
+        for index in indices:
+            if cancel and cancel():
+                return None
+            if time.monotonic() - started > 8.0:
+                break
+            window = windows[index]
+            timestamp = (window["start"] + window["end"]) * .5
+            frame = min(max(0, int(timestamp * FPS)), max(0, round(duration * FPS) - 1))
+            if not cap.set(cv2.CAP_PROP_POS_FRAMES, frame):
+                continue
+            ok, image = cap.read()
+            if not ok or image is None or abs(cap.get(cv2.CAP_PROP_POS_FRAMES) - frame - 1) > 1.5:
+                continue
+            sample = cv2.resize(image, (270, 480), interpolation=cv2.INTER_AREA)
+            faces = detector.detect(sample)[1]
+            boxes = [{"x": max(0., float(row[0]) / 270), "y": max(0., float(row[1]) / 480),
+                      "w": float(row[2]) / 270, "h": float(row[3]) / 480}
+                     for row in faces if float(row[-1]) >= .55] if faces is not None else []
+            samples += 1
+            center = viral_scene_intelligence.caption_center(boxes)
+            if center != signature_captions_v21.Y:
+                positions[window["index"]] = center
+                moved.append({**window, "center": center, "sample_time": round(timestamp, 3),
+                              "sample_face_count": len(boxes)})
+        if not positions:
+            return None
+        from . import render as caption_render
+        font = caption_render._Font.get(signature_captions_v21.FONT)
+        new_ass = signature_captions_v21.build_ass(data["words"], duration, font.hook_width, positions=positions).encode("utf-8")
+        if new_ass.count(b"Dialogue: ") != original.count(b"Dialogue: "):
+            return None
+    except Exception as exc:  # noqa: BLE001 - optional placement must not stop rendering
+        print(f"[PeakCut] caption placement skipped: {type(exc).__name__}", flush=True)
+        return None
+    finally:
+        if cap is not None:
+            cap.release()
+    # Persist the actual ASS and its matching hash; never reuse stale placement.
+    updated = {**data, "ass_sha256": hashlib.sha256(new_ass).hexdigest(),
+               "caption_placement": {"version": viral_scene_intelligence.VERSION,
+                                     "status": "SAMPLED_PREFERENCE", "group_count": len(windows),
+                                     "sampled_group_count": samples, "groups": moved,
+                                     "artistic_acceptance": "NOT_RUN"}}
+    try:
+        ass.write_bytes(new_ass)
+        _json_write(timeline, updated)
+    except OSError:
+        ass.write_bytes(original)
+        _json_write(timeline, data)
+        return None
+    return original, data
 
 
 def _require_dialogue_and_captions(plan: dict, options: dict, captions_ass: Path | None,
@@ -12069,7 +12174,10 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
                                        graph_original_audio, cancel=cancel)
         if music_only_reference_label and music_path:
             _render_music_component(music_path, plan, options, graph_music_only_reference, cancel=cancel)
+        original_caption_placement = None
         if render_output != candidate:
+            original_caption_placement = _smart_story_caption_placement(
+                render_output, plan, options, captions_ass, caption_timeline_path, cancel=cancel)
             ass_file = str(captions_ass.resolve()).replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
             fonts_dir = str(config.FONTS_DIR.resolve()).replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
             subtitle_filter = f"ass=filename='{ass_file}':fontsdir='{fonts_dir}'"
@@ -12085,10 +12193,31 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
             caption_cmd += cinematic_finishing.ffmpeg_metadata_args(options.get("export_metadata") or {},
                                                                       audio_language=options.get("audio_language") or options.get("caption_language") or "")
             caption_cmd += ["-movflags", "+faststart", str(candidate)]
-            _ffmpeg_cancel(caption_cmd, cancel=cancel)
+            try:
+                _ffmpeg_cancel(caption_cmd, cancel=cancel)
+            except Cancelled:
+                raise
+            except RuntimeError as exc:
+                # An optional ASS layout must never be the terminal reason.
+                if original_caption_placement is None or not any(token in str(exc).lower() for token in ("ass", "filter")):
+                    raise
+                original_ass, original_data = original_caption_placement
+                captions_ass.write_bytes(original_ass)
+                _json_write(caption_timeline_path, original_data)
+                original_caption_placement = None
+                _ffmpeg_cancel(caption_cmd, cancel=cancel)
         caption_comparison = _compare_caption_frames(candidate, render_output if render_output != candidate else None,
                                                       output.parent / "captions-timeline.json",
                                                       str((plan.get("captions") or {}).get("position") or options.get("caption_position") or "bottom"))
+        if original_caption_placement is not None and (caption_comparison.get("status") != "PASS" or
+                _verify_caption_pixels(candidate, caption_timeline_path, "signature").get("status") != "PASS"):
+            # Keep the existing caption gate unchanged; discard the optional
+            # placement if decoded pixels do not pass its real checks.
+            original_ass, original_data = original_caption_placement
+            captions_ass.write_bytes(original_ass)
+            _json_write(caption_timeline_path, original_data)
+            _ffmpeg_cancel(caption_cmd, cancel=cancel)
+            caption_comparison = _compare_caption_frames(candidate, render_output, caption_timeline_path, "signature")
         _json_write(output.parent / "caption-pixel-comparison.json", caption_comparison)
         audio_stems = {"status": "NOT_APPLICABLE", "speech_component": None, "music_component": None}
         stem_errors = []
@@ -14543,7 +14672,9 @@ def _build_compact_ai_payloads(job: dict, events: list[dict], options: dict,
         "Create a coherent standalone story that the viewer can understand without watching the original film. "
         "Prefer one complete compelling conversation or a small number of causally connected scenes. "
         "Preserve question-answer relationships, speaker turns and complete thoughts. "
-        "Never assemble unrelated dialogue merely to reach the requested duration.\n"
+        "Never assemble unrelated dialogue merely to reach the requested duration. "
+        "Prefer a meaningful first beat within the opening three output seconds and retain the actual setup and later payoff or reaction. "
+        "Do not move a punchline ahead of its necessary context, and do not invent a conclusion.\n"
         if active_story or options.get("edit_mode") == "cinematic_story" else "")
     director_prompt = (
         "You are Final Director for a source-backed cinematic edit. Use only the selected event rows and "
@@ -15944,6 +16075,49 @@ def _persist_plan_only_reports(job: dict, plan: dict, source_duration: float) ->
     return gate
 
 
+def _prepare_viral_scene_report(job: dict, plan: dict, options: dict, gate: dict):
+    """Optional editorial estimates for the newly validated asset, never a gate."""
+    if options.get("product_profile") != STORY_PRODUCT_PROFILE or options.get("edit_mode") != "cinematic_story":
+        return
+    job.pop("viral_scene", None)
+    job.pop("viral_batch_ranking", None)
+    try:
+        for name in ("viral-scene-report.json", "viral-batch-ranking.json"):
+            _job_file(job, name).unlink(missing_ok=True)
+        if gate.get("technical_status") != "PASS":
+            return
+        report = viral_scene_intelligence.output_report(plan, audience_discovery.assess_dialogue)
+        report["asset_sha256"] = _sha256(_job_file(job, "result.mp4"))
+        report["candidate_estimate"] = plan.get("viral_scene_intelligence")
+        _json_write(_job_file(job, "viral-scene-report.json"), report)
+        job["viral_scene"] = {key: report.get(key) for key in
+                              ("version", "status", "score", "retention_measured", "artistic_acceptance")}
+        batch_id = str(options.get("batch_id") or "")
+        source_hash = str(job.get("source_sha256") or "")
+        if not batch_id or not source_hash:
+            return
+        rows = [{"job_id": job.get("id"), "batch_index": options.get("batch_index"),
+                 "score": report.get("score")}]
+        for sibling in _all_jobs():
+            if (sibling.get("id") == job.get("id") or sibling.get("user") != job.get("user") or
+                    sibling.get("source_sha256") != source_hash or sibling.get("status") != "done"):
+                continue
+            sibling_options = sibling.get("effective_options") or sibling.get("options") or {}
+            if str(sibling_options.get("batch_id") or "") != batch_id:
+                continue
+            prior = sibling.get("viral_scene") or {}
+            rows.append({"job_id": sibling.get("id"), "batch_index": sibling_options.get("batch_index"),
+                         "score": prior.get("score") if prior.get("version") == viral_scene_intelligence.VERSION else None})
+        ranking = {"version": viral_scene_intelligence.VERSION, "batch_id": batch_id,
+                   "scope": "completed_same_source_batch_snapshot", "completed_count": len(rows),
+                   "requested_count": options.get("batch_total"), "retention_measured": False,
+                   "rows": viral_scene_intelligence.rank_batch(rows)}
+        _json_write(_job_file(job, "viral-batch-ranking.json"), ranking)
+        job["viral_batch_ranking"] = ranking
+    except Exception as exc:  # noqa: BLE001 - editorial reporting cannot fail production
+        print(f"[PeakCut] viral scene report deferred for {job.get('id', '')}: {type(exc).__name__}", flush=True)
+
+
 def _prepare_story_publication(job: dict, plan: dict, options: dict, gate: dict):
     """Publication sidecars are optional and cannot fail a validated render."""
     if options.get("product_profile") != STORY_PRODUCT_PROFILE:
@@ -16675,6 +16849,7 @@ def _run_job(job: dict):
         if previous_render is not None:
             job["previous_render_path"] = previous_render.relative_to(Path(job["dir"])).as_posix()
         render_candidate = None
+        _prepare_viral_scene_report(job, plan, options, gate)
         _prepare_story_publication(job, plan, options, gate)
         # A local recovery may start from a failed job whose old error.json is
         # still present.  The failed evidence is already immutable in

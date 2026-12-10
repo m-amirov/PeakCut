@@ -11,6 +11,7 @@ import json
 import os
 import threading
 import uuid
+import base64
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
 
@@ -87,23 +88,154 @@ def estimate_text_tokens(value: str) -> int:
     return max(1, (len(raw) + 2) // 3)
 
 
+def _lower_schema_types(value):
+    """Keep the provider prompt spelling in one place for budget/transport code."""
+    if isinstance(value, dict):
+        return {key: (str(child).lower() if key == "type" and isinstance(child, str)
+                      else _lower_schema_types(child)) for key, child in value.items()}
+    if isinstance(value, list):
+        return [_lower_schema_types(child) for child in value]
+    return value
+
+
+def transport_prompt(prompt: str, schema: dict | None = None, structured_mode: str = "auto") -> str:
+    """Return the exact text placed in the provider request by the chat adapters."""
+    prompt = str(prompt or "")
+    schema = schema or {}
+    mode = str(structured_mode or "auto").lower()
+    if mode == "json_object":
+        return (prompt + "\n\nReturn one JSON object only, with no code fences or wrapper key. "
+                "The object must follow this local contract; all IDs are checked locally against the supplied source rows:\n" +
+                json.dumps(_lower_schema_types(schema), ensure_ascii=False, separators=(",", ":")))
+    return (prompt + "\n\nAnswer with JSON only, no other text and no code fences: one object with a single key "
+            "\"items\", whose value follows this JSON Schema:\n" +
+            json.dumps(_lower_schema_types(schema)))
+
+
+def _schema_name(schema: dict | None) -> str | None:
+    if not isinstance(schema, dict) or str(schema.get("type") or "").lower() != "object":
+        return None
+    properties = schema.get("properties")
+    if not isinstance(properties, dict):
+        return None
+    if "sequence" in properties and "theme" in properties:
+        return "peakcut_final_director_response"
+    if "recommendations" in properties:
+        return "peakcut_discovery_response"
+    return None
+
+
+def measure_transport_request(prompt: str, schema: dict | None = None, *, images=None, audio=None,
+                              structured_mode: str = "auto", provider: str = "openrouter",
+                              model: str = "", output_tokens: int = 0, temperature: float = 0.4,
+                              reasoning: dict | None = None) -> dict:
+    """Measure the logical request sent by the active adapter.
+
+    The measurement intentionally includes the schema contract, JSON envelope,
+    base64 media and any provider-side structured-output fields.  It is also
+    used by the provider adapter immediately before transport so preflight and
+    the request share one estimator.
+    """
+    mode = str(structured_mode or "auto").lower()
+    schema = schema or {}
+    provider = str(provider or "openrouter").lower()
+    text = transport_prompt(prompt, schema, mode)
+    image_rows = []
+    for item in (images or []):
+        try:
+            raw, mime = item
+            data = bytes(raw)
+        except (TypeError, ValueError):
+            continue
+        encoded = base64.b64encode(data).decode("ascii")
+        image_rows.append((data, str(mime or "application/octet-stream"), encoded))
+    audio_row = None
+    if audio:
+        raw, mime = audio
+        data = bytes(raw)
+        audio_row = (data, str(mime or "application/octet-stream"), base64.b64encode(data).decode("ascii"))
+    effective_schema = (_schema_name(schema) and (mode in {"auto", "json_schema"}))
+    if provider == "gemini":
+        parts = [{"inlineData": {"mimeType": mime, "data": encoded}}
+                 for _data, mime, encoded in image_rows]
+        if audio_row:
+            parts.append({"inlineData": {"mimeType": audio_row[1], "data": audio_row[2]}})
+        parts.append({"text": (transport_prompt(prompt, schema, "json_object")
+                                 if mode == "json_object" else str(prompt or ""))})
+        generation = {"temperature": temperature, "responseMimeType": "application/json"}
+        if effective_schema:
+            generation["responseSchema"] = schema
+        body = {"contents": [{"role": "user", "parts": parts}], "generationConfig": generation}
+        measured_text = parts[-1]["text"]
+    else:
+        content = [{"type": "text", "text": text}]
+        content.extend({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{encoded}"}}
+                       for _data, mime, encoded in image_rows)
+        body = {"model": model, "messages": [{"role": "user", "content": content}], "stream": False}
+        if output_tokens:
+            body["max_completion_tokens" if provider == "openrouter" else "max_tokens"] = int(output_tokens)
+        if isinstance(reasoning, dict) and provider == "openrouter":
+            body["reasoning"] = {key: value for key, value in reasoning.items()
+                                  if key in {"effort", "max_tokens", "exclude"}}
+        if mode == "json_object":
+            body["temperature"] = temperature
+            body["response_format"] = {"type": "json_object"}
+        elif effective_schema:
+            body["temperature"] = temperature
+            body["response_format"] = {"type": "json_schema", "json_schema": {
+                "name": _schema_name(schema), "strict": True, "schema": schema}}
+            if provider == "openrouter":
+                body["provider"] = {"require_parameters": True}
+        measured_text = text
+    serialized = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    schema_bytes = len(json.dumps(schema, ensure_ascii=False, sort_keys=True,
+                                 separators=(",", ":")).encode("utf-8"))
+    image_bytes = sum(len(row[0]) for row in image_rows)
+    image_b64_bytes = sum(len(row[2].encode("ascii")) for row in image_rows)
+    audio_bytes = len(audio_row[0]) if audio_row else 0
+    return {
+        "provider": provider, "model": str(model), "structured_mode": mode,
+        "prompt_bytes": len(str(prompt or "").encode("utf-8")),
+        "transport_text_bytes": len(measured_text.encode("utf-8")),
+        "transport_text_tokens": estimate_text_tokens(measured_text),
+        "schema_bytes": schema_bytes,
+        "system_instruction_bytes": 0,
+        "image_bytes": image_bytes, "image_base64_bytes": image_b64_bytes,
+        "audio_bytes": audio_bytes,
+        "image_count": len(image_rows), "audio_count": 1 if audio_row else 0,
+        "serialized_request_bytes": len(serialized),
+        "serialized_request_sha256": hashlib.sha256(serialized).hexdigest(),
+        "serialized_request_tokens": estimate_text_tokens(serialized.decode("utf-8")),
+    }
+
+
 def estimate_request(model: str, prompt: str, output_tokens: int, *, image_count: int = 0,
                      audio_count: int = 0, retry_attempts: int = 1,
                      image_tokens_per_image: int | None = None,
                      audio_tokens_per_attachment: int | None = None,
-                     max_input_tokens: int | None = None) -> dict:
+                     max_input_tokens: int | None = None, schema: dict | None = None,
+                     structured_mode: str = "auto", images=None, audio=None,
+                     provider: str = "openrouter", temperature: float = 0.4,
+                     reasoning: dict | None = None) -> dict:
     pricing = model_pricing(model)
     if not pricing:
         return {"status": "NOT_AVAILABLE", "reason": "unknown_model_pricing", "model": str(model)}
     prompt_text = str(prompt or "")
+    transport = measure_transport_request(
+        prompt_text, schema, images=images, audio=audio, structured_mode=structured_mode,
+        provider=provider, model=model, output_tokens=output_tokens, temperature=temperature,
+        reasoning=reasoning) if schema is not None or images is not None or audio is not None else None
     input_bytes = len(prompt_text.encode("utf-8"))
-    input_tokens = estimate_text_tokens(prompt_text)
+    input_tokens = (transport["transport_text_tokens"] if transport else estimate_text_tokens(prompt_text))
     if max_input_tokens is not None and input_tokens > int(max_input_tokens):
-        return {"status": "NOT_AVAILABLE", "reason": "text_input_limit_exceeded", "model": str(model),
+        result = {"status": "NOT_AVAILABLE", "reason": "text_input_limit_exceeded", "model": str(model),
                 "input_tokens": input_tokens, "input_bytes": input_bytes,
                 "max_input_tokens": int(max_input_tokens), "output_tokens": int(output_tokens or 0),
                 "image_count": max(0, int(image_count or 0)), "audio_count": max(0, int(audio_count or 0)),
                 "pricing": pricing}
+        if transport:
+            result.update(transport)
+        return result
     # Gemini multimodal billing is token based. The provider does not expose a
     # guaranteed maximum per image/audio attachment before the request, so a
     # caller must supply a separately verified bound. Never turn an unknown
@@ -111,28 +243,37 @@ def estimate_request(model: str, prompt: str, output_tokens: int, *, image_count
     image_count = max(0, int(image_count or 0))
     audio_count = max(0, int(audio_count or 0))
     if image_count and image_tokens_per_image is None:
-        return {"status": "NOT_AVAILABLE", "reason": "image_token_bound_unverified",
+        result = {"status": "NOT_AVAILABLE", "reason": "image_token_bound_unverified",
                 "model": str(model), "input_tokens": input_tokens, "input_bytes": input_bytes,
                 "output_tokens": int(output_tokens or 0),
                 "image_count": image_count, "audio_count": audio_count, "pricing": pricing}
+        if transport:
+            result.update(transport)
+        return result
     if audio_count and audio_tokens_per_attachment is None:
-        return {"status": "NOT_AVAILABLE", "reason": "audio_token_bound_unverified",
+        result = {"status": "NOT_AVAILABLE", "reason": "audio_token_bound_unverified",
                 "model": str(model), "input_tokens": input_tokens, "input_bytes": input_bytes,
                 "output_tokens": int(output_tokens or 0),
                 "image_count": image_count, "audio_count": audio_count, "pricing": pricing}
+        if transport:
+            result.update(transport)
+        return result
     image_tokens = image_count * max(0, int(image_tokens_per_image or 0))
     audio_tokens = audio_count * max(0, int(audio_tokens_per_attachment or 0))
     attempts = max(1, int(retry_attempts or 1))
     one = (input_tokens * pricing["prompt"] +
            int(output_tokens or 0) * pricing["completion"] +
            image_tokens * pricing["image"] + audio_tokens * pricing["audio"])
-    return {"status": "AVAILABLE", "model": str(model), "input_tokens": input_tokens,
+    result = {"status": "AVAILABLE", "model": str(model), "input_tokens": input_tokens,
             "input_bytes": input_bytes, "max_input_tokens": int(max_input_tokens) if max_input_tokens is not None else None,
             "output_tokens": int(output_tokens or 0), "image_tokens": image_tokens,
             "audio_tokens": audio_tokens, "retry_attempts": attempts,
             "one_attempt_usd": round(one, 8),
             "max_expected_usd": round(one * attempts, 8),
             "pricing": pricing}
+    if transport:
+        result.update(transport)
+    return result
 
 
 def actual_cost(model: str, input_tokens: int | None, output_tokens: int | None,

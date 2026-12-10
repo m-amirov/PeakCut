@@ -29,7 +29,7 @@ import time
 
 import httpx
 
-from . import config
+from . import config, ai_budget
 
 # name -> (label shown on the pages, address, how it is spoken to, where to get a key, an example model id)
 PROVIDERS = {
@@ -521,15 +521,12 @@ def _gemini_response_schema(schema):
 
 
 def _wrapped(prompt, schema):
-    return (prompt + "\n\nAnswer with JSON only, no other text and no code fences: one object with a single key "
-            "\"items\", whose value follows this JSON Schema:\n" + json.dumps(_json_schema(schema)))
+    return ai_budget.transport_prompt(prompt, schema, "auto")
 
 
 def _json_object_prompt(prompt, schema):
     """Describe the local contract in the prompt without provider schema enforcement."""
-    return (prompt + "\n\nReturn one JSON object only, with no code fences or wrapper key. "
-            "The object must follow this local contract; all IDs are checked locally against the supplied source rows:\n" +
-            json.dumps(_json_schema(schema), ensure_ascii=False, separators=(",", ":")))
+    return ai_budget.transport_prompt(prompt, schema, "json_object")
 
 
 def _json_chunks(text: str):
@@ -775,6 +772,10 @@ def _gemini(model, prompt, schema, timeout=None, temperature=0.4, images=None, a
     if thinking:                   # a number is a thinking budget (older models), a word a thinking level (newer ones)
         gen["thinkingConfig"] = {"thinkingBudget": int(thinking)} if str(thinking).isdigit() else {"thinkingLevel": str(thinking)}
     body = {"contents": [{"role": "user", "parts": media + [{"text": prompt}]}], "generationConfig": gen}
+    transport_measure = ai_budget.measure_transport_request(
+        prompt, schema, images=images, audio=audio, structured_mode=structured_mode,
+        provider="gemini", model=model, output_tokens=max_output_tokens or 0,
+        temperature=temperature)
     if cinematic_schema and structured_mode != "json_object":
         errors = _schema_errors(schema, require_closed_objects=True)
         if errors:
@@ -799,6 +800,7 @@ def _gemini(model, prompt, schema, timeout=None, temperature=0.4, images=None, a
     thoughts = u.get("thoughtsTokenCount")
     _set_last_usage(
         provider_cost_usd=None, image_tokens=0, audio_tokens=0, raw_usage=u,
+        transport_measurement=transport_measure,
         provider_request_id=data.get("responseId") or data.get("response_id"),
         provider_name="gemini", finish_reason=candidate.get("finishReason") if isinstance(candidate, dict) else None,
         reasoning_tokens=int(thoughts) if thoughts is not None else None,
@@ -919,6 +921,10 @@ def _openai(model, prompt, schema, timeout=None, temperature=0.4, images=None, m
     if requested_mode == "auto":
         extras.extend([{"temperature": temperature, "response_format": {"type": "json_object"}},
                        {"response_format": {"type": "json_object"}}, {}])
+    transport_measure = ai_budget.measure_transport_request(
+        prompt, schema, images=images, structured_mode=requested_mode,
+        provider=provider(), model=model, output_tokens=max_output_tokens or 0,
+        temperature=temperature, reasoning=reasoning)
     r = None
     used_structured_mode = "json_object"
     for extra in extras:
@@ -960,6 +966,7 @@ def _openai(model, prompt, schema, timeout=None, temperature=0.4, images=None, m
     completion_details = u.get("completion_tokens_details") if isinstance(u.get("completion_tokens_details"), dict) else {}
     _set_last_usage(provider_cost_usd=provider_cost, image_tokens=image_tokens,
                     audio_tokens=audio_tokens, raw_usage=u,
+                    transport_measurement=transport_measure,
                     provider_request_id=data.get("id") if isinstance(data, dict) else None,
                     provider_name=data.get("provider") if isinstance(data, dict) else None,
                     finish_reason=choice.get("finish_reason") if isinstance(choice, dict) else None,

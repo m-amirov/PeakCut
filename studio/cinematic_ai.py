@@ -190,21 +190,31 @@ def ask_with_budget(job: dict, options: dict, prompt: str, *, purpose: str,
     ledger_path = Path(str(job.get("ai_budget_ledger_path") or (Path(job["dir"]) / "ai-budget-ledger.json")))
     ledger = ai_budget.BudgetLedger(ledger_path, float(budget), limit)
     image_bound = ai_budget.IMAGE_TOKENS_PER_IMAGE if images else None
-    estimate = ai_budget.estimate_request(model, provider_prompt, limit,
+    try:
+        provider_name = ai_layer.provider()
+        provider_base_url = ai_layer.base_url()
+    except Exception:  # provider diagnostics must not block a request manifest
+        provider_name, provider_base_url = "openrouter", "UNKNOWN"
+    estimate = ai_budget.estimate_request(model, str(prompt), limit,
                                           image_count=len(images or []), audio_count=1 if audio else 0,
                                           retry_attempts=max(1, int(attempts or 1)),
                                           image_tokens_per_image=image_bound,
-                                          max_input_tokens=max_input_tokens)
+                                          max_input_tokens=max_input_tokens, schema=schema or {},
+                                          structured_mode=structured_mode, images=images, audio=audio,
+                                          provider=provider_name)
     if estimated_cost_usd is not None:
         estimate["max_expected_usd"] = float(estimated_cost_usd)
     schema_json = json.dumps(schema or {}, ensure_ascii=False, sort_keys=True)
     transport = {"mode": str(structured_mode or "auto"), "schema_bytes": len(schema_json.encode("utf-8")),
                  "schema_sha256": hashlib.sha256(json.dumps(schema or {}, ensure_ascii=False,
                                                               sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()}
-    try:
-        transport.update({"provider": ai_layer.provider(), "base_url": ai_layer.base_url()})
-    except Exception:  # provider diagnostics must not block a request manifest
-        transport.update({"provider": "UNKNOWN", "base_url": "UNKNOWN"})
+    transport.update({"provider": provider_name, "base_url": provider_base_url,
+                      "estimator": "ai_budget.measure_transport_request"})
+    for field in ("transport_text_bytes", "transport_text_tokens", "serialized_request_bytes",
+                  "serialized_request_sha256", "image_bytes", "image_base64_bytes",
+                  "system_instruction_bytes", "audio_bytes"):
+        if field in estimate:
+            transport[field] = estimate[field]
     artifact = {"version": "peakcut-ai-request-1", "purpose": purpose, "ledger_purpose": ledger_purpose,
                 "attempt_kind": "explicit_retry" if job.get("resume_from_ai_stage") else "initial",
                 "model": model, "budget_usd": round(float(budget), 8), "output_token_limit": limit,

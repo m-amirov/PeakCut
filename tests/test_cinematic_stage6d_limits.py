@@ -34,6 +34,30 @@ def _sequence(block_ids, rows=None):
 
 
 class Stage6DBoundedSearchTests(unittest.TestCase):
+    def test_valid_plan_survives_limit_hit_during_later_optimization(self):
+        first = _variant("a", 30, 0.0)
+        first["block_id"] = "a"
+        result = stage6d.solve_semantic_timeline(
+            _fixture_blocks([("a", [first]), ("b", [])]), _sequence(["a", "b"]), 30,
+            limits={"max_combinations": 7, "max_states": 100, "wall_clock_seconds": 10},
+        )
+        self.assertEqual(result["status"], "PASS")
+        self.assertEqual(result["reachability_status"], "FEASIBLE")
+        self.assertEqual(result["search_status"], "SEARCH_LIMIT_REACHED_AFTER_FEASIBLE")
+        self.assertIn("max_combinations", result["search_budget"]["limit_reasons"])
+        self.assertEqual(result["total_frames"], 30)
+
+    def test_exhausted_search_is_distinguished_from_resource_limit(self):
+        first = _variant("a", 10, 0.0)
+        first["block_id"] = "a"
+        result = stage6d.solve_semantic_timeline(
+            _fixture_blocks([("a", [first])]), _sequence(["a"]), 30,
+            limits={"max_combinations": 1000, "max_states": 100},
+        )
+        self.assertEqual(result["reachability_status"], "INSUFFICIENT_VERIFIED_MATERIAL")
+        self.assertEqual(result["search_status"], "SEARCH_EXHAUSTED")
+        self.assertFalse(result["search_budget"]["limit_reached"])
+
     def test_exponential_visual_frontier_is_bounded_during_generation(self):
         left = [_variant(f"a-{index}", 1, index * 2.0) for index in range(300)]
         right = [_variant(f"b-{index}", 1, index * 2.0) for index in range(300)]

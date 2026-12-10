@@ -31,6 +31,26 @@ def scene(scene_id="scene-1"):
 
 
 class CinematicAIPayloadTests(unittest.TestCase):
+    def test_production_sized_utf8_payload_is_measured_as_real_transport(self):
+        raw_prompt = "я" * (36511 // 2) + "x" * (36511 % 2)
+        estimate = ai_budget.estimate_request(
+            "google/gemini-3.1-flash-lite", raw_prompt, 1024,
+            image_count=12, images=[(b"frame", "image/jpeg")] * 12,
+            image_tokens_per_image=ai_budget.IMAGE_TOKENS_PER_IMAGE,
+            max_input_tokens=12000, schema=brain.CINEMATIC_DISCOVERY_SCHEMA,
+            structured_mode="auto", provider="openrouter")
+        self.assertEqual(len(raw_prompt.encode("utf-8")), 36511)
+        self.assertEqual(estimate["status"], "NOT_AVAILABLE")
+        self.assertEqual(estimate["reason"], "text_input_limit_exceeded")
+        self.assertGreater(estimate["transport_text_bytes"], estimate["input_bytes"])
+        self.assertGreater(estimate["serialized_request_bytes"], estimate["transport_text_bytes"])
+        self.assertEqual(estimate["image_count"], 12)
+
+    def test_long_russian_dialogue_is_not_presented_as_a_partial_utterance(self):
+        line = "Это длинная русская реплика, которую нельзя обрезать посередине мысли"
+        self.assertEqual(cinematic._ai_complete_source_text(line + ".", 200), line + ".")
+        self.assertEqual(cinematic._ai_complete_source_text(line, 20), "")
+
     def test_audience_shortlist_preserves_coverage_and_visual_reserve(self):
         events = [event(f"event-{i}", start=float(i * 5)) for i in range(40)]
         for row in events:
@@ -137,6 +157,28 @@ class CinematicAIPayloadTests(unittest.TestCase):
                 [{"id": "event-1"}], allowed_event_ids=["event-1"], require_reason=True)
             self.assertEqual(director_strict["status"], "FAIL")
             self.assertIn("reason_required", director_strict["errors"][0])
+
+    def test_batch_preflight_is_shared_without_becoming_a_fake_discovery_answer(self):
+        with tempfile.TemporaryDirectory(prefix="peakcut-batch-preflight-") as tmp:
+            root = Path(tmp)
+            ledger = root / "batch" / "ai-budget-ledger.json"
+            child = root / "child-0"
+            child.mkdir()
+            job = {"dir": str(child), "source_sha256": "source-sha"}
+            payload = {"discovery_prompt": "same source-wide request", "discovery_images": [(b"frame", "image/jpeg")],
+                       "discovery_rows": [{"event_id": "event-1"}]}
+            options = cinematic.normalize_options({"batch_total": 3, "batch_index": 0,
+                                                    "batch_shared_ledger_path": str(ledger),
+                                                    "discovery_model": "google/gemini-3.1-flash-lite"})
+            plan = {"status": "AVAILABLE", "requests": {"discovery": {"status": "AVAILABLE"}}}
+            cinematic._write_batch_discovery_preflight(job, options, payload, plan)
+            child_options = dict(options, batch_index=1)
+            loaded = cinematic._load_batch_discovery_preflight(
+                {"dir": str(root / "child-1"), "source_sha256": "source-sha"}, child_options, payload)
+            self.assertEqual(loaded, plan)
+            self.assertIsNone(cinematic._load_batch_discovery_shared(
+                {"dir": str(root / "child-1"), "source_sha256": "source-sha"},
+                child_options, payload, [{"id": "event-1"}]))
 
     def test_director_payload_keeps_the_complete_local_story_candidate(self):
         with tempfile.TemporaryDirectory(prefix="peakcut-story-payload-") as tmp:
@@ -554,6 +596,32 @@ class CinematicAIPayloadTests(unittest.TestCase):
             self.assertEqual(result["director_sequence"]["status"], "PASS")
             self.assertEqual(result["recommendations"][0]["event_id"], "event-1")
             self.assertEqual(call_options[1]["reasoning"], {"effort": "low", "exclude": True})
+
+    def test_cached_director_without_persisted_response_fails_closed(self):
+        with tempfile.TemporaryDirectory(prefix="peakcut-cached-director-") as tmp:
+            root = Path(tmp)
+            (root / "frames").mkdir()
+            (root / "frames" / "frame.jpg").write_bytes(b"frame")
+            events = [event()]
+            scenes = [scene()]
+            (root / "scene-analysis.json").write_text(json.dumps({"scenes": scenes}), encoding="utf-8")
+            options = cinematic.normalize_options({"ai_mode": "enabled", "director_budget_usd": 0.2})
+            blocks = cinematic_stage6d.build_semantic_blocks(events, scenes, [])
+            discovery_answer = {"recommendations": [{"event_id": "event-1", "score": 90}]}
+            fake_plan = {"status": "AVAILABLE", "max_expected_cost_usd": 0.01,
+                         "requests": {"discovery": {"status": "AVAILABLE"},
+                                      "director": {"status": "AVAILABLE"}}}
+            with patch.object(cinematic, "_director_budget_plan", return_value=fake_plan), \
+                patch.object(cinematic, "_ask_ai_with_budget", side_effect=[
+                     (discovery_answer, "mock-discovery", 10),
+                     ai_budget.BudgetBlocked("AI request is already accounted for in the persistent ledger")]):
+                result = cinematic._ai_scene_notes(
+                    {"dir": str(root), "id": "job-cached-director"}, events, options, {}, {"title": "music"})
+            self.assertEqual(result["status"], "available")
+            self.assertEqual(result["director_response_status"], "CACHED_RESPONSE_UNAVAILABLE")
+            self.assertEqual(result["failure_kind"], "CACHED_RESPONSE_UNAVAILABLE")
+            self.assertEqual(result["director_validation"]["status"], "FAIL")
+            self.assertNotIn("UnboundLocalError", result.get("error", ""))
 
     def test_discovery_scores_are_not_revalidated_as_director_output(self):
         with tempfile.TemporaryDirectory(prefix="peakcut-discovery-scope-") as tmp:

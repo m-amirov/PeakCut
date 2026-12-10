@@ -509,12 +509,33 @@ def block_capacity_variants(blocks, scenes, approved_intervals=None, fps=30,
     budget = budget or SearchBudget(limits=limits, cancel=cancel, progress=progress)
     approved = [row for row in (approved_intervals or []) if isinstance(row, dict)]
     by_source = {str(row.get("id")): row for row in scenes or [] if isinstance(row, dict)}
+    # The previous implementation rescanned the complete approved interval
+    # table for every semantic block.  On a full film this made variant
+    # generation spend the wall-clock budget before it had emitted one
+    # candidate.  Index once, while retaining the same source/block admission
+    # rules and source-bound rows.
+    approved_by_block = {}
+    approved_by_source = {}
+    for item in approved:
+        item_block_id = str(item.get("semantic_block_id") or item.get("_semantic_block_id") or "")
+        source_id = _base_source_id(item.get("id") or item.get("source_id"))
+        if item_block_id:
+            approved_by_block.setdefault(item_block_id, []).append(item)
+        else:
+            approved_by_source.setdefault(source_id, []).append(item)
     out = []
     for block in blocks or []:
         block_id = str(block.get("id") or "")
         source_ids = {str(row.get("source_id")) for row in block.get("source_intervals") or []}
         rows = []
-        for item in approved:
+        scoped = list(approved_by_block.get(block_id) or [])
+        seen_items = {id(item) for item in scoped}
+        for source_id in source_ids:
+            for item in approved_by_source.get(_base_source_id(source_id), []):
+                if id(item) not in seen_items:
+                    scoped.append(item)
+                    seen_items.add(id(item))
+        for item in scoped:
             source_id = _base_source_id(item.get("id") or item.get("source_id"))
             item_block_id = str(item.get("semantic_block_id") or item.get("_semantic_block_id") or "")
             # Local Story candidates carry an exact semantic-block anchor.
@@ -1225,7 +1246,9 @@ def solve_semantic_timeline(block_variants, director_sequence, target_frames, fp
                 "total_frames": 0, "errors": ["search_limit_reached" if search_limit_reached else "no_verified_block_variant"],
                 "selected_block_ids": [], "source_intervals": [], "full_dialogue_text": [],
                 "required_dialogue_unit_ids": [],
-                "reachability_status": "SEARCH_LIMIT_REACHED" if search_limit_reached else "INSUFFICIENT_VERIFIED_MATERIAL",
+                "reachability_status": "SEARCH_LIMIT_REACHED" if search_limit_reached else "SEARCH_EXHAUSTED",
+                "search_status": "SEARCH_LIMIT_REACHED" if search_limit_reached else "SEARCH_EXHAUSTED",
+                "search_resource": (budget.report().get("limit_reasons") or [None])[0],
                 "max_reachable_frames": 0, "variant_counts": variant_counts,
                 "context_limit_frames": context_limit, "duration_scale": duration_scale,
                 "search_limit_reached": search_limit_reached,
@@ -1292,20 +1315,23 @@ def solve_semantic_timeline(block_variants, director_sequence, target_frames, fp
     errors = ["missing_required_block_variant:" + block_id for block_id in missing_required]
     if source_overlap_error:
         errors.append("source_interval_overlap")
-    if search_limit_reached and "search_limit_reached" not in errors:
-        errors.append("search_limit_reached")
     within_range = min_target_frames <= best["frames"] <= max_target_frames
+    feasible_after_limit = bool(search_limit_reached and within_range and not source_overlap_error and not missing_required)
+    if search_limit_reached and not feasible_after_limit and "search_limit_reached" not in errors:
+        errors.append("search_limit_reached")
     if not within_range and not search_limit_reached:
         if capacity_upper_bound_frames < min_target_frames:
             errors.append("insufficient_verified_material")
         else:
-            errors.append("target_frame_range_unreachable")
+            errors.append("search_exhausted")
     if ((director_sequence or {}).get("rows") or (director_sequence or {}).get("transition_reasons")) and any(not value for value in transition_reasons[1:]):
         errors.append("transition_reasoning_missing")
-    reachability_status = ("SEARCH_LIMIT_REACHED" if search_limit_reached else
-                           "FEASIBLE" if within_range and not source_overlap_error else
+    reachability_status = ("FEASIBLE" if within_range and not source_overlap_error and not missing_required else
+                           "SEARCH_LIMIT_REACHED" if search_limit_reached else
                            "INSUFFICIENT_VERIFIED_MATERIAL" if missing_required or capacity_upper_bound_frames < min_target_frames else
-                           "INFEASIBLE")
+                           "SEARCH_EXHAUSTED")
+    search_status = ("SEARCH_LIMIT_REACHED_AFTER_FEASIBLE" if feasible_after_limit else
+                     "SEARCH_LIMIT_REACHED" if search_limit_reached else "SEARCH_EXHAUSTED")
     selected_context_frames = int(best.get("context_frames", 0))
     selected_target_frames = int(best["frames"] - selected_context_frames)
     accounting_report = {}
@@ -1332,6 +1358,8 @@ def solve_semantic_timeline(block_variants, director_sequence, target_frames, fp
             "source_intervals": intervals, "required_dialogue_unit_ids": list(dict.fromkeys(required_units)),
             "full_dialogue_text": dialogue_text, "transition_reasons": transition_reasons,
             "errors": errors, "reachability_status": reachability_status,
+            "search_status": search_status,
+            "search_resource": (budget.report().get("limit_reasons") or [None])[0],
             "search_limit_reached": search_limit_reached,
             "capacity_upper_bound_frames": int(capacity_upper_bound_frames), "variant_counts": variant_counts,
             "conflict_index": conflict_index_report,

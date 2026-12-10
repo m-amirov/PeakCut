@@ -1,0 +1,128 @@
+import unittest
+from copy import deepcopy
+from studio import movie_story_graph as g, story_arc_intelligence as arc
+
+SOURCE = "a" * 64
+
+
+def unit(i, start, end, text="Машина исчезла загадочно", complete=True):
+    return {"id": i, "start": start, "end": end, "text": text, "complete": complete}
+
+
+def block(i, units, intervals=None):
+    return {"id": "block-" + i, "source_event_id": i, "source_connected": True,
+            "dialogue_units": units, "source_intervals": intervals if intervals is not None else
+            [{"source_id": "shot-" + i, "start": units[0]["start"], "end": units[-1]["end"]}]}
+
+
+def graph(blocks, units=None):
+    return g.build_movie_graph(blocks, units if units is not None else [u for b in blocks for u in b["dialogue_units"]],
+                               source_sha256=SOURCE, source_duration=4000)
+
+
+def link(a, b, **overrides):
+    return {"from": a["id"], "to": b["id"], "from_evidence": a["evidence_ids"][0],
+            "to_evidence": b["evidence_ids"][0], "relation": "callback", "score": 90, **overrides}
+
+
+class MovieGraphTests(unittest.TestCase):
+    def setUp(self):
+        self.blocks = [block("a", [unit("u1", 10, 25)]), block("b", [unit("u2", 2000, 2020)]),
+                       block("c", [unit("u3", 3500, 3520)])]
+        self.graph = graph(self.blocks)
+        self.discovery = g.discovery_packets(self.graph)
+        self.packet = self.discovery["packets"][0]["payload"]
+        self.a, self.b, self.c = self.graph["catalog"]["moments"]
+
+    def review(self, *links, **changes):
+        rid = self.packet["request_id"]
+        return g.collect_links(self.graph, self.discovery, {rid: {"request_id": rid, "links": list(links), **changes}})
+
+    def test_graph_deterministic_and_text_bound(self):
+        self.assertEqual(self.graph, graph(list(reversed(self.blocks))))
+        changed = deepcopy(self.blocks)
+        changed[0]["dialogue_units"][0]["text"] = "Иной смысл"
+        self.assertNotEqual(graph(changed)["catalog"]["catalog_digest"], self.graph["catalog"]["catalog_digest"])
+        self.assertFalse(self.graph["render_approved"])
+
+    def test_cross_movie_mock_to_candidate(self):
+        review = self.review(link(self.a, self.b))
+        result = arc.plan_arcs(self.graph["catalog"], review)
+        self.assertEqual(result["arcs"][0]["natural_duration_seconds"], 35)
+        self.assertEqual(result["arcs"][0]["source_span_seconds"], 2010)
+        self.assertFalse(result["render_verified"])
+
+    def test_partial_and_uncovered_speech_rejected(self):
+        a, b = unit("a", 10, 15), unit("b", 16, 22)
+        incomplete = unit("x", 14, 17, complete=False)
+        self.assertEqual(graph([block("e", [a, b])], [a, b, incomplete])["catalog"]["moments"], [])
+        self.assertEqual(graph([block("e", [a], [{"source_id": "s", "start": 10, "end": 12}])])["catalog"]["moments"], [])
+        self.assertEqual(graph([block("e", [a])], [{**a, "text": "changed"}])["catalog"]["moments"], [])
+
+    def test_conflicting_units_rejected(self):
+        a = unit("a", 10, 15)
+        with self.assertRaisesRegex(ValueError, "conflicting_canonical_units"):
+            graph([block("e", [a])], [a, {**a, "end": 16}])
+
+    def test_no_bridge_over_large_gap_inside_moment(self):
+        rows = graph([block("e", [unit("a", 10, 15), unit("b", 25, 30)])])["catalog"]["moments"]
+        self.assertEqual(len(rows), 2)
+        self.assertTrue(all(r["end"] - r["start"] == 5 for r in rows))
+
+    def test_payload_limit_does_not_truncate_utterance(self):
+        d = g.discovery_packets(self.graph, max_bytes=100)
+        self.assertEqual(d["packets"], [])
+        self.assertEqual(len(d["oversized_moment_ids"]), 3)
+        self.assertEqual(d["covered_moment_count"], 0)
+        self.assertEqual(self.packet["moments"][0]["units"][0]["text"], "Машина исчезла загадочно")
+
+    def test_stratified_packets_and_limit(self):
+        d = g.discovery_packets(self.graph, max_packets=1, max_moments=2)
+        self.assertEqual(d["covered_moment_count"], 2)
+        self.assertTrue(d["packet_limit_reached"])
+        self.assertEqual(d["provider_calls"], 0)
+        self.assertEqual(len(d["uncovered_moment_ids"]), 1)
+
+    def test_unknown_wrong_packet_reverse_and_invalid_scores(self):
+        rows = [link(self.a, self.b, to="invented"), link(self.b, self.a),
+                link(self.a, self.c, score=True), link(self.b, self.c, to_evidence="invented")]
+        review = self.review(*rows)
+        self.assertEqual(review["rejected_links"], 4)
+        self.assertEqual(review["links"], [])
+        self.assertEqual(self.review(link(self.a, self.b), request_id="stale")["responded_packets"], 0)
+        self.assertEqual(self.review(link(self.a, self.b), link(self.a, self.b))["rejected_links"], 2)
+
+    def test_packet_scope_and_integrity(self):
+        d = g.discovery_packets(self.graph, max_packets=1, max_moments=2)
+        p = d["packets"][0]["payload"]
+        rid = p["request_id"]
+        present = {r["id"] for r in p["moments"]}
+        missing = next(r for r in (self.a, self.b, self.c) if r["id"] not in present)
+        r = g.collect_links(self.graph, d, {rid: {"request_id": rid, "links": [link(self.a, missing)]}})
+        self.assertEqual(r["links"], [])
+        p["moments"][0]["units"][0]["text"] = "tampered"
+        with self.assertRaisesRegex(ValueError, "invalid_packet_digest"):
+            g.collect_links(self.graph, d, {})
+
+    def test_cross_packet_conflict_is_not_a_valid_connection(self):
+        d = deepcopy(self.discovery)
+        second = deepcopy(d["packets"][0])
+        p = second["payload"]
+        p["moments"] = list(reversed(p["moments"]))
+        p["request_id"] = "links-" + arc._digest([{k: v for k, v in p.items() if k != "request_id"}, second["schema"]])[:24]
+        d["packets"].append(second)
+        rid1, rid2 = self.packet["request_id"], p["request_id"]
+        result = g.collect_links(self.graph, d, {
+            rid1: {"request_id": rid1, "links": [link(self.a, self.b)]},
+            rid2: {"request_id": rid2, "links": [link(self.a, self.b, relation="contrast")]}})
+        self.assertEqual(result["conflicting_links"], 1)
+        self.assertEqual(result["links"], [])
+
+    def test_no_response_no_invented_link(self):
+        review = g.collect_links(self.graph, self.discovery, {})
+        self.assertEqual(review["status"], "NO_LINK_EVIDENCE")
+        self.assertEqual(arc.plan_arcs(self.graph["catalog"], review)["arcs"], [])
+
+
+if __name__ == "__main__":
+    unittest.main()

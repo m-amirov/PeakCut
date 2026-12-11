@@ -94,6 +94,35 @@ def discovery_contract(graph: dict, *, max_packets: int = 6, max_moments: int = 
             "review_schema": review_schema}
 
 
+def restrict_discovery_contract(contract, packet_count):
+    """Drop whole trailing packets only; retain exact request identities."""
+    if not isinstance(contract, dict) or packet_count is None:
+        return contract
+    envelope = contract["packets"]
+    original = envelope["packets"]
+    if packet_count >= len(original):
+        return contract
+    if type(packet_count) is not int or packet_count < 1:
+        raise ValueError("invalid_story_packet_count")
+    kept = original[:packet_count]
+    covered = {row["id"] for packet in kept for row in packet["payload"]["moments"]}
+    all_ids = set(envelope.get("uncovered_moment_ids") or [])
+    all_ids.update(row["id"] for packet in original for row in packet["payload"]["moments"])
+    request_ids = {packet["payload"]["request_id"] for packet in kept}
+    dropped = {row["id"] for packet in original[packet_count:] for row in packet["payload"]["moments"]}
+    narrowed = {**envelope, "packets": kept, "covered_moment_count": len(covered),
+                "uncovered_moment_ids": sorted(all_ids - covered),
+                "omitted_moment_ids": sorted((set(envelope.get("omitted_moment_ids") or []) | dropped) - covered),
+                "packet_limit_reached": True,
+                "detail_packet_bytes": sum(movie_story_graph._json_bytes(packet) for packet in kept),
+                "packet_capacity": {key: value for key, value in (envelope.get("packet_capacity") or {}).items()
+                                    if key in request_ids}}
+    return {**contract, "packets": narrowed,
+            "discovery": {**(contract.get("discovery") or {}), **narrowed},
+            "covered_moment_count": len(covered),
+            "uncovered_moment_ids": narrowed["uncovered_moment_ids"]}
+
+
 def augment_discovery_schema(base_schema: dict, contract: dict | None) -> dict:
     """Add the Story-Link output to the established Discovery schema."""
     if not isinstance(contract, dict) or not isinstance(base_schema, dict):

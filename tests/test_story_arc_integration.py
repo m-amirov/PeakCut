@@ -178,5 +178,22 @@ class StoryArcIntegrationTests(unittest.TestCase):
         self.assertTrue(all(not row["links"] for row in malformed.values()))
 
 
+    def test_whole_packet_compaction_preserves_exact_request_ids(self):
+        rows = blocks(6)
+        built = story_arc_integration.build_production_graph(
+            blocks=rows, canonical_units=[row["dialogue_units"][0] for row in rows],
+            source_sha256=SOURCE, source_duration=800, full_source_provenance=proof())
+        contract = story_arc_integration.discovery_contract(built["graph"])
+        original = contract["packets"]["packets"]
+        self.assertGreater(len(original), 1)
+        narrow = story_arc_integration.restrict_discovery_contract(contract, 1)
+        self.assertEqual(narrow["packets"]["packets"], original[:1])
+        ids = {m["id"] for m in original[0]["payload"]["moments"]}
+        self.assertEqual(narrow["covered_moment_count"], len(ids))
+        self.assertFalse(ids.intersection(narrow["uncovered_moment_ids"]))
+        self.assertEqual(set(narrow["packets"]["packet_capacity"]), {original[0]["payload"]["request_id"]})
+        self.assertGreater(len(contract["packets"]["packets"]), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

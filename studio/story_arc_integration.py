@@ -124,14 +124,19 @@ def restrict_discovery_contract(contract, packet_count):
 
 
 def augment_discovery_schema(base_schema: dict, contract: dict | None) -> dict:
-    """Add the Story-Link output to the established Discovery schema."""
+    """Add only the provider-safe Story-Link output to Discovery.
+
+    Whole-arc reviews remain in the local contract for replay and validation,
+    but their nine bounded numeric dimensions make the nested provider schema
+    exceed Google AI Studio's constraint-state limit. Story-link membership
+    and relation validation remain local and fail-closed.
+    """
     if (not isinstance(contract, dict) or not isinstance(base_schema, dict) or
             not contract.get("packets", {}).get("packets")):
         return base_schema
     schema = deepcopy(base_schema)
     properties = schema.setdefault("properties", {})
     properties["story_links"] = contract.get("transport_schema") or contract.get("schema")
-    properties["story_arc_reviews"] = contract.get("review_schema")
     required = schema.setdefault("required", [])
     if "story_links" not in required:
         required.append("story_links")
@@ -165,10 +170,7 @@ def story_link_prompt(contract: dict | None) -> str:
             "Prefer a connected chain whose summed exact moment durations reaches 30-60 seconds; "
             "add further supported links rather than stopping at a short pair. "
             "Lexical retrieval terms are not semantic proof. For a short seed, investigate missing "
-            "context, development and payoff and return story_arc_reviews only for a complete chain "
-            "you can support with the exact supplied moments. Each review must use moment_ids, not event IDs, "
-            "and score hook, context, coherence, development, payoff, emotional_impact, contextual_comedy, "
-            "pacing and unnecessary_tail. Do not add a review for a short or disconnected seed. "
+            "context, development and payoff for a complete chain you can support with the exact supplied moments. "
             "If no defensible relation exists, return an empty story_links array. "
             "This is editorial evidence, not render approval.\nCompact index metadata:\n" +
             json.dumps({key: index_meta.get(key) for key in (

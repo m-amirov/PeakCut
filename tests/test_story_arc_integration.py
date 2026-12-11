@@ -71,6 +71,9 @@ class StoryArcIntegrationTests(unittest.TestCase):
         augmented = story_arc_integration.augment_discovery_schema(
             {"type": "object", "required": ["recommendations"], "properties": {}}, discovery)
         self.assertIn("story_links", augmented["required"])
+        self.assertNotIn("story_arc_reviews", augmented["properties"])
+        self.assertNotIn("enum", augmented["properties"]["story_links"]["items"]["properties"]["relation"])
+        self.assertNotIn("minimum", augmented["properties"]["story_links"]["items"]["properties"]["score"])
         prompt = story_arc_integration.story_link_prompt(discovery)
         self.assertIn("moment IDs", prompt)
         self.assertIn("never event IDs", prompt)

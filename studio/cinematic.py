@@ -15398,6 +15398,38 @@ def _story_first_discovery_request(job: dict, options: dict, graph_payload: dict
             "candidate_event_ids": request.get("candidate_event_ids") or []}
 
 
+def _prepare_story_first_whole_arc_request(graph_payload, expansion, options, *,
+                                           events=None, semantic_blocks=None, transport=None):
+    """Prepare a fresh exact whole-arc review without a provider call.
+
+    Caller may supply a saved authentic expansion contract after revalidating
+    its source graph. The optional admission check is only the existing event
+    adapter/direct validation; it does not prove a rendered timeline.
+    """
+    transport = transport if transport is not None else _story_first_transport_capability()
+    if transport.get("status") != "PASS":
+        return {"status": "BLOCKED", "reason": "whole_arc_transport_unavailable", "transport": transport}
+    def feasible(row):
+        converted = story_arc_integration.candidate_to_story_inputs(
+            graph_payload["graph"], row, events, semantic_blocks)
+        return bool(converted and _story_first_direct_arc_validation(*converted).get("status") == "PASS")
+    try:
+        contract = story_arc_integration.whole_arc_selection_contract(
+            graph_payload["graph"], expansion,
+            excluded_intervals=options.get("batch_excluded_source_intervals") or [],
+            feasible=feasible if events is not None and semantic_blocks is not None else None)
+    except (TypeError, ValueError, KeyError) as exc:
+        return {"status": "BLOCKED", "reason": "whole_arc_source_contract_invalid",
+                "error": str(exc)[:240], "transport": transport}
+    if not contract:
+        return {"status": "BLOCKED", "reason": "NO_WHOLE_ARC_VARIANT", "transport": transport}
+    return {"status": "PASS", "contract": contract,
+            "prompt": story_arc_integration.dedicated_discovery_prompt(contract),
+            "schema": contract["schema"], "images": [], "transport": transport,
+            "candidate_event_ids": list(dict.fromkeys(eid for row in contract["candidates"]
+                for eid in row["event_ids"]))}
+
+
 def _story_first_targeted_expansion(job, options, graph_payload, initial_request, initial_result, cancel=None,
                                     *, events=None, semantic_blocks=None):
     """Prepare at most one separately authorized semantic expansion exchange."""
@@ -15415,22 +15447,13 @@ def _story_first_targeted_expansion(job, options, graph_payload, initial_request
         graph_payload["graph"], initial_request["contract"], validation)
     if not expansion:
         return initial_request, {**initial_result, "targeted_expansion_status": "NO_CAPACITY_SUPPORTED_RETRIEVAL"}
-    def feasible(row):
-        converted = story_arc_integration.candidate_to_story_inputs(
-            graph_payload["graph"], row, events, semantic_blocks)
-        return bool(converted and _story_first_direct_arc_validation(*converted).get("status") == "PASS")
-    contract = story_arc_integration.whole_arc_selection_contract(
-        graph_payload["graph"], expansion,
-        excluded_intervals=options.get("batch_excluded_source_intervals") or [],
-        feasible=feasible if events is not None and semantic_blocks is not None else None)
-    if not contract:
-        return initial_request, {**initial_result, "targeted_expansion_status": "NO_WHOLE_ARC_VARIANT"}
-    request = {"status": "PASS", "contract": contract,
-               "prompt": story_arc_integration.dedicated_discovery_prompt(contract),
-               "schema": contract["schema"], "images": [],
-               "transport": initial_request["transport"],
-               "candidate_event_ids": list(dict.fromkeys(eid for row in contract["candidates"]
-                   for eid in row["event_ids"]))}
+    request = _prepare_story_first_whole_arc_request(
+        graph_payload, expansion, options, events=events, semantic_blocks=semantic_blocks,
+        transport=initial_request["transport"])
+    if request.get("status") != "PASS":
+        return initial_request, {**initial_result, "targeted_expansion_status": request.get("reason"),
+                                 "whole_arc_preparation": request}
+    contract = request["contract"]
     # Persist the new exact contract even when the user has not authorized
     # another exchange. It can be inspected with zero additional spend.
     _json_write(_job_file(job, "story-first-expansion-preview.json"),
@@ -15769,12 +15792,22 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
     story_first_request = None
     story_first_result = None
     if story_first_mode:
-        story_first_request = _story_first_discovery_payload(story_arc_graph, options)
-        story_first_result = _story_first_discovery_request(
-            job, options, story_arc_graph, story_first_request, cancel=cancel)
-        story_first_request, story_first_result = _story_first_targeted_expansion(
-            job, options, story_arc_graph, story_first_request, story_first_result, cancel=cancel,
-            events=events, semantic_blocks=semantic_blocks)
+        # Internal local pilot input: reuse an authentic, current-graph
+        # expansion preview instead of paying for Discovery again. The
+        # whole-arc request is freshly prepared and independently reviewed.
+        prepared_expansion = options.get("_story_first_prepared_expansion")
+        if isinstance(prepared_expansion, dict):
+            story_first_request = _prepare_story_first_whole_arc_request(
+                story_arc_graph, prepared_expansion, options, events=events, semantic_blocks=semantic_blocks)
+            story_first_result = _story_first_discovery_request(
+                job, options, story_arc_graph, story_first_request, cancel=cancel)
+        else:
+            story_first_request = _story_first_discovery_payload(story_arc_graph, options)
+            story_first_result = _story_first_discovery_request(
+                job, options, story_arc_graph, story_first_request, cancel=cancel)
+            story_first_request, story_first_result = _story_first_targeted_expansion(
+                job, options, story_arc_graph, story_first_request, story_first_result, cancel=cancel,
+                events=events, semantic_blocks=semantic_blocks)
         if story_first_result.get("status") != "available":
             return {**story_first_result, "model": story_first_result.get("model") or primary_model,
                     "director_model": director_model, "semantic": True,

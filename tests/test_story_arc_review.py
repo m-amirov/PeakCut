@@ -156,5 +156,17 @@ class StoryArcReviewTests(unittest.TestCase):
             review.select_ranked_arcs(self.base, self.candidates, self.packet, None)
 
 
+    def test_malformed_optional_review_does_not_bind_after_filtering_ids(self):
+        candidate = self.candidates[0]
+        ids = candidate["moment_ids"]
+        row = {"moment_ids": [ids[0], [], *ids[1:]], **{key: 90 for key in review.DIMENSIONS},
+               "hook_id": ids[0], "payoff_id": ids[-1]}
+        self.assertEqual(review.bind_review_response(self.packet, {"arcs": [row]})["arcs"], [])
+        self.assertIsNone(review.bind_review_response(self.packet, {"arcs": 123}))
+        result = review.rank_review(self.packet, self.answer(rating(candidate, 90, arc_type=[])))
+        self.assertEqual(result["scores"], {})
+        self.assertEqual(result["rejected"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()

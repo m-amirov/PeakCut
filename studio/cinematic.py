@@ -14553,7 +14553,17 @@ def _compact_discovery_payload(events: list[dict], candidates: list[dict], disco
     last_rows, last_candidates, last_prompt, last_estimate = discovery_rows, candidates, "", {}
     passes = [(profile, True) for profile in profiles] if whole_stories else []
     passes.extend((profile, False) for profile in profiles)
-    for profile, use_whole in passes:
+    packet_count = len((story_arc_contract or {}).get("packets", {}).get("packets") or [])
+    packet_counts = ([packet_count] + [n for n in (4, 2, 1) if n < packet_count]
+                     if packet_count else [None])
+    # Prefer keeping the whole Story First detail scope. If it cannot fit,
+    # drop complete lower-priority packets, never clip canonical dialogue.
+    combinations = [(profile, use_whole, count) for count in packet_counts
+                    for profile, use_whole in (passes if count == packet_counts[0]
+                                              else [(profiles[-1], False)])]
+    last_packet_count = packet_counts[0]
+    for profile, use_whole, count in combinations:
+        effective_story_contract = story_arc_integration.restrict_discovery_contract(story_arc_contract, count)
         chosen = None
         if profile["arc_limit"] is not None and options.get("product_profile") == STORY_PRODUCT_PROFILE:
             chosen = _story_payload_candidate_ids(events, blocks, options,
@@ -14597,15 +14607,16 @@ def _compact_discovery_payload(events: list[dict], candidates: list[dict], disco
         if use_whole and not reviewed:
             continue
         request_schema = whole_story_intelligence.schema(schema, reviewed)
-        request_schema = story_arc_integration.augment_discovery_schema(request_schema, story_arc_contract)
+        request_schema = story_arc_integration.augment_discovery_schema(request_schema, effective_story_contract)
         prompt = _ai_discovery_prompt(mode_context, rows, active_payload=active_payload, active_story=active_story,
-                                      whole_stories=reviewed, story_arc_contract=story_arc_contract)
+                                      whole_stories=reviewed, story_arc_contract=effective_story_contract)
         estimate = ai_budget.estimate_request(
             model, prompt, int(options.get("ai_discovery_output_token_limit") or 1024),
             image_count=len(images), image_tokens_per_image=ai_budget.IMAGE_TOKENS_PER_IMAGE if images else None,
             max_input_tokens=AI_DISCOVERY_MAX_TEXT_TOKENS, schema=request_schema, structured_mode="auto",
             images=images, provider=provider_name)
         last_rows, last_candidates, last_prompt, last_estimate = rows, selected_candidates, prompt, estimate
+        last_packet_count = count
         if estimate.get("status") == "AVAILABLE":
             return rows, selected_candidates, prompt, {
                 "status": "AVAILABLE", "profile": profile["name"],
@@ -14616,6 +14627,7 @@ def _compact_discovery_payload(events: list[dict], candidates: list[dict], disco
                 "preserves_whole_story_candidates": profile["arc_limit"] is not None,
                 "whole_story_ids": [row["story_id"] for row in reviewed],
                 "whole_story_status": "ENABLED" if reviewed else "LEGACY_OR_COMPACTED",
+                "story_arc_packet_count": count, "story_arc_packet_count_before": packet_count,
             }
     return last_rows, last_candidates, last_prompt, {
         "status": "NOT_AVAILABLE", "profile": profiles[-1]["name"],
@@ -14623,6 +14635,7 @@ def _compact_discovery_payload(events: list[dict], candidates: list[dict], disco
                                                                           separators=(",", ":")).encode("utf-8")),
         "estimate": last_estimate, "candidate_count_before": len(candidates),
         "candidate_count_after": len(last_candidates), "preserves_whole_story_candidates": True,
+        "story_arc_packet_count": last_packet_count, "story_arc_packet_count_before": packet_count,
     }
 
 
@@ -14833,6 +14846,8 @@ def _build_compact_ai_payloads(job: dict, events: list[dict], options: dict,
         events, candidates, discovery_rows, blocks, options, mode_context,
         active_payload, active_story, discovery_images, brain.CINEMATIC_DISCOVERY_SCHEMA,
         whole_stories=whole_stories, story_arc_contract=story_arc_contract)
+    story_arc_contract = story_arc_integration.restrict_discovery_contract(
+        story_arc_contract, discovery_compaction.get("story_arc_packet_count"))
     whole_stories = [row for row in whole_stories if row["story_id"] in discovery_compaction.get("whole_story_ids", [])]
     discovery_schema = whole_story_intelligence.schema(brain.CINEMATIC_DISCOVERY_SCHEMA, whole_stories)
     discovery_schema = story_arc_integration.augment_discovery_schema(discovery_schema, story_arc_contract)

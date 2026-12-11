@@ -13,6 +13,8 @@ from copy import deepcopy
 from . import story_arc_intelligence as arc, story_arc_review
 
 VERSION = "movie-story-graph-v1"
+SEMANTIC_INDEX_VERSION = "movie-story-semantic-index-v1"
+HIERARCHICAL_VERSION = "movie-story-hierarchical-discovery-v1.1"
 INSTRUCTION = (
     "Find meaningful chronological connections between the supplied movie moments. "
     "Use only their evidence IDs. Connect setup/payoff, cause/effect, callback, contrast, "
@@ -124,6 +126,8 @@ def build_movie_graph(blocks, canonical_units, *, source_sha256, source_duration
     evidence = {m["id"]: evidence[m["id"]] for m in catalog["moments"]}
     graph = {"version": VERSION, "catalog": catalog, "evidence": evidence,
              "canonical_unit_count": len(index), "coverage_origin": "caller_validated_semantic_blocks",
+             "source_event_count": len({str(block.get("source_event_id")) for block in blocks or []
+                                        if isinstance(block, dict) and arc._identifier(block.get("source_event_id"))}),
              "render_approved": False}
     return {**graph, "graph_digest": arc._digest(graph)}
 
@@ -158,6 +162,326 @@ def extend_with_visual_moments(graph, *, intervals, canonical_units, frames, obs
         "evidence": evidence, "render_approved": False}
     updated.pop("graph_digest", None)
     return {**updated, "graph_digest": arc._digest(updated)}
+
+
+def _retrieval_terms(text, *, limit=8):
+    """Return lexical retrieval hints; these are never semantic proof."""
+    words = re.findall(r"[^\W\d_]{4,}", str(text or "").casefold())
+    counts = Counter(words)
+    return [word for word, _count in counts.most_common(limit)]
+
+
+def build_semantic_index(graph: dict, *, max_terms: int = 8) -> dict:
+    """Build a compact whole-source retrieval index without full transcripts.
+
+    The index deliberately contains terms and source-bound IDs only.  It is a
+    retrieval aid for the next discovery levels, not evidence that two events
+    form a story.  Full canonical units remain in the graph and in detail
+    packets so final interval confirmation never uses truncated dialogue.
+    """
+    if type(max_terms) is not int or max_terms < 1:
+        raise ValueError("invalid_semantic_index_limits")
+    if arc._digest({k: v for k, v in graph.items() if k != "graph_digest"}) != graph.get("graph_digest"):
+        raise ValueError("invalid_graph_digest")
+    catalog = graph.get("catalog") or {}
+    evidence = graph.get("evidence") if isinstance(graph.get("evidence"), dict) else {}
+    grouped = defaultdict(list)
+    for moment in catalog.get("moments") or []:
+        if isinstance(moment, dict) and moment.get("id") and moment.get("event_id"):
+            grouped[str(moment["event_id"])].append(moment)
+    source_rows = {str(row.get("event_id")): dict(row) for row in graph.get("source_event_index") or []
+                   if isinstance(row, dict) and row.get("event_id")}
+    rows = []
+    event_ids = sorted(set(source_rows) | set(grouped))
+    for event_id in event_ids:
+        moments = grouped.get(event_id) or []
+        moments = sorted(moments, key=lambda row: (row["start"], row["end"], row["id"]))
+        source_row = source_rows.get(event_id) or {}
+        terms = Counter(source_row.get("retrieval_terms") or [])
+        evidence_ids = set()
+        signals = dict(source_row.get("signals") or {})
+        has_dialogue = bool(signals.get("dialogue"))
+        has_visual = bool(signals.get("visual_observation"))
+        verified_frames = set()
+        for moment in moments:
+            detail = evidence.get(moment["id"]) or {}
+            units = detail.get("units") or []
+            has_dialogue |= bool(units)
+            for unit in units:
+                terms.update(_retrieval_terms(unit.get("text"), limit=max_terms * 2))
+                evidence_ids.update(str(unit.get("id")) for unit in [unit] if unit.get("id"))
+            visual = detail.get("visual") if isinstance(detail, dict) else None
+            if isinstance(visual, dict):
+                has_visual = True
+                terms.update(_retrieval_terms(visual.get("description"), limit=max_terms * 2))
+            context = detail.get("event_context") if isinstance(detail, dict) else None
+            if isinstance(context, dict):
+                terms.update(_retrieval_terms(" ".join(
+                    [*context.get("characters", []), context.get("reaction", ""),
+                     context.get("scene_type", ""), context.get("theme", "")]),
+                    limit=max_terms * 2))
+            verified_frames.update(str(value) for value in (detail.get("verified_frame_ids") or []) if value)
+        if moments:
+            span = (float(moments[0]["start"]), float(max(row["end"] for row in moments)))
+            duration_min = min(row["end"] - row["start"] for row in moments)
+            duration_max = max(row["end"] - row["start"] for row in moments)
+        else:
+            span = (float(source_row.get("source_start") or 0),
+                    float(source_row.get("source_end") or source_row.get("source_start") or 0))
+            duration_min = duration_max = max(0.0, span[1] - span[0])
+        rows.append({
+            "event_id": event_id,
+            "moment_ids": [str(row["id"]) for row in moments],
+            "source_start": round(span[0], 6),
+            "source_end": round(span[1], 6),
+            "moment_count": len(moments),
+            "duration_min": round(duration_min, 6),
+            "duration_max": round(duration_max, 6),
+            "retrieval_terms": [word for word, _count in terms.most_common(max_terms)],
+            "evidence_ids": sorted(evidence_ids),
+            "signals": {"dialogue": has_dialogue, "visual_observation": has_visual,
+                        "verified_frames": bool(verified_frames or signals.get("verified_frames")),
+            },
+        })
+    rows.sort(key=lambda row: (row["source_start"], row["event_id"]))
+    source_event_count = int(graph.get("source_event_count") or len(rows))
+    covered_event_count = len(grouped)
+    index = {"version": SEMANTIC_INDEX_VERSION,
+             "source_sha256": catalog.get("source_sha256"),
+             "source_duration": catalog.get("source_duration"),
+             "rows": rows,
+             "event_count": len(rows),
+             "source_event_count": source_event_count,
+             "covered_event_count": covered_event_count,
+             "coverage_fraction": round(covered_event_count / max(1, source_event_count), 6),
+             "moment_count": len(catalog.get("moments") or []),
+             "text_scope": "lexical_retrieval_terms_only",
+             "semantic_proof": "NOT_PROVIDED",
+             "coverage": ("FULL_SOURCE_EVENT_INDEX" if len(rows) >= source_event_count
+                          else "GRAPH_EVENT_SUBSET"),
+             "moment_coverage": ("FULL_SOURCE_EVENT_MOMENTS" if covered_event_count >= source_event_count
+                                 else "GRAPH_EVENT_SUBSET")}
+    return {**index, "index_digest": arc._digest(index)}
+
+
+def discover_concepts(index: dict, *, max_concepts: int = 12) -> dict:
+    """Find diverse retrieval seeds across the whole film.
+
+    Shared terms and temporal distribution only choose what to investigate;
+    they cannot turn a pair into a validated relation.  The returned concepts
+    therefore stay explicitly unconfirmed until exact model links are bound.
+    """
+    if type(max_concepts) is not int or max_concepts < 1:
+        raise ValueError("invalid_concept_limits")
+    all_rows = [row for row in index.get("rows") or [] if isinstance(row, dict)]
+    rows = [row for row in all_rows if row.get("moment_ids")]
+    if not rows:
+        return {"version": HIERARCHICAL_VERSION, "concepts": [],
+                "status": "insufficient_discovery_coverage", "covered_event_count": 0,
+                "total_event_count": len(all_rows), "semantic_proof": "NOT_PROVIDED"}
+    candidates = []
+    for left, first in enumerate(rows):
+        first_terms = set(first.get("retrieval_terms") or [])
+        for second in rows[left + 1:]:
+            second_terms = set(second.get("retrieval_terms") or [])
+            shared = sorted(first_terms & second_terms)
+            union = first_terms | second_terms
+            lexical = len(shared) / max(1, len(union))
+            distance = abs(float(second.get("source_start") or 0) - float(first.get("source_start") or 0))
+            # A no-overlap pair is still a coverage probe, but it is never
+            # represented as semantic evidence.  Keep only distant probes so
+            # adjacent speech does not crowd out separate story regions.
+            if not shared and distance < 30:
+                continue
+            score = lexical * 100.0 + min(20.0, distance / max(1.0, float(index.get("source_duration") or 1)) * 20.0)
+            concept_id = "concept-" + arc._digest([index.get("index_digest"), first["event_id"], second["event_id"]])[:24]
+            candidates.append({
+                "concept_id": concept_id,
+                "event_ids": [first["event_id"], second["event_id"]],
+                "seed_moment_ids": [first["moment_ids"][0], second["moment_ids"][0]],
+                "retrieval_terms": shared,
+                "retrieval_score": round(score, 4),
+                "retrieval_origin": "lexical_retrieval",
+                "semantic_status": "UNCONFIRMED",
+                "candidate_arc_types": sorted(arc.ARC_TYPES),
+                "source_distance_seconds": round(distance, 6),
+            })
+    # Reserve deterministic adjacent-region probes before lexical hits.  This
+    # gives a compact index a chance to expose setup/payoff pairs whose wording
+    # differs completely; the probes remain retrieval-only until the model
+    # supplies exact source-bound semantic evidence.
+    duration = float(index.get("source_duration") or 1.0)
+    by_bucket = defaultdict(list)
+    for row in rows:
+        bucket = min(7, int(float(row.get("source_start") or 0) * 8 / duration))
+        by_bucket[bucket].append(row)
+    anchors = {}
+    for bucket, bucket_rows in by_bucket.items():
+        anchors[bucket] = sorted(bucket_rows,
+                                 key=lambda row: (row.get("source_start", 0), row.get("event_id", "")))[0]
+    probe_candidates = []
+    for left_bucket in sorted(anchors):
+        right_bucket = left_bucket + 1
+        if right_bucket not in anchors:
+            continue
+        first, second = anchors[left_bucket], anchors[right_bucket]
+        if first["event_id"] == second["event_id"]:
+            continue
+        probe_candidates.append({
+            "concept_id": "concept-" + arc._digest([index.get("index_digest"),
+                                                       first["event_id"], second["event_id"],
+                                                       "coverage_probe"])[:24],
+            "event_ids": [first["event_id"], second["event_id"]],
+            "seed_moment_ids": [first["moment_ids"][0], second["moment_ids"][0]],
+            "retrieval_terms": sorted(set(first.get("retrieval_terms") or []) &
+                                       set(second.get("retrieval_terms") or [])),
+            "retrieval_score": 0.0,
+            "retrieval_origin": "temporal_coverage_probe",
+            "semantic_status": "UNCONFIRMED",
+            "candidate_arc_types": sorted(arc.ARC_TYPES),
+            "source_distance_seconds": round(abs(float(second["source_start"]) -
+                                                  float(first["source_start"])), 6),
+        })
+    candidates.sort(key=lambda row: (-row["retrieval_score"], row["concept_id"]))
+    selected, covered_events, buckets = [], set(), set()
+    selected_pairs = set()
+    for row in probe_candidates:
+        pair = tuple(row["event_ids"])
+        if pair in selected_pairs:
+            continue
+        selected.append(row)
+        selected_pairs.add(pair)
+        covered_events.update(row["event_ids"])
+        if len(selected) >= max_concepts:
+            break
+    duration = float(index.get("source_duration") or 1.0)
+    row_by_event = {row["event_id"]: row for row in rows}
+    for row in candidates:
+        if len(selected) >= max_concepts:
+            break
+        pair = tuple(row["event_ids"])
+        if pair in selected_pairs:
+            continue
+        bucket = min(7, int(float(row_by_event[row["event_ids"][0]]["source_start"]) * 8 / duration))
+        if bucket in buckets and len(selected) < max_concepts // 2:
+            continue
+        selected.append(row)
+        selected_pairs.add(pair)
+        buckets.add(bucket)
+        covered_events.update(row["event_ids"])
+        if len(selected) >= max_concepts:
+            break
+    if len(selected) < max_concepts:
+        for row in candidates:
+            if row in selected:
+                continue
+            pair = tuple(row["event_ids"])
+            if pair in selected_pairs:
+                continue
+            selected.append(row)
+            selected_pairs.add(pair)
+            covered_events.update(row["event_ids"])
+            if len(selected) >= max_concepts:
+                break
+    return {"version": HIERARCHICAL_VERSION, "concepts": selected,
+            "status": "CONCEPT_RETRIEVAL_AVAILABLE" if selected else "no_semantic_links",
+            "covered_event_count": len(covered_events), "total_event_count": len(rows),
+            "coverage_fraction": round(len(covered_events) / max(1, len(rows)), 6),
+            "semantic_proof": "NOT_PROVIDED"}
+
+
+def hierarchical_discovery_packets(graph: dict, *, max_concepts: int = 12,
+                                   max_packets: int = 6, max_moments: int = 12,
+                                   max_bytes: int = 9000, max_total_bytes: int = 36000) -> dict:
+    """Construct concept-targeted detail packets with complete source rows."""
+    if any(type(n) is not int or n < 1 for n in
+           (max_concepts, max_packets, max_moments, max_bytes, max_total_bytes)):
+        raise ValueError("invalid_hierarchical_limits")
+    index = build_semantic_index(graph)
+    concept_result = discover_concepts(index, max_concepts=max_concepts)
+    rows = {m["id"]: {**m, **graph["evidence"][m["id"]]}
+            for m in graph["catalog"]["moments"]}
+    by_event = defaultdict(list)
+    for row in rows.values():
+        by_event[row["event_id"]].append(row)
+    packets, covered, omitted = [], set(), []
+    total_bytes = 0
+    for concept in concept_result["concepts"]:
+        if len(packets) >= max_packets:
+            break
+        event_alternatives = {
+            event_id: sorted(by_event.get(event_id, []),
+                             key=lambda row: (-(row["end"] - row["start"]), row["id"]))
+            for event_id in concept["event_ids"]}
+        ids = [alternatives[0]["id"] for alternatives in event_alternatives.values() if alternatives]
+        # Add complete alternatives round-robin.  Keep at least one exact
+        # moment from each concept event so a large event cannot crowd its
+        # paired setup/payoff out of the packet.
+        for offset in range(1, max_moments):
+            if len(ids) >= max_moments:
+                break
+            for alternatives in event_alternatives.values():
+                if offset < len(alternatives) and len(ids) < max_moments:
+                    ids.append(alternatives[offset]["id"])
+        # Add lexical retrieval neighbours from the same concept only after
+        # the seed events, so the model can investigate a missing setup or
+        # payoff without receiving the entire transcript.
+        if len(ids) < max_moments:
+            terms = set(concept.get("retrieval_terms") or [])
+            neighbours = []
+            for row in rows.values():
+                if row["id"] in ids:
+                    continue
+                detail_terms = set(_retrieval_terms(" ".join(
+                    unit.get("text", "") for unit in row.get("units") or []), limit=12))
+                overlap = len(terms & detail_terms)
+                if overlap:
+                    neighbours.append((overlap, row))
+            for _overlap, row in sorted(neighbours, key=lambda item: (-item[0], item[1]["start"], item[1]["id"])):
+                if len(ids) >= max_moments:
+                    break
+                ids.append(row["id"])
+        if len(ids) < 2:
+            continue
+        schema = _schema(24)
+        def packet_for(moment_ids):
+            payload = {"stage": "targeted_detail", "concept_id": concept["concept_id"],
+                       "concept": concept, "graph_digest": graph["graph_digest"],
+                       "moments": [rows[mid] for mid in moment_ids]}
+            # Keep the canonical link request-id prefix so cached response
+            # validation remains compatible with the existing Discovery adapter.
+            payload["request_id"] = "links-" + arc._digest([payload, schema])[:24]
+            return payload, _json_bytes(payload) + _json_bytes(schema)
+        payload, packet_bytes = packet_for(ids)
+        while packet_bytes > max_bytes and len(ids) > len(event_alternatives):
+            removable = None
+            for position in range(len(ids) - 1, -1, -1):
+                event_id = rows[ids[position]]["event_id"]
+                if sum(rows[mid]["event_id"] == event_id for mid in ids) > 1:
+                    removable = position
+                    break
+            if removable is None:
+                break
+            ids.pop(removable)
+            payload, packet_bytes = packet_for(ids)
+        if packet_bytes > max_bytes:
+            omitted.extend(ids)
+            continue
+        if total_bytes + packet_bytes > max_total_bytes:
+            break
+        packets.append({"payload": payload, "schema": schema,
+                        "concept_id": concept["concept_id"],
+                        "complete_dialogue_rows": True})
+        total_bytes += packet_bytes
+        covered.update(ids)
+    return {"version": HIERARCHICAL_VERSION, "graph_digest": graph["graph_digest"],
+            "semantic_index": index, "concepts": concept_result["concepts"],
+            "packets": packets, "covered_moment_count": len(covered),
+            "total_moment_count": len(rows), "uncovered_moment_ids": sorted(set(rows) - covered),
+            "omitted_moment_ids": sorted(set(omitted)),
+            "packet_limit_reached": len(packets) >= max_packets and len(covered) < len(rows),
+            "detail_packet_bytes": total_bytes, "provider_calls": 0,
+            "size_origin": "hierarchical_local_index_and_exact_detail_packets"}
 
 
 def _json_bytes(value):
@@ -292,4 +616,7 @@ def collect_links(graph, discovery, responses):
     return {"source_sha256": graph["catalog"]["source_sha256"], "catalog_digest": graph["catalog"]["catalog_digest"],
             "graph_digest": graph["graph_digest"], "links": links, "rejected_links": rejected,
             "conflicting_links": len(conflicts), "responded_packets": responded,
-            "status": "EDITORIAL_ESTIMATE" if links else "NO_LINK_EVIDENCE", "retention_measured": False}
+            "status": "EDITORIAL_ESTIMATE" if links else "NO_LINK_EVIDENCE", "retention_measured": False,
+            "discovery_coverage": {key: discovery.get(key) for key in (
+                "covered_moment_count", "total_moment_count", "uncovered_moment_ids",
+                "packet_limit_reached", "omitted_moment_ids") if key in discovery}}

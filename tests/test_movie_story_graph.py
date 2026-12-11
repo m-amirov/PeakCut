@@ -134,6 +134,19 @@ class MovieGraphTests(unittest.TestCase):
         self.assertEqual(review["status"], "NO_LINK_EVIDENCE")
         self.assertEqual(arc.plan_arcs(self.graph["catalog"], review)["arcs"], [])
 
+    def test_hierarchical_packets_keep_complete_dialogue_and_bound_coverage(self):
+        result = g.hierarchical_discovery_packets(
+            self.graph, max_concepts=4, max_packets=2, max_moments=2, max_bytes=14000)
+        self.assertGreaterEqual(len(result["packets"]), 2)
+        self.assertEqual(result["semantic_index"]["semantic_proof"], "NOT_PROVIDED")
+        self.assertEqual(result["semantic_index"]["coverage"], "FULL_SOURCE_EVENT_INDEX")
+        for packet in result["packets"]:
+            self.assertTrue(packet["complete_dialogue_rows"])
+            for moment in packet["payload"]["moments"]:
+                for unit in moment.get("units") or []:
+                    self.assertTrue(unit["complete"])
+                    self.assertNotIn("...", unit["text"])
+
 
 if __name__ == "__main__":
     unittest.main()

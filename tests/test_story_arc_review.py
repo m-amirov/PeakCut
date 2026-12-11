@@ -111,6 +111,19 @@ class StoryArcReviewTests(unittest.TestCase):
         self.assertEqual(result["arcs"][0]["editorial_rank_origin"], "editorial_link_estimate")
         self.assertIsNone(result["arcs"][0]["whole_arc_review"])
 
+    def test_optional_review_response_binds_exact_moment_sequence(self):
+        candidate = self.candidates[0]
+        row = {"moment_ids": list(candidate["moment_ids"]),
+               **{key: 90 for key in review.DIMENSIONS},
+               "hook_id": candidate["moment_ids"][0],
+               "payoff_id": candidate["moment_ids"][-1]}
+        bound = review.bind_review_response(self.packet, {"arcs": [row, {
+            **row, "moment_ids": ["invented"]}]})
+        self.assertEqual(len(bound["arcs"]), 1)
+        self.assertEqual(bound["arcs"][0]["arc_id"], candidate["arc_id"])
+        selected = review.select_ranked_arcs(self.graph, self.candidates, self.packet, bound)
+        self.assertEqual(selected["reviewed_candidate_count"], 1)
+
     def test_invalid_reviews_and_missing_anchor_penalties(self):
         r = review.rank_review(self.packet, self.answer(rating(self.candidates[0], 90, hook_id="invented"),
                                                        rating(self.candidates[1], True)))

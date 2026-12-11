@@ -509,6 +509,15 @@ def _sha256(path: Path) -> str:
     return h.hexdigest()
 
 
+def _verified_source_sha(path: Path, declared: str = "") -> str:
+    """Bind provenance to the bytes that are actually being rendered."""
+    actual = _sha256(path)
+    expected = str(declared or "").lower()
+    if expected and expected != actual:
+        raise RuntimeError("The edit plan source SHA does not match the current render source.")
+    return actual
+
+
 SOURCE_STORE = ".sources"
 _source_lock = threading.RLock()
 
@@ -7808,7 +7817,9 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
                                                           if adaptive_story else None),
                             "planned_duration": total,
                             "playback_speed": sorted({float(x.get("playback_speed") or 1.0) for x in segments})}
-    plan = {"planner_version": PLANNER_VERSION, "semantic_version": SEMANTIC_VERSION, "source_name": source.name,
+    plan = {"planner_version": PLANNER_VERSION, "semantic_version": SEMANTIC_VERSION,
+            "source_sha256": (str((job or {}).get("source_sha256") or "").lower() or None),
+            "source_name": source.name,
             "source_duration": round(source_info["duration"], 3), "track_id": (music or {}).get("track_id", ""),
             "track_title": (music or {}).get("title", "Original Audio" if options["music_source"] == "original_audio" else ""),
             "music_source": options["music_source"], "music_offset": round(float(options["music_start_offset"]), 3),
@@ -12603,8 +12614,9 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
             "inherited_source_metadata": "CLEARED_EXPLICITLY", "status": "PASS" if metadata_ok else "BLOCKED",
             "policy": "Only explicitly supplied metadata and valid video/audio coding metadata are retained; author and rights are not inferred.",
         })
+        verified_source_sha = _verified_source_sha(source, plan.get("source_sha256"))
         _json_write(output.parent / "source-provenance.json", cinematic_finishing.source_provenance(
-            source={**source_info, "name": source.name}, source_sha256=str(plan.get("source_sha256") or "NOT_RECORDED"),
+            source={**source_info, "name": source.name}, source_sha256=verified_source_sha,
             music={"track_id": plan.get("track_id") or options.get("music_track_id") or ""},
             license_data=plan.get("license") or {}, external_director=plan.get("external_director")))
         # New Story packages must be bound to the successfully promoted final
@@ -15062,11 +15074,15 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                     if uid and uid not in seen_units:
                         seen_units.add(uid)
                         canonical_units.append(unit)
+            visual_inputs = options.get("_story_arc_visual_evidence")
+            visual_inputs = visual_inputs if isinstance(visual_inputs, dict) else {}
             story_arc_graph = story_arc_integration.build_production_graph(
                 blocks=semantic_blocks, canonical_units=canonical_units,
                 source_sha256=story_arc_provenance["source_sha256"],
                 source_duration=story_arc_provenance["source_duration_seconds"],
                 full_source_provenance=story_arc_provenance, source_root=job_dir,
+                visual_intervals=visual_inputs.get("visual_intervals") or [],
+                visual_observations=visual_inputs.get("visual_observations") or [],
                 frame_refs=_story_arc_frame_refs(job_dir, events), event_evidence=events)
     target_character = str(options.get("target_character") or options.get("edit_focus_text") or "target character")[:160]
     if job.get("recovery_local_only"):
@@ -15388,9 +15404,6 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                 story_arc_result = story_arc_integration.plan_from_discovery(
                     story_arc_graph, payloads["story_arc_contract"],
                     story_arc_integration.story_link_responses(payloads["story_arc_contract"], answer))
-                story_arc_result["whole_arc_review_status"] = (
-                    "NOT_RUN" if not story_arc_result.get("review_packet", {}).get("payload", {}).get("arcs")
-                    else "NOT_RUN_NO_SEPARATE_REVIEW_RESPONSE")
             except (TypeError, ValueError, KeyError) as exc:
                 story_arc_result = {"status": "BLOCKED", "reason": "story_link_validation_failed",
                                     "error": str(exc)[:240], "selected": [],

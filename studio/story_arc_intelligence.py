@@ -191,3 +191,230 @@ def plan_arcs(catalog, review, *, excluded_intervals=(), minimum=30., maximum=60
     return {**result, "status": ("CANDIDATES_AVAILABLE" if result["arcs"] else
                                  "SEARCH_LIMIT_REACHED" if result["limit_reached"] else
                                  "NO_CANDIDATE_IN_BEAM" if result["beam_pruned"] else "NO_CANDIDATE")}
+
+
+def _hierarchical_link_graph(catalog, review, excluded_intervals):
+    """Validate links once for seed discovery and targeted expansion."""
+    original = {k: v for k, v in catalog.items() if k != "catalog_digest"}
+    digest = _digest(original)
+    if (catalog.get("version") != VERSION or catalog.get("catalog_digest") != digest or
+            not isinstance(review, dict) or review.get("source_sha256") != catalog.get("source_sha256") or
+            review.get("catalog_digest") != digest or not isinstance(review.get("links"), list)):
+        return None
+    exclusions = [_interval(row) for row in excluded_intervals]
+    if any(row is None for row in exclusions):
+        raise ValueError("invalid_exclusion")
+    by_id = {row["id"]: row for row in catalog.get("moments") or []}
+    allowed = {key for key, row in by_id.items()
+               if not any(_overlaps(_interval(row), excluded) for excluded in exclusions)}
+    outgoing, incoming, evidence = defaultdict(list), defaultdict(list), {}
+    raw = [row for row in review["links"] if isinstance(row, dict)]
+    rejected = len(review["links"]) - len(raw)
+    keys = Counter((row.get("from"), row.get("to")) for row in raw
+                   if _identifier(row.get("from")) and _identifier(row.get("to")))
+    accepted = 0
+    for row in raw:
+        left, right = row.get("from"), row.get("to")
+        score, relation = _number(row.get("score")), row.get("relation")
+        valid = (keys[left, right] == 1 and left in by_id and right in by_id and
+                 left in allowed and right in allowed and left != right and
+                 isinstance(relation, str) and relation in RELATIONS and score is not None and
+                 0 <= score <= 100 and isinstance(row.get("from_evidence"), str) and
+                 isinstance(row.get("to_evidence"), str) and
+                 row["from_evidence"] in by_id[left].get("evidence_ids", []) and
+                 row["to_evidence"] in by_id[right].get("evidence_ids", []) and
+                 by_id[left]["end"] <= by_id[right]["start"])
+        if not valid:
+            rejected += 1
+            continue
+        edge = {"from": left, "to": right, "relation": relation, "score": score,
+                "from_evidence": row["from_evidence"], "to_evidence": row["to_evidence"]}
+        outgoing[left].append((right, score, relation))
+        incoming[right].append((left, score, relation))
+        evidence[left, right] = edge
+        accepted += 1
+    for rows in outgoing.values():
+        rows.sort(key=lambda item: (-item[1], item[0], item[2]))
+    for rows in incoming.values():
+        rows.sort(key=lambda item: (-item[1], item[0], item[2]))
+    return {"digest": digest, "by_id": by_id, "allowed": allowed,
+            "outgoing": outgoing, "incoming": incoming, "evidence": evidence,
+            "rejected": rejected, "accepted": accepted,
+            "coverage": review.get("discovery_coverage") or {}}
+
+
+def plan_hierarchical_arcs(catalog, review, *, excluded_intervals=(), minimum=30.,
+                           maximum=60., limit=5, beam_width=96, max_expansions=20000,
+                           max_moments=12, disjoint=True):
+    """Discover short seeds, then expand only through validated semantic links.
+
+    A short link is retained as a seed and never promoted by duration padding,
+    event envelopes or inherited scores.  Every added moment must be an exact
+    catalog row reached by its own validated link edge; source gaps remain
+    omitted and natural duration is the sum of selected intervals.
+    """
+    lower, upper = _number(minimum), _number(maximum)
+    if lower is None or upper is None or not 30 <= lower <= upper <= 60:
+        raise ValueError("invalid_duration_bounds")
+    if any(type(n) is not int or n < 1 for n in (limit, beam_width, max_expansions, max_moments)):
+        raise ValueError("invalid_search_limits")
+    result = {"version": VERSION, "source_sha256": catalog.get("source_sha256"),
+              "catalog_digest": catalog.get("catalog_digest"), "arcs": [],
+              "seed_candidates": [], "short_seed_count": 0, "expansion_attempts": [],
+              "expansions": 0, "limit_reached": False, "render_verified": False,
+              "diagnostics": {"valid_links": 0, "rejected_links": 0,
+                              "short_seed_count": 0, "expanded_candidate_count": 0,
+                              "duration_variant_count": 0}}
+    graph = _hierarchical_link_graph(catalog, review, excluded_intervals)
+    if graph is None:
+        return {**result, "status": "NO_BOUND_REVIEW",
+                "failure_reason": "insufficient_discovery_coverage"}
+    result["diagnostics"].update(valid_links=graph["accepted"], rejected_links=graph["rejected"])
+    if not graph["accepted"]:
+        coverage = graph["coverage"]
+        reason = ("insufficient_discovery_coverage" if coverage and
+                  coverage.get("covered_moment_count", 0) < coverage.get("total_moment_count", 0)
+                  else "no_semantic_links")
+        return {**result, "status": "NO_SEMANTIC_LINKS", "failure_reason": reason}
+    by_id = graph["by_id"]
+
+    def duration(ids):
+        return sum(by_id[mid]["end"] - by_id[mid]["start"] for mid in ids)
+
+    def rank(state):
+        ids, total, scores, _relations = state
+        return (-sum(scores) / len(scores) if scores else 0., -min(scores) if scores else 0.,
+                -total, ids)
+
+    def row_for(state, *, seed_duration=None, candidate_stage="complete_arc"):
+        ids, total, scores, relations = state
+        intervals = [dict(by_id[mid]) for mid in ids]
+        relation_counts = Counter(relations)
+        dominant = sorted(relation_counts, key=lambda value: (-relation_counts[value], value))[0]
+        seed_duration = total if seed_duration is None else seed_duration
+        return {"arc_id": "arc-" + _digest([graph["digest"], ids])[:24],
+                "moment_ids": list(ids),
+                "event_ids": list(dict.fromkeys(by_id[mid]["event_id"] for mid in ids)),
+                "selected_source_intervals": intervals,
+                "natural_duration_seconds": round(total, 6),
+                "source_span_seconds": round(intervals[-1]["end"] - intervals[0]["start"], 6),
+                "relations": list(relations),
+                "arc_type": RELATION_TO_ARC_TYPE.get(dominant, "action_arc"),
+                "link_evidence": [dict(graph["evidence"][a, b]) for a, b in zip(ids, ids[1:])],
+                "expansion_evidence": ([dict(graph["evidence"][a, b]) for a, b in zip(ids, ids[1:])]
+                                       if candidate_stage == "expanded_arc" else []),
+                "editorial_link_score": round(sum(scores) / len(scores), 4),
+                "score_origin": "editorial_link_estimate",
+                "candidate_stage": candidate_stage,
+                "seed_duration_seconds": round(seed_duration, 6),
+                "status": "CANDIDATE_ONLY"}
+
+    frontier = [((mid,), duration((mid,)), (), ()) for mid in sorted(graph["allowed"])
+                if graph["outgoing"].get(mid)]
+    all_states, complete = [], []
+    # Keep every validated direct relation as a seed, even when it is below
+    # the render minimum.  Subsequent levels are beam bounded.
+    for _depth in range(max_moments - 1):
+        following = []
+        for state in frontier:
+            ids, total, scores, relations = state
+            for nxt, score, relation in graph["outgoing"].get(ids[-1], []):
+                if nxt in ids or graph["by_id"][nxt]["event_id"] in {by_id[mid]["event_id"] for mid in ids}:
+                    continue
+                if result["expansions"] >= max_expansions:
+                    result["limit_reached"] = True
+                    break
+                result["expansions"] += 1
+                new_ids = ids + (nxt,)
+                new_total = total + duration((nxt,))
+                if new_total > upper + 1e-9:
+                    continue
+                new_state = (new_ids, new_total, scores + (score,), relations + (relation,))
+                all_states.append(new_state)
+                following.append(new_state)
+                if new_total >= lower - 1e-9 and len({by_id[mid]["event_id"] for mid in new_ids}) >= 2:
+                    seed_duration = duration(new_ids[:2])
+                    stage = "expanded_arc" if seed_duration < lower else "complete_arc"
+                    complete.append(row_for(new_state, seed_duration=seed_duration,
+                                            candidate_stage=stage))
+            if result["limit_reached"]:
+                break
+        if result["limit_reached"] or not following:
+            break
+        following.sort(key=rank)
+        frontier = following[:beam_width]
+    # Direct edges are the short seed set.  Include longer partial states only
+    # when they provide a distinct expansion route.
+    seed_states = []
+    for left, edges in graph["outgoing"].items():
+        for right, score, relation in edges:
+            state = ((left, right), duration((left, right)), (score,), (relation,))
+            seed_states.append(state)
+    seed_states.sort(key=rank)
+    for state in seed_states:
+        row = row_for(state, candidate_stage="short_seed" if state[1] < lower else "complete_arc")
+        if state[1] < lower:
+            row["status"] = "SHORT_SEED"
+            row["missing_narrative_functions"] = ["context", "development", "payoff"]
+            result["seed_candidates"].append(row)
+        elif not any(candidate["moment_ids"] == row["moment_ids"] for candidate in complete):
+            complete.append(row)
+    result["short_seed_count"] = len(result["seed_candidates"])
+    result["diagnostics"]["short_seed_count"] = len(result["seed_candidates"])
+    result["diagnostics"]["expanded_candidate_count"] = sum(
+        row.get("candidate_stage") == "expanded_arc" for row in complete)
+    result["diagnostics"]["duration_variant_count"] = len(complete)
+
+    for seed in result["seed_candidates"]:
+        ids = tuple(seed["moment_ids"])
+        variants = [row for row in complete if row.get("candidate_stage") == "expanded_arc" and
+                    set(ids).issubset(set(row.get("moment_ids") or []))]
+        reasons = []
+        if variants:
+            reasons.append("supported_expansion_found")
+        else:
+            for state in all_states:
+                if len(state[0]) > len(ids) and state[0][:2] == ids:
+                    reasons.append("insufficient_narrative_duration")
+            if not reasons:
+                reasons.append("no_supported_expansion")
+        result["expansion_attempts"].append({
+            "seed_arc_id": seed["arc_id"], "seed_moment_ids": list(ids),
+            "seed_duration_seconds": seed["natural_duration_seconds"],
+            "missing_narrative_functions": seed["missing_narrative_functions"],
+            "duration_variants": [row["natural_duration_seconds"] for row in variants],
+            "status": "PASS" if variants else "REJECTED",
+            "reason": reasons[0], "source_bound": True,
+            "score_inherited": False,
+        })
+    consumed = [_interval(row) for row in excluded_intervals]
+    if any(row is None for row in consumed):
+        raise ValueError("invalid_exclusion")
+    selected = []
+    for row in sorted(complete, key=lambda value: (-float(value.get("editorial_link_score") or 0),
+                                                    -float(value.get("natural_duration_seconds") or 0),
+                                                    value["arc_id"])):
+        spans = [_interval(moment) for moment in row["selected_source_intervals"]]
+        if any(_overlaps(left, right) for left in spans for right in consumed):
+            continue
+        selected.append(row)
+        if disjoint:
+            consumed.extend(spans)
+        if len(selected) >= limit:
+            break
+    result["arcs"] = selected
+    if selected:
+        result["status"] = "CANDIDATES_AVAILABLE"
+        return result
+    if result["limit_reached"]:
+        result["status"] = "INSUFFICIENT_DISCOVERY_COVERAGE"
+        result["failure_reason"] = "insufficient_discovery_coverage"
+    elif result["short_seed_count"]:
+        reasons = {row["reason"] for row in result["expansion_attempts"]}
+        result["status"] = "NO_SUPPORTED_EXPANSION" if "no_supported_expansion" in reasons else "INSUFFICIENT_NARRATIVE_DURATION"
+        result["failure_reason"] = ("no_supported_expansion" if result["status"] == "NO_SUPPORTED_EXPANSION"
+                                     else "insufficient_narrative_duration")
+    else:
+        result["status"] = "NO_CANDIDATE"
+        result["failure_reason"] = "insufficient_narrative_duration"
+    return result

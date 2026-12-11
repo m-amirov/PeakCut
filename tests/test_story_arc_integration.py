@@ -1,4 +1,5 @@
 import io
+import hashlib
 import tempfile
 import unittest
 from pathlib import Path
@@ -75,8 +76,12 @@ class StoryArcIntegrationTests(unittest.TestCase):
         self.assertIn("never event IDs", prompt)
         self.assertIn("summed exact moment durations reaches 30-60 seconds", prompt)
         compact_default = story_arc_integration.discovery_contract(graph_payload["graph"])
-        self.assertEqual(len(compact_default["packets"]["packets"]), 1)
-        self.assertEqual(len(compact_default["packets"]["packets"][0]["payload"]["moments"]), len(rows))
+        self.assertGreaterEqual(len(compact_default["packets"]["packets"]), 2)
+        self.assertEqual(
+            {m["id"] for packet in compact_default["packets"]["packets"]
+             for m in packet["payload"]["moments"]},
+            {m["id"] for m in graph_payload["graph"]["catalog"]["moments"]},
+        )
         packet = discovery["packets"]["packets"][0]
         moment_rows = sorted(packet["payload"]["moments"], key=lambda row: row["start"])
         self.assertEqual(len(moment_rows), 3)
@@ -134,6 +139,16 @@ class StoryArcIntegrationTests(unittest.TestCase):
         selected = __import__("studio.story_arc_review", fromlist=["select_ranked_arcs"]).select_ranked_arcs(
             graph, candidates, limit=5)
         self.assertEqual(len(selected["arcs"]), 1)
+
+    def test_render_provenance_hash_is_recomputed_from_current_source(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "source.mkv"
+            source.write_bytes(b"source bytes")
+            expected = hashlib.sha256(b"source bytes").hexdigest()
+            self.assertEqual(cinematic._verified_source_sha(source, expected), expected)
+            source.write_bytes(b"changed source bytes")
+            with self.assertRaisesRegex(RuntimeError, "source SHA"):
+                cinematic._verified_source_sha(source, expected)
 
 
 if __name__ == "__main__":

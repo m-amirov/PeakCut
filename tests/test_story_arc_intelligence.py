@@ -1,5 +1,5 @@
 import unittest
-from studio.story_arc_intelligence import build_catalog, plan_arcs
+from studio.story_arc_intelligence import build_catalog, plan_arcs, plan_hierarchical_arcs
 
 SOURCE = "a" * 64
 
@@ -22,6 +22,11 @@ class StoryArcTests(unittest.TestCase):
     def review(self, *links, **changes):
         return {"source_sha256": SOURCE, "catalog_digest": self.catalog["catalog_digest"],
                 "links": list(links), **changes}
+
+    @staticmethod
+    def bound_review(catalog, *links):
+        return {"source_sha256": SOURCE, "catalog_digest": catalog["catalog_digest"],
+                "links": list(links)}
 
     def test_far_apart_moments_use_sum_not_envelope(self):
         r = plan_arcs(self.catalog, self.review(link("a", "b"), link("b", "c")))
@@ -86,6 +91,51 @@ class StoryArcTests(unittest.TestCase):
     def test_duration_and_missing_links(self):
         self.assertEqual(plan_arcs(self.catalog, self.review(link("a", "d")), maximum=40)["arcs"], [])
         self.assertEqual(plan_arcs(self.catalog, self.review())["status"], "NO_CANDIDATE")
+
+    def test_v11_keeps_the_9872_second_seed_and_reports_missing_expansion(self):
+        catalog = build_catalog([
+            moment("seed", 831.482, 836.754),
+            moment("payoff", 1651.546, 1656.146),
+        ], source_sha256=SOURCE, source_duration=6593.696)
+        result = plan_hierarchical_arcs(catalog, self.bound_review(catalog,
+            link("seed", "payoff", score=75)))
+        self.assertEqual(result["short_seed_count"], 1)
+        self.assertEqual(result["seed_candidates"][0]["natural_duration_seconds"], 9.872)
+        self.assertEqual(result["expansion_attempts"][0]["reason"], "no_supported_expansion")
+        self.assertFalse(result["expansion_attempts"][0]["score_inherited"])
+        self.assertEqual(result["status"], "NO_SUPPORTED_EXPANSION")
+        self.assertEqual(result["failure_reason"], "no_supported_expansion")
+        self.assertEqual(result["arcs"], [])
+
+    def test_v11_expands_only_through_a_second_source_bound_link(self):
+        catalog = build_catalog([
+            moment("seed", 831.482, 836.754),
+            moment("payoff", 1651.546, 1656.146),
+            moment("resolution", 3000.0, 3021.0),
+        ], source_sha256=SOURCE, source_duration=6593.696)
+        result = plan_hierarchical_arcs(catalog, self.bound_review(catalog,
+            link("seed", "payoff", score=75), link("payoff", "resolution", score=88)),
+            disjoint=False)
+        self.assertEqual(result["short_seed_count"], 2)
+        expanded = next(row for row in result["arcs"] if row["moment_ids"] == ["seed", "payoff", "resolution"])
+        self.assertEqual(expanded["candidate_stage"], "expanded_arc")
+        self.assertEqual(expanded["natural_duration_seconds"], 30.872)
+        self.assertEqual(len(expanded["expansion_evidence"]), 2)
+        self.assertEqual(expanded["source_span_seconds"], 2189.518)
+        self.assertEqual(expanded["score_origin"], "editorial_link_estimate")
+        self.assertEqual(result["expansion_attempts"][0]["status"], "PASS")
+
+    def test_v11_does_not_pad_a_seed_with_unrelated_material(self):
+        catalog = build_catalog([
+            moment("seed", 100.0, 105.0),
+            moment("payoff", 1000.0, 1005.0),
+            moment("unrelated", 2000.0, 2050.0),
+        ], source_sha256=SOURCE, source_duration=3000)
+        result = plan_hierarchical_arcs(catalog, self.bound_review(catalog,
+            link("seed", "payoff", score=90)))
+        self.assertEqual(result["arcs"], [])
+        self.assertEqual(result["short_seed_count"], 1)
+        self.assertEqual(result["failure_reason"], "no_supported_expansion")
 
 
 if __name__ == "__main__":

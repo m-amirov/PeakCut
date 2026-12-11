@@ -12,30 +12,42 @@ import hashlib
 import io
 import json
 import re
+from collections import defaultdict
 from copy import deepcopy
 from pathlib import Path
 
 from . import movie_story_graph, story_arc_intelligence, story_arc_review
 
-VERSION = "story-arc-integration-v1"
+VERSION = "story-arc-integration-v1.1"
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp"}
+REVIEW_RESPONSE_KEY = "__story_arc_review_response__"
 
 
-def discovery_contract(graph: dict, *, max_packets: int = 1, max_moments: int = 8,
-                       max_bytes: int = 7000, max_links: int = 24) -> dict:
-    """Return a bounded optional Story-Link extension for existing Discovery.
+def discovery_contract(graph: dict, *, max_packets: int = 6, max_moments: int = 6,
+                       max_bytes: int = 9000, max_links: int = 24) -> dict:
+    """Return hierarchical, bounded Story-Arc discovery for one AI exchange.
 
-    The ordinary event Discovery remains the source of the request and owns
-    transport/budget/cache accounting.  This extension is deliberately small,
-    but it must carry enough distinct moments for a 30-60 second arc. One
-    compact packet avoids exceeding the Discovery input-token ceiling while
-    allowing a connected three-moment path; duplicate moments from one visual
-    event are excluded by the graph packet builder; uncovered graph moments are
-    reported rather than silently represented as semantically reviewed.
+    Level 1 is a whole-source lexical index, level 2 retains several diverse
+    retrieval concepts, and level 3 sends only exact complete-moment detail
+    packets for those concepts.  Lexical retrieval is explicitly unconfirmed;
+    the model must provide exact source-bound links before planning can use a
+    moment.  The old ``packets`` shape remains as a compatibility envelope.
     """
-    packets = movie_story_graph.discovery_packets(
-        graph, max_packets=max_packets, max_moments=max_moments,
-        max_bytes=max_bytes, max_links=max_links)
+    if max_packets == 1:
+        # A caller explicitly requesting one packet still gets the new staged
+        # builder; this is useful for constrained legacy/provider replays.
+        max_concepts = 1
+    else:
+        max_concepts = max(4, max_packets * 2)
+    detail = movie_story_graph.hierarchical_discovery_packets(
+        graph, max_concepts=max_concepts, max_packets=max_packets,
+        max_moments=max_moments, max_bytes=max_bytes,
+        max_total_bytes=max_bytes * max(1, max_packets))
+    packets = {key: detail[key] for key in (
+        "version", "graph_digest", "packets", "covered_moment_count",
+        "total_moment_count", "uncovered_moment_ids", "omitted_moment_ids",
+        "packet_limit_reached", "detail_packet_bytes", "provider_calls",
+        "size_origin")}
     properties = {
         "packet_request_id": {"type": "string"},
         "from": {"type": "string"}, "to": {"type": "string"},
@@ -61,11 +73,25 @@ def discovery_contract(graph: dict, *, max_packets: int = 1, max_moments: int = 
         "items": {"type": "object", "additionalProperties": False,
                   "required": list(properties), "properties": transport_properties},
     }
-    return {"version": VERSION, "graph_digest": graph.get("graph_digest"),
+    review_properties = {key: {"type": "number", "minimum": 0, "maximum": 100}
+                         for key in story_arc_review.DIMENSIONS}
+    review_properties.update({"moment_ids": {"type": "array", "items": {"type": "string"}},
+                              "hook_id": {"type": "string"}, "payoff_id": {"type": "string"},
+                              "arc_type": {"type": "string"}})
+    review_schema = {"type": "array", "maxItems": 12,
+                     "items": {"type": "object", "additionalProperties": False,
+                               "required": ["moment_ids", *story_arc_review.DIMENSIONS,
+                                            "hook_id", "payoff_id"],
+                               "properties": review_properties}}
+    return {"version": VERSION, "strategy": "hierarchical_discovery_v1.1",
+            "graph_digest": graph.get("graph_digest"),
+            "semantic_index": detail["semantic_index"],
+            "concepts": detail["concepts"], "discovery": detail,
             "packets": packets, "schema": schema, "transport_schema": transport_schema,
             "covered_moment_count": packets.get("covered_moment_count", 0),
             "total_moment_count": packets.get("total_moment_count", 0),
-            "uncovered_moment_ids": packets.get("uncovered_moment_ids", [])}
+            "uncovered_moment_ids": packets.get("uncovered_moment_ids", []),
+            "review_schema": review_schema}
 
 
 def augment_discovery_schema(base_schema: dict, contract: dict | None) -> dict:
@@ -75,6 +101,7 @@ def augment_discovery_schema(base_schema: dict, contract: dict | None) -> dict:
     schema = deepcopy(base_schema)
     properties = schema.setdefault("properties", {})
     properties["story_links"] = contract.get("transport_schema") or contract.get("schema")
+    properties["story_arc_reviews"] = contract.get("review_schema")
     required = schema.setdefault("required", [])
     if "story_links" not in required:
         required.append("story_links")
@@ -85,7 +112,12 @@ def story_link_prompt(contract: dict | None) -> str:
     if not isinstance(contract, dict) or not contract.get("packets", {}).get("packets"):
         return ""
     packets = contract["packets"]["packets"]
-    return ("\nRequired Story Arc link review for Story First: inspect the supplied packet moments as a whole. "
+    concepts = contract.get("concepts") or []
+    index_meta = contract.get("semantic_index") or {}
+    return ("\nRequired hierarchical Story Arc review for Story First. Level 1 is a compact "
+            "whole-film retrieval index; level 2 contains unconfirmed concept seeds; level 3 "
+            "contains exact complete-moment detail packets. Inspect the supplied packet moments "
+            "as a whole. "
             "Return story_links for every defensible relation supported by dialogue and/or "
             "source-bound visual evidence. Shared words or characters alone are insufficient. "
             "Preserve chronological from/to order. The from and to fields must use the exact "
@@ -93,8 +125,21 @@ def story_link_prompt(contract: dict | None) -> str:
             "the exact packet_request_id and dialogue evidence IDs from that packet; omit uncertain links. "
             "Prefer a connected chain whose summed exact moment durations reaches 30-60 seconds; "
             "add further supported links rather than stopping at a short pair. "
+            "Lexical retrieval terms are not semantic proof. For a short seed, investigate missing "
+            "context, development and payoff and return story_arc_reviews only for a complete chain "
+            "you can support with the exact supplied moments. Each review must use moment_ids, not event IDs, "
+            "and score hook, context, coherence, development, payoff, emotional_impact, contextual_comedy, "
+            "pacing and unnecessary_tail. Do not add a review for a short or disconnected seed. "
             "If no defensible relation exists, return an empty story_links array. "
-            "This is editorial evidence, not render approval.\nStory-link packets:\n" +
+            "This is editorial evidence, not render approval.\nCompact index metadata:\n" +
+            json.dumps({key: index_meta.get(key) for key in (
+                "version", "source_sha256", "source_duration", "event_count",
+                "source_event_count", "covered_event_count", "coverage_fraction",
+                "moment_count", "text_scope", "coverage", "moment_coverage", "index_digest")},
+                       ensure_ascii=False, separators=(",", ":")) +
+            "\nConcept seeds (retrieval only):\n" +
+            json.dumps(concepts, ensure_ascii=False, separators=(",", ":")) +
+            "\nStory-link detail packets:\n" +
             json.dumps(packets, ensure_ascii=False, separators=(",", ":")))
 
 
@@ -113,8 +158,11 @@ def story_link_responses(contract: dict | None, answer: dict | None) -> dict:
             continue
         grouped[request_id].append({key: row.get(key) for key in (
             "from", "to", "from_evidence", "to_evidence", "relation", "score")})
-    return {request_id: {"request_id": request_id, "links": links}
-            for request_id, links in grouped.items()}
+    result = {request_id: {"request_id": request_id, "links": links}
+              for request_id, links in grouped.items()}
+    if isinstance(answer.get("story_arc_reviews"), list):
+        result[REVIEW_RESPONSE_KEY] = {"arcs": deepcopy(answer["story_arc_reviews"])}
+    return result
 
 
 def _sha256(raw: bytes) -> str:
@@ -224,6 +272,35 @@ def build_production_graph(*, blocks, canonical_units, source_sha256, source_dur
         max_seconds=max_seconds, max_gap=max_gap)
     event_index = {str(row.get("id")): row for row in (event_evidence or [])
                    if isinstance(row, dict) and row.get("id")}
+    source_event_index = []
+    for event_id, event in event_index.items():
+        try:
+            start, end = float(event.get("start")), float(event.get("end"))
+        except (TypeError, ValueError):
+            continue
+        if not 0 <= start < end <= float(source_duration):
+            continue
+        source_event_index.append({
+            "event_id": event_id, "source_start": round(start, 6),
+            "source_end": round(end, 6), "duration": round(end - start, 6),
+            "retrieval_terms": movie_story_graph._retrieval_terms(" ".join([
+                str(event.get("dialogue") or ""),
+                str(event.get("reaction") or event.get("action_or_emotion") or ""),
+                " ".join(str(value) for value in (event.get("characters") or [])[:8]),
+                str(event.get("scene_type") or ""), str(event.get("theme") or ""),
+            ]), limit=8),
+            "signals": {
+                "dialogue": bool(str(event.get("dialogue") or "").strip()),
+                "character_evidence": bool(event.get("characters")),
+                "visual_observation": bool(event.get("dominant_visual_group") or
+                                            event.get("visual_group_ids") or
+                                            event.get("representative_frames")),
+                "verified_frames": bool(event.get("representative_frames")),
+            },
+        })
+    source_event_index.sort(key=lambda row: (row["source_start"], row["event_id"]))
+    graph["source_event_count"] = len(event_index) or graph.get("source_event_count", 0)
+    graph["source_event_index"] = source_event_index
     if event_index:
         for moment in graph["catalog"]["moments"]:
             event = event_index.get(str(moment.get("event_id")))
@@ -234,6 +311,11 @@ def build_production_graph(*, blocks, canonical_units, source_sha256, source_dur
                 "characters": [str(value)[:100] for value in (event.get("characters") or [])[:8]],
                 "reaction": str(event.get("reaction") or event.get("action_or_emotion") or "")[:240],
                 "visual_group": str(event.get("dominant_visual_group") or "")[:120],
+                "visual_group_ids": [str(value) for value in (event.get("visual_group_ids") or [])[:16]],
+                "scene_type": str(event.get("scene_type") or "")[:120],
+                "theme": str(event.get("theme") or "")[:160],
+                "local_discovery_score": event.get("local_discovery_score"),
+                "focus_mode": str(event.get("focus_mode") or "")[:80],
                 "shot_count": int(event.get("shot_count") or 0),
                 "source_shot_ids": [str(value) for value in (event.get("shot_ids") or [])[:32]],
             }
@@ -272,6 +354,11 @@ def build_production_graph(*, blocks, canonical_units, source_sha256, source_dur
                     if isinstance(evidence, dict):
                         evidence["verified_frame_ids"] = [row["id"] for row in
                                                            frame_by_event.get(str(moment.get("event_id")), [])]
+    moment_ids_by_event = defaultdict(list)
+    for moment in graph["catalog"]["moments"]:
+        moment_ids_by_event[str(moment.get("event_id"))].append(moment["id"])
+    for row in graph["source_event_index"]:
+        row["moment_ids"] = sorted(moment_ids_by_event.get(row["event_id"], []))
     graph["source_provenance"] = proof
     graph["visual_evidence"] = {key: value for key, value in visual.items()
                                 if key not in {"frames"}}
@@ -300,18 +387,31 @@ def plan_from_discovery(graph_payload: dict, discovery: dict | None = None,
                         else discovery)
     responses = responses if isinstance(responses, dict) else {}
     links = movie_story_graph.collect_links(graph, packet_discovery, responses)
-    candidates = story_arc_intelligence.plan_arcs(
+    candidates = story_arc_intelligence.plan_hierarchical_arcs(
         graph["catalog"], links, excluded_intervals=excluded_intervals,
         disjoint=False)
     packet = story_arc_review.review_packet(graph, candidates.get("arcs") or [])
+    raw_review = responses.get(REVIEW_RESPONSE_KEY) if isinstance(responses, dict) else None
+    bound_review = story_arc_review.bind_review_response(packet, raw_review)
     selected = story_arc_review.select_ranked_arcs(
         graph, candidates.get("arcs") or [], packet,
-        review_response, limit=limit, excluded_intervals=excluded_intervals)
+        bound_review if bound_review is not None else review_response,
+        limit=limit, excluded_intervals=excluded_intervals)
+    review_status = ("AI_ESTIMATE" if selected.get("reviewed_candidate_count") else
+                     "NOT_RUN_NO_SEPARATE_REVIEW_RESPONSE")
     return {"version": VERSION,
             "status": "PASS" if selected.get("arcs") else "NO_CANDIDATE",
             "graph_digest": graph.get("graph_digest"), "discovery": discovery,
             "link_review": links, "candidate_count": len(candidates.get("arcs") or []),
+            "seed_candidates": candidates.get("seed_candidates", []),
+            "short_seed_count": candidates.get("short_seed_count", 0),
+            "expansion_attempts": candidates.get("expansion_attempts", []),
+            "diagnostics": candidates.get("diagnostics", {}),
+            "failure_reason": candidates.get("failure_reason"),
             "review_packet": packet, "selected": selected.get("arcs") or [],
+            "whole_arc_review_status": review_status,
+            "whole_arc_review_provenance": ("source_bound_editorial_response" if review_status == "AI_ESTIMATE"
+                                             else "NOT_AVAILABLE"),
             "render_verified": False, "artistic_acceptance": "NOT_RUN",
             "new_paid_ai_calls": 0, "new_paid_ai_calls_usd": 0.0}
 
@@ -359,7 +459,7 @@ def candidate_to_story_inputs(graph: dict, arc_row: dict, events: list[dict],
         return None
     story_events.sort(key=lambda row: (float(row.get("start") or 0), str(row.get("id") or "")))
     units = [row for event in story_events for row in event.get("_story_units") or []]
-    report = {"status": "PASS", "method": "story_arc_intelligence_v1",
+    report = {"status": "PASS", "method": "story_arc_intelligence_v1.1_hierarchical_expansion",
               "story_first": True, "arc_id": arc_row.get("arc_id"),
               "arc_type": str(arc_row.get("arc_type") or ""),
               "event_ids": [str(row.get("id")) for row in story_events],
@@ -379,6 +479,8 @@ def candidate_to_story_inputs(graph: dict, arc_row: dict, events: list[dict],
               "natural_duration_seconds": round(sum(row["end"] - row["start"] for row in intervals), 6),
               "planned_natural_duration_seconds": round(sum(row["end"] - row["start"] for row in intervals), 6),
               "link_evidence": [dict(row) for row in arc_row.get("link_evidence") or []],
+              "expansion_evidence": [dict(row) for row in arc_row.get("expansion_evidence") or []],
+              "candidate_stage": arc_row.get("candidate_stage", "complete_arc"),
               "whole_arc_review": arc_row.get("whole_arc_review"),
               "editorial_rank_score": arc_row.get("editorial_rank_score"),
               "editorial_rank_origin": arc_row.get("editorial_rank_origin", "editorial_link_estimate"),

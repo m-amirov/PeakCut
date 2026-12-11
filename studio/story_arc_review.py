@@ -247,6 +247,36 @@ def rank_review(packet, response):
     return {**result, "status": "AI_ESTIMATE" if result["scores"] else "NOT_AVAILABLE"}
 
 
+def bind_review_response(packet, response):
+    """Bind optional review rows by exact ordered moment IDs.
+
+    Discovery does not know the generated ``arc_id`` before links are
+    validated.  This adapter lets the same bounded exchange return a review
+    keyed by its exact moment sequence, while rejecting unknown or incomplete
+    rows instead of guessing an arc identity.
+    """
+    if not isinstance(packet, dict) or not isinstance(response, dict):
+        return None
+    payload = packet.get("payload") if isinstance(packet.get("payload"), dict) else {}
+    expected = payload.get("request_id")
+    by_moments = {}
+    for row in payload.get("arcs") or []:
+        ids = tuple(m.get("id") for m in row.get("moments") or [] if isinstance(m, dict))
+        if ids:
+            by_moments[ids] = row.get("arc_id")
+    bound = []
+    for row in response.get("arcs") or []:
+        if not isinstance(row, dict) or not isinstance(row.get("moment_ids"), list):
+            continue
+        ids = tuple(str(value) for value in row["moment_ids"] if identifier(value))
+        arc_id = by_moments.get(ids)
+        if not arc_id:
+            continue
+        bound.append({**row, "arc_id": arc_id})
+    return {"request_id": expected, "arcs": bound,
+            "origin": "source_bound_story_arc_review_response"}
+
+
 def _narrative_signature(graph, candidate):
     """Build a similarity hint for editorial diversity, never evidence proof."""
     terms = set()

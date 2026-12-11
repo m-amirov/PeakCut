@@ -94,7 +94,9 @@ def _payload(graph, candidates):
         views.append({"id": f"c{i:02d}", "sequence": ordered,
                       "duration": candidate["natural_duration_seconds"],
                       "hypothesis": candidate.get("hypothesis", ""),
-                      "context_added": candidate.get("context_added", 0)})
+                      "context_added": candidate.get("context_added", 0),
+                      "seed_intervals": candidate.get("seed_intervals", []),
+                      "anchor_changes": candidate.get("anchor_changes", [])})
     return {"candidates": views, "moments": moments}, evidence
 
 
@@ -110,6 +112,7 @@ def build_contract(graph, variants, *, parent_digest="", excluded_intervals=(),
     if type(max_candidates) is not int or not 1 <= max_candidates <= 6 or max_bytes < 1:
         raise ValueError("whole_arc_limits_invalid")
     candidates, seen, omitted = [], set(), []
+    index = {row["id"]: row for row in graph["catalog"]["moments"]}
     for variant in variants:
         if not isinstance(variant, dict):
             continue
@@ -126,6 +129,24 @@ def build_contract(graph, variants, *, parent_digest="", excluded_intervals=(),
         row["hypothesis"] = str(variant.get("hypothesis") or "")[:240]
         row["context_added"] = len(variant.get("context_moment_ids") or [])
         row["variant_id"] = str(variant.get("variant_id") or "")
+        seed = variant.get("seed_moment_ids") or []
+        anchors = variant.get("anchor_selected_ids") or []
+        if seed or anchors:
+            if (not isinstance(seed, list) or not isinstance(anchors, list) or len(seed) != len(anchors)
+                    or not all(arc._identifier(mid) and mid in index for mid in seed + anchors)
+                    or not set(anchors) <= set(row["moment_ids"])):
+                omitted.append("invalid_anchor_binding")
+                continue
+            if any(index[a]["event_id"] != index[b]["event_id"] or
+                    index[b]["start"] > index[a]["start"] or index[b]["end"] < index[a]["end"] or
+                    not set(index[a]["evidence_ids"]) <= set(index[b]["evidence_ids"])
+                    for a, b in zip(seed, anchors)):
+                omitted.append("original_anchor_not_preserved")
+                continue
+        row["seed_intervals"] = [[index[mid]["start"], index[mid]["end"]] for mid in seed]
+        row["anchor_changes"] = [{"from": [index[a]["start"], index[a]["end"]],
+                                  "to": [index[b]["start"], index[b]["end"]]}
+                                 for a, b in zip(seed, anchors) if a != b]
         trial = candidates + [row]
         payload, evidence = _payload(graph, trial)
         if len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()) > max_bytes:
@@ -179,7 +200,8 @@ def validate(graph, contract, answer, *, excluded_intervals=(), limit=5):
             arc._digest({k: v for k, v in contract.items() if k != "request_digest"}) != contract.get("request_digest")):
         return fail("whole_arc_request_binding_mismatch")
     candidates = contract.get("candidates")
-    if not isinstance(candidates, list) or not 1 <= len(candidates) <= 6:
+    if (not isinstance(candidates, list) or not 1 <= len(candidates) <= 6 or
+            not all(isinstance(row, dict) for row in candidates)):
         return fail("whole_arc_candidate_scope_invalid")
     by_id = {}
     for i, row in enumerate(candidates, 1):
@@ -227,6 +249,8 @@ def validate(graph, contract, answer, *, excluded_intervals=(), limit=5):
                          "semantic_provenance": "WHOLE_ARC_AI_REVIEW_ACCEPTED"})
         reported.append(dict(row))
     consumed = [arc._interval(row) for row in excluded_intervals]
+    if any(v is None for v in consumed) or type(limit) is not int or limit < 1:
+        return fail("whole_arc_selection_limits_invalid")
     selected, signatures = [], []
     for row in sorted(accepted, key=lambda r: (-r["editorial_rank_score"], r["arc_id"])):
         spans = [arc._interval(m) for m in row["selected_source_intervals"]]

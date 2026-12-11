@@ -32,6 +32,15 @@ class StoryProductTests(unittest.TestCase):
             [{**row, "center_x": .3, "box": {"x": .26, "y": .4, "w": .08, "h": .2}} for row in rows],
             1920, 1080)), len(rows))
 
+    def test_story_trajectory_uses_extended_safe_bound_when_compact_path_is_unsafe(self):
+        rows = [{"time": i / 6, "center_x": .5, "center_y": .5,
+                 "box": {"x": .42, "y": .4, "w": .05, "h": .1}} for i in range(103)]
+        rows[50] = {"time": 50 / 6, "center_x": .3, "center_y": .5,
+                    "box": {"x": .25, "y": .4, "w": .05, "h": .1}}
+        rendered = cinematic._story_render_trajectory(rows, 1920, 1080)
+        self.assertEqual(len(rendered), 90)
+        self.assertTrue(cinematic._reduced_trajectory_is_safe(rows, rendered, 1920, 1080))
+
     def test_fixed_profile_and_explicit_budget(self):
         o = cinematic.normalize_options(cinematic.story_product_options({
             "edit_mode": "action_edit", "audio_mode": "music_only",

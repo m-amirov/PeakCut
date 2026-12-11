@@ -11169,12 +11169,18 @@ def _reduced_trajectory_is_safe(full_points: list[dict], reduced_points: list[di
 
 
 def _story_render_trajectory(points, width, height):
-    """Use a compact path only when all original measured boxes still fit."""
+    """Use a parser-bounded path only when all original measured boxes still fit."""
     rows = list(points or [])
     if len(rows) <= 24:
         return rows
     compact = _trajectory_for_render(rows, maximum=24)
-    return compact if _reduced_trajectory_is_safe(rows, compact, width, height) else rows
+    if _reduced_trajectory_is_safe(rows, compact, width, height):
+        return compact
+    # FFmpeg's expression evaluator rejects an unbounded crop expression.
+    # Retain more keyframes when the normal compact path is not source-safe,
+    # while keeping the generated expression below that parser limit.
+    extended = _trajectory_for_render(rows, maximum=90)
+    return extended if _reduced_trajectory_is_safe(rows, extended, width, height) else rows
 
 
 def _story_reference_box_for_sampling(crop_meta: dict, story_visual_contract: bool,

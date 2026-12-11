@@ -34,9 +34,18 @@ class ContractTests(unittest.TestCase):
             {"time": 10.0, "center_x": .25, "center_y": .5},
             {"time": 11.0, "center_x": .75, "center_y": .5},
         ], source_in=10.0, playback_speed=1.0, width=90, height=160)
-        self.assertIn("if(lt(t,1.000000)", graph)
+        self.assertIn("if(gte(t,0.000000)*lt(t,1.000000)", graph)
         self.assertIn("0.25000000", graph)
         self.assertIn("0.75000000", graph)
+
+    def test_long_crop_trajectory_is_accepted_by_ffmpeg(self):
+        points = [{"time": 10.0 + i / 6, "center_x": .25 + i / 240,
+                   "center_y": .5} for i in range(90)]
+        graph = c.crop_filter_trajectory(points, source_in=10.0, playback_speed=1.0,
+                                         width=90, height=160)
+        subprocess.check_call(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                               "color=black:s=180x320:r=30:d=1", "-vf", graph,
+                               "-frames:v", "1", "-threads", "1", "-f", "null", "-"])
 
     def test_moving_crop_safety_is_per_frame(self):
         points = [{"center_x": .3, "center_y": .5, "box": {"x": .24, "y": .2, "w": .12, "h": .3}},

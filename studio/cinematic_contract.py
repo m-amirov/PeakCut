@@ -294,18 +294,22 @@ def crop_filter_trajectory(points, source_in=0.0, playback_speed=1.0, width=1080
     source_origin = float(source_in or 0.0)
     def expression(key):
         value = max(0.0, min(1.0, float(rows[-1].get(key) or 0.5)))
-        expr = f"{value:.8f}"
-        for index in range(len(rows) - 2, -1, -1):
+        intervals = []
+        for index in range(len(rows) - 1):
             left, right = rows[index], rows[index + 1]
             t0 = max(0.0, (float(left.get("time") or source_origin) - source_origin) / speed)
             t1 = max(t0 + 0.001, (float(right.get("time") or source_origin) - source_origin) / speed)
             v0 = max(0.0, min(1.0, float(left.get(key) or 0.5)))
             v1 = max(0.0, min(1.0, float(right.get(key) or 0.5)))
             lerp = f"({v0:.8f}+({v1:.8f}-{v0:.8f})*(t-{t0:.6f})/{t1-t0:.6f})"
-            expr = f"if(lt(t,{t1:.6f}),{lerp},{expr})"
+            # Keep each interval as a flat branch. A deeply nested if() chain
+            # is rejected by FFmpeg's expression parser for long trajectories.
+            intervals.append(f"if(gte(t,{t0:.6f})*lt(t,{t1:.6f}),{lerp},0)")
         first = max(0.0, min(1.0, float(rows[0].get(key) or 0.5)))
         first_time = max(0.0, (float(rows[0].get("time") or source_origin) - source_origin) / speed)
-        return f"if(lt(t,{first_time:.6f}),{first:.8f},{expr})"
+        last_time = max(0.0, (float(rows[-1].get("time") or source_origin) - source_origin) / speed)
+        intervals.append(f"if(gte(t,{last_time:.6f}),{value:.8f},0)")
+        return f"if(lt(t,{first_time:.6f}),{first:.8f},{'+'.join(intervals)})"
     return (f"crop={width}:{height}:x='clip(in_w*{expression('center_x')}-out_w/2,0,in_w-out_w)'"
             f":y='clip(in_h*{expression('center_y')}-out_h/2,0,in_h-out_h)'")
 

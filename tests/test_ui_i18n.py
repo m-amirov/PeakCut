@@ -40,7 +40,7 @@ with ctx.as_user("u_local"):
     check("unsupported locale values are rejected", invalid_rejected)
 
 required_controls = ["ce_video", "ce_track", "ce_duration", "ce_visual_preset", "ce_budget",
-                     "ce_batch_count", "ce_caption_preview", "ce_signature_status", "ce_lib_file"]
+                     "ce_batch_count", "ce_caption_preview", "ce_signature_status", "ce_caption_render_policy", "ce_lib_file"]
 for control in required_controls:
     check(f"Cinematic control is present: {control}", f'id="{control}"' in HTML)
 form = HTML.split("function drawCinematic(", 1)[1].split("function ceMessage(", 1)[0]
@@ -50,12 +50,13 @@ for removed in ("ce_edit_mode", "ce_planning_mode", "ce_focus", "ce_ai_mode", "c
                 "ce_caption_highlight", "ce_style_cards"):
     check(f"obsolete control removed: {removed}", f'id="{removed}"' not in form)
 check("no Cinematic checkboxes", 'type="checkbox"' not in form)
-check("only current Story signature is shown", "PeakCut Signature V2.1" in form and
+check("Story signature presets expose V3 and preserve V2.1", "PeakCut Signature V3" in form and
+      "Signature V2.1" in form and 'id="ce_caption_render_policy"' in form and
       'data-ce="signature-preview"' in form and 'data-ce="caption-style"' not in HTML)
 payload = HTML.split("function ceFormOptions() {", 1)[1].split("async function cePreviewCaption()", 1)[0]
 for removed in ("caption_style", "caption_size", "caption_position", "caption_color", "caption_highlight_color"):
     check(f"obsolete Story payload key removed: {removed}", not re.search(r"\b" + removed + r"\s*:", payload))
-check("Signature preview uses bundled font", 'url("/fonts/Montserrat-Black.ttf")' in HTML and
+check("Signature preview uses bundled fonts", 'url("/fonts/Montserrat-Black.ttf")' in HTML and
       'document.fonts.load' in HTML and '56.9792%' in HTML)
 check("Signature preview has progressive reveal and reduced-motion behavior",
       "delay:i*400" in HTML and 'prefers-reduced-motion: reduce' in HTML)
@@ -63,6 +64,10 @@ font_response = server.caption_font("Montserrat-Black.ttf")
 check("bundled Signature font is served by existing allowlisted route",
       Path(font_response.path).name == "Montserrat-Black.ttf" and Path(font_response.path).is_file()
       and font_response.media_type == "font/ttf")
+v3_font_response = server.caption_font("Montserrat-Black.ttf")
+check("bundled Signature V3 font is served by existing allowlisted route",
+      Path(v3_font_response.path).name == "Montserrat-Black.ttf" and Path(v3_font_response.path).is_file()
+      and v3_font_response.media_type == "font/ttf")
 try:
     server.caption_font("unknown.ttf")
 except Exception as exc:

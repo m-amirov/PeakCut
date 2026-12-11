@@ -53,7 +53,7 @@ def main() -> int:
                 ("cinematic edit engine: media, music, plan and decode", ["tests/test_cinematic.py"]),
                 ("cinematic single Russian Story product profile", ["tests/test_cinematic_story_product.py"]),
                 ("audience discovery editorial ranking", ["tests/test_audience_discovery.py"]),
-                ("profile-aware Story music finishing and unified captions", ["tests/test_editing_profile.py", "tests/test_editing_profile_integration.py", "tests/test_signature_captions.py", "tests/test_profile_editing_v2.py", "tests/test_signature_captions_v21.py", "tests/test_signature_captions_v21_render.py"]),
+                ("profile-aware Story music finishing and unified captions", ["tests/test_editing_profile.py", "tests/test_editing_profile_integration.py", "tests/test_signature_captions.py", "tests/test_profile_editing_v2.py", "tests/test_signature_captions_v21.py", "tests/test_signature_captions_v21_render.py", "tests/test_signature_captions_v3.py"]),
                 ("source-bound story ranking and batch selection", ["tests/test_story_ranking.py", "tests/test_viral_scene_intelligence.py", "tests/test_whole_story_intelligence.py"]),
                 ("Story Arc Intelligence V1: graph, source evidence, links, review and production adapter", ["tests/test_story_arc_intelligence.py", "tests/test_movie_story_graph.py", "tests/test_story_arc_review.py", "tests/test_story_arc_integration.py"]),
                 ("cinematic strict vertical active-speaker contract", ["tests/test_cinematic_active_speaker.py"]),

@@ -26,7 +26,7 @@ import numpy as np
 import soundfile as sf
 
 from . import ai_budget, audience_discovery, config, ctx, load, media, story_ranking, editing_profile, signature_captions, visual_editing, visual_finishing, music_payoff
-from . import narrative_pacing, signature_captions_v2, signature_captions_v21, publishing_intelligence, viral_scene_intelligence, whole_story_intelligence, story_arc_integration
+from . import narrative_pacing, signature_captions_v2, signature_captions_v21, signature_captions_v3, publishing_intelligence, viral_scene_intelligence, whole_story_intelligence, story_arc_integration
 from . import (cinematic_contract, cinematic_stage6c, cinematic_stage6d, cinematic_stage6e,
                cinematic_ai, cinematic_audio, cinematic_recovery, cinematic_stage6f, cinematic_finishing,
                cinematic_active_speaker, speech_activity, speech_index, speech_vad, light_uniquization, caption_display)
@@ -821,7 +821,7 @@ def story_product_options(options: dict | None) -> dict:
                                         "batch_id", "batch_index", "batch_total",
                                         "batch_excluded_source_intervals", "batch_shared_ledger_path",
                                         "caption_style", "caption_color", "caption_highlight_color",
-                                        "caption_display_policy",
+                                        "caption_display_policy", "caption_render_policy",
                                         "caption_size", "caption_position", "effects_intensity_percent",
                                         "climax_montage_enabled",
                                         "audio_mode", "audio_track_index", "speech_volume_db", "music_volume_db",
@@ -864,7 +864,7 @@ def story_product_options(options: dict | None) -> dict:
         "ducking_release_ms": raw.get("ducking_release_ms", 350),
         "caption_mode": "all_dialogue", "caption_language": "ru",
         "caption_display_policy": str(raw.get("caption_display_policy") or "story_preserve_profanity").strip().lower(),
-        "caption_render_policy": signature_captions_v21.VERSION,
+        "caption_render_policy": str(raw.get("caption_render_policy") or signature_captions_v3.VERSION).strip().lower(),
         "profile_editing_policy": str(raw.get("profile_editing_policy") or editing_profile.PACING_POLICY).strip().lower(),
         "visual_editing_policy": str(raw.get("visual_editing_policy") or visual_finishing.POLICY).strip().lower(),
         "sound_design_policy": str(raw.get("sound_design_policy") or music_payoff.VERSION).strip().lower(),
@@ -891,10 +891,13 @@ def normalize_options(options: dict | None) -> dict:
         # old display behavior; new public callers arrive through
         # story_product_options() with the explicit preserve marker.
         policy = raw.get("caption_display_policy") or "legacy_censored"
+        saved_caption_policy = raw.get("caption_render_policy")
+        if not saved_caption_policy:
+            saved_caption_policy = signature_captions_v21.VERSION if legacy_story else signature_captions_v3.VERSION
         raw = story_product_options({**raw, "duration_mode": "fixed" if legacy_story else raw.get("duration_mode"),
                                      "story_arc_mode": ("scene_first" if legacy_story else raw.get("story_arc_mode")),
                                      "caption_display_policy": policy,
-                                     "caption_render_policy": signature_captions_v21.VERSION,
+                                     "caption_render_policy": saved_caption_policy,
                                      "profile_editing_policy": raw.get("profile_editing_policy") or editing_profile.LEGACY_POLICY,
                                      "visual_editing_policy": raw.get("visual_editing_policy") or visual_editing.LEGACY,
                                      "sound_design_policy": raw.get("sound_design_policy") or music_payoff.LEGACY})
@@ -1043,10 +1046,11 @@ def normalize_options(options: dict | None) -> dict:
     if out["caption_mode"] not in CAPTION_MODES:
         raise ValueError("Choose a supported cinematic caption mode.")
     out["caption_render_policy"] = str(out.get("caption_render_policy") or signature_captions.LEGACY).strip().lower()
-    if out["caption_render_policy"] not in {signature_captions.LEGACY, signature_captions.VERSION, signature_captions_v2.VERSION, signature_captions_v21.VERSION}:
+    if out["caption_render_policy"] not in {signature_captions.LEGACY, signature_captions.VERSION, signature_captions_v2.VERSION, signature_captions_v21.VERSION, signature_captions_v3.VERSION}:
         raise ValueError("Choose a supported caption rendering policy.")
     if _requires_story_signature({}, out):
-        out["caption_render_policy"] = signature_captions_v21.VERSION
+        if out["caption_render_policy"] in {signature_captions.LEGACY, signature_captions.VERSION, signature_captions_v2.VERSION}:
+            out["caption_render_policy"] = signature_captions_v21.VERSION
     out["profile_editing_policy"] = str(out.get("profile_editing_policy") or editing_profile.LEGACY_POLICY).strip().lower()
     if out["profile_editing_policy"] not in {editing_profile.LEGACY_POLICY, editing_profile.AUTO_POLICY, editing_profile.PACING_POLICY}:
         raise ValueError("Choose a supported profile editing policy.")
@@ -7918,7 +7922,7 @@ def make_plan(source: Path, source_info: dict, scenes: list[dict], options: dict
         if profile is not None:
             plan["editing_profile"] = profile
         if _requires_story_signature(plan, options):
-            plan["caption_render_policy"] = signature_captions_v21.VERSION
+            plan["caption_render_policy"] = _caption_render_metadata(plan, options)["render_policy"]
         if adaptive_story and options.get("profile_editing_policy") == editing_profile.PACING_POLICY:
             plan["narrative_pacing"] = narrative_pacing.report(plan)
         return plan
@@ -8169,13 +8173,22 @@ def _requires_story_signature(plan: dict, options: dict) -> bool:
             (options.get("caption_language") == "ru" and
              ((plan.get("edit_mode") or options.get("edit_mode")) == "cinematic_story" or
               (plan.get("caption_render_policy") or options.get("caption_render_policy")) in
-              {signature_captions.VERSION, signature_captions_v2.VERSION, signature_captions_v21.VERSION})))
+              {signature_captions.VERSION, signature_captions_v2.VERSION, signature_captions_v21.VERSION,
+               signature_captions_v3.VERSION})))
+
+
+def _story_signature_renderer(plan: dict, options: dict):
+    """Resolve the actual versioned Story renderer, preserving V2.1 aliases."""
+    requested = str((plan or {}).get("caption_render_policy") or
+                    (options or {}).get("caption_render_policy") or signature_captions_v21.VERSION).strip().lower()
+    return signature_captions_v3 if requested == signature_captions_v3.VERSION else signature_captions_v21
 
 
 def _caption_render_metadata(plan: dict, options: dict) -> dict:
     if _requires_story_signature(plan, options):
-        return {"style": signature_captions_v21.VERSION, "position": "signature",
-                "render_policy": signature_captions_v21.VERSION}
+        renderer = _story_signature_renderer(plan, options)
+        return {"style": renderer.VERSION, "position": "signature",
+                "render_policy": renderer.VERSION}
     return {"style": options.get("caption_style"), "position": options.get("caption_position") or "bottom",
             "render_policy": signature_captions.LEGACY}
 
@@ -8184,10 +8197,10 @@ def _build_story_caption_ass(words: list[dict], plan: dict, options: dict) -> st
     from . import render as caption_render
     caption_render.install_fonts()
     duration = float(plan.get("total_duration") or 0)
-    policy = _caption_render_metadata(plan, options)["render_policy"]
-    if policy == signature_captions_v21.VERSION:
-        font = caption_render._Font.get(signature_captions_v21.FONT)
-        return signature_captions_v21.build_ass(words, duration, font.hook_width)
+    renderer = _story_signature_renderer(plan, options)
+    if renderer in (signature_captions_v21, signature_captions_v3):
+        font = caption_render._Font.get(renderer.FONT)
+        return renderer.build_ass(words, duration, font.hook_width)
     return caption_render.build_ass(
         words, 0.0, duration, "", _caption_style(options),
         [x["w"] for x in words if len(str(x["w"])) >= 6][:3], 300,
@@ -11349,7 +11362,7 @@ def _stage_current_render_captions(plan: dict, options: dict, captions_ass: Path
         "caption_placement": {"version": whole_story_intelligence.VERSION, "status": "DEFAULT", "groups": []},
     })
     # The caller owns a local plan copy; do not mutate a saved source plan or its nested captions.
-    plan["caption_render_policy"] = signature_captions_v21.VERSION
+    plan["caption_render_policy"] = metadata["render_policy"]
     plan["captions"] = {**(plan.get("captions") or {}), **metadata,
                         "mode": options.get("caption_mode"), "audio_mode": options.get("audio_mode"),
                         "language": options.get("caption_language"), "word_count": len(display_words)}
@@ -11357,17 +11370,19 @@ def _stage_current_render_captions(plan: dict, options: dict, captions_ass: Path
 
 
 def _signature_caption_roi(data: dict, timestamp: float, height: int) -> slice:
-    """Check pixels at the actual selected group band, not the legacy band."""
+    """Check pixels at the actual selected group band, not a fixed legacy band."""
     placement = data.get("caption_placement") or {}
     for row in placement.get("groups") or []:
         if not isinstance(row, dict):
             continue
         start, end = row.get("start"), row.get("end")
         if isinstance(start, (int, float)) and isinstance(end, (int, float)) and start <= timestamp < end:
-            center = row.get("center")
-            if center in (820, 1320):
-                return slice(max(0, int(height * (center - 135) / 1920)),
-                             min(height, int(height * (center + 135) / 1920)))
+            position = row.get("position")
+            center = position.get("y") if isinstance(position, dict) else row.get("center")
+            if isinstance(center, (int, float)) and 0 <= center <= 1920:
+                padding = 190 if str(data.get("render_policy") or "") == signature_captions_v3.VERSION else 135
+                return slice(max(0, int(height * (center - padding) / 1920)),
+                             min(height, int(height * (center + padding) / 1920)))
     return slice(int(height * 0.50), int(height * 0.64))
 
 
@@ -11382,14 +11397,16 @@ def _smart_story_caption_placement(video: Path, plan: dict, options: dict, ass: 
     try:
         original = ass.read_bytes()
         duration = float(plan.get("total_duration") or 0)
-        windows = signature_captions_v21.group_windows(data["words"], duration)
+        renderer = _story_signature_renderer(plan, options)
+        windows = renderer.group_windows(data["words"], duration)
     except (OSError, ValueError, TypeError, OverflowError):
         return None
     if not windows:
         return None
     count = min(24, len(windows))
     indices = sorted({round(i * (len(windows) - 1) / max(1, count - 1)) for i in range(count)})
-    positions, moved = {}, []
+    positions, moved, placement_rows = {}, [], []
+    last_v3_position = renderer.DEFAULT_POSITION if renderer is signature_captions_v3 else None
     samples = 0
     started = time.monotonic()
     cap = None
@@ -11426,17 +11443,35 @@ def _smart_story_caption_placement(video: Path, plan: dict, options: dict, ass: 
             if len(observed_frames) < 2:
                 continue
             samples += 1
-            previous = positions.get(window["index"] - 1, signature_captions_v21.Y)
-            center = whole_story_intelligence.caption_group_center(sampled_boxes, previous)
-            if center != signature_captions_v21.Y:
-                positions[window["index"]] = center
-                moved.append({**window, "center": center, "sample_frames": observed_frames,
-                              "sample_face_count": sum(map(len, sampled_boxes))})
-        if not positions:
+            if renderer is signature_captions_v3:
+                selected = renderer.choose_position(sampled_boxes, last_v3_position)
+                changed = selected != last_v3_position
+                last_v3_position = selected
+                positions[window["index"]] = selected
+                placement_rows.append({**window, "position": selected, "center": selected["y"],
+                                      "changed": changed, "sample_frames": observed_frames,
+                                      "sample_face_count": sum(map(len, sampled_boxes))})
+                if changed:
+                    moved.append(placement_rows[-1])
+            else:
+                previous = positions.get(window["index"] - 1, signature_captions_v21.Y)
+                center = whole_story_intelligence.caption_group_center(sampled_boxes, previous)
+                if center != signature_captions_v21.Y:
+                    positions[window["index"]] = center
+                    moved.append({**window, "center": center, "sample_frames": observed_frames,
+                                  "sample_face_count": sum(map(len, sampled_boxes))})
+        if not positions or (renderer is signature_captions_v3 and not moved):
             return None
+        if renderer is signature_captions_v3:
+            # Carry the last evidence-backed choice through unsampled groups;
+            # otherwise a sparse sampling pass would snap back to the default.
+            stable = renderer.DEFAULT_POSITION
+            for window in windows:
+                stable = positions.get(window["index"], stable)
+                positions[window["index"]] = stable
         from . import render as caption_render
-        font = caption_render._Font.get(signature_captions_v21.FONT)
-        new_ass = signature_captions_v21.build_ass(data["words"], duration, font.hook_width, positions=positions).encode("utf-8")
+        font = caption_render._Font.get(renderer.FONT)
+        new_ass = renderer.build_ass(data["words"], duration, font.hook_width, positions=positions).encode("utf-8")
         if new_ass.count(b"Dialogue: ") != original.count(b"Dialogue: "):
             return None
     except Exception as exc:  # noqa: BLE001 - optional placement must not stop rendering
@@ -11449,7 +11484,9 @@ def _smart_story_caption_placement(video: Path, plan: dict, options: dict, ass: 
     updated = {**data, "ass_sha256": hashlib.sha256(new_ass).hexdigest(),
                "caption_placement": {"version": whole_story_intelligence.VERSION,
                                      "status": "MULTI_SAMPLE_PREFERENCE", "group_count": len(windows),
-                                     "sampled_group_count": samples, "groups": moved,
+                                     "sampled_group_count": samples,
+                                     "groups": placement_rows if renderer is signature_captions_v3 else moved,
+                                     "moved_groups": moved,
                                      "artistic_acceptance": "NOT_RUN"}}
     try:
         ass.write_bytes(new_ass)
@@ -16019,7 +16056,7 @@ def quality_gate(plan: dict, output: Path, captions_timeline: Path | None = None
         isinstance(caption_data, dict) and caption_data.get("words") and cinematic_contract.ass_dialogue_count(captions_ass))
     if staged_signature and not captions_disabled:
         checks["caption_artifacts"] = bool(checks["caption_artifacts"] and has_ass and
-            staged_data.get("render_policy") == signature_captions_v21.VERSION and
+            staged_data.get("render_policy") == _caption_render_metadata(plan, options)["render_policy"] and
             hashlib.sha256(captions_ass.read_bytes()).hexdigest() == staged_data.get("ass_sha256"))
     render_contract = _json_read(output.parent / "render-contract.json", {}) if output else {}
     crop_rows = render_contract.get("crop_diagnostics") if isinstance(render_contract, dict) else None

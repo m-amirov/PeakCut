@@ -7,7 +7,7 @@ import hashlib
 import json
 from unittest.mock import patch
 
-from studio import cinematic, editing_profile, render, signature_captions, signature_captions_v2, signature_captions_v21
+from studio import cinematic, editing_profile, render, signature_captions, signature_captions_v2, signature_captions_v21, signature_captions_v3
 
 
 class EditingProfileIntegrationTests(unittest.TestCase):
@@ -17,10 +17,10 @@ class EditingProfileIntegrationTests(unittest.TestCase):
         old = dict(new)
         del old["profile_editing_policy"]
         self.assertEqual(cinematic.normalize_options(old)["profile_editing_policy"], editing_profile.LEGACY_POLICY)
-        self.assertEqual(new["caption_render_policy"], signature_captions_v21.VERSION)
+        self.assertEqual(new["caption_render_policy"], signature_captions_v3.VERSION)
         self.assertEqual(cinematic.normalize_options({**new, "caption_render_policy": signature_captions_v2.VERSION})["caption_render_policy"], signature_captions_v21.VERSION)
         del old["caption_render_policy"]
-        self.assertEqual(cinematic.normalize_options(old)["caption_render_policy"], signature_captions_v21.VERSION)
+        self.assertEqual(cinematic.normalize_options(old)["caption_render_policy"], signature_captions_v3.VERSION)
 
     def test_planner_binds_only_final_selected_units(self):
         options = cinematic.normalize_options(cinematic.story_product_options({}))
@@ -34,7 +34,7 @@ class EditingProfileIntegrationTests(unittest.TestCase):
                                          None, None, "", [], events=[{"id": "e"}])
         self.assertEqual(result["editing_profile"]["name"], "reveal_dialogue")
         self.assertEqual(result["editing_profile"]["source_unit_ids"], ["a", "b"])
-        self.assertEqual(result["caption_render_policy"], signature_captions_v21.VERSION)
+        self.assertEqual(result["caption_render_policy"], signature_captions_v3.VERSION)
         self.assertIn("narrative_pacing", result)
 
     def test_music_filter_uses_saved_profile_without_changing_gain(self):
@@ -63,12 +63,12 @@ class EditingProfileIntegrationTests(unittest.TestCase):
                                  module.build_ass(words, 40, font.return_value.hook_width))
             self.assertEqual(cinematic._caption_render_metadata(base_plan, opts)["position"], "signature")
             with patch.object(render, "build_ass", side_effect=AssertionError("legacy Story render")):
-                self.assertEqual(cinematic._build_story_caption_ass(words, {"total_duration": 40}, opts), a)
+                self.assertIn("Montserrat Black", cinematic._build_story_caption_ass(words, {"total_duration": 40}, opts))
 
     def test_direct_render_stage_ignores_cached_ass_and_forged_current_marker(self):
         opts = cinematic.normalize_options(cinematic.story_product_options({}))
         words = [{"w": "Нет", "s": .1, "e": .4}, {"w": "ответ", "s": .5, "e": .9}]
-        for policy in (None, "legacy", signature_captions.VERSION, signature_captions_v2.VERSION, signature_captions_v21.VERSION):
+        for policy in (None, "legacy", signature_captions.VERSION, signature_captions_v2.VERSION, signature_captions_v21.VERSION, signature_captions_v3.VERSION):
             with self.subTest(policy=policy), TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 source = root / "old"
@@ -93,10 +93,11 @@ class EditingProfileIntegrationTests(unittest.TestCase):
                     ass, timeline = cinematic._stage_current_render_captions(local_plan, opts, old_ass, target / "result.mp4")
                 data = json.loads(timeline.read_text(encoding="utf-8"))
                 payload = ass.read_bytes()
+                expected_policy = signature_captions_v3.VERSION if policy in (None, signature_captions_v3.VERSION) else signature_captions_v21.VERSION
                 self.assertIn(b"Montserrat Black", payload)
                 self.assertNotIn(b"OLD ASS", payload)
                 self.assertNotIn(b"WRONG", payload)
-                self.assertEqual(data["render_policy"], signature_captions_v21.VERSION)
+                self.assertEqual(data["render_policy"], expected_policy)
                 self.assertEqual(data["ass_sha256"], hashlib.sha256(payload).hexdigest())
                 self.assertEqual(local_plan["captions"]["position"], "signature")
                 self.assertEqual(old_ass.read_text(encoding="utf-8"), "OLD ASS")

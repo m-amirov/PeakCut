@@ -138,5 +138,30 @@ class StoryArcTests(unittest.TestCase):
         self.assertEqual(result["failure_reason"], "no_supported_expansion")
 
 
+    def test_preceding_context_expands_short_seed_and_preferred_review_survives(self):
+        catalog = build_catalog([
+            moment("context", 10., 32.), moment("seed", 100., 105.),
+            moment("payoff", 1000., 1005.), moment("other1", 2000., 2020.),
+            moment("other2", 3000., 3020.)], source_sha256=SOURCE, source_duration=4000.)
+        review = self.bound_review(catalog, link("context", "seed", score=65),
+                                   link("seed", "payoff", score=65),
+                                   link("other1", "other2", score=99))
+        result = plan_hierarchical_arcs(catalog, review, limit=1, disjoint=False,
+                                        preferred_sequences=[["context", "seed", "payoff"]])
+        self.assertEqual(result["arcs"][0]["moment_ids"], ["context", "seed", "payoff"])
+        seed = next(row for row in result["expansion_attempts"]
+                    if row["seed_moment_ids"] == ["seed", "payoff"])
+        self.assertEqual(seed["status"], "PASS")
+        self.assertEqual(seed["duration_variants"], [32.])
+
+    def test_hierarchical_rejects_unhashable_ids_and_overlong_direct_pair(self):
+        catalog = build_catalog([moment("a", 10., 35.), moment("b", 100., 125.)],
+                                source_sha256=SOURCE, source_duration=200.)
+        review = self.bound_review(catalog, link("a", "b"), {**link("a", "b"), "from": []})
+        result = plan_hierarchical_arcs(catalog, review, maximum=40.)
+        self.assertEqual(result["arcs"], [])
+        self.assertEqual(result["diagnostics"]["rejected_links"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()

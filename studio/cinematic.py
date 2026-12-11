@@ -26,7 +26,7 @@ import numpy as np
 import soundfile as sf
 
 from . import ai_budget, audience_discovery, config, ctx, load, media, story_ranking, editing_profile, signature_captions, visual_editing, visual_finishing, music_payoff
-from . import narrative_pacing, signature_captions_v2, signature_captions_v21, signature_captions_v3, publishing_intelligence, viral_scene_intelligence, whole_story_intelligence, story_arc_integration
+from . import narrative_pacing, signature_captions_v2, signature_captions_v21, signature_captions_v3, publishing_intelligence, viral_scene_intelligence, whole_story_intelligence, story_arc_integration, story_arc_retrieval
 from . import (cinematic_contract, cinematic_stage6c, cinematic_stage6d, cinematic_stage6e,
                cinematic_ai, cinematic_audio, cinematic_recovery, cinematic_stage6f, cinematic_finishing,
                cinematic_active_speaker, speech_activity, speech_index, speech_vad, light_uniquization, caption_display)
@@ -3511,8 +3511,9 @@ def _story_atomic_dialogue_blocks(blocks: list[dict], scenes: list[dict]) -> lis
 
 
 def _story_safe_gap_blocks(source: Path | None, source_info: dict | None, scenes: list[dict],
-                           selected_blocks: list[dict], all_blocks: list[dict], options: dict) -> list[dict]:
-    """Create optional blocks only for measured pauses between atomic units."""
+                           selected_blocks: list[dict], all_blocks: list[dict], options: dict,
+                           allowed_source_ranges=None) -> list[dict]:
+    """Create optional blocks only for measured pauses inside the selected source scope."""
     if not source or not isinstance(source_info, dict):
         return []
     ordered = sorted((row for row in selected_blocks or [] if row.get("dialogue_units")),
@@ -3534,6 +3535,7 @@ def _story_safe_gap_blocks(source: Path | None, source_info: dict | None, scenes
         if right > left + 1.0 / FPS:
             gaps.append((left, right))
     output = []
+    gaps = story_arc_retrieval.restrict_gaps(gaps, allowed_source_ranges)
     for gap_index, (gap_left, gap_right) in enumerate(gaps):
         for scene in scene_rows:
             scene_left = max(gap_left, float(scene.get("start") or gap_left))
@@ -6371,6 +6373,18 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
             if valid_story_arc:
                 story_arc_report = {**story_arc_report, "method": "story_arc_intelligence_v1_rebound"}
                 candidate_pool = [(story_arc_rows, story_arc_report)]
+                # Light Uniquization must not turn a valid 30-second source
+                # arc into an underlength output requiring unreviewed padding.
+                if (story_arc_retrieval.source_duration_for_report(story_arc_report) /
+                        story_playback_speed < minimum_duration):
+                    story_playback_speed = 1.0
+                    story_source_target_duration = duration
+        exact_story_selected = bool(candidate_pool and candidate_pool[0][1].get("story_first"))
+        if (options.get("story_arc_mode") == "story_first" and
+                options.get("story_arc_require_candidate") is True and not exact_story_selected):
+            raise InsufficientSuitableFootage(
+                "Strict Story First pilot has no revalidated source-bound arc.",
+                diagnostics={"reason": "story_arc_candidate_unavailable"})
         # A local Story solver must retain every selected complete dialogue
         # unit.  Prefer candidate windows whose canonical speech already fits
         # inside the requested duration; an overlong window cannot become
@@ -6378,11 +6392,11 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
         # frame search of later source-bound stories.
         fitting_pool = ([candidate for candidate in candidate_pool
                          if float(candidate[1].get("speech_seconds") or 0) <= story_source_target_duration + (1.0 / FPS) and
-                         float(candidate[1].get("source_span_seconds") or 0) >= story_source_target_duration - (1.0 / FPS)]
+                         story_arc_retrieval.source_duration_for_report(candidate[1]) >= story_source_target_duration - (1.0 / FPS)]
                         if not adaptive_story else
                         [candidate for candidate in candidate_pool
                          if minimum_duration * story_playback_speed - (1.0 / FPS) <=
-                         float(candidate[1].get("source_span_seconds") or 0) <=
+                         story_arc_retrieval.source_duration_for_report(candidate[1]) <=
                          maximum_duration * story_playback_speed + (1.0 / FPS)])
         if len(fitting_pool) >= max(1, int(options.get("batch_total") or 1)):
             candidate_pool = fitting_pool
@@ -6426,7 +6440,7 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
                 ],
             })
         saved_block_ids = [str(value) for value in (options.get("_saved_story_block_ids") or []) if value]
-        if saved_block_ids:
+        if saved_block_ids and not exact_story_selected:
             owner_by_event = _semantic_block_by_event(semantic_blocks)
             block_by_id = {str(block.get("id") or ""): block for block in semantic_blocks
                            if isinstance(block, dict) and block.get("id")}
@@ -6600,7 +6614,7 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
         else:
             arc, conversation_report = conversation_candidates[0]
             if adaptive_story:
-                natural_source_span = float(conversation_report.get("source_span_seconds") or 0)
+                natural_source_span = story_arc_retrieval.source_duration_for_report(conversation_report)
                 if natural_source_span <= 0:
                     raise InsufficientSuitableFootage(
                         "Adaptive Cinematic Story selected a conversation without a measurable source span.",
@@ -6621,7 +6635,8 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
                     diagnostics={"conversation_search": conversation_report})
             semantic_blocks = _story_atomic_dialogue_blocks(source_bound_blocks, scenes)
             semantic_blocks.extend(_story_safe_gap_blocks(
-                source, source_info, scenes, semantic_blocks, story_semantic_source_blocks, options))
+                source, source_info, scenes, semantic_blocks, story_semantic_source_blocks, options,
+                allowed_source_ranges=story_arc_retrieval.selected_ranges(conversation_report)))
             if not semantic_blocks:
                 raise InsufficientSuitableFootage(
                     "Cinematic Story local conversation search found no complete source-bound dialogue units.",
@@ -7058,9 +7073,10 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
                     continue
                 alternative_blocks = _story_atomic_dialogue_blocks(alternative_blocks, scenes)
                 alternative_blocks.extend(_story_safe_gap_blocks(
-                    source, source_info, scenes, alternative_blocks, story_semantic_source_blocks, options))
+                    source, source_info, scenes, alternative_blocks, story_semantic_source_blocks, options,
+                    allowed_source_ranges=story_arc_retrieval.selected_ranges(alternative_report)))
                 if adaptive_story:
-                    natural_source_span = float(alternative_report.get("source_span_seconds") or 0)
+                    natural_source_span = story_arc_retrieval.source_duration_for_report(alternative_report)
                     if natural_source_span <= 0:
                         continue
                     preferred_frames = int(round((natural_source_span / story_playback_speed) * FPS))

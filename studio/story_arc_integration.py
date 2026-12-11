@@ -16,7 +16,7 @@ from collections import defaultdict
 from copy import deepcopy
 from pathlib import Path
 
-from . import movie_story_graph, story_arc_intelligence, story_arc_review
+from . import movie_story_graph, story_arc_intelligence, story_arc_review, story_arc_expansion
 
 VERSION = "story-arc-integration-v1.1.1"
 DEDICATED_DISCOVERY_VERSION = "story-arc-discovery-transport-v1.2.1"
@@ -183,6 +183,93 @@ def _encode_dedicated_contract(graph, base, *, max_links=24):
         "schema": story_first_response_schema(max_links=max_links),
         "prompt_instruction": "dedicated_story_first_discovery_v1.2.1",
     }
+
+
+def targeted_expansion_contract(graph, initial_contract, validation, *, max_packets=2,
+                                max_moments=8, max_bytes=9000, max_total_bytes=18000):
+    """One bounded fresh review round. No previous semantic edge is inherited."""
+    if (initial_contract.get("graph_digest") != graph.get("graph_digest") or
+            not validation.get("retrieval_hypotheses")):
+        return None
+    rows = {m["id"]: {**m, **graph["evidence"][m["id"]]}
+            for m in graph["catalog"]["moments"]}
+    seen = {row["id"] for packet in initial_contract["packets"]["packets"]
+            for row in packet["payload"]["moments"]}
+    paths = story_arc_expansion.seed_paths(list(rows.values()), validation["retrieval_hypotheses"])
+    packets, capacity, concepts, covered = [], {}, [], set()
+    total_bytes = 0
+    for seed in paths:
+        if len(packets) >= max_packets:
+            break
+        concept = {"concept_id": "expand-" + story_arc_intelligence._digest(list(seed))[:16],
+                   "hypothesis": "Find distant setup, development or payoff for an unconfirmed short chain.",
+                   "retrieval_origin": "targeted_expansion", "semantic_proof": "NOT_PROVIDED"}
+        schema = movie_story_graph._schema(24)
+
+        def packet_for(ids):
+            payload = {"stage": "targeted_expansion", "concept_id": concept["concept_id"],
+                       "concept": concept, "graph_digest": graph["graph_digest"],
+                       "moments": [rows[mid] for mid in ids]}
+            payload["request_id"] = "links-" + story_arc_intelligence._digest([payload, schema])[:24]
+            packet = {"payload": payload, "schema": schema, "concept_id": concept["concept_id"],
+                      "complete_dialogue_rows": True}
+            return packet, movie_story_graph._json_bytes(packet)
+
+        def fits(ids):
+            _, size = packet_for(ids)
+            return size <= max_bytes and total_bytes + size <= max_total_bytes
+
+        ids = story_arc_expansion.expand_seed(list(rows.values()), seed, seen | covered,
+                                               fits=fits, max_moments=max_moments)
+        if not ids:
+            continue
+        packet, size = packet_for(ids)
+        request_id = packet["payload"]["request_id"]
+        packets.append(packet)
+        concepts.append(concept)
+        covered.update(ids)
+        total_bytes += size
+        capacity[request_id] = {"witness_moment_ids": ids,
+            "witness_duration_seconds": round(story_arc_expansion.duration([rows[mid] for mid in ids]), 6),
+            "duration_capable": True, "distinct_event_count": len(ids),
+            "seed_moment_ids": list(seed), "new_moment_ids": [mid for mid in ids if mid not in seen],
+            "semantic_status": "UNCONFIRMED"}
+    if not packets:
+        return None
+    envelope = {"version": "targeted-expansion-v1", "graph_digest": graph["graph_digest"],
+                "packets": packets, "packet_capacity": capacity,
+                "covered_moment_count": len(covered), "total_moment_count": len(rows),
+                "uncovered_moment_ids": sorted(set(rows) - covered), "detail_packet_bytes": total_bytes,
+                "packet_limit_reached": len(packets) >= max_packets}
+    base = {"packets": envelope, "concepts": concepts, **{
+        k: envelope[k] for k in ("covered_moment_count", "total_moment_count", "uncovered_moment_ids")}}
+    contract = _encode_dedicated_contract(graph, base)
+    contract["expansion"] = True
+    contract["parent_alias_table_digest"] = initial_contract["alias_table_digest"]
+    for packet in contract["transport_packets"]:
+        info = capacity[packet["request_id"]]
+        aliases = contract["alias_table"]["moments"]
+        packet["seed_aliases"] = [alias for alias, row in aliases.items()
+            if row["packet_request_id"] == packet["request_id"] and row["id"] in info["seed_moment_ids"]]
+        packet["new_aliases"] = [alias for alias, row in aliases.items()
+            if row["packet_request_id"] == packet["request_id"] and row["id"] in info["new_moment_ids"]]
+    return contract
+
+
+def filter_targeted_expansion_candidates(contract, result):
+    """Only call it expansion if a freshly reviewed arc actually expands a seed."""
+    if not contract.get("expansion"):
+        return result
+    accepted = []
+    for row in result.get("selected") or []:
+        ids = set(row.get("moment_ids") or [])
+        if any(ids & set(info["seed_moment_ids"]) and ids & set(info["new_moment_ids"])
+               for info in contract["packet_capacity"].values()):
+            accepted.append(row)
+    if accepted:
+        return {**result, "selected": accepted, "expansion_status": "FRESH_LINKS_ACCEPTED"}
+    return {**result, "selected": [], "status": "NO_CANDIDATE",
+            "failure_reason": "no_supported_targeted_expansion", "expansion_status": "NO_SUPPORTED_EXPANSION"}
 
 
 def dedicated_discovery_prompt(contract: dict | None, *, minimum: float = 30., maximum: float = 60.) -> str:

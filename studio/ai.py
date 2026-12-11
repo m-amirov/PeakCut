@@ -392,7 +392,8 @@ def _fail(r, model):
     text = _redact_provider_text(getattr(r, "text", ""))
     headers = getattr(r, "headers", {}) or {}
     request_id = headers.get("x-request-id") or headers.get("request-id")
-    _set_last_usage(error_kind="http_error", error_type="HTTPStatusError", http_status=int(r.status_code),
+    failure_kind = _provider_http_failure_kind(int(r.status_code), text)
+    _set_last_usage(error_kind=failure_kind, error_type="HTTPStatusError", http_status=int(r.status_code),
                     provider_request_id=request_id, raw_response_text=text[:60000],
                     raw_response_sha256=hashlib.sha256(text.encode("utf-8")).hexdigest(),
                     error_message=text[:2000])
@@ -400,8 +401,19 @@ def _fail(r, model):
     metadata = last_usage()
     raise AIError(f"HTTP {r.status_code} {text[:300]}", wait=asked_wait(r) if limited else None,
                   daily=limited and bool(re.search(r"PerDay|per day|daily", r.text or "", re.I)),
-                  status_code=r.status_code, error_kind="http_error", error_type="HTTPStatusError",
+                  status_code=r.status_code, error_kind=failure_kind, error_type="HTTPStatusError",
                   provider_metadata=metadata)
+
+
+def _provider_http_failure_kind(status_code: int, text: str) -> str:
+    """Classify structured-output incompatibility without hiding raw provider text."""
+    low = str(text or "").lower()
+    if int(status_code or 0) == 400 and (
+            "too many states for serving" in low or
+            ("constraint" in low and "schema" in low) or
+            "structured output" in low and "invalid_argument" in low):
+        return "PROVIDER_STRUCTURED_OUTPUT_INCOMPATIBILITY"
+    return "http_error"
 
 
 def _redact_provider_text(value) -> str:

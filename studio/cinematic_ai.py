@@ -206,11 +206,15 @@ def ask_with_budget(job: dict, options: dict, prompt: str, *, purpose: str,
                                           provider=provider_name)
     if estimated_cost_usd is not None:
         estimate["max_expected_usd"] = float(estimated_cost_usd)
-    schema_json = json.dumps(schema or {}, ensure_ascii=False, sort_keys=True)
+    schema_json = json.dumps(schema or {}, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     transport = {"mode": str(structured_mode or "auto"), "schema_bytes": len(schema_json.encode("utf-8")),
                  "schema_sha256": hashlib.sha256(json.dumps(schema or {}, ensure_ascii=False,
                                                               sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()}
     transport.update({"provider": provider_name, "base_url": provider_base_url,
+                      "adapter": "json_object" if str(structured_mode or "auto") == "json_object" else "structured_or_prompt_json",
+                      "response_format": ({"type": "json_object"} if str(structured_mode or "auto") == "json_object" else
+                                          {"type": "json_schema", "strict": True} if str(structured_mode or "auto") == "json_schema" else
+                                          {"type": "auto"}),
                       "estimator": "ai_budget.measure_transport_request"})
     for field in ("transport_text_bytes", "transport_text_tokens", "serialized_request_bytes",
                   "serialized_request_sha256", "image_bytes", "image_base64_bytes",

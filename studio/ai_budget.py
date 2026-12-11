@@ -195,6 +195,9 @@ def measure_transport_request(prompt: str, schema: dict | None = None, *, images
     audio_bytes = len(audio_row[0]) if audio_row else 0
     return {
         "provider": provider, "model": str(model), "structured_mode": mode,
+        "response_format": ({"type": "json_object"} if mode == "json_object" else
+                            {"type": "json_schema", "strict": True} if effective_schema else
+                            {"type": "prompt_json"}),
         "prompt_bytes": len(str(prompt or "").encode("utf-8")),
         "transport_text_bytes": len(measured_text.encode("utf-8")),
         "transport_text_tokens": estimate_text_tokens(measured_text),

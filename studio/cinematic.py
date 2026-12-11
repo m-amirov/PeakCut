@@ -13704,7 +13704,7 @@ def _seed_source_analysis_cache(job: dict) -> dict | None:
 
 
 def _director_budget_plan(job: dict, options: dict, package: dict | None = None,
-                          request_previews: dict | None = None) -> dict:
+                          request_previews: dict | None = None, stages=None) -> dict:
     """Estimate both stages from their real request shape, never an empty package.
 
     ``request_previews`` is used by the live path before the first provider
@@ -13712,6 +13712,9 @@ def _director_budget_plan(job: dict, options: dict, package: dict | None = None,
     are read by ``_director_budget_report``.
     """
     configured_retries = max(1, min(3, int(options.get("director_retry_attempts") or 3)))
+    requested_stages = tuple(stages or ("discovery", "director"))
+    if any(stage not in {"discovery", "director"} for stage in requested_stages):
+        raise ValueError("unsupported_budget_plan_stage")
     requests = {}
     previews = request_previews if isinstance(request_previews, dict) else {}
     stage_defaults = {
@@ -13721,6 +13724,8 @@ def _director_budget_plan(job: dict, options: dict, package: dict | None = None,
     reuse_discovery = bool(options.get("_director_retry_only") or options.get("_shared_discovery_reused"))
     for key, model_key, purpose in (("discovery", "discovery_model", "Cinematic semantic montage"),
                                     ("director", "director_model", "Cinematic final semantic plan")):
+        if key not in requested_stages:
+            continue
         stage_limit_key, stage_input_limit = stage_defaults[key]
         output_limit = int(options.get(stage_limit_key) or options.get("ai_output_token_limit") or 2048)
         if key == "discovery" and reuse_discovery:
@@ -13764,17 +13769,19 @@ def _director_budget_plan(job: dict, options: dict, package: dict | None = None,
         requests[key] = ai_budget.estimate_request(model, text, output_limit, image_count=0, audio_count=0,
                                                    retry_attempts=1, max_input_tokens=stage_input_limit)
         requests[key]["attempt_policy"] = "one_initial_attempt; retry reserved separately"
-    required = [key for key in ("discovery", "director") if requests.get(key, {}).get("status") != "REUSED"]
+    required = [key for key in requested_stages if requests.get(key, {}).get("status") != "REUSED"]
     total = sum(float(requests[key].get("max_expected_usd") or 0) for key in required) if all(
         requests.get(key, {}).get("status") == "AVAILABLE" for key in required) else None
     return {"status": "AVAILABLE" if total is not None else "NOT_AVAILABLE",
             "requests": requests, "configured_retry_attempts": configured_retries,
             "initial_attempts_per_request": 1, "retry_reservation": "separate_on_explicit_retry",
-            "reused_stages": [key for key in ("discovery", "director") if requests.get(key, {}).get("status") == "REUSED"],
+            "reused_stages": [key for key in requested_stages if requests.get(key, {}).get("status") == "REUSED"],
             "output_token_limits": {key: int((requests.get(key) or {}).get("output_tokens") or
                                                int(options.get(stage_defaults[key][0]) or options.get("ai_output_token_limit") or 2048))
-                                     for key in ("discovery", "director")},
-            "text_input_limits": {"discovery": AI_DISCOVERY_MAX_TEXT_TOKENS, "director": AI_DIRECTOR_MAX_TEXT_TOKENS},
+                                     for key in requested_stages},
+            "planned_stages": list(requested_stages),
+            "text_input_limits": {key: AI_DISCOVERY_MAX_TEXT_TOKENS if key == "discovery" else AI_DIRECTOR_MAX_TEXT_TOKENS
+                                   for key in requested_stages},
             "max_expected_cost_usd": round(total, 8) if total is not None else None,
             "proposal_max_usd": round((float(options.get("director_budget_usd") or 0)
                                         if float(options.get("director_budget_usd") or 0) > 0 or
@@ -15097,6 +15104,168 @@ def _story_arc_frame_refs(job_dir: Path, events: list[dict]) -> list[dict]:
     return refs
 
 
+def _story_first_transport_capability() -> dict:
+    """Describe the active adapter for the small Story First object contract."""
+    from . import ai as ai_layer
+    provider_name = str(ai_layer.provider() or "").strip().lower()
+    provider_spec = ai_layer.PROVIDERS.get(provider_name) or ()
+    adapter = str(provider_spec[2] if len(provider_spec) > 2 else "").strip().lower()
+    endpoint = str(ai_layer.base_url() or "").strip()
+    if not endpoint:
+        return {"status": "BLOCKED", "reason": "provider_endpoint_unavailable",
+                "provider": provider_name, "adapter": adapter, "base_url": endpoint,
+                "response_format": {"type": "json_object"}}
+    if adapter not in {"openai", "gemini"}:
+        return {"status": "BLOCKED", "reason": "json_object_transport_unsupported",
+                "provider": provider_name, "adapter": adapter, "base_url": endpoint,
+                "response_format": {"type": "json_object"}}
+    return {"status": "PASS", "provider": provider_name, "adapter": adapter,
+            "base_url": endpoint, "response_format": {"type": "json_object"}}
+
+
+def _story_first_discovery_payload(graph_payload: dict, options: dict) -> dict:
+    """Build the exact no-legacy Discovery request and its source binding."""
+    graph = graph_payload.get("graph") if isinstance(graph_payload, dict) else None
+    transport = _story_first_transport_capability()
+    if not isinstance(graph, dict):
+        return {"status": "BLOCKED", "reason": "story_graph_unavailable", "transport": transport}
+    contract = story_arc_integration.dedicated_discovery_contract(
+        graph, max_packets=6, max_moments=5, max_bytes=5500,
+        max_total_bytes=30000, max_links=24)
+    prompt = story_arc_integration.dedicated_discovery_prompt(
+        contract, minimum=STORY_MIN_DURATION_SECONDS, maximum=STORY_MAX_DURATION_SECONDS)
+    packets = contract.get("transport_packets") if isinstance(contract, dict) else None
+    if not isinstance(packets, list) or not packets:
+        return {"status": "BLOCKED", "reason": "story_link_contract_unavailable",
+                "transport": transport, "contract": contract}
+    if not prompt:
+        return {"status": "BLOCKED", "reason": "specialized_story_first_instruction_missing",
+                "transport": transport, "contract": contract}
+    packet_event_ids = list(dict.fromkeys(
+        str(row.get("event_id")) for row in
+        ((contract.get("alias_table") or {}).get("moments") or {}).values()
+        if isinstance(row, dict) and row.get("event_id")))
+    return {"status": "PASS", "contract": contract, "prompt": prompt,
+            "schema": contract.get("schema") or {}, "images": [],
+            "transport": transport,
+            "candidate_event_ids": packet_event_ids}
+
+
+def _story_first_discovery_request(job: dict, options: dict, graph_payload: dict,
+                                   request: dict, cancel=None) -> dict:
+    """Run only the dedicated Story First Discovery call after all gates pass."""
+    if request.get("status") != "PASS":
+        return {"status": "BLOCKED", "calls": 0, "new_paid_ai_calls": 0,
+                "new_paid_ai_calls_usd": 0.0, "failure_kind": request.get("reason"),
+                "director_response_status": "STORY_FIRST_PRECONDITION_FAILED",
+                "story_first_transport": request.get("transport") or {},
+                "story_first_contract": request.get("contract") or {},
+                "error": request.get("reason") or "Story First Discovery precondition failed."}
+    from . import ai as ai_layer
+    primary_model = options.get("discovery_model") or options.get("ai_model") or DEFAULT_OPTIONS["discovery_model"]
+    prompt, schema, images = request["prompt"], request["schema"], request.get("images") or []
+    preflight = _director_budget_plan(
+        job, options, stages=("discovery",),
+        request_previews={"discovery": {
+            "model": primary_model, "prompt": prompt, "images": images,
+            "output_token_limit": options.get("ai_discovery_output_token_limit"),
+            "max_input_tokens": AI_DISCOVERY_MAX_TEXT_TOKENS,
+            "structured_mode": "json_object", "schema": schema}})
+    allowed, reason, remaining = _director_budget_preflight(job, options, preflight)
+    budget_preflight = {**preflight, "remaining_usd": remaining,
+                        "request_contract": {
+                            "graph_digest": request["contract"].get("graph_digest"),
+                            "packet_scope_digest": request["contract"].get("packet_scope_digest"),
+                            "alias_table_digest": request["contract"].get("alias_table_digest"),
+                        }}
+    job["_story_first_discovery_preflight"] = budget_preflight
+    if not allowed:
+        failure_kind = _ai_request_failure_kind(preflight)
+        return {"status": "BLOCKED", "calls": 0, "new_paid_ai_calls": 0,
+                "new_paid_ai_calls_usd": 0.0, "failure_kind": failure_kind,
+                "director_response_status": "STORY_FIRST_BUDGET_BLOCKED",
+                "budget_preflight": {**budget_preflight, "failure_kind": failure_kind},
+                "story_first_transport": request["transport"],
+                "story_first_contract": request["contract"], "error": reason}
+    if cancel and cancel():
+        raise Cancelled()
+    audit = {}
+    try:
+        answer, model, spent = _ask_ai_with_budget(
+            job, options, prompt, schema=schema,
+            purpose="Cinematic Story First Discovery", timeout=45, cheap=True,
+            images=images, audit=audit, model=primary_model,
+            output_token_limit=int(options.get("ai_discovery_output_token_limit") or 1024),
+            max_input_tokens=AI_DISCOVERY_MAX_TEXT_TOKENS, structured_mode="json_object")
+    except Cancelled:
+        raise
+    except ai_budget.BudgetBlocked as exc:
+        return {"status": "BLOCKED", "model": primary_model, "calls": 0,
+                "tokens": 0, "spent": 0.0, "new_paid_ai_calls": 0,
+                "new_paid_ai_calls_usd": 0.0, "failure_kind": "BUDGET_BLOCKED",
+                "director_response_status": "BUDGET_BLOCKED", "error": str(exc)[:240],
+                "provider_usage": dict(audit), "audit": audit,
+                "budget_preflight": budget_preflight,
+                "story_first_transport": request["transport"],
+                "story_first_contract": request["contract"]}
+    except Exception as exc:  # noqa: BLE001 - preserve provider and ledger evidence
+        provider_usage = dict(audit)
+        try:
+            provider_usage.update(ai_layer.last_usage())
+        except AttributeError:
+            pass
+        failure_kind = (getattr(exc, "error_kind", None) or provider_usage.get("error_kind") or
+                        ("PROVIDER_ERROR" if getattr(exc, "status_code", None) else "REQUEST_ERROR"))
+        return {"status": "BLOCKED", "model": primary_model, "calls": 1,
+                "tokens": 0, "spent": 0.0, "new_paid_ai_calls": 1,
+                "new_paid_ai_calls_usd": provider_usage.get("provider_cost_usd"),
+                "failure_kind": failure_kind, "director_response_status": "REQUEST_FAILED",
+                "error": str(exc)[:240], "http_status": getattr(exc, "status_code", None),
+                "provider_usage": provider_usage, "audit": audit,
+                "budget_preflight": budget_preflight,
+                "story_first_transport": request["transport"],
+                "story_first_contract": request["contract"]}
+    validation = story_arc_integration.validate_story_first_response(request["contract"], answer)
+    provider_usage = {key: audit.get(key) for key in (
+        "input_tokens", "output_tokens", "tokens", "provider_cost_usd", "provider_request_id",
+        "provider_name", "finish_reason", "reasoning_tokens", "structured_output_mode",
+        "raw_response_sha256", "raw_response_text", "error_kind", "error_message", "http_status")
+        if audit.get(key) is not None}
+    if validation.get("status") != "PASS":
+        return {"status": "BLOCKED", "model": model, "calls": 1, "tokens": spent,
+                "new_paid_ai_calls": 1, "new_paid_ai_calls_usd": provider_usage.get("provider_cost_usd"),
+                "failure_kind": "STORY_LINK_RESPONSE_VALIDATION",
+                "director_response_status": "RESPONSE_VALIDATION_FAILED",
+                "response_summary": validation, "answer": answer, "audit": audit,
+                "provider_usage": provider_usage, "budget_preflight": budget_preflight,
+                "story_first_transport": request["transport"],
+                "story_first_contract": request["contract"],
+                "error": "Story First Discovery response failed local alias and source validation."}
+    story_arc = story_arc_integration.plan_from_discovery(
+        graph_payload, request["contract"], validation["responses"],
+        excluded_intervals=options.get("batch_excluded_source_intervals") or [])
+    if story_arc.get("status") != "PASS" or not story_arc.get("selected"):
+        return {"status": "BLOCKED", "model": model, "calls": 1, "tokens": spent,
+                "new_paid_ai_calls": 1, "new_paid_ai_calls_usd": provider_usage.get("provider_cost_usd"),
+                "failure_kind": "STORY_ARC_CANDIDATE_UNAVAILABLE",
+                "director_response_status": "STORY_ARC_CANDIDATE_UNAVAILABLE",
+                "answer": answer, "response_summary": validation, "story_arc": story_arc,
+                "audit": audit, "provider_usage": provider_usage,
+                "budget_preflight": budget_preflight,
+                "story_first_transport": request["transport"],
+                "story_first_contract": request["contract"],
+                "error": "No source-bound Story First candidate was produced; Director was not called."}
+    return {"status": "available", "model": model, "calls": 1, "tokens": spent,
+            "spent": spent, "new_paid_ai_calls": 1,
+            "new_paid_ai_calls_usd": provider_usage.get("provider_cost_usd"),
+            "answer": answer, "response": answer, "validation": validation, "story_arc": story_arc,
+            "audit": audit, "provider_usage": provider_usage,
+            "budget_preflight": budget_preflight, "story_first_transport": request["transport"],
+            "story_first_contract": request["contract"],
+            "discovery_generation_status": _generation_status(audit.get("finish_reason")),
+            "candidate_event_ids": request.get("candidate_event_ids") or []}
+
+
 def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis: dict | None = None,
                     music: dict | None = None, dialogue: list[dict] | None = None, cancel=None) -> dict:
     primary_model = options.get("discovery_model") or options.get("ai_model") or "google/gemini-3.1-flash-lite"
@@ -15109,10 +15278,20 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
         _is_active_speaker_vertical_story(options) and
         isinstance(options.get("_active_speaker_semantic_blocks"), list)) else None
     semantic_blocks = semantic_blocks or cinematic_stage6d.build_semantic_blocks(events, scenes, dialogue or [])
+    story_first_mode = str(options.get("story_arc_mode") or "scene_first").lower() == "story_first"
     story_arc_graph = None
     story_arc_provenance = {"status": "NOT_REQUESTED"}
-    if str(options.get("story_arc_mode") or "scene_first").lower() == "story_first":
+    if story_first_mode:
         story_arc_provenance = _story_arc_full_source_provenance(job, options, semantic_blocks, scenes, events)
+        if story_arc_provenance.get("status") != "PASS":
+            return {"status": "BLOCKED", "model": director_model, "discovery_model": primary_model,
+                    "director_model": director_model, "calls": 0, "tokens": 0,
+                    "estimated_cost_usd": None, "semantic": True,
+                    "failure_kind": "STORY_FIRST_PRECONDITION_SPEECH_INDEX",
+                    "director_response_status": "STORY_FIRST_PRECONDITION_FAILED",
+                    "story_arc_provenance": story_arc_provenance,
+                    "new_paid_ai_calls": 0, "new_paid_ai_calls_usd": 0.0,
+                    "error": "Story First requires a source-bound full-source speech index before Discovery."}
         if story_arc_provenance.get("status") == "PASS":
             canonical_units = []
             seen_units = set()
@@ -15132,6 +15311,17 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                 visual_intervals=visual_inputs.get("visual_intervals") or [],
                 visual_observations=visual_inputs.get("visual_observations") or [],
                 frame_refs=_story_arc_frame_refs(job_dir, events), event_evidence=events)
+        if not isinstance(story_arc_graph, dict) or story_arc_graph.get("status") != "PASS" or not isinstance(
+                story_arc_graph.get("graph"), dict):
+            return {"status": "BLOCKED", "model": director_model, "discovery_model": primary_model,
+                    "director_model": director_model, "calls": 0, "tokens": 0,
+                    "estimated_cost_usd": None, "semantic": True,
+                    "failure_kind": "STORY_FIRST_GRAPH_UNAVAILABLE",
+                    "director_response_status": "STORY_FIRST_PRECONDITION_FAILED",
+                    "story_arc_provenance": story_arc_provenance,
+                    "story_arc_graph": story_arc_graph or {},
+                    "new_paid_ai_calls": 0, "new_paid_ai_calls_usd": 0.0,
+                    "error": "Story First requires an available source-bound story graph before Discovery."}
     target_character = str(options.get("target_character") or options.get("edit_focus_text") or "target character")[:160]
     if job.get("recovery_local_only"):
         # A local recovery may re-enter this function when the saved job was
@@ -15242,10 +15432,25 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                     "failure_kind": "LOCAL_CONVERSATION_NOT_READY",
                     "error": "No exact-duration connected conversation has passed the production planner; no AI request was made."}
     candidate_duration, candidate_bounds, _speed = _story_ai_candidate_search_args(options, semantic_blocks)
-    if options.get("product_profile") == STORY_PRODUCT_PROFILE and not _story_conversation_arc_candidates(
-            events, semantic_blocks, candidate_duration, limit=1, **candidate_bounds):
+    if (not story_first_mode and options.get("product_profile") == STORY_PRODUCT_PROFILE and
+            not _story_conversation_arc_candidates(
+            events, semantic_blocks, candidate_duration, limit=1, **candidate_bounds)):
         return {"status": "blocked", "calls": 0, "tokens": 0, "failure_kind": "NO_DIALOGUE_CONTEXT",
                 "error": "No complete source-bound conversation was found; no AI request was made."}
+    story_first_request = None
+    story_first_result = None
+    if story_first_mode:
+        story_first_request = _story_first_discovery_payload(story_arc_graph, options)
+        story_first_result = _story_first_discovery_request(
+            job, options, story_arc_graph, story_first_request, cancel=cancel)
+        if story_first_result.get("status") != "available":
+            return {**story_first_result, "model": story_first_result.get("model") or primary_model,
+                    "director_model": director_model, "semantic": True,
+                    "story_arc_provenance": story_arc_provenance,
+                    "story_arc_graph": story_arc_graph,
+                    "story_arc_contract": story_first_request.get("contract") or {},
+                    "discovery_candidate_event_ids": story_first_result.get("candidate_event_ids") or [],
+                    "paid_ai_calls": story_first_result.get("new_paid_ai_calls", 0)}
     discovery_options = (_batch_discovery_scope_options(options)
                          if int(options.get("batch_total") or 1) > 1 else options)
     payloads = _build_compact_ai_payloads(job, events, discovery_options, music_analysis, music,
@@ -15253,7 +15458,25 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                                           candidate_limit=AI_DISCOVERY_MAX_EVENTS,
                                           story_arc_graph=story_arc_graph)
     candidates = payloads["candidates"]
-    if not candidates:
+    if story_first_mode:
+        # This payload exists only to reuse the existing Director builder. The
+        # provider-facing Discovery request was already replaced above by the
+        # dedicated text-only Story First contract.
+        payloads["story_arc_contract"] = story_first_request["contract"]
+        payloads["discovery_prompt"] = story_first_request["prompt"]
+        payloads["discovery_schema"] = story_first_request["schema"]
+        payloads["discovery_images"] = []
+        payloads["discovery_rows"] = []
+        payloads["whole_stories"] = []
+        selected_moment_ids = {
+            str(moment_id) for arc in (story_first_result.get("story_arc", {}).get("selected") or [])
+            for moment_id in (arc.get("moment_ids") or []) if isinstance(arc, dict)}
+        selected_event_ids = {
+            str(moment.get("event_id")) for moment in
+            ((story_arc_graph.get("graph") or {}).get("catalog", {}).get("moments") or [])
+            if isinstance(moment, dict) and str(moment.get("id")) in selected_moment_ids and moment.get("event_id")}
+        candidates = [event for event in events if str(event.get("id")) in selected_event_ids]
+    if not story_first_mode and not candidates:
         return {"status": "blocked", "model": primary_model, "calls": 0,
                 "estimated_cost_usd": None, "semantic": False,
                 "failure_kind": "LOCAL_INPUT_VALIDATION", "director_response_status": "INPUT_VALIDATION_FAILED",
@@ -15262,7 +15485,7 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
         raise Cancelled()
     discovery_rows = payloads["discovery_rows"]
     discovery_images = payloads["discovery_images"]
-    if not discovery_images:
+    if not discovery_images and not story_first_mode:
         return {"status": "blocked", "model": primary_model, "calls": 0,
                 "estimated_cost_usd": None, "semantic": False,
                 "failure_kind": "LOCAL_INPUT_VALIDATION", "director_response_status": "INPUT_VALIDATION_FAILED",
@@ -15273,9 +15496,10 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
     discovery_schema = payloads["discovery_schema"]
     director_schema = brain.CINEMATIC_DIRECTOR_TRANSPORT_SCHEMA
     local_replay = bool(job.get("recovery_local_only"))
-    shared_discovery = (None if local_replay else
-                        _load_batch_discovery_shared(job, options, payloads, events))
-    if (not local_replay and not shared_discovery and payloads.get("whole_stories") and
+    shared_discovery = (story_first_result if story_first_mode else
+                        (None if local_replay else
+                         _load_batch_discovery_shared(job, options, payloads, events)))
+    if (not story_first_mode and not local_replay and not shared_discovery and payloads.get("whole_stories") and
             int(options.get("batch_index") or 0) > 0):
         # Child 0 may have selected the legacy transport to fit the budget.
         # Match its exact checkpoint; never issue a second Discovery request.
@@ -15303,7 +15527,7 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                 "director_response_status": "BATCH_DISCOVERY_PENDING",
                 "batch_discovery_preflight": shared_preflight or {},
                 "error": "Batch child is waiting for the validated source-wide Discovery response from child 0."}
-    if not local_replay:
+    if not local_replay and not story_first_mode:
         preflight = _director_budget_plan(
             job, options,
             request_previews={"discovery": {"model": primary_model, "prompt": prompt, "images": discovery_images,
@@ -15355,12 +15579,24 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                      "image_count": len(discovery_images), "status": "started"}]
         if shared_discovery:
             answer = shared_discovery.get("response")
-            model, spent = str(shared_discovery.get("model") or primary_model), 0
-            discovery_generation_status = str(shared_discovery.get("generation_status") or "COMPLETE")
-            audit.update(replayed=True, input_tokens=0, output_tokens=0, tokens=0,
-                         provider_cost_usd=0.0, shared_batch_discovery=True)
-            attempts[-1].update(status="reused", used_model=model, input_tokens=0, output_tokens=0,
-                                reused_from="batch-shared-discovery")
+            model = str(shared_discovery.get("model") or primary_model)
+            if story_first_mode:
+                spent = shared_discovery.get("spent", shared_discovery.get("tokens", 0))
+                audit.update(shared_discovery.get("audit") or {})
+                discovery_generation_status = str(shared_discovery.get("discovery_generation_status") or
+                                                  _generation_status(audit.get("finish_reason")))
+                attempts[-1].update(status="success", used_model=model,
+                                    input_tokens=audit.get("input_tokens", 0),
+                                    output_tokens=audit.get("output_tokens", 0),
+                                    generation_status=discovery_generation_status,
+                                    transport="dedicated_story_first_json_object")
+            else:
+                spent = 0
+                discovery_generation_status = str(shared_discovery.get("generation_status") or "COMPLETE")
+                audit.update(replayed=True, input_tokens=0, output_tokens=0, tokens=0,
+                             provider_cost_usd=0.0, shared_batch_discovery=True)
+                attempts[-1].update(status="reused", used_model=model, input_tokens=0, output_tokens=0,
+                                    reused_from="batch-shared-discovery")
         elif not local_replay and (options.get("semantic_director_only") or options.get("_director_retry_only")):
             # Reuse the existing Discovery/index result; this run may spend
             # its bounded AI allowance only on the new semantic Director.
@@ -15394,17 +15630,24 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                 raise
         if isinstance(answer, list):
             answer = {"concept": "", "recommendations": answer, "structure": []}
-        discovery_validation = _event_recommendation_validation(
-            {"status": "available", "recommendations": (answer or {}).get("recommendations")
-             if isinstance(answer, dict) else []}, events,
-            allowed_event_ids=[row["event_id"] for row in discovery_rows], max_items=14,
-            allow_legacy_source_id=False, require_reason=False)
-        recs = discovery_validation["recommendations"]
+        if story_first_mode:
+            discovery_validation = {"status": "PASS", "recommendations": {},
+                                    "partial_recommendations": [], "valid_recommendation_count": 0,
+                                    "errors": [], "contract": "dedicated_story_first_links"}
+            recs = {}
+        else:
+            discovery_validation = _event_recommendation_validation(
+                {"status": "available", "recommendations": (answer or {}).get("recommendations")
+                 if isinstance(answer, dict) else []}, events,
+                allowed_event_ids=[row["event_id"] for row in discovery_rows], max_items=14,
+                allow_legacy_source_id=False, require_reason=False)
+            recs = discovery_validation["recommendations"]
         provider_usage = {key: audit.get(key) for key in (
             "input_tokens", "output_tokens", "tokens", "provider_cost_usd", "provider_request_id",
             "provider_name", "finish_reason", "reasoning_tokens", "structured_output_mode",
             "raw_response_sha256") if audit.get(key) is not None}
-        if discovery_generation_status == "TRUNCATED" or discovery_validation["status"] != "PASS":
+        if not story_first_mode and (discovery_generation_status == "TRUNCATED" or
+                                     discovery_validation["status"] != "PASS"):
                 raw_recommendations = (answer or {}).get("recommendations") if isinstance(answer, dict) else None
                 truncated = discovery_generation_status == "TRUNCATED"
                 local_identity_status = bool(
@@ -15443,11 +15686,12 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                         "error": ("The AI Discovery response was truncated by the provider (finish_reason=length); "
                                   "no Director plan or partial score set was accepted." if truncated else
                                   "The AI response did not contain valid event IDs and scores.")}
-        story_arc_result = {"status": ("BLOCKED" if story_arc_provenance.get("status") == "BLOCKED" else "NOT_REQUESTED"),
-                            "reason": story_arc_provenance.get("reason", "") if story_arc_provenance.get("status") == "BLOCKED" else "",
-                            "selected": [], "whole_arc_review_status": "NOT_RUN",
-                            "new_paid_ai_calls": 0, "new_paid_ai_calls_usd": 0.0}
-        if story_arc_graph and payloads.get("story_arc_contract"):
+        story_arc_result = (story_first_result.get("story_arc") if story_first_mode else
+                            {"status": ("BLOCKED" if story_arc_provenance.get("status") == "BLOCKED" else "NOT_REQUESTED"),
+                             "reason": story_arc_provenance.get("reason", "") if story_arc_provenance.get("status") == "BLOCKED" else "",
+                             "selected": [], "whole_arc_review_status": "NOT_RUN",
+                             "new_paid_ai_calls": 0, "new_paid_ai_calls_usd": 0.0})
+        if (not story_first_mode) and story_arc_graph and payloads.get("story_arc_contract"):
             try:
                 story_arc_result = story_arc_integration.plan_from_discovery(
                     story_arc_graph, payloads["story_arc_contract"],
@@ -15458,14 +15702,16 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                                     "error": str(exc)[:240], "selected": [],
                                     "whole_arc_review_status": "NOT_AVAILABLE",
                                     "new_paid_ai_calls": 0, "new_paid_ai_calls_usd": 0.0}
-        whole_review = whole_story_intelligence.validate(
-            answer, payloads.get("whole_stories") or [], source_sha256=job.get("source_sha256"), model=model)
+        whole_review = ({"status": "NOT_REQUESTED", "scores": [], "errors": [],
+                         "provenance": "DEDICATED_STORY_FIRST_NO_WHOLE_STORY_REVIEW"}
+                        if story_first_mode else whole_story_intelligence.validate(
+            answer, payloads.get("whole_stories") or [], source_sha256=job.get("source_sha256"), model=model))
         if (not whole_review["scores"] and (options.get("semantic_director_only") or options.get("_director_retry_only"))):
             cached_review = whole_story_intelligence.bound_review(
                 (options.get("_cached_discovery_notes") or {}).get("whole_story_review"), job.get("source_sha256"))
             if cached_review:
                 whole_review = cached_review
-        if not shared_discovery:
+        if not shared_discovery and not story_first_mode:
             _write_batch_discovery_shared(job, options, payloads, answer, model, audit,
                                           discovery_generation_status)
         prices = getattr(brain, "VIEWER_TOKEN_PRICES", {})
@@ -15529,10 +15775,12 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                         story_arc_graph["graph"], story_arc_row, events, semantic_blocks)
                     if converted:
                         story_arc_selected_events, story_arc_selected_report = converted
-                candidate_duration, candidate_bounds, _speed = _story_ai_candidate_search_args(options, semantic_blocks)
-                arcs = _story_conversation_arc_candidates(
+                candidate_duration, candidate_bounds, _speed = (
+                    (0.0, {}, 1.0) if story_first_mode else
+                    _story_ai_candidate_search_args(options, semantic_blocks))
+                arcs = ([] if story_first_mode else _story_conversation_arc_candidates(
                     events, semantic_blocks, candidate_duration, limit=None,
-                    excluded_intervals=options.get("batch_excluded_source_intervals") or [], **candidate_bounds)
+                    excluded_intervals=options.get("batch_excluded_source_intervals") or [], **candidate_bounds))
                 if _is_adaptive_story(options):
                     arcs = _select_diverse_story_arcs(story_ranking.rank_arcs(arcs, recs, whole_story_review=whole_review), limit=15)
                     ordinal = story_ranking.batch_ordinal(options)
@@ -15600,10 +15848,13 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
             attempts.append({"stage": "director", "requested_model": final_model, "input_event_ids": director_ids,
                              "image_count": len(director_images), "status": "started"})
             try:
-                final_prompt = payloads["director_prompt"] + \
-                               "\nValidated Discovery review (use only as candidate scores, not as the final order):\n" + \
-                               json.dumps(_compact_cached_discovery_answer(answer), ensure_ascii=False,
-                                           separators=(",", ":"))
+                final_prompt = payloads["director_prompt"] + (
+                    ("\nValidated Story First link plan (source-bound context only; decide the final order from the supplied Director rows):\n" +
+                     json.dumps(story_arc_selected_report or {}, ensure_ascii=False, separators=(",", ":")))
+                    if story_first_mode else
+                    ("\nValidated Discovery review (use only as candidate scores, not as the final order):\n" +
+                     json.dumps(_compact_cached_discovery_answer(answer), ensure_ascii=False,
+                                separators=(",", ":"))))
                 base_final_prompt = final_prompt
                 if selected_whole_story:
                     final_prompt += "\nSelected complete story; keep the earliest meaningful setup and end after the payoff without dropping required context:\n" + json.dumps(selected_whole_story, ensure_ascii=False, separators=(",", ":"))
@@ -15676,17 +15927,28 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                     candidate_scope=director_scope)
                 if final_answer.get("recovery_status") == "AI_PLAN_RECOVERED":
                     _update(job, stage="Restoring Director response", progress=0.46)
-                final_validation = _event_recommendation_validation(
-                    {"status": "available", "recommendations": final_answer.get("recommendations")}, events,
-                    # Scores are restored from validated Discovery, not emitted
-                    # by the Final Director. Its sequence uses Director scope.
-                    # Discovery's production contract deliberately returns only
-                    # event_id + score, so do not invent or require rationale
-                    # for those restored score rows; Director rationale is
-                    # validated on the source-bound sequence above.
-                    allowed_event_ids=[row["event_id"] for row in discovery_rows],
-                    allow_legacy_source_id=False, require_reason=False)
-                final_recs = final_validation["recommendations"]
+                if story_first_mode:
+                    # Story First has no legacy recommendation list. Its
+                    # source-bound link response was validated before the
+                    # Director call; only the Director sequence is checked
+                    # here against the exact selected event/block scope.
+                    final_validation = {"status": "PASS", "errors": [],
+                                        "recommendations": {},
+                                        "valid_recommendation_count": 0,
+                                        "contract": "dedicated_story_first_links"}
+                    final_recs = {}
+                else:
+                    final_validation = _event_recommendation_validation(
+                        {"status": "available", "recommendations": final_answer.get("recommendations")}, events,
+                        # Scores are restored from validated Discovery, not emitted
+                        # by the Final Director. Its sequence uses Director scope.
+                        # Discovery's production contract deliberately returns only
+                        # event_id + score, so do not invent or require rationale
+                        # for those restored score rows; Director rationale is
+                        # validated on the source-bound sequence above.
+                        allowed_event_ids=[row["event_id"] for row in discovery_rows],
+                        allow_legacy_source_id=False, require_reason=False)
+                    final_recs = final_validation["recommendations"]
                 final_sequence = cinematic_stage6d.director_sequence(final_answer, semantic_blocks)
                 final_source_validation = transport_validation
                 if director_generation_status == "TRUNCATED":
@@ -15768,7 +16030,16 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                   "cost_note": "Provider usage is authoritative when persisted; local token pricing is preflight only.",
                   "budget_guard": budget_guard,
                   "attempts": attempts, "multimodal": bool(discovery_images),
-                  "discovery_candidate_event_ids": [x["event_id"] for x in discovery_rows],
+                  "discovery_candidate_event_ids": (story_first_result.get("candidate_event_ids") or []
+                                                     if story_first_mode else [x["event_id"] for x in discovery_rows]),
+                  "discovery_transport_mode": "json_object" if story_first_mode else "auto",
+                  "discovery_transport": (story_first_result.get("story_first_transport") or {}
+                                           if story_first_mode else {}),
+                  "discovery_provider_usage": provider_usage,
+                  "story_first_contract": (story_first_result.get("story_first_contract") or {}
+                                            if story_first_mode else {}),
+                  "story_first_preflight": (story_first_result.get("budget_preflight") or {}
+                                             if story_first_mode else {}),
                   "whole_story_review": whole_review,
                   "story_arc": story_arc_result,
                   "story_arc_provenance": story_arc_provenance,

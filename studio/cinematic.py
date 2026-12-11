@@ -14290,13 +14290,14 @@ def _director_budget_report(job: dict, options: dict, *, status: str, source: st
                                                           "provider_cost_usd", "provider_request_id", "provider_name",
                                                           "finish_reason", "structured_output_mode") if audit.get(k) is not None})
     if manifest_rows:
+        report_stages = ("discovery", "expansion", "director") if "expansion" in requests else ("discovery", "director")
         plan = {**plan, "requests": requests,
                 "manifest_source": "ai-request-*.json",
                 "max_expected_cost_usd": round(sum(float((requests.get(key) or {}).get("one_attempt_usd") or 0)
-                                                     for key in ("discovery", "director")
+                                                     for key in report_stages
                                                      if (requests.get(key) or {}).get("status") == "AVAILABLE"), 8) or None,
                 "cost_estimate_status": "AVAILABLE" if all((requests.get(key) or {}).get("status") == "AVAILABLE"
-                                                             for key in ("discovery", "director")) else "PARTIAL_REQUESTS"}
+                                                             for key in report_stages) else "PARTIAL_REQUESTS"}
     permission = "GRANTED" if options.get("director_budget_permission") and float(options.get("director_budget_usd") or 0) > 0 else "NOT_GRANTED"
     configured = round(float(options.get("director_budget_usd") or 0), 8)
     note = ("Cached source-bound response reused; no provider request was made." if status == "CACHED_RESPONSE_REUSED" else

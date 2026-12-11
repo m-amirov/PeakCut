@@ -26,7 +26,7 @@ import numpy as np
 import soundfile as sf
 
 from . import ai_budget, audience_discovery, config, ctx, load, media, story_ranking, editing_profile, signature_captions, visual_editing, visual_finishing, music_payoff
-from . import narrative_pacing, signature_captions_v2, signature_captions_v21, publishing_intelligence, viral_scene_intelligence, whole_story_intelligence
+from . import narrative_pacing, signature_captions_v2, signature_captions_v21, publishing_intelligence, viral_scene_intelligence, whole_story_intelligence, story_arc_integration
 from . import (cinematic_contract, cinematic_stage6c, cinematic_stage6d, cinematic_stage6e,
                cinematic_ai, cinematic_audio, cinematic_recovery, cinematic_stage6f, cinematic_finishing,
                cinematic_active_speaker, speech_activity, speech_index, speech_vad, light_uniquization, caption_display)
@@ -36,7 +36,7 @@ ANALYZER_VERSION = "cinematic-audio-1"
 PLANNER_VERSION = "cinematic-planner-6d"
 SEMANTIC_VERSION = cinematic_stage6d.SEMANTIC_VERSION
 TIMELINE_VERSION = "cinematic-timeline-1"
-AI_DIRECTOR_PROMPT_VERSION = "cinematic-director-compact-3"
+AI_DIRECTOR_PROMPT_VERSION = "cinematic-director-compact-4-story-arc-v1"
 AI_DISCOVERY_MAX_EVENTS = 48
 AI_DISCOVERY_MAX_IMAGES = 12
 AI_DIRECTOR_MAX_IMAGES = 4
@@ -136,6 +136,10 @@ DEFAULT_OPTIONS = {
     "ai_mode": "disabled",
     "ai_scene_selector": False,
     "planning_mode": "stage6c5",
+    # Story First is explicit for new Cinematic Story jobs.  Historical
+    # persisted jobs are normalized to Scene First below unless they carry
+    # this marker themselves.
+    "story_arc_mode": "scene_first",
     "semantic_director_v3": False,
     "semantic_director_only": False,
     "ai_director_required": False,
@@ -812,7 +816,7 @@ def story_product_options(options: dict | None) -> dict:
     preset = str(raw.get("visual_preset") or "natural_cinematic")
     if preset not in STORY_PRODUCT_PRESETS:
         preset = "natural_cinematic"
-    choice = {key: raw[key] for key in ("duration", "duration_mode", "music_track_id", "director_budget_usd",
+    choice = {key: raw[key] for key in ("duration", "duration_mode", "story_arc_mode", "music_track_id", "director_budget_usd",
                                         "director_budget_permission", "ai_mode", "batch_count",
                                         "batch_id", "batch_index", "batch_total",
                                         "batch_excluded_source_intervals", "batch_shared_ledger_path",
@@ -834,6 +838,7 @@ def story_product_options(options: dict | None) -> dict:
         "duration_min_seconds": STORY_MIN_DURATION_SECONDS,
         "duration_max_seconds": STORY_MAX_DURATION_SECONDS,
         "edit_mode": "cinematic_story", "planning_mode": "stage6c5",
+        "story_arc_mode": str(raw.get("story_arc_mode") or "story_first").strip().lower(),
         "semantic_director_v3": False, "semantic_director_only": False,
         "ai_director_required": False, "ai_mode": requested_ai_mode or "enabled", "ai_scene_selector": True,
         # Preserve an explicitly entered amount, including 0.00.  The old
@@ -887,6 +892,7 @@ def normalize_options(options: dict | None) -> dict:
         # story_product_options() with the explicit preserve marker.
         policy = raw.get("caption_display_policy") or "legacy_censored"
         raw = story_product_options({**raw, "duration_mode": "fixed" if legacy_story else raw.get("duration_mode"),
+                                     "story_arc_mode": ("scene_first" if legacy_story else raw.get("story_arc_mode")),
                                      "caption_display_policy": policy,
                                      "caption_render_policy": signature_captions_v21.VERSION,
                                      "profile_editing_policy": raw.get("profile_editing_policy") or editing_profile.LEGACY_POLICY,
@@ -941,6 +947,11 @@ def normalize_options(options: dict | None) -> dict:
                                 ("semantic_director" if requested_semantic_mode else "stage6c5")).lower()
     if out["planning_mode"] not in {"stage6c5", "semantic_director"}:
         raise ValueError("Choose a supported cinematic planning mode.")
+    out["story_arc_mode"] = str(raw.get("story_arc_mode") or
+                                 ("story_first" if out.get("product_profile") == STORY_PRODUCT_PROFILE and
+                                  out.get("duration_mode") == "adaptive" else "scene_first")).lower()
+    if out["story_arc_mode"] not in {"scene_first", "story_first"}:
+        raise ValueError("Choose a supported Story Arc mode.")
     if out["planning_mode"] == "semantic_director":
         out["semantic_director_v3"] = True
         out["semantic_director_only"] = bool(raw.get("semantic_director_only", True))
@@ -1147,6 +1158,7 @@ def _ai_cache_key(options: dict | None) -> str:
         "speech_index_version": getattr(speech_index, "INDEX_VERSION", ""),
         "speech_provenance_version": getattr(cinematic_stage6e, "PROVENANCE_VERSION", ""),
         "edit_mode": value.get("edit_mode"), "planning_mode": value.get("planning_mode"),
+        "story_arc_mode": value.get("story_arc_mode"),
         "edit_focus": value.get("edit_focus"), "edit_focus_text": value.get("edit_focus_text"),
         "target_character": value.get("target_character"),
         "duration": value.get("duration"), "duration_mode": value.get("duration_mode"),
@@ -1162,6 +1174,7 @@ def _ai_cache_key(options: dict | None) -> str:
     }
     if value.get("product_profile") == STORY_PRODUCT_PROFILE:
         payload["product_profile"] = STORY_PRODUCT_PROFILE
+        payload["story_arc_integration_version"] = story_arc_integration.VERSION
     return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")).hexdigest()
 
 
@@ -3294,13 +3307,17 @@ def _story_solver_blocks(blocks: list[dict], events: list[dict], scenes: list[di
         if not block_id or block_id in seen:
             continue
         selected_unit_ids = {str(value) for value in (event.get("_story_unit_ids") or []) if value}
+        selected_units = event.get("_story_units") if isinstance(event.get("_story_units"), list) else None
+        source_units = selected_units if selected_units is not None else (original.get("dialogue_units") or [])
+        restrict_to_selected = selected_units is not None
         selected_unit_starts = [
-            _story_unit_bounds(unit)[0] for unit in (original.get("dialogue_units") or [])
+            _story_unit_bounds(unit)[0] for unit in source_units
             if str(unit.get("id") or "") in selected_unit_ids and _story_unit_bounds(unit)[1] > 0
         ]
         selected_unit_floor = min(selected_unit_starts) if selected_unit_starts else None
-        units = [dict(unit) for unit in (original.get("dialogue_units") or [])
+        units = [dict(unit) for unit in source_units
                  if unit.get("complete") and str(unit.get("id") or "") not in seen_units and
+                 (not restrict_to_selected or str(unit.get("id") or "") in selected_unit_ids) and
                  (not selected_unit_ids or selected_unit_floor is None or
                   _story_unit_bounds(unit)[0] >= selected_unit_floor - 0.001)]
         if not units:
@@ -6309,6 +6326,31 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
             excluded_intervals=options.get("batch_excluded_source_intervals") or [],
             min_duration=(minimum_duration * story_playback_speed if adaptive_story else None),
             max_duration=(maximum_duration * story_playback_speed if adaptive_story else None))
+        # A validated Story Arc result is an exact source-moment selection,
+        # not a hint for the contiguous Scene First search. Rebind it to the
+        # current semantic blocks and let the existing solver/render path own
+        # the technical checks.
+        story_arc_rows = ((semantic_notes or {}).get("story_arc_selected_events")
+                          if isinstance(semantic_notes, dict) else None)
+        story_arc_report = ((semantic_notes or {}).get("story_arc_selected_report")
+                            if isinstance(semantic_notes, dict) else None)
+        if (str(options.get("story_arc_mode") or "scene_first").lower() == "story_first"
+                and isinstance(story_arc_rows, list) and len(story_arc_rows) >= 2
+                and isinstance(story_arc_report, dict) and story_arc_report.get("story_first") is True):
+            block_by_id = {str(row.get("id")): row for row in semantic_blocks
+                           if isinstance(row, dict) and row.get("id")}
+            valid_story_arc = True
+            for row in story_arc_rows:
+                block = block_by_id.get(str(row.get("_story_block_id") or ""))
+                unit_ids = {str(value) for value in (row.get("_story_unit_ids") or [])}
+                complete_ids = {str(unit.get("id")) for unit in (block or {}).get("dialogue_units") or []
+                                if isinstance(unit, dict) and unit.get("complete") is True}
+                if not block or not unit_ids or not unit_ids <= complete_ids:
+                    valid_story_arc = False
+                    break
+            if valid_story_arc:
+                story_arc_report = {**story_arc_report, "method": "story_arc_intelligence_v1_rebound"}
+                candidate_pool = [(story_arc_rows, story_arc_report)]
         # A local Story solver must retain every selected complete dialogue
         # unit.  Prefer candidate windows whose canonical speech already fits
         # inside the requested duration; an overlong window cannot become
@@ -6568,7 +6610,9 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
             planning_notes = dict(semantic_notes) if isinstance(semantic_notes, dict) else {}
             planning_notes.update({"status": "local_conversation", "semantic_blocks": semantic_blocks,
                                    "director_sequence": local_sequence,
-                                   "concept": "Contiguous complete conversation selected locally from canonical speech."})
+                                   "concept": ("Story First arc selected from exact chronological source moments; gaps are omitted."
+                                               if conversation_report.get("story_first") else
+                                               "Contiguous complete conversation selected locally from canonical speech.")})
             semantic_notes = planning_notes
             director_sequence = _director_block_sequence(semantic_notes, semantic_blocks)
             semantic_status = "local_conversation"
@@ -14322,6 +14366,7 @@ def _ai_mode_context(options: dict, music_analysis: dict | None, music: dict | N
     _source_duration, source_bounds, speed = _story_ai_candidate_search_args(options, semantic_blocks)
     return {
         "edit_mode": str(options.get("edit_mode") or "cinematic_story"),
+        "story_arc_mode": str(options.get("story_arc_mode") or "scene_first"),
         "edit_focus": str(options.get("edit_focus") or "auto"),
         "edit_focus_text": _ai_safe_source_text(options.get("edit_focus_text"), 160),
         "atmosphere": str(options.get("atmosphere") or "dramatic"),
@@ -14352,7 +14397,7 @@ def _ai_mode_context(options: dict, music_analysis: dict | None, music: dict | N
 
 def _ai_discovery_prompt(mode_context: dict, discovery_rows: list[dict], *,
                          active_payload: dict | None = None, active_story: bool = False,
-                         whole_stories=None) -> str:
+                         whole_stories=None, story_arc_contract: dict | None = None) -> str:
     return (
         "You are Discovery AI for a source-backed cinematic edit. Evaluate the supplied events only. "
         + ("Return at most eight compact recommendations. Each recommendation must contain only event_id and numeric score 0-100. "
@@ -14367,6 +14412,7 @@ def _ai_discovery_prompt(mode_context: dict, discovery_rows: list[dict], *,
             json.dumps(whole_stories, ensure_ascii=False, separators=(",", ":")) + "\n") if whole_stories else "") +
         "Edit mode and constraints:\n" + json.dumps(mode_context, ensure_ascii=False, separators=(",", ":")) +
         "\nDiscovery candidates:\n" + json.dumps(discovery_rows, ensure_ascii=False, separators=(",", ":")) +
+        story_arc_integration.story_link_prompt(story_arc_contract) +
         (("\nLocally verified conversation (ordered complete unit IDs):\n" +
           json.dumps((active_payload or {}).get("verified_conversation") or {},
                      ensure_ascii=False, separators=(",", ":"))) if active_story else ""))
@@ -14391,7 +14437,8 @@ def _story_payload_candidate_ids(events: list[dict], blocks: list[dict], options
 def _compact_discovery_payload(events: list[dict], candidates: list[dict], discovery_rows: list[dict],
                                blocks: list[dict], options: dict, mode_context: dict,
                                active_payload: dict | None, active_story: bool,
-                               images: list[tuple[bytes, str]], schema: dict, *, whole_stories=None) -> tuple[list[dict], list[dict], str, dict]:
+                               images: list[tuple[bytes, str]], schema: dict, *, whole_stories=None,
+                               story_arc_contract: dict | None = None) -> tuple[list[dict], list[dict], str, dict]:
     """Progressively reduce only low-priority context until the real request fits."""
     from . import ai as ai_layer
     provider_name = ai_layer.provider()
@@ -14457,7 +14504,7 @@ def _compact_discovery_payload(events: list[dict], candidates: list[dict], disco
             continue
         request_schema = whole_story_intelligence.schema(schema, reviewed)
         prompt = _ai_discovery_prompt(mode_context, rows, active_payload=active_payload, active_story=active_story,
-                                      whole_stories=reviewed)
+                                      whole_stories=reviewed, story_arc_contract=story_arc_contract)
         estimate = ai_budget.estimate_request(
             model, prompt, int(options.get("ai_discovery_output_token_limit") or 1024),
             image_count=len(images), image_tokens_per_image=ai_budget.IMAGE_TOKENS_PER_IMAGE if images else None,
@@ -14507,7 +14554,8 @@ def _build_compact_ai_payloads(job: dict, events: list[dict], options: dict,
                                music_analysis: dict | None = None, music: dict | None = None,
                                semantic_blocks: list[dict] | None = None,
                                candidate_limit: int = AI_DISCOVERY_MAX_EVENTS,
-                               selected_event_ids=None, *, enable_whole_story=True) -> dict:
+                               selected_event_ids=None, *, enable_whole_story=True,
+                               story_arc_graph: dict | None = None) -> dict:
     """Build the exact small text/image payload shape used by both AI stages."""
     job_dir = Path(job["dir"]).resolve()
     scene_data = _json_read(job_dir / "scene-analysis.json", {})
@@ -14515,6 +14563,11 @@ def _build_compact_ai_payloads(job: dict, events: list[dict], options: dict,
     scene_by_id = {str(row.get("id")): row for row in scenes or [] if isinstance(row, dict) and row.get("id")}
     blocks = semantic_blocks if isinstance(semantic_blocks, list) else cinematic_stage6d.build_semantic_blocks(events, scenes, [])
     semantic_by_event = _semantic_block_by_event(blocks)
+    story_arc_contract = None
+    if (str(options.get("story_arc_mode") or "scene_first").lower() == "story_first"
+            and isinstance(story_arc_graph, dict) and story_arc_graph.get("status") == "PASS"
+            and isinstance(story_arc_graph.get("graph"), dict)):
+        story_arc_contract = story_arc_integration.discovery_contract(story_arc_graph["graph"])
     candidates = _event_candidates(events, candidate_limit)
     whole_arcs, whole_speed = [], 1.0
     if options.get("product_profile") == STORY_PRODUCT_PROFILE:
@@ -14684,9 +14737,10 @@ def _build_compact_ai_payloads(job: dict, events: list[dict], options: dict,
     discovery_rows, candidates, discovery_prompt, discovery_compaction = _compact_discovery_payload(
         events, candidates, discovery_rows, blocks, options, mode_context,
         active_payload, active_story, discovery_images, brain.CINEMATIC_DISCOVERY_SCHEMA,
-        whole_stories=whole_stories)
+        whole_stories=whole_stories, story_arc_contract=story_arc_contract)
     whole_stories = [row for row in whole_stories if row["story_id"] in discovery_compaction.get("whole_story_ids", [])]
     discovery_schema = whole_story_intelligence.schema(brain.CINEMATIC_DISCOVERY_SCHEMA, whole_stories)
+    discovery_schema = story_arc_integration.augment_discovery_schema(discovery_schema, story_arc_contract)
 
     requested_ids = [str(value) for value in (selected_event_ids or [])]
     selected_scope = bool(requested_ids)
@@ -14770,6 +14824,8 @@ def _build_compact_ai_payloads(job: dict, events: list[dict], options: dict,
         "director_event_ids": requested_ids, "mode_context": mode_context,
         "discovery_compaction": discovery_compaction,
         "whole_stories": whole_stories, "discovery_schema": discovery_schema,
+        "story_arc_graph": story_arc_graph,
+        "story_arc_contract": story_arc_contract,
     }
 
 
@@ -14883,6 +14939,49 @@ def _cached_discovery_response_is_valid(job: dict, notes: dict | None, options: 
     return validation.get("status") == "PASS"
 
 
+def _story_arc_full_source_provenance(job: dict, options: dict, blocks: list[dict],
+                                      scenes: list[dict], events: list[dict]) -> dict:
+    """Prove the source-wide inputs before admitting Story First planning."""
+    reference = options.get("_speech_index_reference")
+    reference = reference if isinstance(reference, dict) else {}
+    expected_sha = str(job.get("source_sha256") or "").lower()
+    metadata = reference.get("metadata") if isinstance(reference.get("metadata"), dict) else None
+    index_path = Path(str(reference.get("path") or "")) if reference.get("path") else None
+    index_data = _json_read(index_path, {}) if index_path and index_path.is_file() else {}
+    coverage_root = index_path.parent if index_path else Path(str(job.get("dir") or ""))
+    if (not expected_sha or str((metadata or {}).get("source_sha256") or "").lower() != expected_sha
+            or reference.get("full_source_search") is not True
+            or not speech_index.full_source_index_proof(
+                index_data, expected_metadata=metadata,
+                coverage_report=_json_read(coverage_root / "dialogue-search.json", {}))):
+        return {"status": "BLOCKED", "reason": "complete_full_source_speech_index_required",
+                "source_sha256": expected_sha, "speech_index_reference": reference}
+    complete_units = [unit for block in blocks or [] for unit in (block.get("dialogue_units") or [])
+                      if isinstance(unit, dict) and unit.get("complete") is True and unit.get("id")]
+    return {"status": "PASS", "source_sha256": expected_sha,
+            "source_duration_seconds": float((job.get("source") or {}).get("duration") or
+                                              reference.get("source_duration_seconds") or 0),
+            "speech_index_reference": {key: reference.get(key) for key in (
+                "path", "version", "word_count", "word_fingerprint", "speech_search_scope",
+                "full_source_search", "metadata") if reference.get(key) is not None},
+            "scene_count": len(scenes or []), "event_count": len(events or []),
+            "semantic_block_count": len(blocks or []), "complete_unit_count": len(complete_units),
+            "vad_status": "SOURCE_BOUND_REFERENCE_REQUIRED",
+            "provenance_origin": "speech_index.full_source_index_proof"}
+
+
+def _story_arc_frame_refs(job_dir: Path, events: list[dict]) -> list[dict]:
+    refs = []
+    for event in events or []:
+        event_id = str(event.get("id") or "")
+        for index, value in enumerate(event.get("representative_frames") or []):
+            times = event.get("representative_frame_times") or []
+            refs.append({"id": f"{event_id}:frame-{index + 1}", "event_id": event_id,
+                         "path": str(value),
+                         "time": times[index] if index < len(times) else event.get("start", -1)})
+    return refs
+
+
 def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis: dict | None = None,
                     music: dict | None = None, dialogue: list[dict] | None = None, cancel=None) -> dict:
     primary_model = options.get("discovery_model") or options.get("ai_model") or "google/gemini-3.1-flash-lite"
@@ -14895,6 +14994,25 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
         _is_active_speaker_vertical_story(options) and
         isinstance(options.get("_active_speaker_semantic_blocks"), list)) else None
     semantic_blocks = semantic_blocks or cinematic_stage6d.build_semantic_blocks(events, scenes, dialogue or [])
+    story_arc_graph = None
+    story_arc_provenance = {"status": "NOT_REQUESTED"}
+    if str(options.get("story_arc_mode") or "scene_first").lower() == "story_first":
+        story_arc_provenance = _story_arc_full_source_provenance(job, options, semantic_blocks, scenes, events)
+        if story_arc_provenance.get("status") == "PASS":
+            canonical_units = []
+            seen_units = set()
+            for block in semantic_blocks:
+                for unit in block.get("dialogue_units") or []:
+                    uid = str(unit.get("id") or "") if isinstance(unit, dict) else ""
+                    if uid and uid not in seen_units:
+                        seen_units.add(uid)
+                        canonical_units.append(unit)
+            story_arc_graph = story_arc_integration.build_production_graph(
+                blocks=semantic_blocks, canonical_units=canonical_units,
+                source_sha256=story_arc_provenance["source_sha256"],
+                source_duration=story_arc_provenance["source_duration_seconds"],
+                full_source_provenance=story_arc_provenance, source_root=job_dir,
+                frame_refs=_story_arc_frame_refs(job_dir, events), event_evidence=events)
     target_character = str(options.get("target_character") or options.get("edit_focus_text") or "target character")[:160]
     if job.get("recovery_local_only"):
         # A local recovery may re-enter this function when the saved job was
@@ -15013,7 +15131,8 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                          if int(options.get("batch_total") or 1) > 1 else options)
     payloads = _build_compact_ai_payloads(job, events, discovery_options, music_analysis, music,
                                           semantic_blocks=semantic_blocks,
-                                          candidate_limit=AI_DISCOVERY_MAX_EVENTS)
+                                          candidate_limit=AI_DISCOVERY_MAX_EVENTS,
+                                          story_arc_graph=story_arc_graph)
     candidates = payloads["candidates"]
     if not candidates:
         return {"status": "blocked", "model": primary_model, "calls": 0,
@@ -15043,7 +15162,7 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
         # Match its exact checkpoint; never issue a second Discovery request.
         legacy = _build_compact_ai_payloads(job, events, discovery_options, music_analysis, music,
                                             semantic_blocks=semantic_blocks, candidate_limit=AI_DISCOVERY_MAX_EVENTS,
-                                            enable_whole_story=False)
+                                            enable_whole_story=False, story_arc_graph=story_arc_graph)
         shared_discovery = _load_batch_discovery_shared(job, options, legacy, events)
         if shared_discovery:
             payloads = legacy
@@ -15083,7 +15202,7 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
             # by the pre-existing event Discovery/Director route.
             legacy = _build_compact_ai_payloads(job, events, discovery_options, music_analysis, music,
                                                 semantic_blocks=semantic_blocks, candidate_limit=AI_DISCOVERY_MAX_EVENTS,
-                                                enable_whole_story=False)
+                                                enable_whole_story=False, story_arc_graph=story_arc_graph)
             if legacy["discovery_rows"] and legacy["discovery_images"]:
                 legacy_plan = _director_budget_plan(job, options, request_previews={
                     "discovery": {"model": primary_model, "prompt": legacy["discovery_prompt"],
@@ -15205,6 +15324,23 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                         "error": ("The AI Discovery response was truncated by the provider (finish_reason=length); "
                                   "no Director plan or partial score set was accepted." if truncated else
                                   "The AI response did not contain valid event IDs and scores.")}
+        story_arc_result = {"status": ("BLOCKED" if story_arc_provenance.get("status") == "BLOCKED" else "NOT_REQUESTED"),
+                            "reason": story_arc_provenance.get("reason", "") if story_arc_provenance.get("status") == "BLOCKED" else "",
+                            "selected": [], "whole_arc_review_status": "NOT_RUN",
+                            "new_paid_ai_calls": 0, "new_paid_ai_calls_usd": 0.0}
+        if story_arc_graph and payloads.get("story_arc_contract"):
+            try:
+                story_arc_result = story_arc_integration.plan_from_discovery(
+                    story_arc_graph, payloads["story_arc_contract"],
+                    story_arc_integration.story_link_responses(payloads["story_arc_contract"], answer))
+                story_arc_result["whole_arc_review_status"] = (
+                    "NOT_RUN" if not story_arc_result.get("review_packet", {}).get("payload", {}).get("arcs")
+                    else "NOT_RUN_NO_SEPARATE_REVIEW_RESPONSE")
+            except (TypeError, ValueError, KeyError) as exc:
+                story_arc_result = {"status": "BLOCKED", "reason": "story_link_validation_failed",
+                                    "error": str(exc)[:240], "selected": [],
+                                    "whole_arc_review_status": "NOT_AVAILABLE",
+                                    "new_paid_ai_calls": 0, "new_paid_ai_calls_usd": 0.0}
         whole_review = whole_story_intelligence.validate(
             answer, payloads.get("whole_stories") or [], source_sha256=job.get("source_sha256"), model=model)
         if (not whole_review["scores"] and (options.get("semantic_director_only") or options.get("_director_retry_only"))):
@@ -15264,8 +15400,19 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
         retrieved_events = list((global_report or {}).get("confirmed_event_ids") or [])
         local_story_ids = []
         selected_whole_story = None
+        story_arc_selected_events = []
+        story_arc_selected_report = None
         if options.get("edit_mode") == "cinematic_story" and not _is_active_speaker_vertical_story(options):
             if options.get("product_profile") == STORY_PRODUCT_PROFILE:
+                story_arc_ordinal = max(0, int(options.get("batch_index") or 0))
+                if (str(options.get("story_arc_mode") or "scene_first").lower() == "story_first"
+                        and story_arc_result.get("selected")):
+                    story_arc_row = story_arc_result["selected"][min(
+                        story_arc_ordinal, len(story_arc_result["selected"]) - 1)]
+                    converted = story_arc_integration.candidate_to_story_inputs(
+                        story_arc_graph["graph"], story_arc_row, events, semantic_blocks)
+                    if converted:
+                        story_arc_selected_events, story_arc_selected_report = converted
                 candidate_duration, candidate_bounds, _speed = _story_ai_candidate_search_args(options, semantic_blocks)
                 arcs = _story_conversation_arc_candidates(
                     events, semantic_blocks, candidate_duration, limit=None,
@@ -15279,7 +15426,8 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                                                    for value in item[1].get("event_ids") or []) /
                               max(1, len(item[1].get("event_ids") or [])))
                     ordinal = max(0, int(options.get("batch_index") or 0))
-                local_arc = arcs[ordinal][0] if ordinal < len(arcs) else []
+                local_arc = (story_arc_selected_events if story_arc_selected_events else
+                             arcs[ordinal][0] if ordinal < len(arcs) else [])
                 if ordinal < len(arcs) and _is_adaptive_story(options):
                     selected_id = whole_story_intelligence.story_id(arcs[ordinal][1])
                     selected_whole_story = next((row for row in payloads.get("whole_stories") or []
@@ -15304,7 +15452,8 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                 director_ids = [str(x["event_id"]) for x in discovery_rows[:4]]
         director_payloads = _build_compact_ai_payloads(
             job, events, options, music_analysis, music, semantic_blocks=semantic_blocks,
-            candidate_limit=AI_DISCOVERY_MAX_EVENTS, selected_event_ids=director_ids)
+            candidate_limit=AI_DISCOVERY_MAX_EVENTS, selected_event_ids=director_ids,
+            story_arc_graph=story_arc_graph)
         director_rows = director_payloads["director_rows"]
         director_scope = _director_candidate_scope(director_rows, semantic_blocks)
         director_schema = _director_transport_schema(director_scope)
@@ -15497,6 +15646,10 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                   "attempts": attempts, "multimodal": bool(discovery_images),
                   "discovery_candidate_event_ids": [x["event_id"] for x in discovery_rows],
                   "whole_story_review": whole_review,
+                  "story_arc": story_arc_result,
+                  "story_arc_provenance": story_arc_provenance,
+                  "story_arc_selected_events": story_arc_selected_events,
+                  "story_arc_selected_report": story_arc_selected_report,
                   "director_candidate_event_ids": director_ids,
                   "candidate_event_ids": [x["id"] for x in candidates], "recommendations": (answer or {}).get("recommendations", []),
                   "structure": (answer or {}).get("structure", []), "scene_order": (answer or {}).get("scene_order", []),

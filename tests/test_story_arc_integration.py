@@ -1,0 +1,127 @@
+import io
+import tempfile
+import unittest
+from pathlib import Path
+
+from PIL import Image
+
+from studio import cinematic, movie_story_graph, story_arc_integration
+
+
+SOURCE = "c" * 64
+
+
+def blocks(count=3, repeated=False):
+    result = []
+    for index in range(count):
+        start = float(index * 100)
+        text = "План отвлечения полиции" if repeated else f"Момент {index + 1} развязка"
+        unit = {"id": f"u{index + 1}", "start": start, "end": start + 10,
+                "text": text, "complete": True}
+        result.append({"id": f"b{index + 1}", "source_event_id": f"e{index + 1}",
+                       "source_connected": True,
+                       "source_intervals": [{"source_id": f"s{index + 1}",
+                                             "start": start, "end": start + 10}],
+                       "dialogue_units": [unit]})
+    return result
+
+
+def proof():
+    return {"status": "PASS", "source_sha256": SOURCE,
+            "provenance_origin": "test_full_source_index_proof"}
+
+
+class StoryArcIntegrationTests(unittest.TestCase):
+    def test_graph_requires_full_source_provenance(self):
+        rows = blocks()
+        result = story_arc_integration.build_production_graph(
+            blocks=rows, canonical_units=[row["dialogue_units"][0] for row in rows],
+            source_sha256=SOURCE, source_duration=400,
+            full_source_provenance={"status": "NOT_AVAILABLE"})
+        self.assertEqual(result["status"], "BLOCKED")
+        self.assertIsNone(result["graph"])
+
+    def test_real_frame_bytes_are_verified_before_visual_admission(self):
+        rows = blocks()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            output = io.BytesIO()
+            Image.new("RGB", (12, 12), (40, 80, 120)).save(output, format="PNG")
+            (root / "frame.png").write_bytes(output.getvalue())
+            result = story_arc_integration.build_production_graph(
+                blocks=rows, canonical_units=[row["dialogue_units"][0] for row in rows],
+                source_sha256=SOURCE, source_duration=400, full_source_provenance=proof(),
+                source_root=root, frame_refs=[{"id": "f1", "path": "frame.png", "time": 5}])
+        self.assertEqual(result["status"], "PASS")
+        self.assertEqual(result["visual_evidence"]["accepted_count"], 1)
+        self.assertEqual(result["visual_evidence"]["rejected"], [])
+        self.assertEqual(result["graph"]["visual_evidence"]["accepted_count"], 1)
+
+    def test_story_first_uses_exact_far_apart_moments_and_existing_inputs(self):
+        rows = blocks()
+        graph_payload = story_arc_integration.build_production_graph(
+            blocks=rows, canonical_units=[row["dialogue_units"][0] for row in rows],
+            source_sha256=SOURCE, source_duration=400, full_source_provenance=proof())
+        discovery = story_arc_integration.discovery_contract(
+            graph_payload["graph"], max_packets=2, max_moments=8, max_bytes=14000)
+        packet = discovery["packets"]["packets"][0]
+        moment_rows = sorted(packet["payload"]["moments"], key=lambda row: row["start"])
+        self.assertEqual(len(moment_rows), 3)
+        links = []
+        for left, right in zip(moment_rows, moment_rows[1:]):
+            links.append({"packet_request_id": packet["payload"]["request_id"],
+                          "from": left["id"], "to": right["id"],
+                          "from_evidence": left["evidence_ids"][0],
+                          "to_evidence": right["evidence_ids"][0],
+                          "relation": "callback", "score": 90})
+        result = story_arc_integration.plan_from_discovery(
+            graph_payload, discovery,
+            story_arc_integration.story_link_responses(discovery, {"story_links": links}))
+        self.assertEqual(result["status"], "PASS")
+        selected = result["selected"][0]
+        self.assertEqual(selected["natural_duration_seconds"], 30)
+        self.assertEqual(selected["source_span_seconds"], 210)
+        converted = story_arc_integration.candidate_to_story_inputs(
+            graph_payload["graph"], selected,
+            [{"id": row["source_event_id"], "start": row["dialogue_units"][0]["start"],
+              "end": row["dialogue_units"][0]["end"]} for row in rows], rows)
+        self.assertIsNotNone(converted)
+        selected_events, report = converted
+        self.assertEqual([row["start"] for row in selected_events], [0.0, 100.0, 200.0])
+        self.assertEqual(report["duration_selection_reason"],
+                         "Sum of exact selected source moments; source gaps are omitted.")
+        self.assertTrue(all(row.get("_story_unit_ids") for row in selected_events))
+        solver_blocks = cinematic._story_solver_blocks(
+            rows, selected_events,
+            [{"id": f"s{index + 1}", "start": index * 100.0, "end": index * 100.0 + 10}
+             for index in range(3)], selected_events)
+        self.assertEqual([(row["source_start"], row["source_end"]) for row in solver_blocks],
+                         [(0.0, 10.0), (100.0, 110.0), (200.0, 210.0)])
+
+    def test_narratively_duplicate_arcs_are_not_batch_padded(self):
+        rows = blocks(6, repeated=True)
+        graph = movie_story_graph.build_movie_graph(
+            rows, [row["dialogue_units"][0] for row in rows],
+            source_sha256=SOURCE, source_duration=800)
+        moments = graph["catalog"]["moments"]
+        first, second = moments[:3], moments[3:]
+        candidates = []
+        for group in (first, second):
+            candidates.append({
+                "arc_id": "arc-" + movie_story_graph.arc._digest(
+                    [graph["catalog"]["catalog_digest"], [row["id"] for row in group]])[:24],
+                "moment_ids": [row["id"] for row in group],
+                "event_ids": [row["event_id"] for row in group],
+                "selected_source_intervals": [dict(row) for row in group],
+                "natural_duration_seconds": 30,
+                "source_span_seconds": 210,
+                "relations": ["callback", "callback"],
+                "arc_type": "callback_arc", "editorial_link_score": 95,
+            })
+        selected = __import__("studio.story_arc_review", fromlist=["select_ranked_arcs"]).select_ranked_arcs(
+            graph, candidates, limit=5)
+        self.assertEqual(len(selected["arcs"]), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -10,7 +10,7 @@ import re
 from collections import Counter, defaultdict
 from copy import deepcopy
 
-from . import story_arc_intelligence as arc, story_arc_review
+from . import story_arc_intelligence as arc, story_arc_review, story_arc_retrieval
 
 VERSION = "movie-story-graph-v1"
 SEMANTIC_INDEX_VERSION = "movie-story-semantic-index-v1"
@@ -345,7 +345,9 @@ def discover_concepts(index: dict, *, max_concepts: int = 12) -> dict:
     candidates.sort(key=lambda row: (-row["retrieval_score"], row["concept_id"]))
     selected, covered_events, buckets = [], set(), set()
     selected_pairs = set()
-    for row in probe_candidates:
+    # Probes are exploration, not higher-priority semantic hypotheses.
+    # Preserve the remaining concept budget for targeted retrieval.
+    for row in probe_candidates[:max(1, max_concepts // 3) if max_concepts > 1 else 0]:
         pair = tuple(row["event_ids"])
         if pair in selected_pairs:
             continue
@@ -405,73 +407,48 @@ def hierarchical_discovery_packets(graph: dict, *, max_concepts: int = 12,
     for row in rows.values():
         by_event[row["event_id"]].append(row)
     packets, covered, omitted = [], set(), []
+    packet_capacity = {}
     total_bytes = 0
-    for concept in concept_result["concepts"]:
+    terms = {mid: set(_retrieval_terms(" ".join(
+        [*(unit.get("text", "") for unit in row.get("units") or []),
+         (row.get("visual") or {}).get("description", "")]), limit=12))
+             for mid, row in rows.items()}
+    for concept in story_arc_retrieval.prioritize_concepts(concept_result["concepts"]):
         if len(packets) >= max_packets:
             break
-        event_alternatives = {
-            event_id: sorted(by_event.get(event_id, []),
-                             key=lambda row: (-(row["end"] - row["start"]), row["id"]))
-            for event_id in concept["event_ids"]}
-        ids = [alternatives[0]["id"] for alternatives in event_alternatives.values() if alternatives]
-        # Add complete alternatives round-robin.  Keep at least one exact
-        # moment from each concept event so a large event cannot crowd its
-        # paired setup/payoff out of the packet.
-        for offset in range(1, max_moments):
-            if len(ids) >= max_moments:
-                break
-            for alternatives in event_alternatives.values():
-                if offset < len(alternatives) and len(ids) < max_moments:
-                    ids.append(alternatives[offset]["id"])
-        # Add lexical retrieval neighbours from the same concept only after
-        # the seed events, so the model can investigate a missing setup or
-        # payoff without receiving the entire transcript.
-        if len(ids) < max_moments:
-            terms = set(concept.get("retrieval_terms") or [])
-            neighbours = []
-            for row in rows.values():
-                if row["id"] in ids:
-                    continue
-                detail_terms = set(_retrieval_terms(" ".join(
-                    unit.get("text", "") for unit in row.get("units") or []), limit=12))
-                overlap = len(terms & detail_terms)
-                if overlap:
-                    neighbours.append((overlap, row))
-            for _overlap, row in sorted(neighbours, key=lambda item: (-item[0], item[1]["start"], item[1]["id"])):
-                if len(ids) >= max_moments:
-                    break
-                ids.append(row["id"])
-        if len(ids) < 2:
-            continue
         schema = _schema(24)
         def packet_for(moment_ids):
             payload = {"stage": "targeted_detail", "concept_id": concept["concept_id"],
                        "concept": concept, "graph_digest": graph["graph_digest"],
                        "moments": [rows[mid] for mid in moment_ids]}
-            # Keep the canonical link request-id prefix so cached response
-            # validation remains compatible with the existing Discovery adapter.
             payload["request_id"] = "links-" + arc._digest([payload, schema])[:24]
-            return payload, _json_bytes(payload) + _json_bytes(schema)
-        payload, packet_bytes = packet_for(ids)
-        while packet_bytes > max_bytes and len(ids) > len(event_alternatives):
-            removable = None
-            for position in range(len(ids) - 1, -1, -1):
-                event_id = rows[ids[position]]["event_id"]
-                if sum(rows[mid]["event_id"] == event_id for mid in ids) > 1:
-                    removable = position
-                    break
-            if removable is None:
-                break
-            ids.pop(removable)
-            payload, packet_bytes = packet_for(ids)
-        if packet_bytes > max_bytes:
-            omitted.extend(ids)
+            packet = {"payload": payload, "schema": schema, "concept_id": concept["concept_id"],
+                      "complete_dialogue_rows": True}
+            return packet, _json_bytes(packet)
+
+        def fits(moment_ids):
+            _, size = packet_for(moment_ids)
+            return size <= max_bytes and total_bytes + size <= max_total_bytes
+
+        ids, witness_ids = story_arc_retrieval.choose_detail_moments(
+            by_event, concept, max_moments=max_moments, fits=fits,
+            terms_for=lambda row: terms[row["id"]])
+        if not ids:
+            omitted.extend(row["id"] for event_id in concept["event_ids"]
+                           for row in by_event.get(event_id, []))
             continue
-        if total_bytes + packet_bytes > max_total_bytes:
-            break
-        packets.append({"payload": payload, "schema": schema,
-                        "concept_id": concept["concept_id"],
-                        "complete_dialogue_rows": True})
+        packet, packet_bytes = packet_for(ids)
+        if not fits(ids):
+            continue
+        witness_seconds = round(sum(rows[mid]["end"] - rows[mid]["start"]
+                                    for mid in witness_ids), 6)
+        packet_capacity[packet["payload"]["request_id"]] = {
+            "witness_moment_ids": witness_ids, "witness_duration_seconds": witness_seconds,
+            "duration_capable": 30. <= witness_seconds <= 60.,
+            "distinct_event_count": len({rows[mid]["event_id"] for mid in ids}),
+            "retrieval_origin": concept.get("retrieval_origin"),
+            "semantic_status": "UNCONFIRMED"}
+        packets.append(packet)
         total_bytes += packet_bytes
         covered.update(ids)
     return {"version": HIERARCHICAL_VERSION, "graph_digest": graph["graph_digest"],
@@ -480,7 +457,7 @@ def hierarchical_discovery_packets(graph: dict, *, max_concepts: int = 12,
             "total_moment_count": len(rows), "uncovered_moment_ids": sorted(set(rows) - covered),
             "omitted_moment_ids": sorted(set(omitted)),
             "packet_limit_reached": len(packets) >= max_packets and len(covered) < len(rows),
-            "detail_packet_bytes": total_bytes, "provider_calls": 0,
+            "detail_packet_bytes": total_bytes, "packet_capacity": packet_capacity, "provider_calls": 0,
             "size_origin": "hierarchical_local_index_and_exact_detail_packets"}
 
 

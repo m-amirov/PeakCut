@@ -37,7 +37,7 @@ def _json_read(path: Path, default):
 
 def _artifact_path(job: dict, purpose: str) -> Path:
     label = str(purpose or "request").lower()
-    if "story first expansion" in label:
+    if "story first expansion" in label or "story first whole arc review" in label:
         name = "ai-request-story-expansion.json"
     elif "discovery" in label or "semantic montage" in label:
         name = "ai-request-discovery.json"

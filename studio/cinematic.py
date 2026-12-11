@@ -7907,6 +7907,9 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
                                      if _is_narrative_character_edit(options) else None),
             "director_response_source": (semantic_notes or {}).get("director_response_source") if isinstance(semantic_notes, dict) else "",
             "director_response_mode": (semantic_notes or {}).get("director_response_mode") if isinstance(semantic_notes, dict) else "",
+            "director_response_status": (semantic_notes or {}).get("director_response_status") if isinstance(semantic_notes, dict) else "",
+            "plan_source": (semantic_notes or {}).get("plan_source") if isinstance(semantic_notes, dict) else "",
+            "story_first_direct_validation": (semantic_notes or {}).get("story_first_direct_validation") if isinstance(semantic_notes, dict) else None,
             "narrative_target_shot_ids": _narrative_target_shot_ids(semantic_notes, scenes) if _is_narrative_character_edit(options) else [],
             "narrative_context_shot_ids": _narrative_context_shot_ids(semantic_notes, scenes) if _is_narrative_character_edit(options) else [],
             "semantic_blocks": semantic_blocks,
@@ -12978,8 +12981,9 @@ def public_job(job: dict) -> dict:
     budget = error_data.get("director_budget") if isinstance(error_data, dict) and isinstance(error_data.get("director_budget"), dict) else {}
     ai_selection = _json_read(_job_file(job, "ai-scene-selection.json"), {})
     local_failure = _json_read(_job_file(job, "ai-failure-report.json"), {})
-    if isinstance(ai_selection, dict) and str(ai_selection.get("plan_source") or "").upper() == "LOCAL_PLAN":
-        out["ai_plan_source"] = "LOCAL_PLAN"
+    if isinstance(ai_selection, dict) and str(ai_selection.get("plan_source") or "").upper() in {
+            "LOCAL_PLAN", "STORY_FIRST_LOCAL_PLAN"}:
+        out["ai_plan_source"] = str(ai_selection.get("plan_source") or "").upper()
         if not failure and isinstance(local_failure, dict):
             failure = local_failure.get("ai_failure") if isinstance(local_failure.get("ai_failure"), dict) else {}
         if not budget and isinstance(local_failure, dict):
@@ -14290,7 +14294,10 @@ def _director_budget_report(job: dict, options: dict, *, status: str, source: st
                                                           "provider_cost_usd", "provider_request_id", "provider_name",
                                                           "finish_reason", "structured_output_mode") if audit.get(k) is not None})
     if manifest_rows:
-        report_stages = ("discovery", "expansion", "director") if "expansion" in requests else ("discovery", "director")
+        if status == "DIRECTOR_SKIPPED_SOURCE_BOUND_STORY_ARC":
+            report_stages = ("discovery", "expansion") if "expansion" in requests else ("discovery",)
+        else:
+            report_stages = ("discovery", "expansion", "director") if "expansion" in requests else ("discovery", "director")
         plan = {**plan, "requests": requests,
                 "manifest_source": "ai-request-*.json",
                 "max_expected_cost_usd": round(sum(float((requests.get(key) or {}).get("one_attempt_usd") or 0)
@@ -14300,7 +14307,8 @@ def _director_budget_report(job: dict, options: dict, *, status: str, source: st
                                                              for key in report_stages) else "PARTIAL_REQUESTS"}
     permission = "GRANTED" if options.get("director_budget_permission") and float(options.get("director_budget_usd") or 0) > 0 else "NOT_GRANTED"
     configured = round(float(options.get("director_budget_usd") or 0), 8)
-    note = ("Cached source-bound response reused; no provider request was made." if status == "CACHED_RESPONSE_REUSED" else
+    note = ("Validated source-bound Story Arc was handed to the existing local planner; Final Director was not requested." if status == "DIRECTOR_SKIPPED_SOURCE_BOUND_STORY_ARC" else
+            "Cached source-bound response reused; no provider request was made." if status == "CACHED_RESPONSE_REUSED" else
             "No provider request was made; explicit permission and a positive budget are required." if permission == "NOT_GRANTED" else
             "Provider request may proceed only after the ledger reserves the full bounded maximum.")
     return {"version": "cinematic-director-budget-6f3",
@@ -15409,6 +15417,146 @@ def _story_first_targeted_expansion(job, options, graph_payload, initial_request
     return request, result
 
 
+def _story_first_direct_arc_validation(selected_events, report, *, minimum=STORY_MIN_DURATION_SECONDS,
+                                       maximum=STORY_MAX_DURATION_SECONDS):
+    """Admit only an exact, complete, source-bound arc to local planning."""
+    errors = []
+    if not isinstance(report, dict) or report.get("story_first") is not True:
+        errors.append("story_first_report_missing")
+    rows = [row for row in selected_events or [] if isinstance(row, dict)]
+    if len(rows) < 2 or len({str(row.get("id")) for row in rows}) != len(rows):
+        errors.append("distinct_source_events_required")
+    intervals = report.get("selected_source_intervals") if isinstance(report, dict) else None
+    intervals = [row for row in intervals or [] if isinstance(row, dict)]
+    if len(intervals) != len(rows):
+        errors.append("selected_source_intervals_mismatch")
+    numeric_intervals = []
+    for row in intervals:
+        try:
+            start = float(row.get("start"))
+            end = float(row.get("end"))
+        except (TypeError, ValueError):
+            errors.append("source_interval_not_numeric")
+            continue
+        if end <= start:
+            errors.append("source_interval_not_positive")
+            continue
+        numeric_intervals.append({**row, "start": start, "end": end})
+    ordered = sorted(numeric_intervals, key=lambda row: (row["start"], str(row.get("id") or "")))
+    for left, right in zip(ordered, ordered[1:]):
+        if left["end"] > right["start"]:
+            errors.append("source_intervals_overlap")
+            break
+    selected_by_id = {str(row.get("id")): row for row in rows if row.get("id")}
+    interval_by_event = {str(row.get("event_id")): row for row in numeric_intervals if row.get("event_id")}
+    if set(selected_by_id) != set(interval_by_event):
+        errors.append("source_interval_event_binding_mismatch")
+    for event_id, event in selected_by_id.items():
+        interval = interval_by_event.get(event_id)
+        if not interval:
+            continue
+        try:
+            if (abs(float(event.get("start")) - interval["start"]) > DURATION_TOLERANCE or
+                    abs(float(event.get("end")) - interval["end"]) > DURATION_TOLERANCE):
+                errors.append("source_interval_not_exact")
+                break
+        except (TypeError, ValueError):
+            errors.append("selected_event_interval_not_numeric")
+            break
+    units = [unit for row in rows for unit in (row.get("_story_units") or [])
+             if isinstance(unit, dict) and unit.get("complete") is True and unit.get("id")]
+    if any(not [unit for unit in (row.get("_story_units") or [])
+                if isinstance(unit, dict) and unit.get("complete") is True and unit.get("id")]
+           for row in rows):
+        errors.append("each_source_event_requires_complete_dialogue_unit")
+    if not units or len({str(unit.get("id")) for unit in units}) != len(units):
+        errors.append("complete_canonical_dialogue_units_required")
+    try:
+        natural = float(report.get("natural_duration_seconds") or 0)
+    except (TypeError, ValueError):
+        natural = 0.0
+    if natural < float(minimum) - DURATION_TOLERANCE or natural > float(maximum) + DURATION_TOLERANCE:
+        errors.append("natural_duration_out_of_bounds")
+    interval_duration = sum(row["end"] - row["start"] for row in numeric_intervals)
+    if abs(interval_duration - natural) > DURATION_TOLERANCE:
+        errors.append("natural_duration_mismatch")
+    return {"status": "PASS" if not errors else "FAIL", "errors": errors,
+            "natural_duration_seconds": round(natural, 6),
+            "source_interval_count": len(intervals),
+            "complete_dialogue_unit_count": len(units),
+            "distinct_event_count": len({str(row.get("id")) for row in rows}),
+            "source_gap_policy": "gaps_are_omitted; no filler_or_repetition"}
+
+
+def _story_first_direct_local_plan(*, story_first_result, story_arc_result, story_arc_graph,
+                                   story_arc_provenance, story_arc_selected_events,
+                                   story_arc_selected_report, semantic_blocks, candidates,
+                                   answer, model, spent, audit, provider_usage, estimated,
+                                   attempts, payloads):
+    """Build a truthful no-Director result for the existing local planner."""
+    validation = _story_first_direct_arc_validation(
+        story_arc_selected_events, story_arc_selected_report)
+    if validation.get("status") != "PASS":
+        return None
+    status = "DIRECTOR_SKIPPED_SOURCE_BOUND_STORY_ARC"
+    report = {**story_arc_selected_report,
+              "direct_planning_status": status,
+              "direct_planning_reason": "validated_story_arc_contains_exact_intervals_and_complete_dialogue_units"}
+    event_ids = [str(row.get("id")) for row in story_arc_selected_events if row.get("id")]
+    return {
+        "status": "available", "model": model, "discovery_model": model, "director_model": "",
+        "calls": int(story_first_result.get("calls") or 0), "tokens": int(spent or 0),
+        "spent": float(story_first_result.get("spent") or spent or 0),
+        "paid_ai_calls": int(story_first_result.get("paid_ai_calls") or story_first_result.get("calls") or 0),
+        "new_paid_ai_calls": int(story_first_result.get("new_paid_ai_calls") or 0),
+        "new_paid_ai_calls_usd": float(story_first_result.get("new_paid_ai_calls_usd") or 0),
+        "local_replay": False, "input_tokens": int((audit or {}).get("input_tokens") or 0),
+        "output_tokens": int((audit or {}).get("output_tokens") or 0),
+        "estimated_cost_usd": round(float(estimated or 0), 8),
+        "cost_note": "Dedicated Story First Discovery was used; Final Director was skipped after source-bound arc validation.",
+        "budget_guard": {"director_call_allowed": False, "director_skip_reason": "source_bound_story_arc_ready",
+                         "estimated_total_usd": round(float(estimated or 0), 8)},
+        "attempts": attempts, "multimodal": False,
+        "discovery_candidate_event_ids": story_first_result.get("candidate_event_ids") or event_ids,
+        "discovery_transport_mode": "json_object",
+        "discovery_transport": story_first_result.get("story_first_transport") or {},
+        "discovery_provider_usage": provider_usage,
+        "story_first_contract": story_first_result.get("story_first_contract") or {},
+        "story_first_preflight": story_first_result.get("budget_preflight") or {},
+        "story_first_initial_discovery": story_first_result.get("initial_discovery"),
+        "story_first_expansion_status": story_first_result.get("targeted_expansion_status"),
+        "whole_story_review": {"status": "NOT_REQUESTED", "scores": [], "errors": [],
+                               "provenance": "DEDICATED_STORY_FIRST_NO_WHOLE_STORY_REVIEW"},
+        "story_arc": story_arc_result, "story_arc_provenance": story_arc_provenance,
+        "story_arc_selected_events": story_arc_selected_events,
+        "story_arc_selected_report": report,
+        "story_first_direct_validation": validation,
+        "director_candidate_event_ids": event_ids,
+        "candidate_event_ids": [str(row.get("id")) for row in candidates or [] if row.get("id")],
+        "recommendations": [], "structure": [], "scene_order": event_ids,
+        "semantic_blocks": semantic_blocks, "director_sequence": {
+            "status": status, "block_ids": [], "rows": [], "transition_reasons": [],
+            "errors": ["final_director_not_requested"]},
+        "approved_shot_ids": [], "target_shot_ids": [], "context_shot_ids": [],
+        "global_candidate_shot_ids": [], "global_candidate_event_ids": [],
+        "global_discovery": None, "director_response_status": status,
+        "director_provider_status": "NOT_REQUESTED", "director_generation_status": "NOT_RUN",
+        "director_provider_usage": {}, "usable_edit_plan_status": "STORY_FIRST_LOCAL_PLAN",
+        "plan_source": "STORY_FIRST_LOCAL_PLAN", "ai_director_usable": False,
+        "director_validation": {"status": "NOT_RUN", "errors": ["final_director_not_requested"]},
+        "director_recommendation_validation": {"status": "NOT_RUN", "errors": ["final_director_not_requested"]},
+        "director_transport_validation": {"status": "NOT_RUN", "errors": ["final_director_not_requested"]},
+        "director_transport_mode": "NOT_REQUESTED", "director_candidate_scope": {},
+        "director_transport_schema": {}, "target_character_present": False,
+        "target_subject_id": "", "identity_track_evidence": False,
+        "target_subject_reference": None, "target_character": "",
+        "theme": "", "emotional_direction": "", "opening_hook": "", "build_up": "",
+        "climax": "", "resolution": "", "caption_intent": "",
+        "music_context": payloads.get("mode_context") or {}, "concept": "Source-bound Story First arc",
+        "semantic": True, "answer": answer, "response": answer,
+    }
+
+
 def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis: dict | None = None,
                     music: dict | None = None, dialogue: list[dict] | None = None, cancel=None) -> dict:
     primary_model = options.get("discovery_model") or options.get("ai_model") or "google/gemini-3.1-flash-lite"
@@ -15931,6 +16079,21 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                         story_arc_graph["graph"], story_arc_row, events, semantic_blocks)
                     if converted:
                         story_arc_selected_events, story_arc_selected_report = converted
+                if story_first_mode and story_arc_selected_events and story_arc_selected_report:
+                    direct_notes = _story_first_direct_local_plan(
+                        story_first_result=story_first_result,
+                        story_arc_result=story_arc_result,
+                        story_arc_graph=story_arc_graph,
+                        story_arc_provenance=story_arc_provenance,
+                        story_arc_selected_events=story_arc_selected_events,
+                        story_arc_selected_report=story_arc_selected_report,
+                        semantic_blocks=semantic_blocks, candidates=candidates,
+                        answer=answer, model=model, spent=spent, audit=audit,
+                        provider_usage=provider_usage, estimated=estimated,
+                        attempts=attempts, payloads=payloads)
+                    if direct_notes:
+                        options["_cinematic_story_local_selection"] = True
+                        return direct_notes
                 candidate_duration, candidate_bounds, _speed = (
                     (0.0, {}, 1.0) if story_first_mode else
                     _story_ai_candidate_search_args(options, semantic_blocks))
@@ -17534,7 +17697,23 @@ def _run_job(job: dict):
                 ai_notes = _ai_scene_notes(job, events, options, music_analysis=music_analysis, music=music,
                                            dialogue=dialogue, cancel=cancelled)
             local_plan_selected = False
-            if ai_mode == "enabled" and _local_story_fallback_allowed(options, ai_notes) and (
+            direct_story_plan = (isinstance(ai_notes, dict) and
+                                 str(ai_notes.get("director_response_status") or "").upper() ==
+                                 "DIRECTOR_SKIPPED_SOURCE_BOUND_STORY_ARC" and
+                                 ai_notes.get("status") == "available" and
+                                 ai_notes.get("plan_source") == "STORY_FIRST_LOCAL_PLAN")
+            if direct_story_plan:
+                options["_cinematic_story_local_selection"] = True
+                local_plan_selected = True
+                report = _director_budget_report(
+                    job, options, status="DIRECTOR_SKIPPED_SOURCE_BOUND_STORY_ARC",
+                    source="validated-story-first-arc")
+                report["usable_edit_plan_status"] = "STORY_FIRST_LOCAL_PLAN"
+                report["director_validation_status"] = "NOT_RUN"
+                report["director_response_status"] = ai_notes.get("director_response_status")
+                report["failure_kind"] = ""
+                _json_write(_job_file(job, "director-budget-report.json"), report)
+            elif ai_mode == "enabled" and _local_story_fallback_allowed(options, ai_notes) and (
                     str(ai_notes.get("status") or "").lower() != "available" or
                     not _final_director_response_is_valid(
                         ai_notes, allow_cached=bool(job.get("reuse_cached_director_notes") or

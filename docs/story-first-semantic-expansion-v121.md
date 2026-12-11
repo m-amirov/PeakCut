@@ -1,7 +1,8 @@
 # Story First V1.2.1: semantic contract and targeted expansion
 
 Base main: f4e383fa3c4955f5063087fefd6783bf36a7982c.
-This branch is for review and local regression verification, not a production release.
+The V1.2.1 changes are integrated into main. A production render still requires
+the separate live-budget authorization and is not implied by engineering tests.
 
 ## Changes
 
@@ -40,25 +41,28 @@ Its chronology is not taken directly from the paid Director sequence.
 However, Director response validity participates in recovery decisions and
 other downstream selection/metadata logic. Do not equate this static
 observation with proof that Director is redundant in every production case.
-No automatic Director bypass was enabled on this branch. Before spending on
-Director, prove the optional direct local path end-to-end using mocked fresh
-semantic links and actual production planner/quality gates; preserve distinct
-status and do not claim a provider answer when none was obtained.
+The optional direct route is now enabled only when the validated Story First
+arc contains at least two distinct source events, exact non-overlapping source
+intervals, complete canonical dialogue units, and a 30–60-second natural
+duration. It hands the arc to the existing local planner and preserves the
+technical plan gates with the explicit status
+DIRECTOR_SKIPPED_SOURCE_BOUND_STORY_ARC and plan_source=STORY_FIRST_LOCAL_PLAN.
+It does not claim a provider answer, does not fill source gaps, and does not
+fall back to Scene First when the source-bound validation fails.
 
 ## Verification
 
-Isolated Python environment: 6/6 helper tests executed successfully.
-Commands: python -m unittest discover -s tests -v; python -m compileall -q studio tests
-in a temporary workspace containing only the two exact published blobs:
+The helper and transport/integration regressions pass in the repository
+environment. The mandatory helper, transport, full-suite and compile checks
+were run before integration:
 - studio/story_arc_expansion.py: 6fd878eea53d9bd3d57c9c19bb225ad7488b0476
 - tests/test_story_arc_expansion.py: 9fa994647a663f8de7eccfd32a936158815c4c08
 
 The tests use synthetic dialogue with timings from the reported short chains.
-They do not prove semantic expansion on the actual film. The new production
-transport/integration regression cases are registered but not executed here.
-Git clone failed due to DNS; full baseline and final suite are NOT RUN.
-No access to the user's local request artifacts or ledger. No paid calls.
-Do not merge until the mandatory baseline and final regression gates pass.
+They do not prove semantic expansion on the actual film. The production
+transport/integration regression cases include a mocked end-to-end direct local
+route and must be run with the repository's full suite before merge. No paid
+calls are part of engineering verification.
 
 ## Next local step
 

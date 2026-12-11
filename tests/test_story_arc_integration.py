@@ -119,6 +119,65 @@ class StoryArcIntegrationTests(unittest.TestCase):
         self.assertEqual([(row["source_start"], row["source_end"]) for row in solver_blocks],
                          [(0.0, 10.0), (100.0, 110.0), (200.0, 210.0)])
 
+    def test_validated_story_arc_skips_director_and_reaches_existing_local_planner(self):
+        rows = blocks()
+        semantic_blocks = [{**row, "id": f"block-{index + 1}",
+                            "source_start": index * 100.0,
+                            "source_end": index * 100.0 + 10.0}
+                           for index, row in enumerate(rows)]
+        events = [{"id": row["source_event_id"], "start": index * 100.0,
+                   "end": index * 100.0 + 10.0, "duration": 10.0,
+                   "shot_ids": [f"shot-{index + 1}"],
+                   "dialogue_units": row["dialogue_units"]}
+                  for index, row in enumerate(rows)]
+        scenes = [{"id": f"shot-{index + 1}", "start": index * 100.0,
+                   "end": index * 100.0 + 10.0, "duration": 10.0,
+                   "excluded": False, "sharpness": 100,
+                   "motion_intensity": 0.2, "visual_group_id": f"group-{index + 1}"}
+                  for index in range(3)]
+        selected = []
+        intervals = []
+        for index, event in enumerate(events):
+            block = semantic_blocks[index]
+            unit = dict(block["dialogue_units"][0])
+            selected.append({**event, "_story_block_id": block["id"],
+                             "_story_unit_ids": [unit["id"]],
+                             "_story_units": [unit]})
+            intervals.append({"id": f"moment-{index + 1}", "event_id": event["id"],
+                              "start": index * 100.0, "end": index * 100.0 + 10.0})
+        report = {"status": "PASS", "story_first": True,
+                  "natural_duration_seconds": 30.0,
+                  "selected_source_intervals": intervals,
+                  "event_ids": [row["id"] for row in selected],
+                  "complete_unit_ids": [row["_story_units"][0]["id"] for row in selected]}
+        notes = cinematic._story_first_direct_local_plan(
+            story_first_result={"calls": 1, "candidate_event_ids": [row["id"] for row in events],
+                                "story_first_transport": {}, "story_first_contract": {},
+                                "budget_preflight": {}, "targeted_expansion_status": "NOT_REQUESTED"},
+            story_arc_result={"status": "PASS", "selected": [report]},
+            story_arc_graph={}, story_arc_provenance={"status": "PASS"},
+            story_arc_selected_events=selected, story_arc_selected_report=report,
+            semantic_blocks=semantic_blocks, candidates=events,
+            answer={"links": [{"r": "callback"}]}, model="mock-discovery", spent=0,
+            audit={}, provider_usage={}, estimated=0,
+            attempts=[{"stage": "discovery", "status": "success"}],
+            payloads={"mode_context": {}})
+        self.assertEqual(notes["director_response_status"],
+                         "DIRECTOR_SKIPPED_SOURCE_BOUND_STORY_ARC")
+        self.assertEqual(notes["plan_source"], "STORY_FIRST_LOCAL_PLAN")
+        options = cinematic.normalize_options(cinematic.story_product_options({
+            "story_arc_mode": "story_first", "story_arc_require_candidate": True,
+            "director_budget_usd": 0.0, "director_budget_permission": False}))
+        options["_cinematic_story_semantic_blocks"] = semantic_blocks
+        plan = cinematic.make_plan(Path("direct-story-first-fixture.mkv"), {"duration": 240},
+                                   scenes, options, None, None, "mocked direct story", [],
+                                   ai_notes=notes, events=events)
+        self.assertEqual(cinematic.validate_plan(plan, 240), [])
+        self.assertEqual(plan["selected_event_ids"], [row["id"] for row in events])
+        self.assertEqual(plan["total_duration"], 30.0)
+        self.assertEqual(plan["director_response_status"],
+                         "DIRECTOR_SKIPPED_SOURCE_BOUND_STORY_ARC")
+
     def test_narratively_duplicate_arcs_are_not_batch_padded(self):
         rows = blocks(6, repeated=True)
         graph = movie_story_graph.build_movie_graph(

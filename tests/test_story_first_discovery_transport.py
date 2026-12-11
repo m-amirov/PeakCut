@@ -117,6 +117,84 @@ class StoryFirstDiscoveryTransportTests(unittest.TestCase):
         self.assertEqual(result["director_response_status"], "STORY_ARC_CANDIDATE_UNAVAILABLE")
         self.assertEqual(call.call_count, 1)
 
+    def test_validated_story_first_arc_uses_direct_local_route_without_director(self):
+        with tempfile.TemporaryDirectory() as directory:
+            unit_rows = []
+            blocks = []
+            events = []
+            scenes = []
+            selected = []
+            intervals = []
+            for index, start in enumerate((0.0, 100.0, 200.0)):
+                event_id = f"event-{index + 1}"
+                shot_id = f"shot-{index + 1}"
+                unit = {"id": f"unit-{index + 1}", "start": start, "end": start + 10,
+                        "text": f"Complete source line {index + 1}", "complete": True}
+                block = {"id": f"block-{index + 1}", "source_event_id": event_id,
+                         "source_event_ids": [event_id], "source_start": start,
+                         "source_end": start + 10, "dialogue_units": [unit]}
+                event = {"id": event_id, "start": start, "end": start + 10,
+                         "duration": 10.0, "shot_ids": [shot_id],
+                         "dialogue_units": [unit]}
+                blocks.append(block)
+                events.append(event)
+                scenes.append({"id": shot_id, "start": start, "end": start + 10,
+                               "duration": 10.0, "excluded": False,
+                               "sharpness": 100, "motion_intensity": 0.2,
+                               "visual_group_id": f"group-{index + 1}"})
+                selected.append({**event, "_story_block_id": block["id"],
+                                 "_story_unit_ids": [unit["id"]],
+                                 "_story_units": [unit]})
+                intervals.append({"id": f"moment-{index + 1}", "event_id": event_id,
+                                  "start": start, "end": start + 10})
+            report = {"status": "PASS", "story_first": True,
+                      "natural_duration_seconds": 30.0,
+                      "selected_source_intervals": intervals,
+                      "event_ids": [row["id"] for row in selected],
+                      "complete_unit_ids": [row["_story_units"][0]["id"] for row in selected]}
+            story_result = {"status": "available", "model": "mock-discovery", "calls": 1,
+                            "tokens": 0, "spent": 0, "answer": {"links": []},
+                            "response": {"links": []}, "audit": {}, "provider_usage": {},
+                            "story_arc": {"status": "PASS", "selected": [report]},
+                            "story_first_transport": {}, "story_first_contract": {},
+                            "budget_preflight": {}, "candidate_event_ids": [row["id"] for row in events]}
+            request = {"status": "PASS", "contract": {}, "prompt": "mock",
+                       "schema": {}, "images": [], "transport": {}}
+            graph_payload = {"status": "PASS", "graph": {}}
+            options = cinematic.normalize_options(cinematic.story_product_options({
+                "story_arc_mode": "story_first", "story_arc_require_candidate": True,
+                "director_budget_usd": 0.0, "director_budget_permission": False}))
+            with patch.object(cinematic, "_story_arc_full_source_provenance",
+                              return_value={"status": "PASS", "source_sha256": "source-sha",
+                                            "source_duration_seconds": 240}), \
+                 patch.object(cinematic.cinematic_stage6d, "build_semantic_blocks",
+                              return_value=blocks), \
+                 patch.object(cinematic.story_arc_integration, "build_production_graph",
+                              return_value=graph_payload), \
+                 patch.object(cinematic, "_story_first_discovery_payload",
+                              return_value=request), \
+                 patch.object(cinematic, "_story_first_discovery_request",
+                              return_value=story_result), \
+                 patch.object(cinematic, "_story_first_targeted_expansion",
+                              return_value=(request, story_result)), \
+                 patch.object(cinematic, "_build_compact_ai_payloads", return_value={
+                     "candidates": events, "mode_context": {}, "discovery_rows": [],
+                     "discovery_images": [], "discovery_prompt": "", "discovery_schema": {},
+                     "director_prompt": "", "director_images": [], "director_rows": [],
+                     "whole_stories": []}), \
+                 patch.object(cinematic.story_arc_integration, "candidate_to_story_inputs",
+                              return_value=(selected, report)), \
+                 patch.object(cinematic, "_ask_ai_with_budget",
+                              side_effect=AssertionError("Final Director must not be called")) as call:
+                result = cinematic._ai_scene_notes(
+                    {"dir": directory, "id": "direct-story-first"}, events, options,
+                    {}, None, dialogue=[])
+            call.assert_not_called()
+            self.assertEqual(result["director_response_status"],
+                             "DIRECTOR_SKIPPED_SOURCE_BOUND_STORY_ARC")
+            self.assertEqual(result["plan_source"], "STORY_FIRST_LOCAL_PLAN")
+            self.assertEqual(result["story_first_direct_validation"]["status"], "PASS")
+
     def test_dedicated_payload_has_exact_alias_scope_and_no_legacy_rows(self):
         payload = cinematic._story_first_discovery_payload(self.graph, {})
         self.assertEqual(payload["status"], "PASS")

@@ -1,5 +1,8 @@
 """Bounded retrieval of fresh context for unconfirmed Story First seeds."""
 from collections import defaultdict
+from itertools import combinations, product
+import hashlib
+import json
 import re
 
 
@@ -89,3 +92,133 @@ def expand_seed(rows, seed_ids, seen_ids, *, fits, max_moments=8, min_gap=30.):
         if duration(chosen) >= 30.:
             return [r["id"] for r in chosen] if len(chosen) > len(seed_ids) else []
     return []
+
+
+def _scene_ids(row):
+    evidence = row.get("source_intervals") or []
+    return {str(value.get("source_id")) for value in evidence
+            if isinstance(value, dict) and value.get("source_id")}
+
+
+def _complete_unit_count(row):
+    return sum(unit.get("complete") is True for unit in row.get("units") or []
+               if isinstance(unit, dict))
+
+
+def _non_overlapping(rows):
+    ordered = sorted(rows, key=lambda value: (value["start"], value["end"], value["id"]))
+    return all(left["end"] <= right["start"] for left, right in zip(ordered, ordered[1:]))
+
+
+def contextual_boundary_alternatives(rows, seed_ids, *, fits, seen_ids=(), protected_ids=(),
+                                     max_variants=8, max_moments=8, minimum=30., maximum=60.,
+                                     preferred_minimum=32., preferred_maximum=45., local_window=45.):
+    """Find source-bound contextual variants for an already reviewed short seed.
+
+    This is deliberately different from :func:`expand_seed`: alternatives may
+    share a source event or scene with an anchor, and nearby complete dialogue
+    is eligible without a 30-second gap.  Added rows are retrieval witnesses
+    only; callers must obtain fresh semantic links for the final variant.
+    """
+    by_id = {row.get("id"): row for row in rows
+             if isinstance(row, dict) and row.get("id") and
+             row.get("units") and all(isinstance(unit, dict) and unit.get("complete") is True
+                                       for unit in row.get("units")) and
+             isinstance(row.get("start"), (int, float)) and
+             isinstance(row.get("end"), (int, float))}
+    if (not seed_ids or any(mid not in by_id for mid in seed_ids) or
+            len(seed_ids) >= max_moments):
+        return []
+    seeds = [by_id[mid] for mid in seed_ids]
+    if (not _non_overlapping(seeds) or
+            len({row.get("event_id") for row in seeds}) != len(seeds)):
+        return []
+    forbidden = set(seen_ids) | set(protected_ids)
+    seed_events = {row.get("event_id") for row in seeds}
+
+    alternatives = []
+    for seed in seeds:
+        options = [seed]
+        for row in rows:
+            if (row.get("id") == seed.get("id") or row.get("event_id") != seed.get("event_id") or
+                    row.get("id") in forbidden or row.get("id") not in by_id):
+                continue
+            # A shorter partial view is not a contextual boundary alternative.
+            # Equal-duration alternatives are retained because their canonical
+            # units may provide a different complete cut boundary.
+            if (_complete_unit_count(row) < _complete_unit_count(seed) and
+                    row["end"] - row["start"] < seed["end"] - seed["start"] - 1e-6):
+                continue
+            options.append(row)
+        options.sort(key=lambda row: (row["id"] != seed["id"],
+                                     -(row["end"] - row["start"]), row["id"]))
+        alternatives.append(options[:4])
+
+    def local_to(anchor, row):
+        if row.get("event_id") in seed_events or row.get("id") in forbidden:
+            return False
+        if row["end"] <= anchor["start"]:
+            gap = anchor["start"] - row["end"]
+        elif row["start"] >= anchor["end"]:
+            gap = row["start"] - anchor["end"]
+        else:
+            return False
+        return bool(_scene_ids(anchor) & _scene_ids(row)) or gap <= float(local_window)
+
+    candidates = []
+    for row in rows:
+        if (row.get("id") not in by_id or row.get("id") in forbidden or
+                row.get("id") in seed_ids):
+            continue
+        if any(local_to(anchor, row) for anchor in seeds):
+            candidates.append(row)
+    candidates.sort(key=lambda row: (
+        min(abs(row["end"] - anchor["start"]) if row["end"] <= anchor["start"] else
+            abs(row["start"] - anchor["end"]) if row["start"] >= anchor["end"] else 1e9
+            for anchor in seeds),
+        -(row["end"] - row["start"]), row["id"]))
+
+    variants = []
+    seen_variants = set()
+    for chosen_anchors in product(*alternatives):
+        if (len({row.get("event_id") for row in chosen_anchors}) != len(chosen_anchors) or
+                not _non_overlapping(chosen_anchors)):
+            continue
+        anchor_ids = {row["id"] for row in chosen_anchors}
+        available = [row for row in candidates if row["id"] not in anchor_ids and
+                     row.get("event_id") not in {a.get("event_id") for a in chosen_anchors}]
+        max_context = max(0, max_moments - len(chosen_anchors))
+        for context_count in range(1, min(3, max_context) + 1):
+            for context_rows in combinations(available[:32], context_count):
+                selected = list(chosen_anchors) + list(context_rows)
+                if (len({row.get("event_id") for row in selected}) != len(selected) or
+                        not _non_overlapping(selected)):
+                    continue
+                total = duration(selected)
+                if not minimum - 1e-6 <= total <= maximum + 1e-6:
+                    continue
+                ids = tuple(row["id"] for row in sorted(selected, key=lambda value: (value["start"], value["id"])))
+                if ids in seen_variants or not fits(list(ids)):
+                    continue
+                seen_variants.add(ids)
+                variants.append({
+                    "variant_id": "context-" + _digest(ids)[:16],
+                    "moment_ids": list(ids),
+                    "seed_moment_ids": list(seed_ids),
+                    "anchor_moment_ids": list(seed_ids),
+                    "anchor_selected_ids": [row["id"] for row in chosen_anchors],
+                    "new_moment_ids": [mid for mid in ids if mid not in seed_ids],
+                    "context_moment_ids": [row["id"] for row in context_rows],
+                    "natural_duration_seconds": round(total, 6),
+                    "preferred_duration": preferred_minimum - 1e-6 <= total <= preferred_maximum + 1e-6,
+                    "semantic_status": "UNCONFIRMED",
+                })
+    variants.sort(key=lambda row: (not row["preferred_duration"],
+                                  abs(row["natural_duration_seconds"] - 38.),
+                                  -row["natural_duration_seconds"], row["variant_id"]))
+    return variants[:max_variants]
+
+
+def _digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False,
+                                     separators=(",", ":")).encode("utf-8")).hexdigest()

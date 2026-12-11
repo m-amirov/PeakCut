@@ -11,6 +11,16 @@ def edge(a, b):
     return {"from": a, "to": b, "semantic_status": "UNCONFIRMED"}
 
 
+def contextual_row(mid, start, end, event, scene="scene-1", complete=True,
+                   text="завершённая каноническая реплика"):
+    return {"id": mid, "event_id": event, "start": start, "end": end,
+            "source_intervals": [{"source_id": scene, "start": start - 1,
+                                   "end": end + 1}],
+            "event_context": {"scene_type": "dialogue"},
+            "units": [{"id": f"unit-{mid}", "start": start, "end": end,
+                       "text": text, "complete": complete}]}
+
+
 class StoryArcExpansionTests(unittest.TestCase):
     def setUp(self):
         self.rows = [
@@ -57,6 +67,69 @@ class StoryArcExpansionTests(unittest.TestCase):
     def test_invalid_edges_and_search_bound(self):
         self.assertEqual(expansion.seed_paths(self.rows, [edge("b", "a"), edge("x", "a")]), [])
         self.assertEqual(expansion.seed_paths(self.rows, self.hypotheses, max_states=1), [])
+
+    def test_contextual_boundary_expands_short_seed_with_multiple_duration_variants(self):
+        rows = [
+            contextual_row("setup", 716.666, 734.666, "event-0038", "scene-a"),
+            contextual_row("payoff", 1854.938, 1863.590, "event-0149", "scene-b"),
+            contextual_row("local-before", 1842.378, 1853.058, "event-0148", "scene-b"),
+            contextual_row("local-after", 1863.870, 1870.310, "event-0150", "scene-b"),
+            contextual_row("far", 3000, 3012, "event-far", "scene-far"),
+        ]
+        variants = expansion.contextual_boundary_alternatives(
+            rows, ("setup", "payoff"), fits=lambda ids: True)
+        durations = {row["natural_duration_seconds"] for row in variants}
+        self.assertIn(37.332, durations)
+        self.assertIn(33.092, durations)
+        self.assertIn(43.772, durations)
+        self.assertTrue(all(row["semantic_status"] == "UNCONFIRMED" for row in variants))
+        self.assertTrue(all("setup" in row["anchor_moment_ids"] and
+                            "payoff" in row["anchor_moment_ids"] for row in variants))
+        self.assertTrue(all("far" not in row["moment_ids"] for row in variants))
+
+    def test_contextual_boundary_rejects_incomplete_units_and_does_not_pad_gaps(self):
+        rows = [
+            contextual_row("setup", 100, 118, "event-a", "scene-a"),
+            contextual_row("payoff", 1000, 1008, "event-b", "scene-b"),
+            contextual_row("incomplete", 1008.1, 1025, "event-c", "scene-b", complete=False),
+            contextual_row("complete", 1008.2, 1021, "event-d", "scene-b"),
+        ]
+        variants = expansion.contextual_boundary_alternatives(
+            rows, ("setup", "payoff"), fits=lambda ids: True)
+        self.assertTrue(variants)
+        self.assertTrue(all("incomplete" not in row["moment_ids"] for row in variants))
+        self.assertTrue(all(row["natural_duration_seconds"] == round(sum(
+            next(item["end"] - item["start"] for item in rows if item["id"] == mid)
+            for mid in row["moment_ids"]), 6) for row in variants))
+
+    def test_contextual_boundary_can_replace_anchor_with_fuller_existing_moment(self):
+        rows = [
+            contextual_row("seed", 10, 28, "event-seed", "scene-a"),
+            contextual_row("fuller", 10, 31, "event-seed", "scene-a",
+                           text="более полная каноническая реплика"),
+            contextual_row("payoff", 100, 108.652, "event-payoff", "scene-b"),
+            contextual_row("context", 108.9, 119.5, "event-context", "scene-b"),
+        ]
+        variants = expansion.contextual_boundary_alternatives(
+            rows, ("seed", "payoff"), fits=lambda ids: True)
+        replaced = [row for row in variants if "fuller" in row["anchor_selected_ids"]]
+        self.assertTrue(replaced)
+        self.assertTrue(all("seed" not in row["moment_ids"] for row in replaced))
+        self.assertTrue(all(row["semantic_status"] == "UNCONFIRMED" for row in replaced))
+
+    def test_contextual_boundary_expands_character_seed_without_distant_padding(self):
+        rows = [
+            contextual_row("character", 1141.226, 1158.934, "event-0075", "scene-a"),
+            contextual_row("payoff", 5538.842, 5546.082, "event-0432", "scene-b"),
+            contextual_row("near-context", 5547.082, 5551.082, "event-0433", "scene-b"),
+            contextual_row("later-context", 5553.05, 5561.81, "event-0434", "scene-b"),
+            contextual_row("distant", 9000, 9015, "event-distant", "scene-distant"),
+        ]
+        variants = expansion.contextual_boundary_alternatives(
+            rows, ("character", "payoff"), fits=lambda ids: True)
+        self.assertTrue(variants)
+        self.assertTrue(any(row["natural_duration_seconds"] >= 30 for row in variants))
+        self.assertTrue(all("distant" not in row["moment_ids"] for row in variants))
 
 
 if __name__ == "__main__":

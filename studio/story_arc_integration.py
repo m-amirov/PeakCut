@@ -358,7 +358,19 @@ def whole_arc_selection_contract(graph, expansion, *, excluded_intervals=(), fea
                     or not all(story_arc_intelligence._identifier(mid) and mid in ids
                                for mid in variant["moment_ids"])):
                 continue
-            group.append({**variant, "hypothesis": (payload.get("concept") or {}).get("hypothesis", "")})
+            seed_ids = set(variant.get("seed_moment_ids") or [])
+            transport = next((p for p in expansion.get("transport_packets") or []
+                              if p.get("request_id") == payload["request_id"]), {})
+            # Prior relation describes the seed only; it is not transferred
+            # to the proposed expansion. Its label is just editorial context.
+            prior = sorted({edge["relation"] for edge in transport.get("confirmed_seed_links") or []
+                            if isinstance(edge, dict) and edge.get("from") in seed_ids and
+                            edge.get("to") in seed_ids and
+                            edge.get("relation") in story_arc_intelligence.RELATIONS})
+            hypothesis = (payload.get("concept") or {}).get("hypothesis", "")
+            if prior:
+                hypothesis = "Original short-seed relation: " + ", ".join(prior) + ". Reassess the complete variant."
+            group.append({**variant, "hypothesis": hypothesis})
         if group:
             groups.append(group)
     variants = [group[i] for i in range(max((len(g) for g in groups), default=0))

@@ -111,3 +111,39 @@ def choose_detail_moments(by_event, concept, *, max_moments, fits, terms_for):
                 ids.append(row["id"])
                 break
     return ids, [r["id"] for r in sorted(witness, key=lambda r: (r["start"], r["id"]))]
+
+
+def selected_ranges(report):
+    """None means legacy contiguous selection; an empty tuple is invalid Story First."""
+    if report.get("story_first") is not True:
+        return None
+    import math
+    ranges = []
+    for row in report.get("selected_source_intervals") or []:
+        try:
+            a, b = float(row["start"]), float(row["end"])
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return ()
+        if not math.isfinite(a) or not math.isfinite(b) or not 0 <= a < b:
+            return ()
+        ranges.append((a, b))
+    ranges.sort()
+    if any(b > c for (_, b), (c, _) in zip(ranges, ranges[1:])):
+        return ()
+    return tuple(ranges)
+
+
+def source_duration_for_report(report):
+    """Never interpret the envelope of a disjoint story as usable duration."""
+    ranges = selected_ranges(report)
+    if ranges is None:
+        return float(report.get("source_span_seconds") or 0.)
+    return sum(b - a for a, b in ranges)
+
+
+def restrict_gaps(gaps, ranges):
+    """Clip optional VAD gaps to reviewed moments before performing analysis."""
+    if ranges is None:
+        return list(gaps)
+    return [(max(left, a), min(right, b)) for left, right in gaps for a, b in ranges
+            if max(left, a) < min(right, b)]

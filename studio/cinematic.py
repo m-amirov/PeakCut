@@ -16179,8 +16179,12 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                   "discovery_model": discovery_used_model, "director_model": director_used_model or final_model,
                   "calls": 0 if local_replay else len(attempts), "tokens": spent,
                   "local_replay": local_replay,
-                  "input_tokens": audit.get("input_tokens", 0) + (final_audit.get("input_tokens", 0) if 'final_audit' in locals() else 0),
-                  "output_tokens": audit.get("output_tokens", 0) + (final_audit.get("output_tokens", 0) if 'final_audit' in locals() else 0),
+                  "input_tokens": audit.get("input_tokens", 0) + (final_audit.get("input_tokens", 0) if 'final_audit' in locals() else 0) +
+                                  ((story_first_result.get("initial_discovery") or {}).get("audit") or {}).get("input_tokens", 0) if story_first_mode else
+                                  audit.get("input_tokens", 0) + (final_audit.get("input_tokens", 0) if 'final_audit' in locals() else 0),
+                  "output_tokens": audit.get("output_tokens", 0) + (final_audit.get("output_tokens", 0) if 'final_audit' in locals() else 0) +
+                                   ((story_first_result.get("initial_discovery") or {}).get("audit") or {}).get("output_tokens", 0) if story_first_mode else
+                                   audit.get("output_tokens", 0) + (final_audit.get("output_tokens", 0) if 'final_audit' in locals() else 0),
                   "estimated_cost_usd": round(estimated, 8),
                   "cost_note": "Provider usage is authoritative when persisted; local token pricing is preflight only.",
                   "budget_guard": budget_guard,
@@ -17578,7 +17582,7 @@ def _run_job(job: dict):
                                 "FINAL_DIRECTOR_REQUIRED" if failure_kind == "FINAL_DIRECTOR_REQUIRED" else "REQUEST_FAILED")
                 _json_write(_job_file(job, "ai-scene-selection.json"), ai_notes)
                 report = _director_budget_report(job, options, status=block_status, source="ai-scene-selection")
-                request_artifacts = [name for name in ("ai-request-discovery.json", "ai-request-director.json")
+                request_artifacts = [name for name in ("ai-request-discovery.json", "ai-request-story-expansion.json", "ai-request-director.json")
                                      if _job_file(job, name).is_file()]
                 report["request_artifacts"] = request_artifacts
                 report["failure_kind"] = failure_kind or ("PROVIDER_REQUEST_FAILED" if block_status == "REQUEST_FAILED" else "")

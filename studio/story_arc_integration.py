@@ -125,7 +125,8 @@ def restrict_discovery_contract(contract, packet_count):
 
 def augment_discovery_schema(base_schema: dict, contract: dict | None) -> dict:
     """Add the Story-Link output to the established Discovery schema."""
-    if not isinstance(contract, dict) or not isinstance(base_schema, dict):
+    if (not isinstance(contract, dict) or not isinstance(base_schema, dict) or
+            not contract.get("packets", {}).get("packets")):
         return base_schema
     schema = deepcopy(base_schema)
     properties = schema.setdefault("properties", {})

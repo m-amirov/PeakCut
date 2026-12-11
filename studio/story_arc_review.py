@@ -224,7 +224,7 @@ def rank_review(packet, response):
         arc_type = r.get("arc_type")
         if (not identifier(aid) or aid not in by_id or counts[aid] != 1
                 or any(v is None or not 0 <= v <= 100 for v in values.values())
-                or (arc_type is not None and arc_type not in arc.ARC_TYPES)):
+                or (arc_type is not None and (not isinstance(arc_type, str) or arc_type not in arc.ARC_TYPES))):
             result["rejected"] += 1
             continue
         ids = [m["id"] for m in by_id[aid]["moments"]]
@@ -265,10 +265,14 @@ def bind_review_response(packet, response):
         if ids:
             by_moments[ids] = row.get("arc_id")
     bound = []
-    for row in response.get("arcs") or []:
-        if not isinstance(row, dict) or not isinstance(row.get("moment_ids"), list):
+    rows = response.get("arcs")
+    if not isinstance(rows, list):
+        return None
+    for row in rows:
+        if (not isinstance(row, dict) or not isinstance(row.get("moment_ids"), list)
+                or not all(identifier(value) for value in row["moment_ids"])):
             continue
-        ids = tuple(str(value) for value in row["moment_ids"] if identifier(value))
+        ids = tuple(row["moment_ids"])
         arc_id = by_moments.get(ids)
         if not arc_id:
             continue

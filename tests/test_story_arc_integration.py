@@ -151,5 +151,32 @@ class StoryArcIntegrationTests(unittest.TestCase):
                 cinematic._verified_source_sha(source, expected)
 
 
+    def test_strict_story_pilot_preserves_options_and_disables_local_fallback(self):
+        raw = {"story_arc_mode": "story_first", "story_arc_require_candidate": True,
+               "director_budget_usd": 0.08, "director_budget_permission": True}
+        opts = cinematic.normalize_options(cinematic.story_product_options(raw))
+        self.assertIs(opts["story_arc_require_candidate"], True)
+        self.assertFalse(cinematic._local_story_fallback_allowed(opts))
+        regular = cinematic.normalize_options(cinematic.story_product_options(
+            {**raw, "story_arc_require_candidate": False}))
+        self.assertTrue(cinematic._local_story_fallback_allowed(regular))
+        self.assertNotEqual(cinematic._ai_cache_key(opts), cinematic._ai_cache_key(regular))
+
+    def test_discovery_packet_capacity_and_invalid_response_scope(self):
+        rows = blocks()
+        built = story_arc_integration.build_production_graph(
+            blocks=rows, canonical_units=[row["dialogue_units"][0] for row in rows],
+            source_sha256=SOURCE, source_duration=400, full_source_provenance=proof())
+        contract = story_arc_integration.discovery_contract(built["graph"])
+        capacity = contract["packets"]["packet_capacity"]
+        self.assertTrue(any(row["duration_capable"] for row in capacity.values()))
+        self.assertEqual(story_arc_integration.story_link_responses(contract, {}), {})
+        self.assertEqual(story_arc_integration.story_link_responses(
+            contract, {"story_links": {}}), {})
+        malformed = story_arc_integration.story_link_responses(
+            contract, {"story_links": [{"packet_request_id": []}]})
+        self.assertTrue(all(not row["links"] for row in malformed.values()))
+
+
 if __name__ == "__main__":
     unittest.main()

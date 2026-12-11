@@ -13676,6 +13676,11 @@ def _seed_source_analysis_cache(job: dict) -> dict | None:
         _link_source_bound(source, _job_file(job, source.name))
         copied.append(source.name)
         artifact_refs.append(_source_artifact_reference(source, source_job, source.name))
+        index_data = _json_read(_job_file(job, source.name), {})
+        if isinstance(index_data, dict):
+            job["_speech_index_reference"] = _speech_index_reference(
+                _job_file(job, source.name), index_data,
+                index_data.get("search_scope") or "full_source")
         speech_index_copied = True
     frames = source_dir / "frames"
     if frames.is_dir():

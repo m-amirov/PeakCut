@@ -703,6 +703,40 @@ class CinematicAIPayloadTests(unittest.TestCase):
             self.assertEqual(source_kind, "cached_full_source_speech_index")
             self.assertEqual(words[0]["w"], "hello")
 
+    def test_source_analysis_cache_restores_full_source_speech_reference(self):
+        with tempfile.TemporaryDirectory(prefix="peakcut-source-cache-") as tmp:
+            root = Path(tmp)
+            source_dir = root / "source-job"
+            job_dir = root / "new-job"
+            source_dir.mkdir()
+            job_dir.mkdir()
+            metadata = {"source_sha256": "source", "audio_track_id": "track",
+                        "language": "ru", "model": {"model_id": "model"},
+                        "algorithm_version": "algorithm",
+                        "word_normalisation_version": "normalisation"}
+            (source_dir / "dialogue-search.json").write_text(json.dumps({
+                "status": "complete", "search_scope": "full_source",
+                "metadata": metadata}, ensure_ascii=False), encoding="utf-8")
+            index_name = "speech-index-stage6e1-test.json"
+            (source_dir / index_name).write_text(json.dumps({
+                "version": "stage6e1-canonical-speech-index-1", "status": "complete",
+                "search_scope": "full_source", "metadata": metadata,
+                "source": {"duration": 120.0}, "stats": {"word_count": 1},
+                "words": [{"w": "слово", "s": 1.0, "e": 1.4}],
+                "intervals": []}, ensure_ascii=False), encoding="utf-8")
+            source_job = {"id": "source-job", "dir": str(source_dir),
+                          "source_sha256": "source"}
+            job = {"id": "new-job", "dir": str(job_dir),
+                   "source_sha256": "source", "user": "u_local"}
+            with patch.object(cinematic, "_source_analysis_cache_job", return_value=source_job):
+                cinematic._seed_source_analysis_cache(job)
+            reference = job.get("_speech_index_reference")
+            self.assertIsInstance(reference, dict)
+            self.assertTrue(reference["full_source_search"])
+            self.assertEqual(reference["metadata"], metadata)
+            self.assertEqual(Path(reference["path"]), job_dir / index_name)
+            self.assertTrue((job_dir / index_name).is_file())
+
     def test_partial_canonical_index_is_rechecked_locally_for_selected_dialogue(self):
         with tempfile.TemporaryDirectory(prefix="peakcut-speech-partial-") as tmp:
             source = Path(tmp) / "source.mkv"

@@ -41,6 +41,7 @@ AI_DISCOVERY_MAX_EVENTS = 48
 AI_DISCOVERY_MAX_IMAGES = 12
 AI_DIRECTOR_MAX_IMAGES = 4
 AI_DISCOVERY_MAX_TEXT_TOKENS = 12_000
+STORY_FIRST_DISCOVERY_MAX_OUTPUT_TOKENS = 768
 AI_DIRECTOR_MAX_TEXT_TOKENS = 20_000
 FPS = 30
 DURATION_TOLERANCE = 2 / FPS
@@ -13734,6 +13735,8 @@ def _director_budget_plan(job: dict, options: dict, package: dict | None = None,
                              "attempt_policy": "source-bound Discovery already validated; no provider request"}
             continue
         preview = previews.get(key) if isinstance(previews.get(key), dict) else None
+        if preview and preview.get("output_token_limit") is not None:
+            output_limit = int(preview.get("output_token_limit"))
         if preview:
             images = preview.get("images") or []
             preview_prompt = str(preview.get("prompt") or "")
@@ -14951,10 +14954,80 @@ def _build_compact_ai_payloads(job: dict, events: list[dict], options: dict,
     }
 
 
+def _build_story_first_ai_previews(job: dict, events: list[dict], options: dict, *,
+                                   semantic_blocks: list[dict] | None = None) -> dict:
+    """Return the dedicated Story First preflight without constructing legacy Discovery rows."""
+    from . import ai as ai_layer, brain
+    job_dir = Path(job["dir"]).resolve()
+    scene_data = _json_read(job_dir / "scene-analysis.json", {})
+    scenes = scene_data.get("scenes") if isinstance(scene_data, dict) else []
+    scenes = scenes if isinstance(scenes, list) else []
+    blocks = semantic_blocks if isinstance(semantic_blocks, list) else cinematic_stage6d.build_semantic_blocks(
+        events, scenes, [])
+    provenance = _story_arc_full_source_provenance(job, options, blocks, scenes, events)
+    base = {"version": "peakcut-cinematic-ai-preview-3", "story_first": True,
+            "director": {"status": "PENDING_STORY_LINK_RESPONSE",
+                          "reason": "source_bound_story_candidate_required_before_exact_director_preflight",
+                          "transport_mode": "json_schema",
+                          "schema": brain.CINEMATIC_DIRECTOR_TRANSPORT_SCHEMA,
+                          "max_input_tokens": AI_DIRECTOR_MAX_TEXT_TOKENS}}
+    if provenance.get("status") != "PASS":
+        return {**base, "status": "BLOCKED", "failure_kind": "STORY_FIRST_PRECONDITION_SPEECH_INDEX",
+                "story_arc_provenance": provenance,
+                "discovery": {"status": "BLOCKED", "reason": "complete_full_source_speech_index_required",
+                              "transport_mode": "json_object", "images": []}}
+    canonical_units, seen_units = [], set()
+    for block in blocks:
+        for unit in block.get("dialogue_units") or []:
+            unit_id = str(unit.get("id") or "") if isinstance(unit, dict) else ""
+            if unit_id and unit_id not in seen_units:
+                seen_units.add(unit_id)
+                canonical_units.append(unit)
+    graph_payload = story_arc_integration.build_production_graph(
+        blocks=blocks, canonical_units=canonical_units,
+        source_sha256=provenance["source_sha256"],
+        source_duration=provenance["source_duration_seconds"],
+        full_source_provenance=provenance, source_root=job_dir,
+        frame_refs=_story_arc_frame_refs(job_dir, events), event_evidence=events)
+    if graph_payload.get("status") != "PASS":
+        return {**base, "status": "BLOCKED", "failure_kind": "STORY_FIRST_GRAPH_UNAVAILABLE",
+                "story_arc_provenance": provenance, "story_arc_graph": graph_payload,
+                "discovery": {"status": "BLOCKED", "reason": "story_graph_unavailable",
+                              "transport_mode": "json_object", "images": []}}
+    request = _story_first_discovery_payload(graph_payload, options)
+    if request.get("status") != "PASS":
+        return {**base, "status": "BLOCKED", "failure_kind": request.get("reason"),
+                "story_arc_provenance": provenance, "story_arc_graph": graph_payload,
+                "discovery": {"status": "BLOCKED", "reason": request.get("reason"),
+                              "transport_mode": "json_object", "images": []}}
+    model = options.get("discovery_model") or DEFAULT_OPTIONS["discovery_model"]
+    estimate = ai_budget.estimate_request(
+        model, request["prompt"], STORY_FIRST_DISCOVERY_MAX_OUTPUT_TOKENS,
+        image_count=0, max_input_tokens=AI_DISCOVERY_MAX_TEXT_TOKENS,
+        schema=request["schema"], structured_mode="json_object", provider=ai_layer.provider())
+    return {**base, "status": "READY", "story_arc_provenance": provenance,
+            "story_arc_graph": {"status": graph_payload.get("status"),
+                                 "graph_digest": graph_payload["graph"].get("graph_digest"),
+                                 "moment_count": len(graph_payload["graph"].get("catalog", {}).get("moments") or [])},
+            "story_first_contract": request["contract"],
+            "discovery": {"status": "READY", "model": model,
+                          "purpose": "Cinematic Story First Discovery",
+                          "prompt": request["prompt"], "images": [],
+                          "candidate_event_ids": request.get("candidate_event_ids") or [],
+                          "estimate": estimate, "structured_mode": "json_object",
+                          "response_format": {"type": "json_object"},
+                          "schema": request["schema"],
+                          "max_input_tokens": AI_DISCOVERY_MAX_TEXT_TOKENS,
+                          "output_token_limit": STORY_FIRST_DISCOVERY_MAX_OUTPUT_TOKENS,
+                          "transport": request["transport"]}}
+
+
 def build_cinematic_ai_previews(job: dict, events: list[dict], options: dict,
                                 music_analysis: dict | None = None, music: dict | None = None,
                                 semantic_blocks: list[dict] | None = None) -> dict:
     """Return real no-call Discovery/Director payload previews for diagnostics."""
+    if str(options.get("story_arc_mode") or "scene_first").lower() == "story_first":
+        return _build_story_first_ai_previews(job, events, options, semantic_blocks=semantic_blocks)
     payloads = _build_compact_ai_payloads(job, events, options, music_analysis, music,
                                           semantic_blocks=semantic_blocks)
     from . import brain, ai as ai_layer
@@ -15130,7 +15203,7 @@ def _story_first_discovery_payload(graph_payload: dict, options: dict) -> dict:
     if not isinstance(graph, dict):
         return {"status": "BLOCKED", "reason": "story_graph_unavailable", "transport": transport}
     contract = story_arc_integration.dedicated_discovery_contract(
-        graph, max_packets=6, max_moments=5, max_bytes=5500,
+        graph, max_packets=6, max_moments=6, max_bytes=7000,
         max_total_bytes=30000, max_links=24)
     prompt = story_arc_integration.dedicated_discovery_prompt(
         contract, minimum=STORY_MIN_DURATION_SECONDS, maximum=STORY_MAX_DURATION_SECONDS)
@@ -15164,11 +15237,13 @@ def _story_first_discovery_request(job: dict, options: dict, graph_payload: dict
     from . import ai as ai_layer
     primary_model = options.get("discovery_model") or options.get("ai_model") or DEFAULT_OPTIONS["discovery_model"]
     prompt, schema, images = request["prompt"], request["schema"], request.get("images") or []
+    output_token_limit = min(int(options.get("ai_discovery_output_token_limit") or 1024),
+                             STORY_FIRST_DISCOVERY_MAX_OUTPUT_TOKENS)
     preflight = _director_budget_plan(
         job, options, stages=("discovery",),
         request_previews={"discovery": {
             "model": primary_model, "prompt": prompt, "images": images,
-            "output_token_limit": options.get("ai_discovery_output_token_limit"),
+            "output_token_limit": output_token_limit,
             "max_input_tokens": AI_DISCOVERY_MAX_TEXT_TOKENS,
             "structured_mode": "json_object", "schema": schema}})
     allowed, reason, remaining = _director_budget_preflight(job, options, preflight)
@@ -15195,7 +15270,7 @@ def _story_first_discovery_request(job: dict, options: dict, graph_payload: dict
             job, options, prompt, schema=schema,
             purpose="Cinematic Story First Discovery", timeout=45, cheap=True,
             images=images, audit=audit, model=primary_model,
-            output_token_limit=int(options.get("ai_discovery_output_token_limit") or 1024),
+            output_token_limit=output_token_limit,
             max_input_tokens=AI_DISCOVERY_MAX_TEXT_TOKENS, structured_mode="json_object")
     except Cancelled:
         raise

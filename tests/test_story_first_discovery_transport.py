@@ -49,6 +49,15 @@ class StoryFirstDiscoveryTransportTests(unittest.TestCase):
         self.assertEqual(result["calls"], 0)
         self.assertEqual(result["failure_kind"], "STORY_FIRST_PRECONDITION_SPEECH_INDEX")
 
+    def test_story_first_preview_is_strict_and_dedicated(self):
+        with tempfile.TemporaryDirectory() as directory:
+            preview = cinematic.build_cinematic_ai_previews(
+                {"dir": directory, "source_sha256": SOURCE}, [],
+                {"story_arc_mode": "story_first"}, {}, None, [])
+        self.assertEqual(preview["status"], "BLOCKED")
+        self.assertEqual(preview["failure_kind"], "STORY_FIRST_PRECONDITION_SPEECH_INDEX")
+        self.assertEqual(preview["discovery"]["transport_mode"], "json_object")
+
     def test_missing_story_link_contract_is_zero_call_blocker(self):
         request = {"status": "BLOCKED", "reason": "story_link_contract_unavailable"}
         with patch.object(cinematic, "_ask_ai_with_budget",

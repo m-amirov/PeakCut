@@ -3,7 +3,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from studio import ai, ai_budget, cinematic, story_arc_integration
+from studio import ai, ai_budget, cinematic, story_arc_integration, story_arc_intelligence, movie_story_graph
 
 
 SOURCE = "d" * 64
@@ -169,6 +169,130 @@ class StoryFirstDiscoveryTransportTests(unittest.TestCase):
         self.assertEqual(dedicated["planned_stages"], ["discovery"])
         self.assertNotIn("director", dedicated["requests"])
         self.assertEqual(dedicated["requests"]["discovery"]["transport_mode"], "json_object")
+
+
+    def _exact_contract(self, graph, moments):
+        schema = movie_story_graph._schema(24)
+        payload = {"graph_digest": graph["graph_digest"], "moments": [
+            {**row, **graph["evidence"][row["id"]]} for row in moments]}
+        payload["request_id"] = "links-" + story_arc_intelligence._digest([payload, schema])[:24]
+        packet = {"payload": payload, "schema": schema}
+        base = {"packets": {"packets": [packet], "graph_digest": graph["graph_digest"]}}
+        return story_arc_integration._encode_dedicated_contract(graph, base)
+
+    def test_exact_vocabulary_and_invalid_relation_count(self):
+        prompt = story_arc_integration.dedicated_discovery_prompt(self.contract)
+        for relation in story_arc_intelligence.RELATIONS:
+            self.assertIn(relation + ":", prompt)
+        packet = next(row for row in self.contract["transport_packets"] if len(row["moments"]) >= 3)
+        rows = packet["moments"][:3]
+        links = [{"a": a["id"], "b": b["id"], "ea": a["evidence_ids"][0],
+                  "eb": b["evidence_ids"][0], "r": "dialogue_continuation", "s": 90}
+                 for a, b in zip(rows, rows[1:])]
+        bad = story_arc_integration.validate_story_first_response(self.contract, {"links": links})
+        self.assertEqual(bad["status"], "FAIL")
+        self.assertEqual(bad["valid_link_count"], 0)
+        self.assertEqual(bad["accepted_link_count"], 0)
+        self.assertEqual(len(bad["retrieval_hypotheses"]), 2)
+        self.assertEqual(bad["responses"], {})
+        self.assertNotIn("score", bad["retrieval_hypotheses"][0])
+        mixed = story_arc_integration.validate_story_first_response(
+            self.contract, {"links": [{**links[0], "r": "callback"}, links[1]]})
+        self.assertEqual(mixed["valid_link_count"], 1)
+        self.assertEqual(mixed["accepted_link_count"], 0)
+        self.assertEqual(mixed["responses"], {})
+
+    def test_non_hashable_alias_and_duplicate_links_are_rejected(self):
+        graph = self.graph["graph"]
+        contract = self._exact_contract(graph, graph["catalog"]["moments"][:2])
+        a, b = contract["transport_packets"][0]["moments"]
+        link = {"a": a["id"], "b": b["id"], "ea": a["evidence_ids"][0],
+                "eb": b["evidence_ids"][0], "r": "callback", "s": 90}
+        for key in ("a", "b", "ea", "eb"):
+            for bad in ([], {}, 123, None):
+                result = story_arc_integration.validate_story_first_response(
+                    contract, {"links": [{**link, key: bad}]})
+                self.assertEqual(result["status"], "FAIL")
+                self.assertEqual(result["valid_link_count"], 0)
+        duplicate = story_arc_integration.validate_story_first_response(contract, {"links": [link, link]})
+        self.assertEqual(duplicate["valid_link_count"], 0)
+        self.assertEqual(duplicate["retrieval_hypotheses"], [])
+
+    def test_shared_evidence_in_alternative_moments_has_distinct_aliases(self):
+        blocks = _blocks(2)
+        block = blocks[0]
+        block["dialogue_units"] = [
+            {"id": "u1", "start": 0., "end": 5., "text": "Первая реплика", "complete": True},
+            {"id": "u1b", "start": 5., "end": 10., "text": "Вторая реплика", "complete": True}]
+        graph = movie_story_graph.build_movie_graph(
+            blocks, [unit for row in blocks for unit in row["dialogue_units"]],
+            source_sha256=SOURCE, source_duration=500)
+        alternatives = [row for row in graph["catalog"]["moments"] if "u1" in row["evidence_ids"]]
+        self.assertEqual(len(alternatives), 2)
+        other = next(row for row in graph["catalog"]["moments"] if row["event_id"] == "e2")
+        contract = self._exact_contract(graph, alternatives + [other])
+        a, b, c = contract["transport_packets"][0]["moments"]
+        self.assertNotEqual(a["evidence_ids"][0], b["evidence_ids"][0])
+        for moment in (a, b):
+            answer = {"links": [{"a": moment["id"], "b": c["id"], "ea": moment["evidence_ids"][0],
+                                 "eb": c["evidence_ids"][0], "r": "callback", "s": 90}]}
+            self.assertEqual(story_arc_integration.validate_story_first_response(contract, answer)["status"], "PASS")
+        wrong = {"links": [{"a": b["id"], "b": c["id"], "ea": a["evidence_ids"][0],
+                            "eb": c["evidence_ids"][0], "r": "callback", "s": 90}]}
+        self.assertEqual(story_arc_integration.validate_story_first_response(contract, wrong)["status"], "FAIL")
+
+    def test_targeted_expansion_uses_new_scope_and_requires_fresh_links(self):
+        graph = self.graph["graph"]
+        initial = self._exact_contract(graph, graph["catalog"]["moments"][:2])
+        a, b = initial["transport_packets"][0]["moments"]
+        answer = {"links": [{"a": a["id"], "b": b["id"], "ea": a["evidence_ids"][0],
+                             "eb": b["evidence_ids"][0], "r": "dialogue_continuation", "s": 90}]}
+        validation = story_arc_integration.validate_story_first_response(initial, answer)
+        expanded = story_arc_integration.targeted_expansion_contract(graph, initial, validation)
+        self.assertIsNotNone(expanded)
+        self.assertTrue(expanded["expansion"])
+        self.assertNotEqual(expanded["packet_scope_digest"], initial["packet_scope_digest"])
+        packet = expanded["transport_packets"][0]
+        self.assertTrue(packet["new_aliases"])
+        empty = story_arc_integration.validate_story_first_response(expanded, {"links": []})
+        planned = story_arc_integration.plan_from_discovery(self.graph, expanded, empty["responses"])
+        self.assertEqual(planned["selected"], [])
+        fresh = {"links": [{"a": a["id"], "b": b["id"], "ea": a["evidence_ids"][0],
+                            "eb": b["evidence_ids"][0], "r": "callback", "s": 90}
+                           for a, b in zip(packet["moments"], packet["moments"][1:])]}
+        reviewed = story_arc_integration.validate_story_first_response(expanded, fresh)
+        self.assertEqual(reviewed["status"], "PASS")
+        result = story_arc_integration.filter_targeted_expansion_candidates(expanded,
+            story_arc_integration.plan_from_discovery(self.graph, expanded, reviewed["responses"]))
+        self.assertEqual(result["status"], "PASS")
+        self.assertEqual(result["selected"][0]["natural_duration_seconds"], 30)
+
+    def test_targeted_expansion_requires_explicit_opt_in(self):
+        graph = self.graph["graph"]
+        initial = self._exact_contract(graph, graph["catalog"]["moments"][:2])
+        a, b = initial["transport_packets"][0]["moments"]
+        answer = {"links": [{"a": a["id"], "b": b["id"], "ea": a["evidence_ids"][0],
+                             "eb": b["evidence_ids"][0], "r": "dialogue_continuation", "s": 90}]}
+        validation = story_arc_integration.validate_story_first_response(initial, answer)
+        request = {"status": "PASS", "contract": initial, "transport": {"status": "PASS"}}
+        result = {"status": "BLOCKED", "failure_kind": "STORY_LINK_RESPONSE_VALIDATION",
+                  "response_summary": validation, "calls": 1, "tokens": 100,
+                  "new_paid_ai_calls": 1, "new_paid_ai_calls_usd": .001}
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+                cinematic, "_story_first_discovery_request", side_effect=AssertionError("paid call")) as call:
+            _, outcome = cinematic._story_first_targeted_expansion(
+                {"dir": directory}, {}, self.graph, request, result)
+            self.assertEqual(outcome["targeted_expansion_status"], "READY_NOT_AUTHORIZED")
+            self.assertTrue((Path(directory) / "story-first-expansion-preview.json").is_file())
+            call.assert_not_called()
+        opts = cinematic.normalize_options(cinematic.story_product_options(
+            {"story_arc_mode": "story_first", "story_arc_expansion_allowed": True}))
+        self.assertIs(opts["story_arc_expansion_allowed"], True)
+
+    def test_expansion_request_artifact_is_separate(self):
+        from studio import cinematic_ai
+        self.assertEqual(cinematic_ai._artifact_path({"dir": "."}, "Cinematic Story First Expansion").name,
+                         "ai-request-story-expansion.json")
 
 
 if __name__ == "__main__":

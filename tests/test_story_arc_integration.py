@@ -162,6 +162,15 @@ class StoryArcIntegrationTests(unittest.TestCase):
         self.assertTrue(cinematic._local_story_fallback_allowed(regular))
         self.assertNotEqual(cinematic._ai_cache_key(opts), cinematic._ai_cache_key(regular))
 
+    def test_scene_first_cache_key_is_unchanged_by_story_first_only_flag(self):
+        base = {"story_arc_mode": "scene_first", "director_budget_usd": 0.08}
+        legacy = cinematic.normalize_options(cinematic.story_product_options(
+            {**base, "story_arc_require_candidate": False}))
+        with_irrelevant_flag = cinematic.normalize_options(cinematic.story_product_options(
+            {**base, "story_arc_require_candidate": True}))
+        self.assertEqual(cinematic._ai_cache_key(legacy),
+                         cinematic._ai_cache_key(with_irrelevant_flag))
+
     def test_discovery_packet_capacity_and_invalid_response_scope(self):
         rows = blocks()
         built = story_arc_integration.build_production_graph(

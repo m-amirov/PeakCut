@@ -1,5 +1,6 @@
 import unittest
-from studio.story_arc_retrieval import choose_detail_moments, prioritize_concepts
+from studio.story_arc_retrieval import (choose_detail_moments, prioritize_concepts,
+                                        selected_ranges, source_duration_for_report, restrict_gaps)
 
 
 def row(i, event, start, end, terms=()):
@@ -45,6 +46,23 @@ class StoryArcRetrievalTests(unittest.TestCase):
     def test_close_context_does_not_require_same_words(self):
         rows = [row("a1", "a", 10, 15), row("b1", "b", 900, 905), row("c1", "c", 905, 925)]
         self.assertEqual(choose(rows, cap=3)[1], ["a1", "b1", "c1"])
+
+    def test_story_duration_uses_exact_intervals_not_envelope(self):
+        report = {"story_first": True, "source_span_seconds": 2010,
+                  "selected_source_intervals": [{"start": 10, "end": 25}, {"start": 2000, "end": 2020}]}
+        self.assertEqual(source_duration_for_report(report), 35)
+        self.assertEqual(source_duration_for_report({"source_span_seconds": 40}), 40)
+        self.assertEqual(source_duration_for_report({**report, "selected_source_intervals": []}), 0)
+        self.assertEqual(source_duration_for_report({**report, "selected_source_intervals": [
+            {"start": 10, "end": 25}, {"start": 20, "end": 40}]}), 0)
+
+    def test_vad_gap_never_reintroduces_skipped_movie(self):
+        ranges = selected_ranges({"story_first": True, "selected_source_intervals": [
+            {"start": 10, "end": 25}, {"start": 2000, "end": 2020}]})
+        gaps = [(15, 16), (24, 2001), (2020, 2040)]
+        self.assertEqual(restrict_gaps(gaps, ranges), [(15, 16), (24, 25), (2000, 2001)])
+        self.assertEqual(restrict_gaps(gaps, ()), [])
+        self.assertEqual(restrict_gaps(gaps, None), gaps)
 
     def test_impossible_pair_and_cap(self):
         rows = [row("a1", "a", 10, 30), row("b1", "b", 15, 40)]

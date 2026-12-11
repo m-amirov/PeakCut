@@ -143,11 +143,13 @@ def contextual_boundary_alternatives(rows, seed_ids, *, fits, seen_ids=(), prote
             if (row.get("id") == seed.get("id") or row.get("event_id") != seed.get("event_id") or
                     row.get("id") in forbidden or row.get("id") not in by_id):
                 continue
-            # A shorter partial view is not a contextual boundary alternative.
-            # Equal-duration alternatives are retained because their canonical
-            # units may provide a different complete cut boundary.
-            if (_complete_unit_count(row) < _complete_unit_count(seed) and
-                    row["end"] - row["start"] < seed["end"] - seed["start"] - 1e-6):
+            # Keep every original canonical utterance with its exact text and
+            # timing; a longer unrelated window of the same event is not an
+            # expansion. New semantic approval is still required.
+            seed_units = {u["id"]: u for u in seed["units"] if u.get("id")}
+            row_units = {u["id"]: u for u in row["units"] if u.get("id")}
+            if (not seed_units or row["start"] > seed["start"] or row["end"] < seed["end"]
+                    or any(row_units.get(uid) != unit for uid, unit in seed_units.items())):
                 continue
             options.append(row)
         options.sort(key=lambda row: (row["id"] != seed["id"],
@@ -188,7 +190,7 @@ def contextual_boundary_alternatives(rows, seed_ids, *, fits, seen_ids=(), prote
         available = [row for row in candidates if row["id"] not in anchor_ids and
                      row.get("event_id") not in {a.get("event_id") for a in chosen_anchors}]
         max_context = max(0, max_moments - len(chosen_anchors))
-        for context_count in range(1, min(3, max_context) + 1):
+        for context_count in range(0, min(3, max_context) + 1):
             for context_rows in combinations(available[:32], context_count):
                 selected = list(chosen_anchors) + list(context_rows)
                 if (len({row.get("event_id") for row in selected}) != len(selected) or
@@ -198,7 +200,7 @@ def contextual_boundary_alternatives(rows, seed_ids, *, fits, seen_ids=(), prote
                 if not minimum - 1e-6 <= total <= maximum + 1e-6:
                     continue
                 ids = tuple(row["id"] for row in sorted(selected, key=lambda value: (value["start"], value["id"])))
-                if ids in seen_variants or not fits(list(ids)):
+                if ids == tuple(seed_ids) or ids in seen_variants or not fits(list(ids)):
                     continue
                 seen_variants.add(ids)
                 variants.append({
@@ -213,9 +215,12 @@ def contextual_boundary_alternatives(rows, seed_ids, *, fits, seen_ids=(), prote
                     "preferred_duration": preferred_minimum - 1e-6 <= total <= preferred_maximum + 1e-6,
                     "semantic_status": "UNCONFIRMED",
                 })
-    variants.sort(key=lambda row: (not row["preferred_duration"],
-                                  abs(row["natural_duration_seconds"] - 38.),
-                                  -row["natural_duration_seconds"], row["variant_id"]))
+    seed_duration = duration(seeds)
+    # Prefer the least intrusive sufficient extension. Duration preference
+    # is only a tie-breaker, not a fixed 38-second target.
+    variants.sort(key=lambda row: (len(row["context_moment_ids"]),
+                                  row["natural_duration_seconds"] - seed_duration,
+                                  not row["preferred_duration"], row["variant_id"]))
     return variants[:max_variants]
 
 

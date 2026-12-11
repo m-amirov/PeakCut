@@ -373,5 +373,89 @@ class StoryFirstDiscoveryTransportTests(unittest.TestCase):
                          "ai-request-story-expansion.json")
 
 
+    def test_reported_v122_link_shape_without_evidence_is_rejected(self):
+        raw = {"links": [{"a": "m001", "b": "m003", "r": "setup_payoff", "s": 85},
+                         {"a": "m007", "b": "m010", "r": "character_development", "s": 75}]}
+        result = story_arc_integration.validate_story_first_response(self.contract, raw)
+        self.assertEqual(result["status"], "FAIL")
+        self.assertEqual(result["accepted_link_count"], 0)
+        self.assertEqual(result["valid_link_count"], 0)
+
+    def test_whole_arc_review_production_request_and_source_adapter(self):
+        graph = self.graph["graph"]
+        whole = story_arc_integration.story_arc_whole_selection
+        mids = [row["id"] for row in graph["catalog"]["moments"][:3]]
+        contract = whole.build_contract(graph, [{"moment_ids": mids}])
+        request = {"status": "PASS", "contract": contract, "prompt": whole.prompt(contract),
+                   "schema": contract["schema"], "transport": {"status": "PASS"}, "images": [],
+                   "candidate_event_ids": contract["candidates"][0]["event_ids"]}
+        options = {"story_arc_mode": "story_first", "story_arc_expansion_allowed": True,
+                   "director_budget_permission": True, "ai_budget_usd": .08,
+                   "discovery_model": "google/gemini-3.1-flash-lite"}
+        views = contract["payload"]
+        sequence = views["candidates"][0]["sequence"]
+        review = {"id": "c01", "accepted": True, "score": 85, "reason": "Complete story",
+                  "hook": views["moments"][sequence[0]]["dialogue"][0]["id"],
+                  "payoff": views["moments"][sequence[-1]]["dialogue"][-1]["id"]}
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+                cinematic, "_director_budget_plan",
+                return_value={"status": "AVAILABLE", "max_expected_cost_usd": .001}), patch.object(
+                cinematic, "_director_budget_preflight", return_value=(True, "", .05)), patch.object(
+                cinematic, "_ask_ai_with_budget",
+                return_value=({"reviews": [review]}, "mock-discovery", 100)) as call:
+            result = cinematic._story_first_discovery_request(
+                {"dir": directory}, options, self.graph, request)
+            self.assertEqual(call.call_count, 1)
+            self.assertEqual(call.call_args.kwargs["purpose"], "Cinematic Story First Whole Arc Review")
+            self.assertEqual(call.call_args.kwargs["structured_mode"], "json_object")
+        self.assertEqual(result["status"], "available")
+        row = result["story_arc"]["selected"][0]
+        self.assertEqual(row["semantic_provenance"], "WHOLE_ARC_AI_REVIEW_ACCEPTED")
+        self.assertEqual(row["link_evidence"], [])
+        blocks = _blocks()
+        events = [{"id": b["source_event_id"], "start": b["dialogue_units"][0]["start"],
+                   "end": b["dialogue_units"][0]["end"]} for b in blocks]
+        converted = story_arc_integration.candidate_to_story_inputs(graph, row, events, blocks)
+        self.assertIsNotNone(converted)
+        self.assertEqual(converted[1]["semantic_provenance"], "WHOLE_ARC_AI_REVIEW_ACCEPTED")
+        self.assertEqual(cinematic._story_first_direct_arc_validation(*converted)["status"], "PASS")
+        with patch.object(cinematic, "_ask_ai_with_budget",
+                          side_effect=AssertionError("paid request")) as call:
+            denied = cinematic._story_first_discovery_request(
+                {"dir": tempfile.gettempdir()}, {**options, "story_arc_expansion_allowed": False},
+                self.graph, request)
+            self.assertEqual(denied["failure_kind"], "EXPANSION_NOT_AUTHORIZED")
+            invalid = cinematic._story_first_discovery_request(
+                {"dir": tempfile.gettempdir()}, options, self.graph,
+                {**request, "prompt": request["prompt"] + " changed"})
+            self.assertEqual(invalid["failure_kind"], "WHOLE_ARC_CONTRACT_INVALID")
+            call.assert_not_called()
+
+    def test_prepare_whole_review_from_saved_expansion_without_provider(self):
+        graph = self.graph["graph"]
+        initial = self._exact_contract(graph, graph["catalog"]["moments"][:2])
+        a, b = initial["transport_packets"][0]["moments"]
+        answer = {"links": [{"a": a["id"], "b": b["id"], "ea": a["evidence_ids"][0],
+                             "eb": b["evidence_ids"][0], "r": "callback", "s": 90}]}
+        validation = story_arc_integration.validate_story_first_response(initial, answer)
+        expansion = story_arc_integration.targeted_expansion_contract(graph, initial, validation)
+        self.assertIsNotNone(expansion)
+        blocks = _blocks()
+        events = [{"id": b["source_event_id"], "start": b["dialogue_units"][0]["start"],
+                   "end": b["dialogue_units"][0]["end"]} for b in blocks]
+        with patch.object(cinematic, "_ask_ai_with_budget",
+                          side_effect=AssertionError("paid request")) as call:
+            prepared = cinematic._prepare_story_first_whole_arc_request(
+                self.graph, expansion, {}, events=events, semantic_blocks=blocks,
+                transport={"status": "PASS"})
+            self.assertEqual(prepared["status"], "PASS")
+            self.assertEqual(prepared["contract"]["response_key"], "reviews")
+            self.assertEqual(prepared["contract"]["technical_admission"], "CALLER_CHECKED")
+            call.assert_not_called()
+        from studio import cinematic_ai
+        self.assertEqual(cinematic_ai._artifact_path({"dir": "."}, "Cinematic Story First Whole Arc Review").name,
+                         "ai-request-story-expansion.json")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -14570,6 +14570,7 @@ def _compact_discovery_payload(events: list[dict], candidates: list[dict], disco
         if use_whole and not reviewed:
             continue
         request_schema = whole_story_intelligence.schema(schema, reviewed)
+        request_schema = story_arc_integration.augment_discovery_schema(request_schema, story_arc_contract)
         prompt = _ai_discovery_prompt(mode_context, rows, active_payload=active_payload, active_story=active_story,
                                       whole_stories=reviewed, story_arc_contract=story_arc_contract)
         estimate = ai_budget.estimate_request(
@@ -15403,7 +15404,8 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
             try:
                 story_arc_result = story_arc_integration.plan_from_discovery(
                     story_arc_graph, payloads["story_arc_contract"],
-                    story_arc_integration.story_link_responses(payloads["story_arc_contract"], answer))
+                    story_arc_integration.story_link_responses(payloads["story_arc_contract"], answer),
+                    excluded_intervals=options.get("batch_excluded_source_intervals") or [])
             except (TypeError, ValueError, KeyError) as exc:
                 story_arc_result = {"status": "BLOCKED", "reason": "story_link_validation_failed",
                                     "error": str(exc)[:240], "selected": [],
@@ -15472,11 +15474,10 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
         story_arc_selected_report = None
         if options.get("edit_mode") == "cinematic_story" and not _is_active_speaker_vertical_story(options):
             if options.get("product_profile") == STORY_PRODUCT_PROFILE:
-                story_arc_ordinal = max(0, int(options.get("batch_index") or 0))
+                story_arc_ordinal = story_ranking.batch_ordinal(options)
                 if (str(options.get("story_arc_mode") or "scene_first").lower() == "story_first"
-                        and story_arc_result.get("selected")):
-                    story_arc_row = story_arc_result["selected"][min(
-                        story_arc_ordinal, len(story_arc_result["selected"]) - 1)]
+                        and story_arc_ordinal < len(story_arc_result.get("selected") or [])):
+                    story_arc_row = story_arc_result["selected"][story_arc_ordinal]
                     converted = story_arc_integration.candidate_to_story_inputs(
                         story_arc_graph["graph"], story_arc_row, events, semantic_blocks)
                     if converted:
@@ -15496,7 +15497,7 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                     ordinal = max(0, int(options.get("batch_index") or 0))
                 local_arc = (story_arc_selected_events if story_arc_selected_events else
                              arcs[ordinal][0] if ordinal < len(arcs) else [])
-                if ordinal < len(arcs) and _is_adaptive_story(options):
+                if not story_arc_selected_events and ordinal < len(arcs) and _is_adaptive_story(options):
                     selected_id = whole_story_intelligence.story_id(arcs[ordinal][1])
                     selected_whole_story = next((row for row in payloads.get("whole_stories") or []
                                                  if row["story_id"] == selected_id), None)

@@ -191,11 +191,25 @@ def targeted_expansion_contract(graph, initial_contract, validation, *, max_pack
     if (initial_contract.get("graph_digest") != graph.get("graph_digest") or
             not validation.get("retrieval_hypotheses")):
         return None
+    initial_packets = initial_contract["packets"]["packets"]
+    if _dedicated_packet_scope_digest(initial_packets) != initial_contract.get("packet_scope_digest"):
+        return None
+    # Validate canonical packet identities against the live graph, even when
+    # the previous semantic answer was rejected. Only retrieval endpoints
+    # belonging to an authentic prior packet are allowed into the seed pool.
+    try:
+        movie_story_graph.collect_links(graph, initial_contract["packets"], {})
+    except (TypeError, ValueError, KeyError):
+        return None
+    scope = {packet["payload"]["request_id"]: {row["id"] for row in packet["payload"]["moments"]}
+             for packet in initial_packets}
+    hypotheses = [edge for edge in validation["retrieval_hypotheses"]
+                  if isinstance(edge, dict) and edge.get("from") in scope.get(edge.get("packet_request_id"), ())
+                  and edge.get("to") in scope.get(edge.get("packet_request_id"), ())]
     rows = {m["id"]: {**m, **graph["evidence"][m["id"]]}
             for m in graph["catalog"]["moments"]}
-    seen = {row["id"] for packet in initial_contract["packets"]["packets"]
-            for row in packet["payload"]["moments"]}
-    paths = story_arc_expansion.seed_paths(list(rows.values()), validation["retrieval_hypotheses"])
+    seen = {mid for ids in scope.values() for mid in ids}
+    paths = story_arc_expansion.seed_paths(list(rows.values()), hypotheses)
     packets, capacity, concepts, covered = [], {}, [], set()
     total_bytes = 0
     for seed in paths:
@@ -278,7 +292,8 @@ def dedicated_discovery_prompt(contract: dict | None, *, minimum: float = 30., m
         return ""
     metadata = {key: contract.get(key) for key in (
         "version", "transport", "graph_digest", "packet_scope_digest", "alias_table_digest",
-        "covered_moment_count", "total_moment_count", "packet_limit_reached", "detail_packet_bytes")}
+        "covered_moment_count", "total_moment_count", "packet_limit_reached", "detail_packet_bytes",
+        "parent_alias_table_digest")}
     vocabulary = "; ".join(f"{name}: {RELATION_MEANINGS.get(name, name)}"
                            for name in sorted(story_arc_intelligence.RELATIONS))
     return (
@@ -308,7 +323,7 @@ def dedicated_discovery_prompt(contract: dict | None, *, minimum: float = 30., m
         "\nBrief plot hypotheses:\n" +
         json.dumps(contract.get("concepts") or [], ensure_ascii=False, separators=(",", ":")) +
         "\nExact detail packets (complete canonical dialogue is retained):\n" +
-        json.dumps(contract.get("transport_packets") or [], ensure_ascii=False, separators=(",", ":"))
+        json.dumps(contract.get("transport_packets") or [], ensure_ascii=False, separators=(",", ":")).replace("<", "\\u003c")
     )
 
 

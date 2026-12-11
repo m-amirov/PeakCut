@@ -1178,7 +1178,6 @@ def _ai_cache_key(options: dict | None) -> str:
         "speech_provenance_version": getattr(cinematic_stage6e, "PROVENANCE_VERSION", ""),
         "edit_mode": value.get("edit_mode"), "planning_mode": value.get("planning_mode"),
         "story_arc_mode": value.get("story_arc_mode"),
-        "story_arc_require_candidate": value.get("story_arc_require_candidate") is True,
         "edit_focus": value.get("edit_focus"), "edit_focus_text": value.get("edit_focus_text"),
         "target_character": value.get("target_character"),
         "duration": value.get("duration"), "duration_mode": value.get("duration_mode"),
@@ -1192,9 +1191,14 @@ def _ai_cache_key(options: dict | None) -> str:
         "music_start_offset": value.get("music_start_offset"),
         "caption_display_policy": value.get("caption_display_policy"),
     }
+    if value.get("story_arc_mode") == "story_first" and value.get("story_arc_require_candidate") is True:
+        payload["story_arc_require_candidate"] = True
     if value.get("product_profile") == STORY_PRODUCT_PROFILE:
         payload["product_profile"] = STORY_PRODUCT_PROFILE
-        payload["story_arc_integration_version"] = story_arc_integration.VERSION
+        # The changed transport invalidates Story First responses, not old
+        # contiguous Scene First responses with an unchanged request.
+        payload["story_arc_integration_version"] = (story_arc_integration.VERSION
+            if value.get("story_arc_mode") == "story_first" else "story-arc-integration-v1.1")
     return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")).hexdigest()
 
 
@@ -3546,6 +3550,8 @@ def _story_safe_gap_blocks(source: Path | None, source_info: dict | None, scenes
                 source, source_info, scene_left, scene_right, options=options)
             for range_index, (safe_left, safe_right) in enumerate(safe_ranges or [], 1):
                 safe_left, safe_right = float(safe_left), float(safe_right)
+                if allowed_source_ranges is not None:
+                    safe_left, safe_right = max(scene_left, safe_left), min(scene_right, safe_right)
                 if safe_right <= safe_left + 1.0 / FPS or any(
                         safe_right > float(unit.get("start") or 0) and
                         safe_left < float(unit.get("end") or unit.get("start") or 0)

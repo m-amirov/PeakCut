@@ -21,14 +21,17 @@ VERSION = "story-arc-integration-v1"
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp"}
 
 
-def discovery_contract(graph: dict, *, max_packets: int = 2, max_moments: int = 8,
-                       max_bytes: int = 3200, max_links: int = 24) -> dict:
+def discovery_contract(graph: dict, *, max_packets: int = 1, max_moments: int = 8,
+                       max_bytes: int = 7000, max_links: int = 24) -> dict:
     """Return a bounded optional Story-Link extension for existing Discovery.
 
     The ordinary event Discovery remains the source of the request and owns
-    transport/budget/cache accounting.  This extension is deliberately small;
-    uncovered graph moments are reported rather than silently represented as
-    semantically reviewed.
+    transport/budget/cache accounting.  This extension is deliberately small,
+    but it must carry enough distinct moments for a 30-60 second arc. One
+    compact packet avoids exceeding the Discovery input-token ceiling while
+    allowing a connected three-moment path; duplicate moments from one visual
+    event are excluded by the graph packet builder; uncovered graph moments are
+    reported rather than silently represented as semantically reviewed.
     """
     packets = movie_story_graph.discovery_packets(
         graph, max_packets=max_packets, max_moments=max_moments,
@@ -43,20 +46,38 @@ def discovery_contract(graph: dict, *, max_packets: int = 2, max_moments: int = 
     schema = {"type": "array", "maxItems": max_links * max(1, max_packets),
               "items": {"type": "object", "additionalProperties": False,
                         "required": list(properties), "properties": properties}}
+    # Google AI Studio rejects the otherwise useful full Story-Link schema
+    # when it is nested into the already bounded Discovery schema: the
+    # combination of a large maxItems value, relation enum and numeric bounds
+    # exceeds its constraint-state limit.  Keep the strict contract for local
+    # validation, but send a provider-safe transport shape.  IDs and relation
+    # membership are still checked by story_link_responses/plan_from_discovery.
+    transport_properties = {
+        key: {"type": "number" if key == "score" else "string"}
+        for key in properties
+    }
+    transport_schema = {
+        "type": "array", "maxItems": 12,
+        "items": {"type": "object", "additionalProperties": False,
+                  "required": list(properties), "properties": transport_properties},
+    }
     return {"version": VERSION, "graph_digest": graph.get("graph_digest"),
-            "packets": packets, "schema": schema,
+            "packets": packets, "schema": schema, "transport_schema": transport_schema,
             "covered_moment_count": packets.get("covered_moment_count", 0),
             "total_moment_count": packets.get("total_moment_count", 0),
             "uncovered_moment_ids": packets.get("uncovered_moment_ids", [])}
 
 
 def augment_discovery_schema(base_schema: dict, contract: dict | None) -> dict:
-    """Add optional Story-Link output to the established Discovery schema."""
+    """Add the Story-Link output to the established Discovery schema."""
     if not isinstance(contract, dict) or not isinstance(base_schema, dict):
         return base_schema
     schema = deepcopy(base_schema)
     properties = schema.setdefault("properties", {})
-    properties["story_links"] = contract.get("schema")
+    properties["story_links"] = contract.get("transport_schema") or contract.get("schema")
+    required = schema.setdefault("required", [])
+    if "story_links" not in required:
+        required.append("story_links")
     return schema
 
 
@@ -64,11 +85,15 @@ def story_link_prompt(contract: dict | None) -> str:
     if not isinstance(contract, dict) or not contract.get("packets", {}).get("packets"):
         return ""
     packets = contract["packets"]["packets"]
-    return ("\nOptional Story Arc link review: inspect the supplied packet moments as a whole. "
-            "Return story_links only when the relation is supported by dialogue and/or "
+    return ("\nRequired Story Arc link review for Story First: inspect the supplied packet moments as a whole. "
+            "Return story_links for every defensible relation supported by dialogue and/or "
             "source-bound visual evidence. Shared words or characters alone are insufficient. "
-            "Preserve chronological from/to order. Each row must include the exact "
-            "packet_request_id and evidence IDs from that packet; omit uncertain links. "
+            "Preserve chronological from/to order. The from and to fields must use the exact "
+            "moment IDs (the IDs beginning with moment-), never event IDs. Each row must include "
+            "the exact packet_request_id and dialogue evidence IDs from that packet; omit uncertain links. "
+            "Prefer a connected chain whose summed exact moment durations reaches 30-60 seconds; "
+            "add further supported links rather than stopping at a short pair. "
+            "If no defensible relation exists, return an empty story_links array. "
             "This is editorial evidence, not render approval.\nStory-link packets:\n" +
             json.dumps(packets, ensure_ascii=False, separators=(",", ":")))
 

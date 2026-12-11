@@ -83,6 +83,17 @@ class MovieGraphTests(unittest.TestCase):
         self.assertEqual(d["provider_calls"], 0)
         self.assertEqual(len(d["uncovered_moment_ids"]), 1)
 
+    def test_packets_do_not_spend_story_link_slots_on_duplicate_event_moments(self):
+        rows = graph([
+            block("a", [unit("u1", 10, 15), unit("u2", 25, 30)]),
+            block("b", [unit("u3", 2000, 2020)]),
+            block("c", [unit("u4", 3500, 3520)]),
+            block("d", [unit("u5", 3800, 3820)]),
+        ])
+        packet = g.discovery_packets(rows, max_packets=1, max_moments=4, max_bytes=14000)["packets"][0]
+        event_ids = [moment["event_id"] for moment in packet["payload"]["moments"]]
+        self.assertEqual(len(event_ids), len(set(event_ids)))
+
     def test_unknown_wrong_packet_reverse_and_invalid_scores(self):
         rows = [link(self.a, self.b, to="invented"), link(self.b, self.a),
                 link(self.a, self.c, score=True), link(self.b, self.c, to_evidence="invented")]

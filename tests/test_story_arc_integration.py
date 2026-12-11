@@ -64,6 +64,19 @@ class StoryArcIntegrationTests(unittest.TestCase):
             source_sha256=SOURCE, source_duration=400, full_source_provenance=proof())
         discovery = story_arc_integration.discovery_contract(
             graph_payload["graph"], max_packets=2, max_moments=8, max_bytes=14000)
+        self.assertIn("enum", discovery["schema"]["items"]["properties"]["relation"])
+        self.assertEqual(discovery["transport_schema"]["maxItems"], 12)
+        self.assertNotIn("enum", discovery["transport_schema"]["items"]["properties"]["relation"])
+        augmented = story_arc_integration.augment_discovery_schema(
+            {"type": "object", "required": ["recommendations"], "properties": {}}, discovery)
+        self.assertIn("story_links", augmented["required"])
+        prompt = story_arc_integration.story_link_prompt(discovery)
+        self.assertIn("moment IDs", prompt)
+        self.assertIn("never event IDs", prompt)
+        self.assertIn("summed exact moment durations reaches 30-60 seconds", prompt)
+        compact_default = story_arc_integration.discovery_contract(graph_payload["graph"])
+        self.assertEqual(len(compact_default["packets"]["packets"]), 1)
+        self.assertEqual(len(compact_default["packets"]["packets"][0]["payload"]["moments"]), len(rows))
         packet = discovery["packets"]["packets"][0]
         moment_rows = sorted(packet["payload"]["moments"], key=lambda row: row["start"])
         self.assertEqual(len(moment_rows), 3)

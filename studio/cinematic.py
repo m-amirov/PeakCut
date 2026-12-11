@@ -15999,8 +15999,10 @@ def _adaptive_music_balance_retry(job: dict, options: dict, gate: dict) -> dict 
     return job["speech_music_balance_retry"]
 
 
-def quality_gate(plan: dict, output: Path, captions_timeline: Path | None = None, captions_ass: Path | None = None) -> dict:
+def quality_gate(plan: dict, output: Path, captions_timeline: Path | None = None,
+                 captions_ass: Path | None = None, options: dict | None = None) -> dict:
     """Mechanical final checks; it deliberately does not claim artistic acceptance."""
+    options = options if isinstance(options, dict) else {}
     checks = {}
     technical_errors = []
     non_blocking_diagnostics = []
@@ -17154,7 +17156,8 @@ def _run_job(job: dict):
             metrics = render_plan(source, Path(music["path"]) if music else None, plan, options, render_candidate,
                                   captions_ass=_job_file(job, "captions.ass"), cancel=cancelled)
         _update(job, stage="Verifying decoded crop and foreground pixels", progress=0.84)
-        gate = quality_gate(plan, render_candidate, _job_file(job, "captions-timeline.json"), _job_file(job, "captions.ass"))
+        gate = quality_gate(plan, render_candidate, _job_file(job, "captions-timeline.json"),
+                            _job_file(job, "captions.ass"), options)
         _json_write(_job_file(job, "quality-gate.json"), gate)
         _json_write(_job_file(job, "metrics.json"), {**metrics, "ai_usage": _json_read(_job_file(job, "ai-scene-selection.json"), {"status": "not_requested"}),
                                                         "quality_gate": gate})
@@ -17166,7 +17169,8 @@ def _run_job(job: dict):
             metrics = render_plan(source, Path(music["path"]) if music else None, plan, options, render_candidate,
                                   captions_ass=_job_file(job, "captions.ass"), cancel=cancelled)
             _update(job, stage="Verifying decoded crop and foreground pixels", progress=0.84)
-            gate = quality_gate(plan, render_candidate, _job_file(job, "captions-timeline.json"), _job_file(job, "captions.ass"))
+            gate = quality_gate(plan, render_candidate, _job_file(job, "captions-timeline.json"),
+                                _job_file(job, "captions.ass"), options)
             balance_retry["status"] = "PASS" if gate.get("technical_status") == "PASS" else "FAILED_QUALITY_GATE"
             _json_write(_job_file(job, "speech-music-balance-retry.json"), balance_retry)
             _json_write(_job_file(job, "quality-gate.json"), gate)

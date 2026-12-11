@@ -1,5 +1,6 @@
 """Stage 6C.4 regressions for strict vertical composition and final-mix speech."""
 import json
+import hashlib
 import pathlib
 import subprocess
 import tempfile
@@ -80,6 +81,43 @@ class Stage6C4Tests(unittest.TestCase):
             result = cinematic.quality_gate(plan, output)
             self.assertFalse(result["checks"]["final_mix_speech_presence"])
             self.assertIn("final_mix_speech_presence", result["technical_errors"])
+
+    def test_quality_gate_accepts_render_options_for_staged_signature_metadata(self):
+        with tempfile.TemporaryDirectory(prefix="pc-stage6c4-signature-") as temp:
+            root = pathlib.Path(temp)
+            output = root / "result.mp4"
+            captions_timeline = root / "captions-timeline.json"
+            captions_ass = root / "captions.ass"
+            subprocess.run([
+                "ffmpeg", "-y", "-v", "error", "-f", "lavfi",
+                "-i", "color=c=black:s=1080x1920:r=30:d=2",
+                "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000", "-t", "2",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-ar", "48000", "-ac", "2",
+                str(output),
+            ], check=True)
+            captions_ass.write_text("[Script Info]\n[Events]\n", encoding="utf-8")
+            captions_timeline.write_text(json.dumps({
+                "source": "render-time-source-bound-signature",
+                "render_policy": "peakcut-signature-v3.1",
+                "ass_sha256": hashlib.sha256(captions_ass.read_bytes()).hexdigest(),
+                "words": [],
+            }), encoding="utf-8")
+            plan = {
+                "requested_duration": 2, "total_duration": 2, "source_duration": 2,
+                "edit_mode": "cinematic_story", "product_profile": "cinematic-story-v3",
+                "caption_render_policy": "peakcut-signature-v3.1",
+                "captions": {"mode": "on", "audio_mode": "original_audio"},
+                "segments": [{
+                    "source_id": "s0", "source_in": 0, "source_out": 2,
+                    "timeline_in": 0, "timeline_out": 2, "playback_speed": 1.0,
+                    "transition": {"duration": 0},
+                }],
+            }
+            result = cinematic.quality_gate(
+                plan, output, captions_timeline, captions_ass,
+                {"caption_mode": "on", "caption_render_policy": "peakcut-signature-v3.1"},
+            )
+            self.assertNotIn("name 'options' is not defined", result["technical_errors"])
 
 
 if __name__ == "__main__":

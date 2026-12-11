@@ -218,14 +218,17 @@ def discovery_packets(graph, *, max_packets=12, max_moments=20, max_bytes=14000,
                 counts.update(mid for mid in postings[word] if rows[mid]["event_id"] != rows[seed]["event_id"])
         related = sorted(counts, key=lambda mid: (-counts[mid], -abs(rows[mid]["start"] - rows[seed]["start"]), mid))
         ids = [seed]
+        packet_event_ids = {rows[seed]["event_id"]}
         # Reserve at most half a packet for related moments, leaving room for new regions.
         for mid in related[:max_moments // 2] + [mid for mid in order if mid not in covered]:
             if len(ids) >= max_moments:
                 break
-            if mid in ids or mid in oversized:
+            if (mid in ids or mid in oversized or
+                    rows[mid]["event_id"] in packet_event_ids):
                 continue
             if _json_bytes(package(ids + [mid])) <= max_bytes:
                 ids.append(mid)
+                packet_event_ids.add(rows[mid]["event_id"])
         if len(ids) >= 2:
             packets.append(deepcopy(package(ids)))
             covered.update(ids)

@@ -50,13 +50,13 @@ for removed in ("ce_edit_mode", "ce_planning_mode", "ce_focus", "ce_ai_mode", "c
                 "ce_caption_highlight", "ce_style_cards"):
     check(f"obsolete control removed: {removed}", f'id="{removed}"' not in form)
 check("no Cinematic checkboxes", 'type="checkbox"' not in form)
-check("Story signature presets expose V3 and preserve V2.1", "PeakCut Signature V3" in form and
+check("Story signature presets expose V3.1 and preserve V2.1", "PeakCut Signature V3.1" in form and
       "Signature V2.1" in form and 'id="ce_caption_render_policy"' in form and
       'data-ce="signature-preview"' in form and 'data-ce="caption-style"' not in HTML)
 payload = HTML.split("function ceFormOptions() {", 1)[1].split("async function cePreviewCaption()", 1)[0]
 for removed in ("caption_style", "caption_size", "caption_position", "caption_color", "caption_highlight_color"):
     check(f"obsolete Story payload key removed: {removed}", not re.search(r"\b" + removed + r"\s*:", payload))
-check("Signature preview uses bundled fonts", 'url("/fonts/Montserrat-Black.ttf")' in HTML and
+check("Signature preview uses bundled fonts", 'url("/fonts/Oswald-Bold.ttf")' in HTML and
       'document.fonts.load' in HTML and '56.9792%' in HTML)
 check("Signature preview has progressive reveal and reduced-motion behavior",
       "delay:i*400" in HTML and 'prefers-reduced-motion: reduce' in HTML)
@@ -64,9 +64,9 @@ font_response = server.caption_font("Montserrat-Black.ttf")
 check("bundled Signature font is served by existing allowlisted route",
       Path(font_response.path).name == "Montserrat-Black.ttf" and Path(font_response.path).is_file()
       and font_response.media_type == "font/ttf")
-v3_font_response = server.caption_font("Montserrat-Black.ttf")
-check("bundled Signature V3 font is served by existing allowlisted route",
-      Path(v3_font_response.path).name == "Montserrat-Black.ttf" and Path(v3_font_response.path).is_file()
+v3_font_response = server.caption_font("Oswald-Bold.ttf")
+check("bundled Signature V3.1 font is served by existing allowlisted route",
+      Path(v3_font_response.path).name == "Oswald-Bold.ttf" and Path(v3_font_response.path).is_file()
       and v3_font_response.media_type == "font/ttf")
 try:
     server.caption_font("unknown.ttf")

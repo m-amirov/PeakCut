@@ -19,6 +19,7 @@ class EditingProfileIntegrationTests(unittest.TestCase):
         self.assertEqual(cinematic.normalize_options(old)["profile_editing_policy"], editing_profile.LEGACY_POLICY)
         self.assertEqual(new["caption_render_policy"], signature_captions_v3.VERSION)
         self.assertEqual(cinematic.normalize_options({**new, "caption_render_policy": signature_captions_v2.VERSION})["caption_render_policy"], signature_captions_v21.VERSION)
+        self.assertEqual(cinematic.normalize_options({**new, "caption_render_policy": signature_captions_v3.LEGACY_VERSION})["caption_render_policy"], signature_captions_v3.VERSION)
         del old["caption_render_policy"]
         self.assertEqual(cinematic.normalize_options(old)["caption_render_policy"], signature_captions_v3.VERSION)
 
@@ -63,12 +64,12 @@ class EditingProfileIntegrationTests(unittest.TestCase):
                                  module.build_ass(words, 40, font.return_value.hook_width))
             self.assertEqual(cinematic._caption_render_metadata(base_plan, opts)["position"], "signature")
             with patch.object(render, "build_ass", side_effect=AssertionError("legacy Story render")):
-                self.assertIn("Montserrat Black", cinematic._build_story_caption_ass(words, {"total_duration": 40}, opts))
+                self.assertIn("Oswald", cinematic._build_story_caption_ass(words, {"total_duration": 40}, opts))
 
     def test_direct_render_stage_ignores_cached_ass_and_forged_current_marker(self):
         opts = cinematic.normalize_options(cinematic.story_product_options({}))
         words = [{"w": "Нет", "s": .1, "e": .4}, {"w": "ответ", "s": .5, "e": .9}]
-        for policy in (None, "legacy", signature_captions.VERSION, signature_captions_v2.VERSION, signature_captions_v21.VERSION, signature_captions_v3.VERSION):
+        for policy in (None, "legacy", signature_captions.VERSION, signature_captions_v2.VERSION, signature_captions_v21.VERSION, signature_captions_v3.VERSION, signature_captions_v3.LEGACY_VERSION):
             with self.subTest(policy=policy), TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 source = root / "old"
@@ -93,8 +94,9 @@ class EditingProfileIntegrationTests(unittest.TestCase):
                     ass, timeline = cinematic._stage_current_render_captions(local_plan, opts, old_ass, target / "result.mp4")
                 data = json.loads(timeline.read_text(encoding="utf-8"))
                 payload = ass.read_bytes()
-                expected_policy = signature_captions_v3.VERSION if policy in (None, signature_captions_v3.VERSION) else signature_captions_v21.VERSION
-                self.assertIn(b"Montserrat Black", payload)
+                expected_policy = signature_captions_v3.VERSION if policy in (None, signature_captions_v3.VERSION, signature_captions_v3.LEGACY_VERSION) else signature_captions_v21.VERSION
+                expected_font = b"Oswald" if expected_policy == signature_captions_v3.VERSION else b"Montserrat Black"
+                self.assertIn(expected_font, payload)
                 self.assertNotIn(b"OLD ASS", payload)
                 self.assertNotIn(b"WRONG", payload)
                 self.assertEqual(data["render_policy"], expected_policy)

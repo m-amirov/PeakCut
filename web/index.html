@@ -2248,10 +2248,10 @@ textarea.cpg-in{height:auto;padding:8px 12px;resize:vertical}.cpg-in:focus{borde
 .cin-form label,.cin-lib label{min-width:0}.cin-form select,.cin-form input,.cin-lib input{min-width:0;max-width:100%}.cin-caption-preview{overflow-wrap:anywhere}.cin-jobs,.cin-job,.cin-job>div,.cin-job .cin-actions{min-width:0}.cin-job h3,.cin-job p,.cin-job .cin-actions{overflow-wrap:anywhere}
 /* Signature V2.1/V3 demo; browser approximation of the native ASS styles. */
 @font-face{font-family:"PeakCut Signature";src:url("/fonts/Montserrat-Black.ttf") format("truetype");font-weight:900;font-style:normal;font-display:block}
-@font-face{font-family:"PeakCut Signature V3";src:url("/fonts/Montserrat-Black.ttf") format("truetype");font-weight:900;font-style:normal;font-display:block}
+ @font-face{font-family:"PeakCut Signature V3.1";src:url("/fonts/Oswald-Bold.ttf") format("truetype");font-weight:700 900;font-style:normal;font-display:block}
 .ce-signature-preview{position:relative;margin:14px auto;aspect-ratio:9/16;width:min(100%,240px);background:#262a30;overflow:hidden;border-radius:10px;container-type:inline-size}
 .ce-signature-preview video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;transform:scaleX(-1)}
-.ce-signature-line{position:absolute;top:56.9792%;left:8%;right:8%;transform:translateY(-50%);display:flex;align-items:center;justify-content:center;gap:.24em;white-space:nowrap;visibility:hidden;color:#fff;font-family:"PeakCut Signature V3",sans-serif;font-weight:900;font-size:7.963cqw;letter-spacing:.278cqw;line-height:1.08;-webkit-text-stroke:.167cqw #101010;paint-order:stroke fill;text-shadow:0 .139cqw .56cqw #101010}
+ .ce-signature-line{position:absolute;top:56.9792%;left:8%;right:8%;transform:translateY(-50%);display:flex;align-items:center;justify-content:center;gap:.12em;white-space:nowrap;visibility:hidden;color:#fff;font-family:"PeakCut Signature V3.1",sans-serif;font-weight:700;font-size:10.2cqw;letter-spacing:.08cqw;line-height:1.02;-webkit-text-stroke:.167cqw #101010;paint-order:stroke fill;text-shadow:0 .139cqw .56cqw #101010}
 .ce-signature-line.v21{font-family:"PeakCut Signature",sans-serif;line-height:1.18}
 .ce-signature-line.v3>span:nth-child(2){font-size:1.24em;color:#ffda53}
 .ce-signature-line.v3>span:nth-child(3){font-size:1.08em}
@@ -3869,10 +3869,10 @@ function drawCinematic(preserveForm = false) {
         <label>${tr("cinematic.visual_preset", "Visual preset")}<select id="ce_visual_preset"><option value="natural_cinematic">${tr("cinematic.preset_natural", "Natural Cinematic")}</option><option value="dark_cinematic">${tr("cinematic.preset_dark", "Dark Cinematic")}</option><option value="emotional">${tr("cinematic.preset_emotional", "Emotional")}</option><option value="phonk_aura">${tr("cinematic.preset_phonk", "Phonk / Aura")}</option><option value="film_look">${tr("cinematic.preset_film", "Film Look")}</option></select></label>
         <label>${tr("cinematic.intensity", "Effects intensity")}<input id="ce_effect_percent" type="range" min="0" max="100" step="1" value="25"><output id="ce_effect_percent_value">25%</output></label>
       </div>
-      <label>${ceText("Стиль субтитров", "Caption style")}<select id="ce_caption_render_policy"><option value="peakcut-signature-v3">Signature V3 · Semantic Typography</option><option value="peakcut-signature-v2.1">Signature V2.1 · Compatibility</option></select></label>
-      <section class="ce-signature-info" aria-label="PeakCut Signature V3">
-        <b id="ce_signature_title">PeakCut Signature V3</b>
-        <p class="cin-note">${ceText("Semantic Typography · Montserrat Black · бело-жёлтые акценты · V2.1 доступен как совместимый preset","Semantic Typography · Montserrat Black · white/yellow accents · V2.1 remains available as a compatibility preset")}</p>
+      <label>${ceText("Стиль субтитров", "Caption style")}<select id="ce_caption_render_policy"><option value="peakcut-signature-v3.1">Signature V3.1 · Typography</option><option value="peakcut-signature-v2.1">Signature V2.1 · Compatibility</option></select></label>
+      <section class="ce-signature-info" aria-label="PeakCut Signature V3.1">
+        <b id="ce_signature_title">PeakCut Signature V3.1</b>
+        <p class="cin-note">${ceText("Typography · Oswald Bold · бело-жёлтые акценты · V2.1 доступен как совместимый preset","Typography · Oswald Bold · white/yellow accents · V2.1 remains available as a compatibility preset")}</p>
         <div id="ce_caption_preview" class="ce-signature-preview">
           <video id="ce_caption_preview_video" muted playsinline hidden></video>
           <div id="ce_caption_preview_text" class="ce-signature-line v3" aria-label="НЕТ, ЭТО ВАЖНО."><span>НЕТ,</span><span class="accent">ЭТО</span><span>ВАЖНО.</span></div>
@@ -4033,7 +4033,7 @@ function ceFormOptions() {
     music_source: "library", music_track_id: val("#ce_track") || "", duration_mode: "adaptive", duration: 0,
     edit_focus: "auto", narrative_context_policy: "allow_dialogue_context", mirror_video: true,
     audio_mode: "dialogue_music", audio_language: "ru", audio_track_index: -1,
-    caption_mode: "all_dialogue", caption_language: "ru", caption_render_policy: val("#ce_caption_render_policy") || "peakcut-signature-v3", speech_volume_db: 0, music_volume_db: -5.5, ducking_depth_db: 6,
+    caption_mode: "all_dialogue", caption_language: "ru", caption_render_policy: val("#ce_caption_render_policy") || "peakcut-signature-v3.1", speech_volume_db: 0, music_volume_db: -5.5, ducking_depth_db: 6,
     visual_preset: val("#ce_visual_preset") || "natural_cinematic", effects_intensity_percent: Number(val("#ce_effect_percent") || 25)};
 
 }
@@ -4043,29 +4043,29 @@ async function cePreviewCaption() {
   if (!line || !status || !replay) return;
   const v3 = $("#ce_caption_render_policy")?.value !== "peakcut-signature-v2.1";
   line.classList.toggle("v3", v3); line.classList.toggle("v21", !v3);
-  $("#ce_signature_title").textContent = v3 ? "PeakCut Signature V3" : "PeakCut Signature V2.1";
+  $("#ce_signature_title").textContent = v3 ? "PeakCut Signature V3.1" : "PeakCut Signature V2.1";
   replay.disabled = true;
   line.dataset.ready = "false";
   try {
-    const fontName = v3 ? "PeakCut Signature V3" : "PeakCut Signature";
+    const fontName = v3 ? "PeakCut Signature V3.1" : "PeakCut Signature";
     const faces = await document.fonts.load(`900 20px "${fontName}"`, "НЕТ, ЭТО ВАЖНО.");
     if (!faces.length || !faces.every(face => face.status === "loaded")) throw new Error("Signature font unavailable");
     if (!line.isConnected) return;
     line.dataset.ready = "true";
-    status.textContent = v3 ? ceText("Рекомендуемый стиль · Signature V3 · Montserrat Black","Recommended style · Signature V3 · Montserrat Black") : ceText("Совместимый preset · Signature V2.1 · Montserrat Black","Compatibility preset · Signature V2.1 · Montserrat Black");
+    status.textContent = v3 ? ceText("Рекомендуемый стиль · Signature V3.1 · Oswald Bold","Recommended style · Signature V3.1 · Oswald Bold") : ceText("Совместимый preset · Signature V2.1 · Montserrat Black","Compatibility preset · Signature V2.1 · Montserrat Black");
     const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     [...line.children].forEach((word, i) => {
       word.getAnimations().forEach(animation => animation.cancel());
       if (!reduced) word.animate([
-        {opacity:0, transform:"translateY(.14em) scale(.8)"},
-        {opacity:1, transform:"translateY(0) scale(1,1.08)", offset:.58},
-        {opacity:1, transform:"translateY(0) scale(1)"}
+        {opacity:0, transform:"translateY(.14em)"},
+        {opacity:1, transform:"translateY(0)", offset:.58},
+        {opacity:1, transform:"translateY(0)"}
       ], {duration:200, delay:i*400, fill:"both"});
     });
     replay.disabled = reduced;
   } catch (_) {
     if (!line.isConnected) return;
-    status.textContent = ceText("Не удалось загрузить шрифт Montserrat Black. Предпросмотр недоступен.", "Could not load Montserrat Black. Preview unavailable.");
+    status.textContent = v3 ? ceText("Не удалось загрузить шрифт Oswald Bold. Предпросмотр недоступен.", "Could not load Oswald Bold. Preview unavailable.") : ceText("Не удалось загрузить шрифт Montserrat Black. Предпросмотр недоступен.", "Could not load Montserrat Black. Preview unavailable.");
     replay.disabled = false;
   }
 }
@@ -6899,7 +6899,7 @@ document.addEventListener("click", async e => {
     if (a === "cancel") { await send(`/api/cinematic/jobs/${encodeURIComponent(id)}/cancel`, {}); toast("Cancellation requested.", "ok"); return refreshCinematicJobs(); }
     if (a === "delete") { if (!await ask("Remove this cinematic edit?", "Its source link and generated artifacts will be removed. Other edits sharing the source remain safe.", "Remove", true)) return; await send(`/api/cinematic/jobs/${encodeURIComponent(id)}`, {}, "DELETE"); toast("Cinematic edit removed.", "ok"); return refreshCinematicJobs(); }
     if (a === "rebuild") { await send(`/api/cinematic/jobs/${encodeURIComponent(id)}/rebuild`, {}); toast(tr("cinematic.rebuild_queued", "Rebuilding the edit…"), "ok"); return refreshCinematicJobs(); }
-    if (a === "rerender") { const captionName = ceFormOptions().caption_render_policy === "peakcut-signature-v2.1" ? "Signature V2.1" : "Signature V3"; await send(`/api/cinematic/jobs/${encodeURIComponent(id)}/render`, ceFormOptions()); toast(ceText(`Повторный рендер с ${captionName} и текущими настройками.`, `Rendering the saved plan with ${captionName} and current settings.`), "ok"); return refreshCinematicJobs(); }
+    if (a === "rerender") { const captionName = ceFormOptions().caption_render_policy === "peakcut-signature-v2.1" ? "Signature V2.1" : "Signature V3.1"; await send(`/api/cinematic/jobs/${encodeURIComponent(id)}/render`, ceFormOptions()); toast(ceText(`Повторный рендер с ${captionName} и текущими настройками.`, `Rendering the saved plan with ${captionName} and current settings.`), "ok"); return refreshCinematicJobs(); }
     if (a === "budget") {
       const current = S.ce.jobs.find(job => job.id === id)?.ai_budget?.budget_usd ?? 0;
       const value = window.prompt(ceText("Новый общий AI-бюджет, USD", "New total AI budget, USD"), String(current));

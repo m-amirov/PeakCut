@@ -1046,8 +1046,10 @@ def normalize_options(options: dict | None) -> dict:
     if out["caption_mode"] not in CAPTION_MODES:
         raise ValueError("Choose a supported cinematic caption mode.")
     out["caption_render_policy"] = str(out.get("caption_render_policy") or signature_captions.LEGACY).strip().lower()
-    if out["caption_render_policy"] not in {signature_captions.LEGACY, signature_captions.VERSION, signature_captions_v2.VERSION, signature_captions_v21.VERSION, signature_captions_v3.VERSION}:
+    if out["caption_render_policy"] not in {signature_captions.LEGACY, signature_captions.VERSION, signature_captions_v2.VERSION, signature_captions_v21.VERSION, signature_captions_v3.VERSION, signature_captions_v3.LEGACY_VERSION}:
         raise ValueError("Choose a supported caption rendering policy.")
+    if out["caption_render_policy"] == signature_captions_v3.LEGACY_VERSION:
+        out["caption_render_policy"] = signature_captions_v3.VERSION
     if _requires_story_signature({}, out):
         if out["caption_render_policy"] in {signature_captions.LEGACY, signature_captions.VERSION, signature_captions_v2.VERSION}:
             out["caption_render_policy"] = signature_captions_v21.VERSION
@@ -8173,22 +8175,27 @@ def _requires_story_signature(plan: dict, options: dict) -> bool:
             (options.get("caption_language") == "ru" and
              ((plan.get("edit_mode") or options.get("edit_mode")) == "cinematic_story" or
               (plan.get("caption_render_policy") or options.get("caption_render_policy")) in
-              {signature_captions.VERSION, signature_captions_v2.VERSION, signature_captions_v21.VERSION,
-               signature_captions_v3.VERSION})))
+                {signature_captions.VERSION, signature_captions_v2.VERSION, signature_captions_v21.VERSION,
+                 signature_captions_v3.VERSION, signature_captions_v3.LEGACY_VERSION})))
 
 
 def _story_signature_renderer(plan: dict, options: dict):
     """Resolve the actual versioned Story renderer, preserving V2.1 aliases."""
     requested = str((plan or {}).get("caption_render_policy") or
                     (options or {}).get("caption_render_policy") or signature_captions_v21.VERSION).strip().lower()
-    return signature_captions_v3 if requested == signature_captions_v3.VERSION else signature_captions_v21
+    return signature_captions_v3 if requested in {signature_captions_v3.VERSION, signature_captions_v3.LEGACY_VERSION} else signature_captions_v21
 
 
 def _caption_render_metadata(plan: dict, options: dict) -> dict:
     if _requires_story_signature(plan, options):
         renderer = _story_signature_renderer(plan, options)
-        return {"style": renderer.VERSION, "position": "signature",
-                "render_policy": renderer.VERSION}
+        metadata = {"style": renderer.VERSION, "position": "signature",
+                    "render_policy": renderer.VERSION}
+        if renderer is signature_captions_v3:
+            metadata.update({"font": renderer.FONT, "font_file": renderer.FONT_FILE,
+                             "font_license": renderer.FONT_LICENSE,
+                             "font_license_file": renderer.FONT_LICENSE_FILE})
+        return metadata
     return {"style": options.get("caption_style"), "position": options.get("caption_position") or "bottom",
             "render_policy": signature_captions.LEGACY}
 
@@ -11380,7 +11387,10 @@ def _signature_caption_roi(data: dict, timestamp: float, height: int) -> slice:
             position = row.get("position")
             center = position.get("y") if isinstance(position, dict) else row.get("center")
             if isinstance(center, (int, float)) and 0 <= center <= 1920:
-                padding = 190 if str(data.get("render_policy") or "") == signature_captions_v3.VERSION else 135
+                padding = 190 if str(data.get("render_policy") or "") in {signature_captions_v3.VERSION, signature_captions_v3.LEGACY_VERSION} else 135
+                layout_height = row.get("block_height")
+                if isinstance(layout_height, (int, float)):
+                    padding = max(padding, int(float(layout_height) / 2 + 70))
                 return slice(max(0, int(height * (center - padding) / 1920)),
                              min(height, int(height * (center + padding) / 1920)))
     return slice(int(height * 0.50), int(height * 0.64))
@@ -11407,6 +11417,11 @@ def _smart_story_caption_placement(video: Path, plan: dict, options: dict, ass: 
     indices = sorted({round(i * (len(windows) - 1) / max(1, count - 1)) for i in range(count)})
     positions, moved, placement_rows = {}, [], []
     last_v3_position = renderer.DEFAULT_POSITION if renderer is signature_captions_v3 else None
+    from . import render as caption_render
+    font = caption_render._Font.get(renderer.FONT) if renderer is signature_captions_v3 else None
+    layouts = ({index: layout for index, layout in enumerate(
+        renderer.group_layouts(data["words"], duration, font.hook_width))}
+               if renderer is signature_captions_v3 else {})
     samples = 0
     started = time.monotonic()
     cap = None
@@ -11444,11 +11459,16 @@ def _smart_story_caption_placement(video: Path, plan: dict, options: dict, ass: 
                 continue
             samples += 1
             if renderer is signature_captions_v3:
-                selected = renderer.choose_position(sampled_boxes, last_v3_position)
+                layout = layouts.get(window["index"], {})
+                selected = renderer.choose_position(sampled_boxes, last_v3_position, layout=layout)
                 changed = selected != last_v3_position
                 last_v3_position = selected
                 positions[window["index"]] = selected
                 placement_rows.append({**window, "position": selected, "center": selected["y"],
+                                      "block_width": layout.get("block_width"), "block_height": layout.get("block_height"),
+                                      "line_count": len(layout.get("lines") or []),
+                                      "line_sizes": [line.get("size") for line in layout.get("lines") or []],
+                                      "min_scale": layout.get("min_scale"),
                                       "changed": changed, "sample_frames": observed_frames,
                                       "sample_face_count": sum(map(len, sampled_boxes))})
                 if changed:
@@ -11469,8 +11489,6 @@ def _smart_story_caption_placement(video: Path, plan: dict, options: dict, ass: 
             for window in windows:
                 stable = positions.get(window["index"], stable)
                 positions[window["index"]] = stable
-        from . import render as caption_render
-        font = caption_render._Font.get(renderer.FONT)
         new_ass = renderer.build_ass(data["words"], duration, font.hook_width, positions=positions).encode("utf-8")
         if new_ass.count(b"Dialogue: ") != original.count(b"Dialogue: "):
             return None

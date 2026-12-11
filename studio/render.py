@@ -27,7 +27,8 @@ SCRIPT_FONTS = {"ur": ("Noto Nastaliq Urdu", "NotoNastaliqUrdu-Bold.ttf", 1.3), 
                 "ru": ("Noto Sans", "NotoSans-Bold.ttf", 1.0)}
 FONT_FILES = {**templates.FONTS, **{n: f for n, f, _ in SCRIPT_FONTS.values()},
               "Montserrat ExtraBold": "Montserrat-ExtraBold.ttf",
-              "Montserrat Black": "Montserrat-Black.ttf"}
+              "Montserrat Black": "Montserrat-Black.ttf",
+              "Oswald": "Oswald-Bold.ttf"}
 CAP_MAX_W = 960   # captions never run wider than this, whatever is said
 
 

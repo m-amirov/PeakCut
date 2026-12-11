@@ -16,7 +16,7 @@ from collections import defaultdict
 from copy import deepcopy
 from pathlib import Path
 
-from . import movie_story_graph, story_arc_intelligence, story_arc_review, story_arc_expansion
+from . import movie_story_graph, story_arc_intelligence, story_arc_review, story_arc_expansion, story_arc_whole_selection
 
 VERSION = "story-arc-integration-v1.1.1"
 DEDICATED_DISCOVERY_VERSION = "story-arc-discovery-transport-v1.2.1"
@@ -333,9 +333,46 @@ def targeted_expansion_contract(graph, initial_contract, validation, *, max_pack
     return contract
 
 
+
+def whole_arc_selection_contract(graph, expansion, *, excluded_intervals=(), feasible=None,
+                                 max_candidates=6, max_bytes=20000):
+    """Turn authentic expansion witnesses into independently reviewable edits."""
+    if (not isinstance(expansion, dict) or not expansion.get("expansion") or
+            expansion.get("graph_digest") != graph.get("graph_digest")):
+        return None
+    envelope = expansion["packets"]
+    packets = envelope["packets"]
+    if _dedicated_packet_scope_digest(packets) != expansion.get("packet_scope_digest"):
+        return None
+    movie_story_graph.collect_links(graph, envelope, {})
+    # Interleave alternatives across concepts so one seed cannot starve the
+    # others. Only exact moments in each authenticated packet are eligible.
+    groups = []
+    for packet in packets:
+        payload = packet["payload"]
+        info = envelope.get("packet_capacity", {}).get(payload["request_id"], {})
+        ids = {row["id"] for row in payload["moments"]}
+        group = []
+        for variant in info.get("contextual_variants") or []:
+            if (not isinstance(variant, dict) or not isinstance(variant.get("moment_ids"), list)
+                    or not all(story_arc_intelligence._identifier(mid) and mid in ids
+                               for mid in variant["moment_ids"])):
+                continue
+            group.append({**variant, "hypothesis": (payload.get("concept") or {}).get("hypothesis", "")})
+        if group:
+            groups.append(group)
+    variants = [group[i] for i in range(max((len(g) for g in groups), default=0))
+                for group in groups if i < len(group)]
+    return story_arc_whole_selection.build_contract(
+        graph, variants, parent_digest=story_arc_intelligence._digest(expansion),
+        excluded_intervals=excluded_intervals, feasible=feasible,
+        max_candidates=max_candidates, max_bytes=max_bytes)
+
+
+
 def filter_targeted_expansion_candidates(contract, result):
     """Only call it expansion if a freshly reviewed arc actually expands a seed."""
-    if not contract.get("expansion"):
+    if not contract.get("expansion") or contract.get("response_key") == "reviews":
         return result
     accepted = []
     for row in result.get("selected") or []:
@@ -355,6 +392,8 @@ def filter_targeted_expansion_candidates(contract, result):
 
 def dedicated_discovery_prompt(contract: dict | None, *, minimum: float = 30., maximum: float = 60.) -> str:
     """Return only the specialized Story First request, without Scene First payloads."""
+    if isinstance(contract, dict) and contract.get("response_key") == "reviews":
+        return story_arc_whole_selection.prompt(contract)
     if not isinstance(contract, dict) or not contract.get("transport_packets"):
         return ""
     metadata = {key: contract.get(key) for key in (
@@ -930,6 +969,9 @@ def plan_from_discovery(graph_payload: dict, discovery: dict | None = None,
     packet_discovery = (discovery.get("packets") if isinstance(discovery.get("packets"), dict)
                         else discovery)
     responses = responses if isinstance(responses, dict) else {}
+    if discovery.get("response_key") == "reviews":
+        return story_arc_whole_selection.validate(graph, discovery, responses,
+                                                  excluded_intervals=excluded_intervals, limit=limit)
     links = movie_story_graph.collect_links(graph, packet_discovery, responses)
     raw_review = responses.get(REVIEW_RESPONSE_KEY)
     preferred = [row["moment_ids"] for row in raw_review.get("arcs", [])
@@ -1042,4 +1084,7 @@ def candidate_to_story_inputs(graph: dict, arc_row: dict, events: list[dict],
                   "reason": "event envelope is not part of Story duration or source selection"},
               "duration_selection_reason": "Sum of exact selected source moments; source gaps are omitted.",
               "editorial_acceptance": "NOT_RUN"}
+    if arc_row.get("semantic_provenance") == "WHOLE_ARC_AI_REVIEW_ACCEPTED":
+        report.update(method="story_first_whole_arc_selection_v1.3",
+                      semantic_provenance=arc_row["semantic_provenance"])
     return story_events, report

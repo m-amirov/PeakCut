@@ -216,13 +216,15 @@ def _hierarchical_link_graph(catalog, review, excluded_intervals):
     for row in raw:
         left, right = row.get("from"), row.get("to")
         score, relation = _number(row.get("score")), row.get("relation")
-        valid = (keys[left, right] == 1 and left in by_id and right in by_id and
+        valid = (_identifier(left) and _identifier(right) and keys[left, right] == 1 and
+                 left in by_id and right in by_id and
                  left in allowed and right in allowed and left != right and
                  isinstance(relation, str) and relation in RELATIONS and score is not None and
                  0 <= score <= 100 and isinstance(row.get("from_evidence"), str) and
                  isinstance(row.get("to_evidence"), str) and
                  row["from_evidence"] in by_id[left].get("evidence_ids", []) and
                  row["to_evidence"] in by_id[right].get("evidence_ids", []) and
+                 by_id[left]["event_id"] != by_id[right]["event_id"] and
                  by_id[left]["end"] <= by_id[right]["start"])
         if not valid:
             rejected += 1
@@ -245,7 +247,7 @@ def _hierarchical_link_graph(catalog, review, excluded_intervals):
 
 def plan_hierarchical_arcs(catalog, review, *, excluded_intervals=(), minimum=30.,
                            maximum=60., limit=5, beam_width=96, max_expansions=20000,
-                           max_moments=12, disjoint=True):
+                           max_moments=12, disjoint=True, preferred_sequences=()):
     """Discover short seeds, then expand only through validated semantic links.
 
     A short link is retained as a seed and never promoted by duration padding,
@@ -261,7 +263,7 @@ def plan_hierarchical_arcs(catalog, review, *, excluded_intervals=(), minimum=30
     result = {"version": VERSION, "source_sha256": catalog.get("source_sha256"),
               "catalog_digest": catalog.get("catalog_digest"), "arcs": [],
               "seed_candidates": [], "short_seed_count": 0, "expansion_attempts": [],
-              "expansions": 0, "limit_reached": False, "render_verified": False,
+              "expansions": 0, "limit_reached": False, "beam_pruned": False, "render_verified": False,
               "diagnostics": {"valid_links": 0, "rejected_links": 0,
                               "short_seed_count": 0, "expanded_candidate_count": 0,
                               "duration_variant_count": 0}}
@@ -342,6 +344,7 @@ def plan_hierarchical_arcs(catalog, review, *, excluded_intervals=(), minimum=30
         if result["limit_reached"] or not following:
             break
         following.sort(key=rank)
+        result["beam_pruned"] |= len(following) > beam_width
         frontier = following[:beam_width]
     # Direct edges are the short seed set.  Include longer partial states only
     # when they provide a distinct expansion route.
@@ -349,7 +352,8 @@ def plan_hierarchical_arcs(catalog, review, *, excluded_intervals=(), minimum=30
     for left, edges in graph["outgoing"].items():
         for right, score, relation in edges:
             state = ((left, right), duration((left, right)), (score,), (relation,))
-            seed_states.append(state)
+            if state[1] <= upper + 1e-9:
+                seed_states.append(state)
     seed_states.sort(key=rank)
     for state in seed_states:
         row = row_for(state, candidate_stage="short_seed" if state[1] < lower else "complete_arc")
@@ -367,14 +371,15 @@ def plan_hierarchical_arcs(catalog, review, *, excluded_intervals=(), minimum=30
 
     for seed in result["seed_candidates"]:
         ids = tuple(seed["moment_ids"])
-        variants = [row for row in complete if row.get("candidate_stage") == "expanded_arc" and
-                    set(ids).issubset(set(row.get("moment_ids") or []))]
+        variants = [row for row in complete if
+                    any(tuple(row["moment_ids"][i:i+2]) == ids for i in range(len(row["moment_ids"])-1))]
         reasons = []
         if variants:
             reasons.append("supported_expansion_found")
         else:
             for state in all_states:
-                if len(state[0]) > len(ids) and state[0][:2] == ids:
+                if len(state[0]) > len(ids) and any(
+                        state[0][i:i+2] == ids for i in range(len(state[0])-1)):
                     reasons.append("insufficient_narrative_duration")
             if not reasons:
                 reasons.append("no_supported_expansion")
@@ -391,7 +396,12 @@ def plan_hierarchical_arcs(catalog, review, *, excluded_intervals=(), minimum=30
     if any(row is None for row in consumed):
         raise ValueError("invalid_exclusion")
     selected = []
-    for row in sorted(complete, key=lambda value: (-float(value.get("editorial_link_score") or 0),
+    preferred = {tuple(seq) for seq in preferred_sequences
+                 if isinstance(seq, (list, tuple)) and all(_identifier(mid) for mid in seq)}
+    # A model-reviewed sequence is still required to be a complete validated
+    # path. Preserve it for actual whole-arc review before the shortlist cap.
+    for row in sorted(complete, key=lambda value: (tuple(value["moment_ids"]) not in preferred,
+                                                    -float(value.get("editorial_link_score") or 0),
                                                     -float(value.get("natural_duration_seconds") or 0),
                                                     value["arc_id"])):
         spans = [_interval(moment) for moment in row["selected_source_intervals"]]
@@ -406,9 +416,9 @@ def plan_hierarchical_arcs(catalog, review, *, excluded_intervals=(), minimum=30
     if selected:
         result["status"] = "CANDIDATES_AVAILABLE"
         return result
-    if result["limit_reached"]:
-        result["status"] = "INSUFFICIENT_DISCOVERY_COVERAGE"
-        result["failure_reason"] = "insufficient_discovery_coverage"
+    if result["limit_reached"] or result["beam_pruned"]:
+        result["status"] = "SEARCH_LIMIT_REACHED" if result["limit_reached"] else "NO_CANDIDATE_IN_BEAM"
+        result["failure_reason"] = "search_limit_reached" if result["limit_reached"] else "beam_pruned"
     elif result["short_seed_count"]:
         reasons = {row["reason"] for row in result["expansion_attempts"]}
         result["status"] = "NO_SUPPORTED_EXPANSION" if "no_supported_expansion" in reasons else "INSUFFICIENT_NARRATIVE_DURATION"

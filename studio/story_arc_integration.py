@@ -18,7 +18,7 @@ from pathlib import Path
 
 from . import movie_story_graph, story_arc_intelligence, story_arc_review
 
-VERSION = "story-arc-integration-v1.1"
+VERSION = "story-arc-integration-v1.1.1"
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp"}
 REVIEW_RESPONSE_KEY = "__story_arc_review_response__"
 
@@ -46,7 +46,7 @@ def discovery_contract(graph: dict, *, max_packets: int = 6, max_moments: int = 
     packets = {key: detail[key] for key in (
         "version", "graph_digest", "packets", "covered_moment_count",
         "total_moment_count", "uncovered_moment_ids", "omitted_moment_ids",
-        "packet_limit_reached", "detail_packet_bytes", "provider_calls",
+        "packet_limit_reached", "detail_packet_bytes", "packet_capacity", "provider_calls",
         "size_origin")}
     properties = {
         "packet_request_id": {"type": "string"},
@@ -149,12 +149,15 @@ def story_link_responses(contract: dict | None, answer: dict | None) -> dict:
         return {}
     packet_ids = {row.get("payload", {}).get("request_id") for row in
                   contract.get("packets", {}).get("packets", [])}
+    raw_links = answer.get("story_links")
+    if not isinstance(raw_links, list):
+        return {}
     grouped = {request_id: [] for request_id in packet_ids if request_id}
-    for row in answer.get("story_links") or []:
+    for row in raw_links:
         if not isinstance(row, dict):
             continue
         request_id = row.get("packet_request_id")
-        if request_id not in grouped:
+        if not isinstance(request_id, str) or request_id not in grouped:
             continue
         grouped[request_id].append({key: row.get(key) for key in (
             "from", "to", "from_evidence", "to_evidence", "relation", "score")})
@@ -387,11 +390,15 @@ def plan_from_discovery(graph_payload: dict, discovery: dict | None = None,
                         else discovery)
     responses = responses if isinstance(responses, dict) else {}
     links = movie_story_graph.collect_links(graph, packet_discovery, responses)
+    raw_review = responses.get(REVIEW_RESPONSE_KEY)
+    preferred = [row["moment_ids"] for row in raw_review.get("arcs", [])
+                 if isinstance(row, dict) and isinstance(row.get("moment_ids"), list)
+                 and all(story_arc_intelligence._identifier(mid) for mid in row["moment_ids"])] \
+                if isinstance(raw_review, dict) and isinstance(raw_review.get("arcs"), list) else []
     candidates = story_arc_intelligence.plan_hierarchical_arcs(
         graph["catalog"], links, excluded_intervals=excluded_intervals,
-        disjoint=False)
+        disjoint=False, limit=max(12, limit * 4), preferred_sequences=preferred)
     packet = story_arc_review.review_packet(graph, candidates.get("arcs") or [])
-    raw_review = responses.get(REVIEW_RESPONSE_KEY) if isinstance(responses, dict) else None
     bound_review = story_arc_review.bind_review_response(packet, raw_review)
     selected = story_arc_review.select_ranked_arcs(
         graph, candidates.get("arcs") or [], packet,
@@ -406,7 +413,10 @@ def plan_from_discovery(graph_payload: dict, discovery: dict | None = None,
             "seed_candidates": candidates.get("seed_candidates", []),
             "short_seed_count": candidates.get("short_seed_count", 0),
             "expansion_attempts": candidates.get("expansion_attempts", []),
-            "diagnostics": candidates.get("diagnostics", {}),
+            "diagnostics": {**candidates.get("diagnostics", {}),
+                            "planner_status": candidates.get("status"),
+                            "beam_pruned": bool(candidates.get("beam_pruned")),
+                            "limit_reached": bool(candidates.get("limit_reached"))},
             "failure_reason": candidates.get("failure_reason"),
             "review_packet": packet, "selected": selected.get("arcs") or [],
             "whole_arc_review_status": review_status,

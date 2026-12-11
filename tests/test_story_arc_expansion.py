@@ -110,6 +110,9 @@ class StoryArcExpansionTests(unittest.TestCase):
             contextual_row("payoff", 100, 108.652, "event-payoff", "scene-b"),
             contextual_row("context", 108.9, 119.5, "event-context", "scene-b"),
         ]
+        rows[1]["units"] = [dict(rows[0]["units"][0]),
+                            {"id": "unit-added", "start": 28, "end": 31,
+                             "text": "Полный контекст", "complete": True}]
         variants = expansion.contextual_boundary_alternatives(
             rows, ("seed", "payoff"), fits=lambda ids: True)
         replaced = [row for row in variants if "fuller" in row["anchor_selected_ids"]]
@@ -130,6 +133,31 @@ class StoryArcExpansionTests(unittest.TestCase):
         self.assertTrue(variants)
         self.assertTrue(any(row["natural_duration_seconds"] >= 30 for row in variants))
         self.assertTrue(all("distant" not in row["moment_ids"] for row in variants))
+
+
+    def test_boundary_only_expansion_without_extra_event(self):
+        rows = [contextual_row("seed", 100, 118, "a", "sa"),
+                contextual_row("payoff", 1000, 1008.652, "b", "sb"),
+                contextual_row("fuller", 1000, 1013.652, "b", "sb")]
+        rows[2]["units"] = [dict(rows[1]["units"][0]),
+                           {"id": "extra-unit", "start": 1008.652, "end": 1013.652,
+                            "text": "Завершение реакции", "complete": True}]
+        variants = expansion.contextual_boundary_alternatives(
+            rows, ("seed", "payoff"), fits=lambda ids: True, max_moments=2)
+        self.assertEqual(len(variants), 1)
+        self.assertEqual(variants[0]["moment_ids"], ["seed", "fuller"])
+        self.assertEqual(variants[0]["context_moment_ids"], [])
+        self.assertAlmostEqual(variants[0]["natural_duration_seconds"], 31.652)
+
+    def test_longer_same_event_must_preserve_canonical_utterance(self):
+        rows = [contextual_row("seed", 100, 118, "a", "sa"),
+                contextual_row("payoff", 1000, 1008.652, "b", "sb"),
+                contextual_row("unrelated", 1000, 1020, "b", "sb")]
+        self.assertEqual(expansion.contextual_boundary_alternatives(
+            rows, ("seed", "payoff"), fits=lambda ids: True), [])
+        rows[2]["units"] = [{**rows[1]["units"][0], "text": "Подменённая реплика"}]
+        self.assertEqual(expansion.contextual_boundary_alternatives(
+            rows, ("seed", "payoff"), fits=lambda ids: True), [])
 
 
 if __name__ == "__main__":

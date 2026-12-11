@@ -142,6 +142,7 @@ DEFAULT_OPTIONS = {
     # this marker themselves.
     "story_arc_mode": "scene_first",
     "story_arc_require_candidate": False,
+    "story_arc_expansion_allowed": False,
     "semantic_director_v3": False,
     "semantic_director_only": False,
     "ai_director_required": False,
@@ -828,7 +829,7 @@ def story_product_options(options: dict | None) -> dict:
     preset = str(raw.get("visual_preset") or "natural_cinematic")
     if preset not in STORY_PRODUCT_PRESETS:
         preset = "natural_cinematic"
-    choice = {key: raw[key] for key in ("duration", "duration_mode", "story_arc_mode", "story_arc_require_candidate", "music_track_id", "director_budget_usd",
+    choice = {key: raw[key] for key in ("duration", "duration_mode", "story_arc_mode", "story_arc_require_candidate", "story_arc_expansion_allowed", "music_track_id", "director_budget_usd",
                                         "director_budget_permission", "ai_mode", "batch_count",
                                         "batch_id", "batch_index", "batch_total",
                                         "batch_excluded_source_intervals", "batch_shared_ledger_path",
@@ -852,6 +853,7 @@ def story_product_options(options: dict | None) -> dict:
         "edit_mode": "cinematic_story", "planning_mode": "stage6c5",
         "story_arc_mode": str(raw.get("story_arc_mode") or "story_first").strip().lower(),
         "story_arc_require_candidate": raw.get("story_arc_require_candidate") is True,
+        "story_arc_expansion_allowed": raw.get("story_arc_expansion_allowed") is True,
         "semantic_director_v3": False, "semantic_director_only": False,
         "ai_director_required": False, "ai_mode": requested_ai_mode or "enabled", "ai_scene_selector": True,
         # Preserve an explicitly entered amount, including 0.00.  The old
@@ -969,6 +971,7 @@ def normalize_options(options: dict | None) -> dict:
     if out["story_arc_mode"] not in {"scene_first", "story_first"}:
         raise ValueError("Choose a supported Story Arc mode.")
     out["story_arc_require_candidate"] = raw.get("story_arc_require_candidate") is True
+    out["story_arc_expansion_allowed"] = raw.get("story_arc_expansion_allowed") is True
     if out["planning_mode"] == "semantic_director":
         out["semantic_director_v3"] = True
         out["semantic_director_only"] = bool(raw.get("semantic_director_only", True))
@@ -1194,6 +1197,9 @@ def _ai_cache_key(options: dict | None) -> str:
     }
     if value.get("story_arc_mode") == "story_first" and value.get("story_arc_require_candidate") is True:
         payload["story_arc_require_candidate"] = True
+    if value.get("story_arc_mode") == "story_first":
+        payload["story_first_transport_version"] = story_arc_integration.DEDICATED_DISCOVERY_VERSION
+        payload["story_arc_expansion_allowed"] = value.get("story_arc_expansion_allowed") is True
     if value.get("product_profile") == STORY_PRODUCT_PROFILE:
         payload["product_profile"] = STORY_PRODUCT_PROFILE
         # The changed transport invalidates Story First responses, not old
@@ -14255,7 +14261,9 @@ def _director_budget_report(job: dict, options: dict, *, status: str, source: st
     if not isinstance(plan, dict):
         plan = _director_budget_plan(job, options, package if isinstance(package, dict) else None)
     manifest_rows = {}
-    for key, name in (("discovery", "ai-request-discovery.json"), ("director", "ai-request-director.json")):
+    for key, name in (("discovery", "ai-request-discovery.json"),
+                      ("expansion", "ai-request-story-expansion.json"),
+                      ("director", "ai-request-director.json")):
         payload = _json_read(_job_file(job, name), {})
         if isinstance(payload, dict) and payload.get("status"):
             manifest_rows[key] = payload
@@ -15200,6 +15208,8 @@ def _story_first_discovery_payload(graph_payload: dict, options: dict) -> dict:
     """Build the exact no-legacy Discovery request and its source binding."""
     graph = graph_payload.get("graph") if isinstance(graph_payload, dict) else None
     transport = _story_first_transport_capability()
+    if transport.get("status") != "PASS":
+        return {"status": "BLOCKED", "reason": transport.get("reason"), "transport": transport}
     if not isinstance(graph, dict):
         return {"status": "BLOCKED", "reason": "story_graph_unavailable", "transport": transport}
     contract = story_arc_integration.dedicated_discovery_contract(
@@ -15237,6 +15247,15 @@ def _story_first_discovery_request(job: dict, options: dict, graph_payload: dict
     from . import ai as ai_layer
     primary_model = options.get("discovery_model") or options.get("ai_model") or DEFAULT_OPTIONS["discovery_model"]
     prompt, schema, images = request["prompt"], request["schema"], request.get("images") or []
+    is_expansion = request["contract"].get("expansion") is True
+    purpose = "Cinematic Story First Expansion" if is_expansion else "Cinematic Story First Discovery"
+    if is_expansion and (job.get("recovery_local_only") or
+            options.get("story_arc_expansion_allowed") is not True or
+            options.get("director_budget_permission") is not True or
+            not options.get("ai_budget_usd")):
+        return {"status": "BLOCKED", "calls": 0, "tokens": 0, "new_paid_ai_calls": 0,
+                "new_paid_ai_calls_usd": 0.0, "failure_kind": "EXPANSION_NOT_AUTHORIZED",
+                "director_response_status": "EXPANSION_NOT_AUTHORIZED"}
     output_token_limit = min(int(options.get("ai_discovery_output_token_limit") or 1024),
                              STORY_FIRST_DISCOVERY_MAX_OUTPUT_TOKENS)
     preflight = _director_budget_plan(
@@ -15253,7 +15272,7 @@ def _story_first_discovery_request(job: dict, options: dict, graph_payload: dict
                             "packet_scope_digest": request["contract"].get("packet_scope_digest"),
                             "alias_table_digest": request["contract"].get("alias_table_digest"),
                         }}
-    job["_story_first_discovery_preflight"] = budget_preflight
+    job["_story_first_expansion_preflight" if is_expansion else "_story_first_discovery_preflight"] = budget_preflight
     if not allowed:
         failure_kind = _ai_request_failure_kind(preflight)
         return {"status": "BLOCKED", "calls": 0, "new_paid_ai_calls": 0,
@@ -15268,7 +15287,7 @@ def _story_first_discovery_request(job: dict, options: dict, graph_payload: dict
     try:
         answer, model, spent = _ask_ai_with_budget(
             job, options, prompt, schema=schema,
-            purpose="Cinematic Story First Discovery", timeout=45, cheap=True,
+            purpose=purpose, timeout=45, cheap=True,
             images=images, audit=audit, model=primary_model,
             output_token_limit=output_token_limit,
             max_input_tokens=AI_DISCOVERY_MAX_TEXT_TOKENS, structured_mode="json_object")
@@ -15301,6 +15320,9 @@ def _story_first_discovery_request(job: dict, options: dict, graph_payload: dict
                 "story_first_transport": request["transport"],
                 "story_first_contract": request["contract"]}
     validation = story_arc_integration.validate_story_first_response(request["contract"], answer)
+    if _generation_status(audit.get("finish_reason")) == "TRUNCATED":
+        validation = {**validation, "status": "FAIL", "errors": ["response_truncated"],
+                      "responses": {}, "accepted_link_count": 0, "retrieval_hypotheses": []}
     provider_usage = {key: audit.get(key) for key in (
         "input_tokens", "output_tokens", "tokens", "provider_cost_usd", "provider_request_id",
         "provider_name", "finish_reason", "reasoning_tokens", "structured_output_mode",
@@ -15319,6 +15341,7 @@ def _story_first_discovery_request(job: dict, options: dict, graph_payload: dict
     story_arc = story_arc_integration.plan_from_discovery(
         graph_payload, request["contract"], validation["responses"],
         excluded_intervals=options.get("batch_excluded_source_intervals") or [])
+    story_arc = story_arc_integration.filter_targeted_expansion_candidates(request["contract"], story_arc)
     if story_arc.get("status") != "PASS" or not story_arc.get("selected"):
         return {"status": "BLOCKED", "model": model, "calls": 1, "tokens": spent,
                 "new_paid_ai_calls": 1, "new_paid_ai_calls_usd": provider_usage.get("provider_cost_usd"),
@@ -15339,6 +15362,50 @@ def _story_first_discovery_request(job: dict, options: dict, graph_payload: dict
             "story_first_contract": request["contract"],
             "discovery_generation_status": _generation_status(audit.get("finish_reason")),
             "candidate_event_ids": request.get("candidate_event_ids") or []}
+
+
+def _story_first_targeted_expansion(job, options, graph_payload, initial_request, initial_result, cancel=None):
+    """Prepare at most one separately authorized semantic expansion exchange."""
+    if initial_result.get("status") == "available":
+        return initial_request, initial_result
+    validation = initial_result.get("response_summary") or {}
+    kind = initial_result.get("failure_kind")
+    if kind not in {"STORY_ARC_CANDIDATE_UNAVAILABLE", "STORY_LINK_RESPONSE_VALIDATION"}:
+        return initial_request, initial_result
+    if validation.get("status") != "PASS" and (
+            not validation.get("errors") or
+            any(not str(err).endswith(":relation_invalid") for err in validation["errors"])):
+        return initial_request, initial_result
+    contract = story_arc_integration.targeted_expansion_contract(
+        graph_payload["graph"], initial_request["contract"], validation)
+    if not contract:
+        return initial_request, {**initial_result, "targeted_expansion_status": "NO_CAPACITY_SUPPORTED_RETRIEVAL"}
+    request = {"status": "PASS", "contract": contract,
+               "prompt": story_arc_integration.dedicated_discovery_prompt(contract),
+               "schema": contract["schema"], "images": [],
+               "transport": initial_request["transport"],
+               "candidate_event_ids": list(dict.fromkeys(row["event_id"] for row in
+                   contract["alias_table"]["moments"].values()))}
+    # Persist the new exact contract even when the user has not authorized
+    # another exchange. It can be inspected with zero additional spend.
+    _json_write(_job_file(job, "story-first-expansion-preview.json"),
+                {"contract": contract, "prompt": request["prompt"],
+                 "schema": request["schema"], "transport": request["transport"],
+                 "semantic_status": "UNCONFIRMED"})
+    if (job.get("recovery_local_only") or options.get("story_arc_expansion_allowed") is not True or
+            options.get("director_budget_permission") is not True or not options.get("ai_budget_usd")):
+        return initial_request, {**initial_result, "targeted_expansion_status": "READY_NOT_AUTHORIZED"}
+    result = _story_first_discovery_request(job, options, graph_payload, request, cancel=cancel)
+    result["targeted_expansion_status"] = ("FRESH_LINKS_ACCEPTED" if result.get("status") == "available"
+                                           else result.get("failure_kind") or "NO_CANDIDATE")
+    result["initial_discovery"] = initial_result
+    result["calls"] = int(initial_result.get("calls") or 0) + int(result.get("calls") or 0)
+    result["new_paid_ai_calls"] = int(initial_result.get("new_paid_ai_calls") or 0) + int(result.get("new_paid_ai_calls") or 0)
+    costs = [row.get("new_paid_ai_calls_usd") for row in (initial_result, result)]
+    result["new_paid_ai_calls_usd"] = sum(costs) if all(type(cost) in (float, int) for cost in costs) else None
+    result["tokens"] = int(initial_result.get("tokens") or 0) + int(result.get("tokens") or 0)
+    result["spent"] = result["tokens"]
+    return request, result
 
 
 def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis: dict | None = None,
@@ -15518,6 +15585,8 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
         story_first_request = _story_first_discovery_payload(story_arc_graph, options)
         story_first_result = _story_first_discovery_request(
             job, options, story_arc_graph, story_first_request, cancel=cancel)
+        story_first_request, story_first_result = _story_first_targeted_expansion(
+            job, options, story_arc_graph, story_first_request, story_first_result, cancel=cancel)
         if story_first_result.get("status") != "available":
             return {**story_first_result, "model": story_first_result.get("model") or primary_model,
                     "director_model": director_model, "semantic": True,
@@ -15665,6 +15734,14 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                                     output_tokens=audit.get("output_tokens", 0),
                                     generation_status=discovery_generation_status,
                                     transport="dedicated_story_first_json_object")
+                if isinstance(shared_discovery.get("initial_discovery"), dict):
+                    original = shared_discovery["initial_discovery"]
+                    initial_audit = original.get("audit") or {}
+                    attempts[-1]["stage"] = "expansion"
+                    attempts.insert(0, {"stage": "discovery", "status": original.get("status"),
+                                        "used_model": original.get("model"),
+                                        "input_tokens": initial_audit.get("input_tokens", 0),
+                                        "output_tokens": initial_audit.get("output_tokens", 0)})
             else:
                 spent = 0
                 discovery_generation_status = str(shared_discovery.get("generation_status") or "COMPLETE")
@@ -15795,6 +15872,9 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
             rate = prices.get(model_name)
             return (audit_data.get("input_tokens", 0) * rate[0] + audit_data.get("output_tokens", 0) * rate[1]) if rate else 0.0
         estimated = cost(audit, model)
+        if story_first_mode and isinstance(story_first_result.get("initial_discovery"), dict):
+            original = story_first_result["initial_discovery"]
+            estimated += cost(original.get("audit") or {}, original.get("model") or model)
         concept = str((answer or {}).get("concept") or "").strip()[:300] if isinstance(answer, dict) else ""
         raw_discovery_shots = (answer or {}).get("approved_shot_ids", []) if isinstance(answer, dict) else []
         known_shots = {str(shot_id) for event in events for shot_id in (event.get("shot_ids") or [])}
@@ -16115,6 +16195,10 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                                             if story_first_mode else {}),
                   "story_first_preflight": (story_first_result.get("budget_preflight") or {}
                                              if story_first_mode else {}),
+                  "story_first_initial_discovery": (story_first_result.get("initial_discovery")
+                                                      if story_first_mode else None),
+                  "story_first_expansion_status": (story_first_result.get("targeted_expansion_status")
+                                                    if story_first_mode else None),
                   "whole_story_review": whole_review,
                   "story_arc": story_arc_result,
                   "story_arc_provenance": story_arc_provenance,
@@ -17339,7 +17423,7 @@ def _run_job(job: dict):
                                                      "director_retry_only"))
                 and ai_mode != "cached"
                 and not any(_job_file(job, name).is_file()
-                            for name in ("ai-request-discovery.json", "ai-request-director.json")))
+                            for name in ("ai-request-discovery.json", "ai-request-story-expansion.json", "ai-request-director.json")))
             if _should_search_full_story_dialogue(options, job, source_info, dialogue,
                                                   full_story_search=full_story_search):
                 _update(job, stage="Finding complete dialogue", progress=0.34)

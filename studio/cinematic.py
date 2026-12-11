@@ -140,6 +140,7 @@ DEFAULT_OPTIONS = {
     # persisted jobs are normalized to Scene First below unless they carry
     # this marker themselves.
     "story_arc_mode": "scene_first",
+    "story_arc_require_candidate": False,
     "semantic_director_v3": False,
     "semantic_director_only": False,
     "ai_director_required": False,
@@ -346,7 +347,8 @@ def _local_story_fallback_allowed(options: dict, ai_notes: dict | None = None) -
     """Return true when the mode has a safe local planner and AI is optional."""
     if not isinstance(options, dict) or _is_active_speaker_vertical_story(options):
         return False
-    if options.get("semantic_director_only") or options.get("ai_director_required"):
+    if (options.get("semantic_director_only") or options.get("ai_director_required") or
+            (options.get("story_arc_mode") == "story_first" and options.get("story_arc_require_candidate") is True)):
         return False
     mode = str(options.get("edit_mode") or "")
     if mode in {"cinematic_story", "action_edit", "emotional_edit", "phonk_aura"}:
@@ -825,7 +827,7 @@ def story_product_options(options: dict | None) -> dict:
     preset = str(raw.get("visual_preset") or "natural_cinematic")
     if preset not in STORY_PRODUCT_PRESETS:
         preset = "natural_cinematic"
-    choice = {key: raw[key] for key in ("duration", "duration_mode", "story_arc_mode", "music_track_id", "director_budget_usd",
+    choice = {key: raw[key] for key in ("duration", "duration_mode", "story_arc_mode", "story_arc_require_candidate", "music_track_id", "director_budget_usd",
                                         "director_budget_permission", "ai_mode", "batch_count",
                                         "batch_id", "batch_index", "batch_total",
                                         "batch_excluded_source_intervals", "batch_shared_ledger_path",
@@ -848,6 +850,7 @@ def story_product_options(options: dict | None) -> dict:
         "duration_max_seconds": STORY_MAX_DURATION_SECONDS,
         "edit_mode": "cinematic_story", "planning_mode": "stage6c5",
         "story_arc_mode": str(raw.get("story_arc_mode") or "story_first").strip().lower(),
+        "story_arc_require_candidate": raw.get("story_arc_require_candidate") is True,
         "semantic_director_v3": False, "semantic_director_only": False,
         "ai_director_required": False, "ai_mode": requested_ai_mode or "enabled", "ai_scene_selector": True,
         # Preserve an explicitly entered amount, including 0.00.  The old
@@ -964,6 +967,7 @@ def normalize_options(options: dict | None) -> dict:
                                   out.get("duration_mode") == "adaptive" else "scene_first")).lower()
     if out["story_arc_mode"] not in {"scene_first", "story_first"}:
         raise ValueError("Choose a supported Story Arc mode.")
+    out["story_arc_require_candidate"] = raw.get("story_arc_require_candidate") is True
     if out["planning_mode"] == "semantic_director":
         out["semantic_director_v3"] = True
         out["semantic_director_only"] = bool(raw.get("semantic_director_only", True))
@@ -1174,6 +1178,7 @@ def _ai_cache_key(options: dict | None) -> str:
         "speech_provenance_version": getattr(cinematic_stage6e, "PROVENANCE_VERSION", ""),
         "edit_mode": value.get("edit_mode"), "planning_mode": value.get("planning_mode"),
         "story_arc_mode": value.get("story_arc_mode"),
+        "story_arc_require_candidate": value.get("story_arc_require_candidate") is True,
         "edit_focus": value.get("edit_focus"), "edit_focus_text": value.get("edit_focus_text"),
         "target_character": value.get("target_character"),
         "duration": value.get("duration"), "duration_mode": value.get("duration_mode"),
@@ -15538,6 +15543,14 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                                                        len(director_images) <= AI_DIRECTOR_MAX_IMAGES),
                         "image_billing_available": bool(director_images and
                                                          ai_budget.model_pricing(final_model or ""))}
+        strict_story_missing = (options.get("story_arc_mode") == "story_first" and
+                                options.get("story_arc_require_candidate") is True and
+                                not story_arc_selected_events)
+        if strict_story_missing:
+            budget_guard["director_call_allowed"] = False
+            budget_guard["director_skip_reason"] = "story_arc_candidate_unavailable"
+            director_response_status = "STORY_ARC_CANDIDATE_UNAVAILABLE"
+            final_error = "No source-bound Story First candidate; strict pilot skipped Director."
         if budget_guard["director_call_allowed"]:
             if cancel and cancel():
                 raise Cancelled()
@@ -15765,6 +15778,8 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
             result["final_model_note"] = final_error
         if director_response_status == "CACHED_RESPONSE_UNAVAILABLE":
             result["failure_kind"] = "CACHED_RESPONSE_UNAVAILABLE"
+        if strict_story_missing:
+            result.update(status="blocked", failure_kind="STORY_ARC_CANDIDATE_UNAVAILABLE", error=final_error)
         return result
     except Cancelled:
         raise

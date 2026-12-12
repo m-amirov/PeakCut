@@ -173,6 +173,7 @@ DEFAULT_OPTIONS = {
     # Internal display-policy marker.  New public Story options preserve the
     # recognized profanity; historical saved options keep the old filter.
     "caption_display_policy": "legacy_censored",
+    "caption_display_corrections": [],
     "caption_render_policy": signature_captions.LEGACY,
     "profile_editing_policy": editing_profile.LEGACY_POLICY,
     "visual_editing_policy": visual_editing.LEGACY,
@@ -835,6 +836,7 @@ def story_product_options(options: dict | None) -> dict:
                                         "batch_excluded_source_intervals", "batch_shared_ledger_path",
                                         "caption_style", "caption_color", "caption_highlight_color",
                                         "caption_display_policy", "caption_render_policy",
+                                        "caption_display_corrections",
                                         "caption_size", "caption_position", "effects_intensity_percent",
                                         "climax_montage_enabled",
                                         "audio_mode", "audio_track_index", "speech_volume_db", "music_volume_db",
@@ -8732,16 +8734,19 @@ def _caption_display_preserves_profanity(options: dict | None) -> bool:
 
 def _caption_display_version(options: dict | None) -> str:
     return caption_display.cache_version(
-        preserve_profanity=_caption_display_preserves_profanity(options))
+        preserve_profanity=_caption_display_preserves_profanity(options),
+        corrections=(options or {}).get("caption_display_corrections") if isinstance(options, dict) else None)
 
 
 def _clean_caption_display_words(words: list[dict], options: dict | None) -> list[dict]:
     value = options if isinstance(options, dict) else {}
-    return caption_display.clean_words(
+    cleaned = caption_display.clean_words(
         words,
         language=value.get("caption_language", ""),
         preserve_profanity=_caption_display_preserves_profanity(value),
     )
+    return caption_display.apply_confirmed_corrections(
+        cleaned, value.get("caption_display_corrections") or [])
 
 
 def _retained_dialogue_words(words: list[dict], plan: dict, options: dict) -> tuple[list[dict], str]:

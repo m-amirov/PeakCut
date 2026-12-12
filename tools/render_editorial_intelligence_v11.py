@@ -169,6 +169,17 @@ def make_notes(candidate: dict, events: list[dict], blocks: list[dict]) -> dict:
         "planned_output_duration_seconds": candidate.get("planned_output_duration_seconds"),
         "complete_unit_count": len(candidate.get("dialogue_units") or []),
     }
+    if candidate.get("version") == "editorial-intelligence-v2":
+        report.update({
+            "editorial_intelligence": copy.deepcopy(candidate.get("editorial_v2") or {}),
+            "editorial_strategy": candidate.get("editorial_strategy"),
+            "structure": copy.deepcopy(candidate.get("structure") or {}),
+            "hook_evidence": copy.deepcopy(candidate.get("hook_evidence") or {}),
+            "payoff_evidence": copy.deepcopy(candidate.get("payoff_evidence") or {}),
+            "source_gap_diagnostics": copy.deepcopy(candidate.get("source_gap_diagnostics") or {}),
+            "visual_narrative": copy.deepcopy(candidate.get("visual_narrative") or {}),
+            "pacing_policy": copy.deepcopy(candidate.get("pacing_policy") or {}),
+        })
     return {
         "status": "available",
         "plan_source": "LOCAL_PLAN",
@@ -196,9 +207,10 @@ def validate_selected_units(candidate: dict) -> dict:
     }
 
 
-def render_candidate(root: Path, job: dict, candidate: dict, events: list[dict], scenes: list[dict], blocks: list[dict], canonical_path: Path, canonical: dict, music_analysis: dict) -> dict:
+def render_candidate(root: Path, job: dict, candidate: dict, events: list[dict], scenes: list[dict], blocks: list[dict], canonical_path: Path, canonical: dict, music_analysis: dict, *, plan_names=None, caption_corrections=None) -> dict:
     candidate_id = str(candidate.get("candidate_id") or "")
-    variant = root / PLAN_NAMES[candidate_id]
+    names = plan_names or PLAN_NAMES
+    variant = root / names[candidate_id]
     output = variant / "result.mp4"
     if variant.exists() and output.exists():
         raise RuntimeError(f"refusing_to_overwrite_existing_render:{variant}")
@@ -241,14 +253,39 @@ def render_candidate(root: Path, job: dict, candidate: dict, events: list[dict],
             "_speech_index_reference": cinematic._speech_index_reference(
                 canonical_path, canonical, canonical.get("search_scope") or "full_source"
             ),
+            "caption_display_corrections": copy.deepcopy(caption_corrections or []),
         }
     )
-    if candidate_id == "editorial-c02-spider-bite":
+    if candidate_id in {
+        "editorial-c02-spider-bite",
+        "editorial-v2-c02-a-spider-compact",
+        "editorial-v2-c02-b-spider-extended",
+    }:
         # The prepared concept is a natural-speed dialogue montage.  Its
         # source soundtrack is retained, with a small local music attenuation
         # using the existing mix control because the source track otherwise
         # misses the native 6 dB speech/music floor by a measured fraction.
         options["music_volume_db"] = -4.0
+    if candidate_id == "editorial-v2-c02-b-spider-extended":
+        # The complete-unit natural duration is 52.132 s.  One smooth
+        # transition frame would make the native solver fail closed on the
+        # frame-rounded capacity by 1 frame, so this comedy variant uses
+        # explicit hard cuts rather than trimming speech or padding time.
+        options["smooth_transitions"] = False
+        options["transition_style"] = "hard_cut"
+        options["beat_sync"] = False
+        # Extended resolution uses steadier reaction framing; Smart Reframe
+        # remains enabled, while dynamic zoom is intentionally disabled.
+        options["dynamic_zoom"] = False
+        # Keep speech dominant while making the extended V2 mix a distinct
+        # render from the retained V1.1 artifact.
+        options["music_volume_db"] = -4.5
+    if candidate_id == "editorial-v2-c04-money-renegotiation":
+        # Preserve the natural complete-unit duration when music alignment
+        # would otherwise consume the final frame of this compact story.
+        options["smooth_transitions"] = False
+        options["transition_style"] = "hard_cut"
+        options["beat_sync"] = False
     active_path = root / "active-speaker-semantic-story-v3" / "active-speaker-index.json"
     active_index = read_json(active_path, {})
     if isinstance(active_index, dict):

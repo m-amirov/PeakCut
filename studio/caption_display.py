@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 import re
+import hashlib
+import json
 
 VERSION = "caption-display-v3"
+CORRECTION_VERSION = "caption-display-corrections-v1"
 _MARKERS = re.compile(r"<\s*(?:unk|s|/s|pad|blank|noise|silence|music|laugh| laughter)\s*>|\[(?:unk|inaudible|noise|silence|music)\]", re.I)
 _TOKEN = re.compile(r"[А-Яа-яЁё]+")
 # Whole words or deliberately bounded inflections. Do not match arbitrary
@@ -61,9 +64,17 @@ def _replacement(match: re.Match) -> str:
     return replacement
 
 
-def cache_version(*, preserve_profanity: bool = False) -> str:
+def correction_digest(corrections=None) -> str:
+    rows = [row for row in corrections or [] if isinstance(row, dict)]
+    return hashlib.sha256(json.dumps(rows, ensure_ascii=False, sort_keys=True,
+                                    separators=(",", ":")).encode("utf-8")).hexdigest()[:16]
+
+
+def cache_version(*, preserve_profanity: bool = False, corrections=None) -> str:
     """Return a policy-specific cache marker so old display text cannot leak."""
-    return f"{VERSION}:story-preserve-profanity" if preserve_profanity else f"{VERSION}:legacy-censored"
+    policy = "story-preserve-profanity" if preserve_profanity else "legacy-censored"
+    digest = correction_digest(corrections) if corrections else "none"
+    return f"{VERSION}:{policy}:{CORRECTION_VERSION}:{digest}"
 
 
 def clean_words(words: list[dict], *, language: str = "", preserve_profanity: bool = False) -> list[dict]:
@@ -89,3 +100,36 @@ def clean_words(words: list[dict], *, language: str = "", preserve_profanity: bo
             continue
         cleaned.append({**row, "w": value})
     return cleaned
+
+
+def apply_confirmed_corrections(words: list[dict], corrections=None) -> list[dict]:
+    """Apply exact, display-only corrections keyed to canonical word IDs.
+
+    A correction is accepted only when the current source word matches the
+    manifest.  The source ASR/canonical cache and all timestamps remain intact.
+    """
+    by_id = {str(row.get("word_id")): row for row in corrections or []
+             if isinstance(row, dict) and row.get("word_id")}
+    corrected = []
+    for row in words or []:
+        item = dict(row)
+        correction = by_id.get(str(item.get("word_id")))
+        if not correction or str(item.get("w") or "") != str(correction.get("source_text") or ""):
+            corrected.append(item)
+            continue
+        action = str(correction.get("action") or "replace")
+        if action == "remove":
+            continue
+        replacement = correction.get("display_text")
+        if not isinstance(replacement, str) or not replacement.strip():
+            corrected.append(item)
+            continue
+        item["w"] = replacement
+        item["display_correction"] = {
+            "version": CORRECTION_VERSION,
+            "correction_id": correction.get("correction_id"),
+            "provenance": correction.get("provenance"),
+            "source_text": correction.get("source_text"),
+        }
+        corrected.append(item)
+    return corrected

@@ -1,6 +1,7 @@
 import unittest
 
 from studio import caption_display as captions
+from studio import cinematic
 
 
 class CaptionDisplayTests(unittest.TestCase):
@@ -42,6 +43,32 @@ class CaptionDisplayTests(unittest.TestCase):
         result = captions.clean_words(rows, language="ru", preserve_profanity=True)
         self.assertEqual([row["w"] for row in result], ["Блядь,", "пиздец!", "Привет!"])
         self.assertNotEqual(captions.cache_version(), captions.cache_version(preserve_profanity=True))
+
+    def test_confirmed_display_correction_preserves_source_and_timestamps(self):
+        rows = [{"w": "Мы", "s": 1.0, "e": 1.5, "word_id": "w1", "source_text": "Мы"},
+                {"w": "шляпа.", "s": 1.5, "e": 2.0, "word_id": "w2", "source_text": "шляпа."}]
+        before = [dict(row) for row in rows]
+        result = captions.apply_confirmed_corrections(rows, [
+            {"word_id": "w1", "source_text": "Мы", "action": "remove",
+             "provenance": {"reason": "confirmed display-only correction"}},
+            {"word_id": "w2", "source_text": "шляпа.", "action": "replace",
+             "display_text": "шляпу.", "provenance": {"reason": "grammar"}},
+        ])
+        self.assertEqual(rows, before)
+        self.assertEqual([row["w"] for row in result], ["шляпу."])
+        self.assertEqual(result[0]["source_text"], "шляпа.")
+        self.assertEqual((result[0]["s"], result[0]["e"]), (1.5, 2.0))
+        self.assertIn("display_correction", result[0])
+
+    def test_story_options_preserve_display_correction_manifest(self):
+        marker = [{"word_id": "w1", "source_text": "Мы", "action": "remove"}]
+        options = cinematic.normalize_options({
+            "product_profile": cinematic.STORY_PRODUCT_PROFILE,
+            "duration_mode": "adaptive",
+            "caption_display_policy": "story_preserve_profanity",
+            "caption_display_corrections": marker,
+        })
+        self.assertEqual(options["caption_display_corrections"], marker)
 
 
 if __name__ == "__main__":

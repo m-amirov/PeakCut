@@ -294,6 +294,21 @@ class AdaptiveDurationTests(unittest.TestCase):
         self.assertEqual(gate["full_sequence"]["target_frames"], 1200)
         self.assertEqual(gate["full_sequence"]["total_frames"], 900)
 
+    def test_adaptive_plan_gate_allows_per_segment_fractional_duration_rounding(self):
+        plan = {
+            "duration_mode": "adaptive", "duration_range": {"min_seconds": 30, "max_seconds": 60},
+            "requested_duration": 57.212, "total_duration": 57.212, "source_duration": 60,
+            "segments": [{"source_id": "scene-1", "source_in": 0, "source_out": 57.212,
+                           "timeline_in": 0, "timeline_out": 57.212, "playback_speed": 1,
+                           "transition": {"duration": 0}}],
+            "semantic_timeline": {"status": "PASS", "target_frames": 1716,
+                                  "total_frames": 1718, "min_target_frames": 900,
+                                  "max_target_frames": 1800, "source_intervals": []},
+        }
+        gate = cinematic.plan_only_gate(plan, 60)
+        self.assertEqual(gate["status"], "PASS")
+        self.assertEqual(gate["full_sequence"]["total_frames"], 1718)
+
     def test_story_renderer_contract_does_not_add_video_tail_or_fades(self):
         source = (cinematic.Path(__file__).resolve().parent.parent /
                   "data" / "users" / "u_local" / "cinematic" /

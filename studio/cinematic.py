@@ -6334,9 +6334,17 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
                     (str(options.get("ai_mode") or "disabled").lower() == "disabled" and
                     not options.get("semantic_director_only") and
                     not has_source_bound_ai_notes)))
-    story_playback_speed = (light_uniquization.choose_story_speed(
-        semantic_blocks, batch_index=int(options.get("batch_index") or 0))
-                            if product_story and local_story else 1.0)
+    speed_override = options.get("_story_playback_speed_override")
+    try:
+        speed_override = float(speed_override)
+    except (TypeError, ValueError, OverflowError):
+        speed_override = None
+    story_playback_speed = (
+        speed_override if speed_override is not None and 0.5 <= speed_override <= 2.0 else
+        light_uniquization.choose_story_speed(
+            semantic_blocks, batch_index=int(options.get("batch_index") or 0))
+        if product_story and local_story else 1.0
+    )
     if adaptive_story and float(source_info["duration"]) + (2 / FPS) < minimum_duration * story_playback_speed:
         raise InsufficientSuitableFootage(
             f"Insufficient suitable footage for an adaptive {int(minimum_duration)}-{int(maximum_duration)} second edit: "
@@ -17122,8 +17130,14 @@ def plan_only_gate(plan: dict, source_duration: float) -> dict:
         solver_frames = int(solver.get("total_frames") or 0)
         if (adaptive and not (minimum_frames <= solver_frames <= maximum_frames)):
             errors.append("semantic_target_frames_out_of_range")
+        # Adaptive source-bound stories retain complete dialogue units.  The
+        # timeline solver rounds each complete segment to whole frames, so a
+        # fractional requested duration is not an exact frame target: several
+        # retained segments can legitimately sum to more frames than
+        # round(requested * FPS).  The bounded adaptive range above is the
+        # contract; fixed-duration plans keep the strict exact-frame contract.
         if ((not adaptive and int(solver.get("target_frames") or 0) != expected_frames) or
-                solver_frames != expected_frames):
+                (not adaptive and solver_frames != expected_frames)):
             errors.append("semantic_target_frames")
         keys = []
         for interval in solver.get("source_intervals") or []:

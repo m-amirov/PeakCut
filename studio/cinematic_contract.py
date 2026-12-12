@@ -301,7 +301,14 @@ def crop_filter_trajectory(points, source_in=0.0, playback_speed=1.0, width=1080
             t1 = max(t0 + 0.001, (float(right.get("time") or source_origin) - source_origin) / speed)
             v0 = max(0.0, min(1.0, float(left.get(key) or 0.5)))
             v1 = max(0.0, min(1.0, float(right.get(key) or 0.5)))
-            lerp = f"({v0:.8f}+({v1:.8f}-{v0:.8f})*(t-{t0:.6f})/{t1-t0:.6f})"
+            # A source shot boundary is a real editorial cut.  Do not pan
+            # through the empty space between two independently analysed
+            # shots; hold the previous crop until the boundary, then let the
+            # next branch start at the new crop centre.
+            if right.get("cut_before"):
+                lerp = f"{v0:.8f}"
+            else:
+                lerp = f"({v0:.8f}+({v1:.8f}-{v0:.8f})*(t-{t0:.6f})/{t1-t0:.6f})"
             # Keep each interval as a flat branch. A deeply nested if() chain
             # is rejected by FFmpeg's expression parser for long trajectories.
             intervals.append(f"if(gte(t,{t0:.6f})*lt(t,{t1:.6f}),{lerp},0)")

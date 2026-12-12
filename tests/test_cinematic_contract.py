@@ -38,6 +38,14 @@ class ContractTests(unittest.TestCase):
         self.assertIn("0.25000000", graph)
         self.assertIn("0.75000000", graph)
 
+    def test_cut_before_does_not_pan_through_empty_space(self):
+        graph = c.crop_filter_trajectory([
+            {"time": 10.0, "center_x": .25, "center_y": .5},
+            {"time": 11.0, "center_x": .75, "center_y": .5, "cut_before": True},
+        ], source_in=10.0, playback_speed=1.0, width=90, height=160)
+        self.assertIn("if(gte(t,0.000000)*lt(t,1.000000),0.25000000", graph)
+        self.assertNotIn("0.25000000+(0.75000000-0.25000000)", graph)
+
     def test_long_crop_trajectory_is_accepted_by_ffmpeg(self):
         points = [{"time": 10.0 + i / 6, "center_x": .25 + i / 240,
                    "center_y": .5} for i in range(90)]

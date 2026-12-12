@@ -221,10 +221,30 @@ def assign_subject_tracks(frames, iou_weight=0.55, appearance_weight=0.45):
         for detection in detections:
             best = None
             for track in active:
+                if track["id"] in used:
+                    continue  # Match another eligible track before creating a new one.
                 if track["last_time"] < float(frame.get("time") or 0) - 1.25:
                     continue
                 score = (float(iou_weight) * _iou(track["last_box"], detection)
                          + float(appearance_weight) * max(0.0, _appearance_similarity(track["last_detection"], detection)))
+                identity = (_face_embedding_similarity(track["last_detection"], detection) or
+                            _identity_descriptor_similarity(track["last_detection"], detection))
+                if identity is not None:
+                    # A local descriptor is stronger continuity evidence than
+                    # the legacy colour thumbnail, but is never a named-identity claim.
+                    score = (float(iou_weight) * _iou(track["last_box"], detection) +
+                             min(0.35, max(0.0, identity)) +
+                             max(0.0, float(appearance_weight) - 0.35) *
+                             max(0.0, _appearance_similarity(track["last_detection"], detection)))
+                old_box = track["last_box"]
+                old_cx = float(old_box.get("x") or 0) + float(old_box.get("w") or 0) / 2
+                old_cy = float(old_box.get("y") or 0) + float(old_box.get("h") or 0) / 2
+                new_cx = float(detection.get("x") or 0) + float(detection.get("w") or 0) / 2
+                new_cy = float(detection.get("y") or 0) + float(detection.get("h") or 0) / 2
+                jump = math.hypot(new_cx - old_cx, new_cy - old_cy)
+                if (_iou(old_box, detection) < 0.02 and jump > 0.28 and
+                        (identity is None or identity < 0.35)):
+                    continue
                 if best is None or score > best[0]:
                     best = (score, track)
             if best is None or best[0] < 0.22 or best[1]["id"] in used:

@@ -25,6 +25,7 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 
+from . import subject_framing_v2
 from . import ai_budget, audience_discovery, config, ctx, load, media, story_ranking, editing_profile, signature_captions, visual_editing, visual_finishing, music_payoff
 from . import narrative_pacing, signature_captions_v2, signature_captions_v21, signature_captions_v3, publishing_intelligence, viral_scene_intelligence, whole_story_intelligence, story_arc_integration, story_arc_retrieval
 from . import (cinematic_contract, cinematic_stage6c, cinematic_stage6d, cinematic_stage6e,
@@ -7949,6 +7950,12 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
                                                semantic_status in {"ai_semantic", "ai_character"}),
             "semantic_timeline": semantic_timeline,
             "semantic_planning_mode": "block_first" if semantic_mode else "shot_legacy"}
+    plan["source_scene_boundaries"] = [
+        {"id": str(scene.get("id") or ""), "start": round(float(scene.get("start") or 0), 3),
+         "end": round(float(scene.get("end") or 0), 3)}
+        for scene in (scenes or [])
+        if isinstance(scene, dict) and float(scene.get("end") or 0) > float(scene.get("start") or 0)
+    ]
     plan["capacity_audit"] = cinematic_stage6d.capacity_audit(
         scenes=scenes, blocks=semantic_blocks, notes=semantic_notes,
         strict_vertical=strict_vertical_preflight, plan=plan,
@@ -8112,7 +8119,13 @@ def make_plan(source: Path, source_info: dict, scenes: list[dict], options: dict
             "rhythm_confidence": sync_profile.get("confidence", 0.0),
             "crossfade_sync_definition": "beat-aligned at crossfade start; visual blend spans the following overlap" if transition else "not applicable",
             "ai_scene_selector": bool(options.get("ai_scene_selector")),
-            "ai_recommendations_applied": bool(ai_map)}
+            "ai_recommendations_applied": bool(ai_map),
+            "source_scene_boundaries": [
+                {"id": str(scene.get("id") or ""), "start": round(float(scene.get("start") or 0), 3),
+                 "end": round(float(scene.get("end") or 0), 3)}
+                for scene in (scenes or [])
+                if isinstance(scene, dict) and float(scene.get("end") or 0) > float(scene.get("start") or 0)
+            ]}
 
 
 def validate_plan(plan: dict, source_duration: float) -> list[str]:
@@ -11138,7 +11151,17 @@ def _trajectory_for_render(points: list[dict], maximum: int = 4) -> list[dict]:
     rows = list(points or [])
     if len(rows) <= maximum:
         return rows
-    indices = sorted({int(round(value)) for value in np.linspace(0, len(rows) - 1, maximum)})
+    # Never discard the first point after an independently analysed source
+    # shot.  Those markers are hard crop cuts, not ordinary interpolation
+    # samples; losing one would make FFmpeg pan through the gap again.
+    required = {0, len(rows) - 1}
+    required.update(index for index, row in enumerate(rows) if row.get("cut_before"))
+    if len(required) >= maximum:
+        indices = sorted(required)
+    else:
+        remaining = maximum - len(required)
+        candidates = [int(round(value)) for value in np.linspace(0, len(rows) - 1, remaining + 2)][1:-1]
+        indices = sorted(required | set(candidates))
     return [rows[index] for index in indices]
 
 
@@ -11172,11 +11195,14 @@ def _reduced_trajectory_is_safe(full_points: list[dict], reduced_points: list[di
         else:
             right = next(index for index, value in enumerate(reduced_times[1:], 1) if timestamp <= value)
             left = right - 1
-            fraction = ((timestamp - reduced_times[left]) /
-                        max(1e-9, reduced_times[right] - reduced_times[left]))
-            centre = tuple(reduced_centres[left][axis] + fraction *
-                           (reduced_centres[right][axis] - reduced_centres[left][axis])
-                           for axis in (0, 1))
+            if reduced[right].get("cut_before") and timestamp < reduced_times[right]:
+                centre = reduced_centres[left]
+            else:
+                fraction = ((timestamp - reduced_times[left]) /
+                            max(1e-9, reduced_times[right] - reduced_times[left]))
+                centre = tuple(reduced_centres[left][axis] + fraction *
+                               (reduced_centres[right][axis] - reduced_centres[left][axis])
+                               for axis in (0, 1))
         checked.append({**row, "center_x": centre[0], "center_y": centre[1]})
     return cinematic_contract.trajectory_crop_safe(checked, source_width, source_height)
 
@@ -11206,7 +11232,8 @@ def _story_reference_box_for_sampling(crop_meta: dict, story_visual_contract: bo
 
 
 def _sample_segment_crop(source: Path, segment: dict, info: dict, cancel=None, target_reference: dict | None = None,
-                         require_target: bool = False, reference_box: dict | None = None):
+        require_target: bool = False, reference_box: dict | None = None,
+                         subject_aware: bool = False, scene_boundaries: list[dict] | None = None):
     """Build a frequent, smoothed YuNet trajectory tied to the target reference."""
     if info.get("sample_aspect_ratio") not in ("1:1", "0:1", None, "N/A"):
         return None, "non-square-pixel source", [], {"sample_count": 0, "matched_count": 0, "coverage": 0.0}
@@ -11216,14 +11243,37 @@ def _sample_segment_crop(source: Path, segment: dict, info: dict, cancel=None, t
         return None, "face detector unavailable", [], {"sample_count": 0, "matched_count": 0, "coverage": 0.0}
     a, b = float(segment["source_in"]), float(segment["source_out"])
     observations = []
+    sample_times = []
     source_bars = False
+    previous_gray = None
+    scene_rows = []
+    for row in scene_boundaries or []:
+        try:
+            left = max(a, float(row.get("start")))
+            right = min(b, float(row.get("end")))
+        except (AttributeError, TypeError, ValueError):
+            continue
+        if right > left:
+            scene_rows.append({"id": str(row.get("id") or row.get("source_id") or ""),
+                               "start": left, "end": right})
+    scene_rows.sort(key=lambda row: (row["start"], row["end"], row["id"]))
+    def scene_contains(rows, index, timestamp):
+        row = rows[index]
+        if timestamp < row["start"] - 0.001:
+            return False
+        if index == len(rows) - 1:
+            return timestamp <= row["end"] + 0.001
+        return timestamp < row["end"] - 0.0005
+    subject_aware = bool(subject_aware and not target_reference and not require_target and
+                         segment.get("visual_subject_role") in subject_framing_v2.FACE_ROLES)
     duration = max(0.25, b - a)
     sample_count = max(6, min(24, int(math.ceil(duration * 6.0))))
+    sampling_fps = min(8, max(6, int(math.ceil(sample_count / duration))))
     with tempfile.TemporaryDirectory(prefix="ce-crop-", dir=config.TMP_DIR) as tmp:
         pattern = str(Path(tmp) / "frame-%03d.jpg")
         try:
             media.run(["ffmpeg", "-y", "-v", "error", "-ss", f"{a:.6f}", "-t", f"{duration:.6f}",
-                       "-i", str(source), "-vf", f"fps={min(8, max(6, int(math.ceil(sample_count / duration))) )},scale=640:-2",
+                       "-i", str(source), "-vf", f"fps={sampling_fps},scale=640:-2",
                        "-q:v", "3", pattern], timeout=120)
             frames = sorted(Path(tmp).glob("frame-*.jpg"))
         except Exception:
@@ -11238,6 +11288,13 @@ def _sample_segment_crop(source: Path, segment: dict, info: dict, cancel=None, t
                 if image is None:
                     continue
                 source_bars = source_bars or _source_has_cinematic_bars(image)
+                cut_score = 0.0
+                if subject_aware:
+                    gray = cv2.resize(cv2.cvtColor(image, cv2.COLOR_BGR2GRAY), (32, 18),
+                                      interpolation=cv2.INTER_AREA)
+                    if previous_gray is not None:
+                        cut_score = float(np.mean(cv2.absdiff(previous_gray, gray))) / 255.0
+                    previous_gray = gray
                 detections = [detection for detection in _detect_face_boxes(image)
                               if isinstance(detection, dict) and
                               all(float(detection.get(key) or 0) >= 0 for key in ("x", "y", "w", "h")) and
@@ -11245,6 +11302,19 @@ def _sample_segment_crop(source: Path, segment: dict, info: dict, cancel=None, t
                               float(detection.get("x") or 0) + float(detection.get("w") or 0) <= 1.001 and
                               float(detection.get("y") or 0) + float(detection.get("h") or 0) <= 1.001]
                 point_time = a + min(duration, (index + 0.5) / max(1.0, len(frames)) * duration)
+                if subject_aware:
+                    # FFmpeg fps filter produces a CFR sample clock. Do not
+                    # stretch detected frames across a different duration.
+                    point_time = round(min(b, a + index / sampling_fps), 3)
+                    sample_times.append(point_time)
+                    shot_id = str(segment.get("source_id") or "")
+                    for scene_index, scene_row in enumerate(scene_rows):
+                        if scene_contains(scene_rows, scene_index, point_time):
+                            shot_id = scene_row["id"] or shot_id
+                            break
+                    observations.append({"time": point_time, "detections": detections,
+                                         "shot_id": shot_id, "cut_score": round(cut_score, 5)})
+                    continue
                 selected, reason = cinematic_stage6c.match_reference_detections(detections, target_reference)
                 if target_reference:
                     if selected is not None:
@@ -11269,9 +11339,161 @@ def _sample_segment_crop(source: Path, segment: dict, info: dict, cancel=None, t
     if not observations:
         details["reason"] = "target reference not detected" if target_reference else "no face detections"
         return None, details["reason"], [], details
+    # The cached scene index is intentionally conservative and can merge a
+    # few fast editorial cuts into one source scene.  Refine only inside the
+    # already approved interval using the sampled frame difference; this is a
+    # crop-safety reset, not a new Discovery/ASR pass.
+    if subject_aware and scene_rows:
+        refined_rows = []
+        for scene_row in scene_rows:
+            local = [row for row in observations
+                     if scene_row["start"] - 0.001 <= row["time"] <= scene_row["end"] + 0.001]
+            cut_times = [row["time"] for row in local
+                         if row["time"] > scene_row["start"] + 0.08 and row.get("cut_score", 0.0) >= 0.16]
+            split_points = [scene_row["start"], *sorted(set(cut_times)), scene_row["end"]]
+            for index in range(len(split_points) - 1):
+                left, right = split_points[index], split_points[index + 1]
+                if right <= left:
+                    continue
+                refined_rows.append({"id": scene_row["id"] if index == 0 else
+                                     f"{scene_row['id']}::cut-{left:.3f}",
+                                     "start": left, "end": right})
+        if refined_rows:
+            scene_rows = refined_rows
+            for observation in observations:
+                for scene_index, scene_row in enumerate(scene_rows):
+                    if scene_contains(scene_rows, scene_index, observation["time"]):
+                        observation["shot_id"] = scene_row["id"]
+                        break
     tracks = cinematic_stage6c.assign_subject_tracks(observations)
     if not tracks:
         return None, "no YuNet subject track", [], details
+    if subject_aware:
+        evidence = segment.get("visual_subject_evidence") or {}
+        anchor = (segment.get("crop") or {}).get("crop_anchor") or {}
+        role = segment.get("visual_subject_role")
+        confirmed = role == "speaking_subject" and evidence.get("status") == "CONFIRMED"
+        # A listener reaction must not inherit a speaking face anchor.
+        anchor_points = (anchor.get("trajectory") or []) if confirmed else []
+        # A saved Story segment may span several independent source shots.
+        # Reset tracking and camera intent at those boundaries; otherwise a
+        # valid face in shot N can be interpolated into the crop for shot N+1.
+        if scene_rows:
+            all_points = []
+            render_points = []
+            scene_paths = []
+            all_candidates = []
+            reference_used = False
+            speaker_evidence = ((segment.get("visual_subject_evidence") or {}).get("active_speaker_evidence") or
+                                segment.get("active_speaker_evidence") or
+                                (segment.get("crop") or {}).get("active_speaker_evidence"))
+            for scene_index, scene_row in enumerate(scene_rows):
+                local_times = [t for t in sample_times
+                               if scene_contains(scene_rows, scene_index, t)]
+                local_observations = [row for row in observations
+                                      if scene_contains(scene_rows, scene_index, row["time"])]
+                if not local_times or not local_observations:
+                    scene_paths.append({"scene_id": scene_row["id"], "status": "UNRESOLVED",
+                                        "reason": "no_sampled_observations"})
+                    continue
+                local_tracks = cinematic_stage6c.assign_subject_tracks(local_observations)
+                local_reference = reference_box if not reference_used else None
+                local_decision = subject_framing_v2.choose_track(
+                    local_tracks, role=role, confirmed=confirmed, reference_box=local_reference,
+                    anchor_points=anchor_points, sample_times=local_times,
+                    start=scene_row["start"], end=scene_row["end"])
+                if speaker_evidence:
+                    local_decision = subject_framing_v2.choose_track_sequence(
+                        local_tracks, role=role, confirmed=confirmed, reference_box=local_reference,
+                        anchor_points=anchor_points, sample_times=local_times,
+                        start=scene_row["start"], end=scene_row["end"],
+                        speaker_evidence=speaker_evidence)
+                all_candidates.extend({**candidate, "scene_id": scene_row["id"]}
+                                      for candidate in local_decision.get("candidate_tracks") or [])
+                if local_decision.get("status") != "TRACK_SELECTED":
+                    scene_paths.append({"scene_id": scene_row["id"], "status": "UNRESOLVED",
+                                        "reason": local_decision.get("reason", "track_not_selected")})
+                    continue
+                local_path, local_reason = subject_framing_v2.camera_path(
+                    local_decision.get("observed_points") or [], info["width"], info["height"])
+                if not local_path or not cinematic_contract.trajectory_crop_safe(
+                        local_path, info["width"], info["height"]):
+                    scene_paths.append({"scene_id": scene_row["id"], "status": "UNRESOLVED",
+                                        "reason": local_reason if not local_path else "containment_not_proven"})
+                    continue
+                reference_used = True
+                for point_index, point in enumerate(local_path):
+                    point = dict(point)
+                    point["scene_id"] = scene_row["id"]
+                    if scene_index and point_index == 0:
+                        point["cut_before"] = True
+                    all_points.append(point)
+                    render_points.append(point)
+                scene_paths.append({"scene_id": scene_row["id"], "status": "PROVEN",
+                                    "reason": local_reason, "sample_count": len(local_path)})
+            if render_points:
+                render_points = sorted(render_points, key=lambda row: float(row.get("time") or 0))
+                all_points = sorted(all_points, key=lambda row: float(row.get("time") or 0))
+                decision = {"version": subject_framing_v2.VERSION, "role": role,
+                            "confirmed_speaker_evidence": bool(confirmed),
+                            "status": "SAMPLED_PATH_PROVEN" if all(path.get("status") == "PROVEN"
+                                                                    for path in scene_paths) else
+                                     "SAMPLED_PATH_PROVEN_PARTIAL",
+                            "reason": "independent_source_scene_trajectories",
+                            "sample_count": len(sample_times),
+                            "candidate_tracks": all_candidates,
+                            "selected_track_id": "multiple_source_scenes",
+                            "observed_points": all_points,
+                            "coverage": round(len(all_points) / max(1, len(sample_times)), 4),
+                            "scene_paths": scene_paths,
+                            "scene_boundary_count": len(scene_rows),
+                            "source_cut_threshold": 0.16,
+                            "scene_unresolved_count": sum(path.get("status") != "PROVEN"
+                                                            for path in scene_paths),
+                            "identity_credit": "existing_evidence_only" if confirmed else "NOT_CONFIRMED"}
+                details["subject_framing_v2"] = decision
+                details.update(matched_count=len(all_points), coverage=decision["coverage"],
+                               render_trajectory=render_points)
+                center = cinematic_contract.safe_face_center(
+                    [point.get("box") for point in all_points], info["width"], info["height"])
+                if center is None:
+                    center = (float(np.median([point["center_x"] for point in render_points])),
+                              float(np.median([point["center_y"] for point in render_points])))
+                details["composition_status"] = decision["status"]
+                return center, "Subject-aware independent source-scene trajectories applied", render_points, details
+        decision = subject_framing_v2.choose_track(
+            tracks, role=role, confirmed=confirmed, reference_box=reference_box,
+            anchor_points=anchor_points, sample_times=sample_times, start=a, end=b)
+        speaker_evidence = ((segment.get("visual_subject_evidence") or {}).get("active_speaker_evidence") or
+                            segment.get("active_speaker_evidence") or
+                            (segment.get("crop") or {}).get("active_speaker_evidence"))
+        if speaker_evidence:
+            decision = subject_framing_v2.choose_track_sequence(
+                tracks, role=role, confirmed=confirmed, reference_box=reference_box,
+                anchor_points=anchor_points, sample_times=sample_times, start=a, end=b,
+                speaker_evidence=speaker_evidence)
+        details["subject_framing_v2"] = decision
+        details.update(matched_count=len(decision["observed_points"]), coverage=decision.get("coverage", 0.0))
+        if decision["status"] != "TRACK_SELECTED" or source_bars:
+            if source_bars:
+                decision.update(status="UNRESOLVED", reason="source_cinematic_bars_preserve_existing_policy")
+            return None, decision["reason"], [], details
+        path, reason = subject_framing_v2.camera_path(decision["observed_points"], info["width"], info["height"])
+        if not path or not cinematic_contract.trajectory_crop_safe(path, info["width"], info["height"]):
+            decision.update(status="UNRESOLVED", reason=reason if not path else "containment_not_proven")
+            return None, decision["reason"], [], details
+        # Do not introduce a new unbounded FFmpeg expression if a long
+        # subject path cannot be safely represented by the existing renderer.
+        if len(path) > 90 and len(_story_render_trajectory(path, info["width"], info["height"])) > 90:
+            decision.update(status="UNRESOLVED", reason="bounded_render_trajectory_not_proven")
+            return None, decision["reason"], [], details
+        center = cinematic_contract.safe_face_center([p["box"] for p in path], info["width"], info["height"])
+        if center is None:
+            center = (float(np.median([p["center_x"] for p in path])), float(np.median([p["center_y"] for p in path])))
+        decision.update(status="SAMPLED_PATH_PROVEN", reason=reason)
+        details.update(trajectory_points=len(path), smoothing=reason,
+                       composition_status="SAMPLED_PATH_PROVEN")
+        return center, "Subject-aware source track trajectory applied", path, details
     if target_reference:
         selected_track = max(tracks, key=lambda x: (x.get("observation_count", 0), x.get("confidence", 0)))
         chosen_observations = selected_track.get("observations") or []
@@ -11404,6 +11626,11 @@ def _stage_render_caption_timeline(plan: dict, options: dict, captions_ass: Path
 def _stage_current_render_captions(plan: dict, options: dict, captions_ass: Path | None,
                                    output: Path) -> tuple[Path | None, Path]:
     """Stage the actual ASS consumed by FFmpeg; Story never reuses cached ASS."""
+    if options.get("_locked_captions") and captions_ass and captions_ass.is_file():
+        # Replay/A-B validation explicitly locks the saved caption render. It
+        # is still copied and consumed by this render, but no new placement
+        # decision is allowed to masquerade as a framing-only change.
+        return captions_ass, _stage_render_caption_timeline(plan, options, captions_ass, output)
     if (not _requires_story_signature(plan, options) or options.get("caption_mode") == "off" or
             options.get("audio_mode") == "music_only"):
         return captions_ass, _stage_render_caption_timeline(plan, options, captions_ass, output)
@@ -11666,13 +11893,17 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
     plan = dict(plan)
     plan.pop("_music_payoff_design", None)
     segments = plan["segments"]
+    requested_scene_boundaries = options.get("_source_scene_boundaries") if isinstance(options, dict) else None
+    requested_locked_captions = options.get("_locked_captions") if isinstance(options, dict) else False
     options = normalize_options(options)
+    options["_locked_captions"] = bool(requested_locked_captions)
     light_profile = light_uniquization.profile_for_plan(plan, force_mirror=options.get("mirror_video") is True)
     light_video = light_uniquization.video_filter(light_profile)
     options["export_metadata"] = cinematic_finishing.production_export_metadata(options.get("export_metadata"), plan)
     if options.get("audio_mode") == "original_audio":
         music_path = None
     source_info = _probe(source)
+    source_scene_boundaries = plan.get("source_scene_boundaries") or requested_scene_boundaries or []
     source_has_audio = bool(source_info.get("has_audio"))
     selected_audio = _selected_audio_stream(source_info, options)
     audio_ordinal = int((selected_audio or {}).get("audio_ordinal") or 0)
@@ -11789,7 +12020,12 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
         anchor_class = str(saved_anchor.get("anchor_class") or crop_meta.get("anchor_class") or "")
         context_anchor = anchor_class == "context_face"
         crop_verified = bool(saved_anchor and saved_anchor.get("actual_safe_vertical"))
+        subject_aware = bool(cinematic_story_plan and story_visual_contract and options.get("smart_reframe")
+                             and not external_anchor and not require_target and
+                             seg.get("visual_subject_role") in subject_framing_v2.FACE_ROLES)
         zoom = float(crop_meta.get("zoom") or 1.0) if not external_anchor else 1.0
+        if subject_aware:
+            zoom = 1.0  # No pre-crop zoom after a face containment proof.
         if not crop_verified and (strict_vertical or story_visual_contract):
             zoom = 1.0
         if visual_profile is not None:
@@ -11819,7 +12055,7 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
         adaptive_foreground = False
         crop_details = {"sample_count": 0, "matched_count": 0, "coverage": 0.0,
                         "source_letterbox_detected": False, "target_reference_id": (target_reference or {}).get("id", "")}
-        if saved_anchor and (external_anchor or crop_verified):
+        if saved_anchor and (external_anchor or crop_verified) and not subject_aware:
             saved_center = saved_anchor.get("crop_anchor_center") or [center_x, center_y]
             center_x, center_y = float(saved_center[0]), float(saved_center[1])
             trajectory = saved_anchor.get("trajectory") or []
@@ -11836,7 +12072,17 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
                 source, seg, source_info, cancel=cancel,
                 target_reference=None if context_anchor else target_reference,
                 require_target=require_target and not context_anchor,
-                reference_box=_story_reference_box_for_sampling(crop_meta, story_visual_contract, anchor_class))
+                reference_box=_story_reference_box_for_sampling(crop_meta, story_visual_contract, anchor_class),
+                **({"subject_aware": True, "scene_boundaries": source_scene_boundaries} if subject_aware else {}))
+            if subject_aware and sampled_center is None and saved_anchor and crop_verified:
+                # Preserve the existing source-bound anchor if a fresh pass
+                # cannot establish the same subject. No new identity credit.
+                saved_center = saved_anchor.get("crop_anchor_center") or [center_x, center_y]
+                sampled_center = (float(saved_center[0]), float(saved_center[1]))
+                trajectory = saved_anchor.get("trajectory") or []
+                crop_reason = "saved anchor retained; subject-aware refinement unresolved"
+                crop_details.setdefault("subject_framing_v2", {"version": subject_framing_v2.VERSION,
+                    "status": "UNRESOLVED", "reason": "fresh_detection_unavailable"})["fallback"] = "saved_anchor"
             if strict_vertical and sampled_center is None:
                 raise ValueError(f"Strict vertical crop unavailable for segment {seg.get('source_id')}: {crop_reason}")
             safe_letterbox = sampled_center is None and not strict_vertical and not story_visual_contract
@@ -11876,6 +12122,11 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
                 # out-of-bounds trajectory to the Story renderer.
             if sampled_center is not None:
                 center_x, center_y = sampled_center
+                if subject_aware and crop_details.get("render_trajectory"):
+                    # The measured path and the path written to FFmpeg are
+                    # kept separately.  The latter includes hard crop cuts at
+                    # source-shot boundaries but no unmeasured face boxes.
+                    trajectory = crop_details["render_trajectory"]
                 # The sampler has proved a named target track at frequent
                 # points; the renderer must use that trajectory, not only its
                 # first/middle/last static centre.
@@ -11943,6 +12194,10 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
                                  "source_letterbox_detected": bool(crop_details.get("source_letterbox_detected")),
                                  "target_reference_id": crop_details.get("target_reference_id", ""),
                                  "trajectory_applied": bool(render_trajectory),
+                                 "rendered_trajectory": render_trajectory,
+                                 "subject_framing_v2": (crop_details.get("subject_framing_v2") or
+                                     {"version": subject_framing_v2.VERSION, "status": "UNRESOLVED",
+                                      "reason": crop_reason}) if subject_aware else None,
                                  "fallback_reason": crop_reason if safe_letterbox else "none",
                                  "foreground_geometry": foreground_geometry,
                                  "target_subject": crop_meta.get("target_subject") or {},
@@ -11964,7 +12219,7 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
                                  "source_bars": crop_meta.get("source_bars") or saved_anchor.get("source_bars")})
         eq = f"eq=contrast={grading[0]:.3f}:saturation={grading[1]:.3f}:brightness={grading[2]:.3f}" if options["color_grading"] and options.get("effect_color_grading", True) else "null"
         effect_options = dict(options)
-        effect_options["effect_micro_zoom"] = bool(options.get("effect_micro_zoom") and
+        effect_options["effect_micro_zoom"] = bool(not subject_aware and options.get("effect_micro_zoom") and
                                                    (crop_verified or crop_mode in STRICT_VERTICAL_MODES) and
                                                    crop_meta.get("zoom_safe", True))
         effect_graph, effect_row = cinematic_finishing.effect_filter(effect_options,
@@ -11986,7 +12241,7 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
             new_graph, visual_row = visual_editing.segment_effects(
                 visual_profile, plan, seg, segment_options, trajectory=trajectory,
                 render_trajectory=reserve_trajectory, width=source_info["width"], height=source_info["height"],
-                fps=FPS, base_crop_safe=bool(render_trajectory and crop_meta.get("zoom_safe", True)
+                fps=FPS, base_crop_safe=bool(not subject_aware and render_trajectory and crop_meta.get("zoom_safe", True)
                     and not safe_letterbox and not adaptive_foreground
                     and not crop_details.get("source_letterbox_detected")
                     and cinematic_contract.trajectory_crop_safe(trajectory, source_info["width"], source_info["height"])),
@@ -12209,6 +12464,7 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
                         reduced_points, source_in=source_in, playback_speed=speed)
                     filter_graph = filter_graph.replace(current_crop, reduced_crop, 1)
                     current_crop = reduced_crop
+                    row["rendered_trajectory"] = reduced_points
                     row["inline_trajectory_points"] = len(reduced_points)
                     row["full_trajectory_points"] = len(full_points)
                     row["inline_trajectory_reduced_for_command_line"] = True
@@ -12223,6 +12479,7 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
                 if cinematic_contract.static_crop_safe(
                         full_points, row.get("center_x"), row.get("center_y"), width, height):
                     filter_graph = filter_graph.replace(current_crop, static_crop, 1)
+                    row["rendered_trajectory"] = []
                     row["inline_trajectory_points"] = 0
                     row["full_trajectory_points"] = len(full_points)
                     row["inline_trajectory_reduced_for_command_line"] = True
@@ -12238,12 +12495,21 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
         for row in crop_diagnostics:
             trajectory = row.get("trajectory") or []
             if row.get("mode") == "crop_dynamic" and trajectory:
-                row["inline_trajectory_points"] = min(4, len(trajectory))
+                row["inline_trajectory_points"] = len(row.get("rendered_trajectory") or [])
                 row["full_trajectory_points"] = len(trajectory)
-                row["inline_trajectory_reduced_for_command_line"] = len(trajectory) > 4
+                row["inline_trajectory_reduced_for_command_line"] = False
                 row["inline_trajectory_render_mode"] = "file_dynamic"
                 row["trajectory_applied"] = True
         crop_diagnostics_note = "runtime-verified graph file via -/filter_complex; dynamic trajectories preserved"
+    for row in crop_diagnostics:
+        decision = row.get("subject_framing_v2")
+        if not isinstance(decision, dict):
+            continue
+        # Audit the final base crop (including inline reductions), not the
+        # requested trajectory. This is diagnostic only, never human acceptance.
+        row["subject_framing_v2"]["applied_path_audit"] = subject_framing_v2.audit_applied_path(
+            decision.get("observed_points") or [], row.get("rendered_trajectory") or [],
+            (row["center_x"], row["center_y"]), source_info["width"], source_info["height"])
     (output.parent / "render-filter-graph.txt").write_text(filter_graph, encoding="utf-8")
     # Keep the filter graph out of the Windows command line. Full-source
     # Active Speaker plans can contain hundreds of source-bound segments;
@@ -12377,8 +12643,9 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
             _render_music_component(music_path, plan, options, graph_music_only_reference, cancel=cancel)
         original_caption_placement = None
         if render_output != candidate:
-            original_caption_placement = _smart_story_caption_placement(
-                render_output, plan, options, captions_ass, caption_timeline_path, cancel=cancel)
+            if not options.get("_locked_captions"):
+                original_caption_placement = _smart_story_caption_placement(
+                    render_output, plan, options, captions_ass, caption_timeline_path, cancel=cancel)
             ass_file = str(captions_ass.resolve()).replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
             fonts_dir = str(config.FONTS_DIR.resolve()).replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
             subtitle_filter = f"ass=filename='{ass_file}':fontsdir='{fonts_dir}'"
@@ -16696,12 +16963,10 @@ def character_coverage_report(plan: dict, crop_rows: list[dict] | None) -> dict:
 
 
 def _crop_trajectory_valid(rows: list[dict] | None) -> bool:
-    """Validate only geometry that the renderer actually uses as a crop.
+    """Validate numeric geometry, not subject containment or artistic framing.
 
-    ``letterbox_safe`` preserves the complete source frame, so detector boxes
-    that touch or slightly cross the source edge cannot make that composition
-    technically invalid.  ``adaptive_foreground`` has its own decoded-pixel
-    gate.  Moving crop modes still require every tracked box to be contained.
+    The subject_framing_v2 applied-path audit separately reports sampled face
+    visibility. This legacy technical gate must not imply subject acceptance.
     """
     if not isinstance(rows, list) or not rows:
         return False

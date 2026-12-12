@@ -11896,6 +11896,13 @@ def _prepare_executable_editorial_video(source, plan, options, source_info, fram
         if cancel and cancel():
             raise Cancelled()
         entry = {**row, "status": "NOT_APPLIED", "reason": "composition_not_proven"}
+        output_start = sum(frame_counts[:row["segment_index"]]) + row["start_frame"]
+        entry.update({"output_frame_start": output_start,
+                      "output_frame_end_exclusive": output_start + row["frame_count"],
+                      "output_time_start": round(output_start / FPS, 6),
+                      "output_time_end": round((output_start + row["frame_count"]) / FPS, 6),
+                      "approval_provenance": {"status": row["evidence"].get("status"),
+                                              "origin": row["evidence"].get("origin")}})
         trace.append(entry)
         visual_segment = {"source_in": row["source_start"], "source_out": row["source_end"],
                           "source_id": row["source_scene_id"], "visual_subject_role": row["visual_subject_role"],
@@ -12428,6 +12435,7 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
                 i, segment_frames, e["start_frame"], e["frame_count"], alternate_label)
             filters.extend(extra_filters)
             e.update(status="GRAPH_APPLIED", graph_output_label=editorial_label,
+                     ffmpeg_graph_output_label=editorial_label,
                      output_segment_frames=segment_frames, source_audio_mapped=False)
         video_labels.append((editorial_label, float(seg["timeline_out"]) - float(seg["timeline_in"])))
         retain_audio = options.get("audio_mode") in {"dialogue_intro_music", "music_key_dialogue", "dialogue_music", "original_audio"} or options["keep_original_dialogue"]
@@ -17162,6 +17170,42 @@ def _adaptive_music_balance_retry(job: dict, options: dict, gate: dict) -> dict 
     return job["speech_music_balance_retry"]
 
 
+def _editorial_v21_filter_graph_allowed(plan: dict, filter_graph: str, trace: dict | None) -> bool:
+    """Allow only the V2.1 splice split emitted by the native adapter.
+
+    Story's legacy gate rejects arbitrary ``split=2`` graphs because they often
+    indicate an unsafe visual fallback. V2.1 needs one bounded split for a
+    frame-exact replacement, so accept only labels and counts that match the
+    persisted execution trace; ordinary Story graphs remain fail-closed.
+    """
+    if not isinstance(plan.get("editorial_direction_v21"), dict):
+        return "split=2" not in filter_graph
+    if not isinstance(trace, dict) or trace.get("version") != editorial_direction_v21.VERSION:
+        return False
+    expected = []
+    for row in trace.get("commands") or []:
+        if not isinstance(row, dict) or row.get("status") != "GRAPH_APPLIED":
+            continue
+        try:
+            parent = int(row["segment_index"])
+            start = int(row["start_frame"])
+            count = int(row["frame_count"])
+            total = int(row["output_segment_frames"])
+        except (KeyError, TypeError, ValueError):
+            return False
+        if start > 0 and start + count < total:
+            expected.append(f"[v{parent}]split=2[edpre{parent}][edpost{parent}]")
+    return (filter_graph.count("split=2") == len(expected) and
+            all(token in filter_graph for token in expected))
+
+
+def _editorial_v21_expected_hflip_count(plan: dict, trace: dict | None) -> int:
+    """Base Story mirrors plus one mirror for each applied alternate input."""
+    applied = sum(1 for row in (trace or {}).get("commands") or []
+                  if isinstance(row, dict) and row.get("status") == "GRAPH_APPLIED")
+    return len(plan.get("segments") or []) + applied
+
+
 def quality_gate(plan: dict, output: Path, captions_timeline: Path | None = None,
                  captions_ass: Path | None = None, options: dict | None = None) -> dict:
     """Mechanical final checks; it deliberately does not claim artistic acceptance."""
@@ -17257,9 +17301,11 @@ def quality_gate(plan: dict, output: Path, captions_timeline: Path | None = None
         checks["cinematic_story_visual_roles"] = bool(roles) and all(role in STORY_VISUAL_SUBJECT_ROLES for role in roles)
         filter_path = output.parent / "render-filter-graph.txt" if output else None
         filter_graph = filter_path.read_text(encoding="utf-8", errors="replace") if filter_path and filter_path.is_file() else ""
+        editorial_trace = _json_read(output.parent / "editorial-execution-v21.json", {}) if output else {}
         forbidden_video_pad = bool(re.search(r"(?<![A-Za-z])pad=", filter_graph))
         checks["cinematic_story_filter_graph"] = not forbidden_video_pad and not any(
-            token in filter_graph for token in ("boxblur", "force_original_aspect_ratio=decrease", "split=2"))
+            token in filter_graph for token in ("boxblur", "force_original_aspect_ratio=decrease")) and \
+            _editorial_v21_filter_graph_allowed(plan, filter_graph, editorial_trace)
         if not checks["cinematic_story_crop_modes"]:
             technical_errors.append("cinematic_story_forbidden_crop_mode")
         if not checks["cinematic_story_visual_roles"]:
@@ -17268,7 +17314,8 @@ def quality_gate(plan: dict, output: Path, captions_timeline: Path | None = None
             technical_errors.append("cinematic_story_forbidden_filter_graph")
         if plan.get("product_profile") == STORY_PRODUCT_PROFILE:
             checks["cinematic_story_mirror"] = (render_contract.get("mirror_video") is True and
-                len(re.findall(r"(?<![A-Za-z])hflip(?=[,;\[])", filter_graph)) == len(plan.get("segments") or []))
+                len(re.findall(r"(?<![A-Za-z])hflip(?=[,;\[])", filter_graph)) ==
+                _editorial_v21_expected_hflip_count(plan, editorial_trace))
             if not checks["cinematic_story_mirror"]:
                 technical_errors.append("cinematic_story_mirror_not_applied")
     coverage = character_coverage_report(plan, crop_rows)

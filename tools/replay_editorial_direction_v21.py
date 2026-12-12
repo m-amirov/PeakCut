@@ -26,9 +26,12 @@ def read(path):
     return json.loads(Path(path).read_text(encoding='utf-8-sig'))
 
 
-def write(path, data):
+def write(path, data, *, replace=False):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
+    if replace:
+        path.write_text(json.dumps(data,ensure_ascii=False,indent=2,allow_nan=False)+"\n", encoding='utf-8')
+        return
     with path.open('x',encoding='utf-8') as f:
         json.dump(data,f,ensure_ascii=False,indent=2,allow_nan=False)
 
@@ -136,6 +139,7 @@ def comparison_sheet(source,before,after,rows,counts,path):
 
 def render(args, context):
     root,baseline,plan,job,source,sha,scenes,events,info,counts=context
+    review_data=read(args.review)
     direction=verified_review(args,context)
     old=baseline/'result.mp4'; old_plan=baseline/'edit-plan.json'
     old_hashes={p.name:ed.file_sha(p) for p in (old,old_plan,baseline/'captions.ass',baseline/'captions-timeline.json')}
@@ -172,6 +176,27 @@ def render(args, context):
     applied=[r for r in native_trace['commands'] if r.get('status')=='GRAPH_APPLIED']
     old_contract=read(baseline/'render-contract.json');new_contract=read(new/'render-contract.json')
     diff=visual_diff(old,output,applied,counts)
+    diff_by_id={row['id']: row for row in diff.get('commands') or []}
+    for row in native_trace.get('commands') or []:
+        measured=diff_by_id.get(row.get('id'))
+        if measured:
+            row['measured_change']=measured
+    rejected=[r for r in native_trace.get('commands') or []
+              if r.get('status') in {'REJECTED','NOT_APPLIED'}]
+    changed_frames=sum(int(row.get('frames_changed_above_2_gray_levels') or 0)
+                       for row in diff.get('commands') or [])
+    native_trace['execution_statistics']={
+        'proposed_commands':len(review_data.get('proposals') or []),
+        'approved_commands':len(direction.get('commands') or []),
+        'applied_commands':len(applied),
+        'rejected_commands':len(rejected),
+        'not_applied_command_ids':[row.get('id') for row in rejected],
+        'changed_frames_above_2_gray_levels':changed_frames,
+        'changed_seconds':round(changed_frames/ed.FPS,6),
+        'rejection_reasons':{str(row.get('id')):row.get('reason') for row in rejected},
+        'measurement_scope':'decoded baseline-vs-output downsampled grayscale difference',
+    }
+    write(new/'editorial-execution-v21.json',native_trace,replace=True)
     if applied:
         comparison_sheet(source,old,output,applied,counts,new/'editorial-before-after.jpg')
     same_audio=pcm_hash(old)==pcm_hash(output)
@@ -188,7 +213,8 @@ def render(args, context):
             'all_reviewed_commands_applied':all_applied,'visible_change_measured':changed,
             'decoded_audio_identical':same_audio,'ass_identical':same_ass,'base_clock_identical':same_clock,
             'old_artifacts_preserved':preserved,'visual_difference':diff,'execution':native_trace,
-            'measurement':measurement,'render_seconds':round(time.monotonic()-began,3),
+            'measurement':measurement,'execution_statistics':native_trace['execution_statistics'],
+            'render_seconds':round(time.monotonic()-began,3),
             'asr_rerun':False,'paid_ai_calls':0,'artistic_acceptance':'PENDING_USER_REVIEW','listening_acceptance':'NOT_RUN'}
     write(new/'editorial-v21-validation.json',report)
     print(json.dumps({k:v for k,v in report.items() if k not in ('measurement','execution')},ensure_ascii=False))

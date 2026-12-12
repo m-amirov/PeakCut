@@ -174,6 +174,10 @@ def _validate(plan, frame_counts, source_duration, commands, scenes):
                       'source_start': a, 'source_end': b, 'scene': scene,
                       'visual_subject_role': role, 'face_box': box, 'crop_center': center,
                       'evidence': copy.deepcopy(ev)}
+        for key in ('editorial_purpose', 'retained_dialogue_link', 'source_review',
+                    'framing_request'):
+            if key in row:
+                normalized[key] = copy.deepcopy(row[key])
         validated.append(normalized)
         used_ids.add(cid); used_parents.add(parent); used_sources.append((a, b))
     return validated

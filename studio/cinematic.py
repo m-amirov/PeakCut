@@ -26,6 +26,7 @@ import numpy as np
 import soundfile as sf
 
 from . import subject_framing_v2
+from . import editorial_direction_v21
 from . import ai_budget, audience_discovery, config, ctx, load, media, story_ranking, editing_profile, signature_captions, visual_editing, visual_finishing, music_payoff
 from . import narrative_pacing, signature_captions_v2, signature_captions_v21, signature_captions_v3, publishing_intelligence, viral_scene_intelligence, whole_story_intelligence, story_arc_integration, story_arc_retrieval
 from . import (cinematic_contract, cinematic_stage6c, cinematic_stage6d, cinematic_stage6e,
@@ -11877,6 +11878,93 @@ def _story_video_finish_filter(planned_duration: float, *, active_speaker_plan: 
     return tail + finish
 
 
+def _prepare_executable_editorial_video(source, plan, options, source_info, frame_counts,
+                                        source_scene_boundaries, filter_script_supported, cancel=None):
+    """Prepare only source-reviewed video replacements; preserve the base audio plan."""
+    if plan.get("editorial_direction_v21") is None:
+        return {}, None
+    if not options.get("smart_reframe") or not frame_counts or FPS != editorial_direction_v21.FPS:
+        raise ValueError("Editorial V2.1 requires native Story frame accounting and Smart Reframe")
+    if source_info.get("sample_aspect_ratio") not in ("1:1", "0:1", None, "N/A"):
+        raise ValueError("Editorial V2.1 requires square-pixel source geometry")
+    # The source hash is checked only for an explicitly enabled direction.
+    source_hash = editorial_direction_v21.file_sha(source)
+    rows = editorial_direction_v21.validate_direction(plan, frame_counts, source_info["duration"],
+                                                     source_hash, source_scene_boundaries)
+    prepared, trace = {}, []
+    for row in rows:
+        if cancel and cancel():
+            raise Cancelled()
+        entry = {**row, "status": "NOT_APPLIED", "reason": "composition_not_proven"}
+        trace.append(entry)
+        visual_segment = {"source_in": row["source_start"], "source_out": row["source_end"],
+                          "source_id": row["source_scene_id"], "visual_subject_role": row["visual_subject_role"],
+                          "visual_subject_evidence": {"status": "NOT_CONFIRMED", "source": "editorial_source_review"},
+                          "crop": {"face_box": row["face_box"]}}
+        trajectory = []
+        if row["visual_subject_role"] == "listener_reaction":
+            center, reason, points, details = _sample_segment_crop(
+                source, visual_segment, source_info, cancel=cancel, reference_box=row["face_box"],
+                subject_aware=True, scene_boundaries=[row["scene"]])
+            framing = details.get("subject_framing_v2") or {}
+            measured = framing.get("observed_points") or []
+            entry["framing_evidence"] = framing
+            entry["reason"] = reason
+            if (center is None or not measured or details.get("source_letterbox_detected") or
+                    framing.get("scene_unresolved_count", 0) or len(framing.get("scene_paths") or []) > 1 or
+                    framing.get("coverage", 0) < .70 or
+                    not any(_story_box_iou(p.get("box"), row["face_box"]) >= .20 for p in measured)):
+                continue
+            full = details.get("render_trajectory") or points
+            if not full or not cinematic_contract.trajectory_crop_safe(measured, source_info["width"], source_info["height"]):
+                continue
+            trajectory = _story_render_trajectory(full, source_info["width"], source_info["height"])
+            if not filter_script_supported:
+                # Avoid adding an unbounded Windows inline expression. Static
+                # fallback must contain all measured boxes, never a blind center.
+                static = cinematic_contract.safe_face_center([p["box"] for p in measured], source_info["width"], source_info["height"])
+                if static is None or not cinematic_contract.static_crop_safe(measured, *static, source_info["width"], source_info["height"]):
+                    entry["reason"] = "inline_graph_static_containment_not_proven"
+                    continue
+                center, trajectory = static, []
+            if trajectory and (len(trajectory) > 90 or not _reduced_trajectory_is_safe(measured, trajectory, source_info["width"], source_info["height"])):
+                # A one-point path is effectively static; use the same proof.
+                static = cinematic_contract.safe_face_center([p["box"] for p in measured], source_info["width"], source_info["height"])
+                if static is None or not cinematic_contract.static_crop_safe(measured, *static, source_info["width"], source_info["height"]):
+                    entry["reason"] = "applied_path_containment_not_proven"
+                    continue
+                center, trajectory = static, []
+            if not trajectory and not cinematic_contract.static_crop_safe(measured, *center, source_info["width"], source_info["height"]):
+                entry["reason"] = "static_containment_not_proven"
+                continue
+            entry["composition_scope"] = "source_box_vs_actual_base_crop_not_decoded_pixels"
+        else:
+            # Object composition comes from explicit reviewed source evidence;
+            # do not invent face tracking or claim automated object containment.
+            center = tuple(row["crop_center"])
+            entry["composition_scope"] = "reviewed_static_object_center_not_measured"
+            # Check sampled source bars; no alternate blur/letterbox renderer.
+            with tempfile.TemporaryDirectory(prefix="ce-editorial-", dir=config.TMP_DIR) as tmp:
+                try:
+                    import cv2
+                    media.run(["ffmpeg", "-y", "-v", "error", "-ss", f"{row['source_start']:.6f}",
+                               "-t", f"{row['frame_count']/FPS:.6f}", "-i", str(source), "-vf", "fps=6,scale=640:-2",
+                               "-q:v", "3", str(Path(tmp) / "frame-%03d.jpg")], timeout=120)
+                    images = [cv2.imread(str(path)) for path in sorted(Path(tmp).glob("frame-*.jpg"))]
+                    if not images or any(image is None or _source_has_cinematic_bars(image) for image in images):
+                        entry["reason"] = "source_object_composition_unresolved"
+                        continue
+                except (ImportError, OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                    entry["reason"] = "source_object_sampling_unavailable"
+                    continue
+        entry.update(status="PREPARED", reason="source_bound_video_only_command", center=list(center),
+                     rendered_trajectory=trajectory)
+        prepared[row["segment_index"]] = entry
+    return prepared, {"version": editorial_direction_v21.VERSION, "status": "GRAPH_NOT_BUILT",
+                      "audio_contract_sha256": editorial_direction_v21.audio_contract(plan),
+                      "commands": trace, "artistic_acceptance": "PENDING_USER_REVIEW"}
+
+
 def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict, output: Path,
                 captions_ass: Path | None = None, cancel=None) -> dict:
     errors = validate_plan(plan, float(plan.get("source_duration") or 0))
@@ -11945,6 +12033,16 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
     story_segment_frames = (_segment_frame_counts(
         segments, int((plan.get("semantic_timeline") or {}).get("total_frames") or 0))
         if cinematic_story_plan else None)
+    # Optional video-only commands share the native render graph. Original
+    # inputs and music_index retain their audio mapping and segment clock.
+    editorial_prepared, editorial_trace = _prepare_executable_editorial_video(
+        source, plan, options, source_info, story_segment_frames,
+        requested_scene_boundaries or source_scene_boundaries, filter_script_supported, cancel=cancel)
+    editorial_input_index = len(segments) + (1 if music_path else 0)
+    for entry in editorial_prepared.values():
+        entry["input_index"] = editorial_input_index
+        editorial_input_index += 1
+        cmd += ["-ss", f"{entry['source_start']:.6f}", "-t", f"{entry['frame_count']/FPS + .25:.6f}", "-i", str(source)]
     visual_profile = visual_editing.profile_for_plan(plan, options) if story_visual_contract else None
     finishing_v11 = bool(visual_profile and visual_profile["version"] == visual_finishing.POLICY)
     payoff_active = bool(music_path and music_payoff.enabled(plan, options))
@@ -12307,7 +12405,31 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
             # Mirror after source-space crop/tracking. Subtitles are burned
             # in a separate pass and must never be mirrored.
             filters.append(video_chain + f",{scale},{crop},{eq},{effect_graph},{light_video},setsar=1[v{i}]")
-        video_labels.append((f"v{i}", float(seg["timeline_out"]) - float(seg["timeline_in"])))
+        editorial_label = f"v{i}"
+        editorial_entry = editorial_prepared.get(i)
+        if editorial_entry is not None:
+            # The original branch remains unchanged; only the selected
+            # frame window is replaced. No alternate source audio is mapped.
+            e = editorial_entry
+            cx, cy = e["center"]
+            e_crop = (cinematic_contract.crop_filter_trajectory(e["rendered_trajectory"],
+                          source_in=e["source_start"], playback_speed=1.0)
+                      if e["rendered_trajectory"] else cinematic_contract.crop_filter(cx, cy))
+            e_scale = "scale=1080:1920:force_original_aspect_ratio=increase:force_divisible_by=2:flags=lanczos"
+            e_grade = eq
+            if visual_profile is not None:
+                # Do not carry a speaker's punch-in/impact timing into a reaction.
+                e_grade = (f"eq=contrast={segment_grade[0]:.3f}:saturation={segment_grade[1]:.3f}:brightness={segment_grade[2]:.3f}"
+                           if segment_grade != (1.0, 1.0, 0.0) else "null")
+            alternate_label = f"edalt{i}"
+            filters.append(f"[{e['input_index']}:v]setpts=PTS-STARTPTS,fps={FPS},settb=1/{FPS},"
+                           f"trim=end_frame={e['frame_count']},setpts=N,{e_scale},{e_crop},{e_grade},{light_video},setsar=1[{alternate_label}]")
+            extra_filters, editorial_label = editorial_direction_v21.splice_graph(
+                i, segment_frames, e["start_frame"], e["frame_count"], alternate_label)
+            filters.extend(extra_filters)
+            e.update(status="GRAPH_APPLIED", graph_output_label=editorial_label,
+                     output_segment_frames=segment_frames, source_audio_mapped=False)
+        video_labels.append((editorial_label, float(seg["timeline_out"]) - float(seg["timeline_in"])))
         retain_audio = options.get("audio_mode") in {"dialogue_intro_music", "music_key_dialogue", "dialogue_music", "original_audio"} or options["keep_original_dialogue"]
         if retain_audio and source_has_audio:
             audio_format = cinematic_contract.canonical_audio()
@@ -12510,6 +12632,9 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
         row["subject_framing_v2"]["applied_path_audit"] = subject_framing_v2.audit_applied_path(
             decision.get("observed_points") or [], row.get("rendered_trajectory") or [],
             (row["center_x"], row["center_y"]), source_info["width"], source_info["height"])
+    if editorial_trace is not None:
+        editorial_trace["status"] = ("GRAPH_PLANNED" if editorial_prepared else "NO_COMMAND_APPLIED")
+        editorial_trace["filter_graph_sha256"] = hashlib.sha256(filter_graph.encode("utf-8")).hexdigest()
     (output.parent / "render-filter-graph.txt").write_text(filter_graph, encoding="utf-8")
     # Keep the filter graph out of the Windows command line. Full-source
     # Active Speaker plans can contain hundreds of source-bound segments;
@@ -12555,6 +12680,8 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
                                      "playback_speed": seg.get("playback_speed", 1.0),
                                      "transition_overlap": _transition_from_segment(seg, index)}
                                     for index, seg in enumerate(segments)]}
+    if editorial_trace is not None:
+        render_contract["editorial_execution"] = editorial_trace
     _json_write(output.parent / "render-contract.json", render_contract)
     _json_write(output.parent / "crop-diagnostics.json", {"version": "cinematic-crop-6c1", "segments": crop_diagnostics,
                                                             "detector": "YuNet frequent sampling with cross-event target appearance matching",
@@ -12963,6 +13090,12 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
                                                                   "identity_note": "Every character-edit crop is tied to the Director-approved target reference; arbitrary face tracks are rejected."})
         _json_write(output.parent / "foreground-pixel-verification.json", foreground_pixels)
         candidate.replace(output)
+        if editorial_trace is not None:
+            editorial_trace["status"] = "RENDER_COMPLETED" if editorial_prepared else "NO_COMMAND_APPLIED"
+            editorial_trace["applied_command_ids"] = [e["id"] for e in editorial_prepared.values()]
+            editorial_trace["evidence_scope"] = "native_graph_and_source_review_not_human_acceptance"
+            _json_write(output.parent / "editorial-execution-v21.json", editorial_trace)
+            _json_write(output.parent / "render-contract.json", render_contract)
         contact_sheet = _write_contact_sheet(output, output.parent / "contact-sheet.jpg", planned_duration)
     finally:
         candidate.unlink(missing_ok=True)

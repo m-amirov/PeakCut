@@ -26,7 +26,7 @@ import numpy as np
 import soundfile as sf
 
 from . import subject_framing_v2
-from . import editorial_direction_v21
+from . import editorial_direction_v21, editorial_direction_v22
 from . import ai_budget, audience_discovery, config, ctx, load, media, story_ranking, editing_profile, signature_captions, visual_editing, visual_finishing, music_payoff
 from . import narrative_pacing, signature_captions_v2, signature_captions_v21, signature_captions_v3, publishing_intelligence, viral_scene_intelligence, whole_story_intelligence, story_arc_integration, story_arc_retrieval
 from . import (cinematic_contract, cinematic_stage6c, cinematic_stage6d, cinematic_stage6e,
@@ -161,6 +161,7 @@ DEFAULT_OPTIONS = {
     # explicit opt-in for fully local generation and is preserved by parsing.
     "director_budget_usd": 0.20,
     "director_budget_permission": False,
+    "editorial_direction_v22_enabled": False,
     "director_retry_attempts": 3,
     "ai_output_token_limit": 2048,
     "ai_discovery_output_token_limit": 1024,
@@ -833,7 +834,7 @@ def story_product_options(options: dict | None) -> dict:
     if preset not in STORY_PRODUCT_PRESETS:
         preset = "natural_cinematic"
     choice = {key: raw[key] for key in ("duration", "duration_mode", "story_arc_mode", "story_arc_require_candidate", "story_arc_expansion_allowed", "music_track_id", "director_budget_usd",
-                                        "director_budget_permission", "ai_mode", "batch_count",
+                                        "director_budget_permission", "editorial_direction_v22_enabled", "ai_mode", "batch_count",
                                         "batch_id", "batch_index", "batch_total",
                                         "batch_excluded_source_intervals", "batch_shared_ledger_path",
                                         "caption_style", "caption_color", "caption_highlight_color",
@@ -1039,6 +1040,7 @@ def normalize_options(options: dict | None) -> dict:
     except ValueError:
         raise
     out["director_budget_permission"] = bool(out.get("director_budget_permission"))
+    out["editorial_direction_v22_enabled"] = out.get("editorial_direction_v22_enabled") is True
     try:
         out["batch_count"] = max(1, min(10, int(out.get("batch_count") or 1)))
         out["batch_index"] = max(0, int(out.get("batch_index") or 0))
@@ -11945,6 +11947,47 @@ def _prepare_executable_editorial_video(source, plan, options, source_info, fram
                 entry["reason"] = "static_containment_not_proven"
                 continue
             entry["composition_scope"] = "source_box_vs_actual_base_crop_not_decoded_pixels"
+        elif (row.get("source_review") or {}).get("version") == editorial_direction_v22.VERSION:
+            # Re-measure every alternate video frame. A model's approximate
+            # box is a seed, not proof of object identity or final containment.
+            try:
+                frames = editorial_direction_v22.decode_object_interval(source, row["source_start"],
+                    row["frame_count"], source_info["width"], source_info["height"])
+                if cancel and cancel():
+                    raise Cancelled()
+                if any(_source_has_cinematic_bars(np.asarray(im)) for im in frames):
+                    entry["reason"] = "v22_object_source_bars"
+                    continue
+                detector = editorial_direction_v22.strict_face_detector(FACE_MODEL_PATH)
+                picks = sorted({0, len(frames)//4, len(frames)//2, 3*len(frames)//4, len(frames)-1})
+                if any(detector(frames[k]) for k in picks):
+                    entry["reason"] = "v22_object_contains_detected_face"
+                    continue
+                boxes = editorial_direction_v22.object_track(frames, row["framing_request"]["initial_box"])
+                times = [row["source_start"] + k/FPS for k in range(len(boxes))]
+                full = editorial_direction_v22.object_camera_path(boxes, source_info["width"], source_info["height"], times)
+                static = cinematic_contract.safe_face_center([p["box"] for p in full], source_info["width"], source_info["height"])
+                if static is not None and cinematic_contract.static_crop_safe(full, *static, source_info["width"], source_info["height"]):
+                    center, trajectory = static, []
+                elif filter_script_supported and cinematic_contract.trajectory_crop_safe(full, source_info["width"], source_info["height"]):
+                    trajectory = _story_render_trajectory(full, source_info["width"], source_info["height"])
+                    if len(trajectory) > 90 or not _reduced_trajectory_is_safe(full, trajectory, source_info["width"], source_info["height"]):
+                        entry["reason"] = "v22_object_applied_path_not_proven"
+                        continue
+                    center = (full[0]["center_x"], full[0]["center_y"])
+                else:
+                    entry["reason"] = "v22_object_safe_crop_unavailable"
+                    continue
+                entry["framing_evidence"] = {"scope": "source_template_boxes_vs_actual_base_crop_not_decoded_pixels",
+                    "decoded_source_analysis_frames": len(frames), "measured": full,
+                    "min_template_score": min(p["confidence"] for p in full),
+                    "face_check_sample_count": len(picks)}
+                entry["composition_scope"] = "source_template_boxes_vs_actual_base_crop_not_decoded_pixels"
+            except Cancelled:
+                raise
+            except Exception as exc:
+                entry["reason"] = "v22_object_tracking_unresolved:" + str(exc)[:160]
+                continue
         else:
             # Object composition comes from explicit reviewed source evidence;
             # do not invent face tracking or claim automated object containment.
@@ -17704,6 +17747,79 @@ def _prepare_story_publication(job: dict, plan: dict, options: dict, gate: dict)
         print(f"[PeakCut] publication preparation deferred for {job.get('id', '')}: {type(exc).__name__}", flush=True)
 
 
+def _maybe_prepare_editorial_v22(job, source, source_info, plan, options, scenes, events, cancel=None, *, report_path=None):
+    """Optional post-planner picture review. No new audio plan or provider route."""
+    if options.get("editorial_direction_v22_enabled") is not True or plan.get("editorial_direction_v21") is not None:
+        return None
+    target = Path(report_path) if report_path is not None else _job_file(job, "editorial-direction-v22-report.json")
+    def persist(report):
+        _json_write(target, report)
+    if job.get("recovery_local_only") or options.get("ai_mode") == "cached":
+        report = {"version": editorial_direction_v22.VERSION, "status": "NO_CALL_RECOVERY_OR_CACHE_MODE", "provider_attempted": False}
+        persist(report)
+        return report
+    try:
+        counts = _segment_frame_counts(plan["segments"], int((plan.get("semantic_timeline") or {}).get("total_frames") or 0))
+        reason = editorial_direction_v22.supported(plan, counts)
+        if reason:
+            report = {"version": editorial_direction_v22.VERSION, "status": "UNSUPPORTED_BASE_PLAN", "reason": reason, "provider_attempted": False}
+            persist(report)
+            return report
+        detector = editorial_direction_v22.strict_face_detector(FACE_MODEL_PATH)
+        track = _selected_audio_stream(source_info, options)
+        track_id = speech_index.audio_track_id(track) if track else ""
+        ref = options.get("_speech_activity_map_reference") or {}
+        canonical_key = ((options.get("_speech_index_reference") or {}).get("metadata") or {}).get("cache_key")
+        # Do not rerun ASR/VAD here. A missing/stale map disables automatic
+        # listener approvals, not object-only candidates or the base render.
+        if not ref and canonical_key and track_id:
+            compatible = speech_vad.load_compatible_map(Path(job["dir"]), plan.get("source_sha256"), track_id)
+            if compatible:
+                map_path, activity = compatible
+                ref = {"path": str(map_path), "metadata": activity.get("metadata"),
+                       "map_sha256": speech_vad.sha256(map_path)}
+        nonspeech = []
+        if canonical_key and (ref.get("metadata") or {}).get("canonical_index_key") == canonical_key:
+            nonspeech = editorial_direction_v22.verified_nonspeech(ref.get("path"), ref, plan.get("source_sha256"), track_id)
+        def preflight(preview):
+            value = {**preview, "max_input_tokens": AI_DIRECTOR_MAX_TEXT_TOKENS}
+            estimate = _director_budget_plan(job, options, stages=("director",), request_previews={"director": value})
+            if options.get("ai_mode") != "enabled" or options.get("director_budget_permission") is not True or not options.get("ai_budget_usd"):
+                return False, {**estimate, "reason": "explicit_paid_permission_required"}
+            allowed, reason, remaining = _director_budget_preflight(job, options, estimate)
+            return allowed, {**estimate, "reason": reason, "remaining_usd": remaining}
+        def ask(preview):
+            audit = {}
+            result = _ask_ai_with_budget(job, options, preview["prompt"],
+                purpose="Cinematic Editorial Direction V2.2", model=preview["model"],
+                schema=preview["schema"], images=preview["images"], timeout=120,
+                temperature=0.15, cheap=False, audit=audit, attempts=1,
+                output_token_limit=preview["output_token_limit"],
+                max_input_tokens=AI_DIRECTOR_MAX_TEXT_TOKENS, structured_mode="json_object")
+            if str(audit.get("finish_reason") or "").lower() in {"length", "max_tokens", "incomplete"}:
+                raise ValueError("editorial_director_response_truncated")
+            response = result[0] if isinstance(result, tuple) else result
+            usage = {k: audit.get(k) for k in ("input_tokens", "output_tokens", "provider_cost_usd", "finish_reason") if audit.get(k) is not None}
+            return response, usage
+        direction, report = editorial_direction_v22.run_direction(job, options, plan, scenes, events, counts,
+            source, source_info, nonspeech=nonspeech,
+            source_words=options.get("_cinematic_story_canonical_words") or [],
+            detect_faces=detector, source_bars=lambda im: _source_has_cinematic_bars(np.asarray(im)),
+            preflight=preflight, ask=ask, cancel=cancel, persist=persist)
+        if direction is not None:
+            plan["editorial_direction_v21"] = direction
+        return report
+    except (Cancelled, InterruptedError):
+        raise Cancelled()
+    except Exception as exc:
+        if cancel and cancel():
+            raise Cancelled()
+        report = {"version": editorial_direction_v22.VERSION, "status": "OPTIONAL_DIRECTION_FAILED",
+                  "reason": str(exc)[:240], "provider_attempted": "see_existing_ledger"}
+        persist(report)
+        return report
+
+
 def _run_job(job: dict):
     uid = job["user"]
     source = Path(job["source_path"])
@@ -18370,6 +18486,7 @@ def _run_job(job: dict):
             _update(job, stage="Validating semantic plan", progress=0.63)
             _persist_plan_only_reports(job, plan, source_info["duration"])
             _ensure_renderable_plan(plan, source_info["duration"], Path(music["path"]) if music else None)
+            _maybe_prepare_editorial_v22(job, source, source_info, plan, options, scenes, events, cancel=cancelled)
             _json_write(_job_file(job, "edit-plan.json"), plan)
             if options.get("edit_mode") == "cinematic_story" and isinstance(plan.get("semantic_blocks"), list):
                 _json_write(_job_file(job, "semantic-blocks.json"), {

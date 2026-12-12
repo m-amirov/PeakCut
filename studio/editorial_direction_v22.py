@@ -33,6 +33,8 @@ def supported(plan, counts):
         return 'invalid_frame_clock'
     if any(ed._transition(s) for s in segments):
         return 'crossfade_timeline_not_supported'
+    if any(_n(s.get('playback_speed', 1)) != 1 for s in segments):
+        return 'playback_speed_out_of_scope'
     if not 30-1/FPS <= _n(plan.get('total_duration')) <= 60+1/FPS:
         return 'duration_out_of_scope'
     total = (plan.get('semantic_timeline') or {}).get('total_frames') or round(_n(plan['total_duration'])*FPS)
@@ -567,7 +569,7 @@ def run_direction(job, options, plan, scenes, events, counts, source, info, *,
         permitted=(options.get('ai_mode')=='enabled' and options.get('director_budget_permission') is True and
                    isinstance(budget,(int,float)) and not isinstance(budget,bool) and math.isfinite(budget) and budget>0 and
                    isinstance(ceiling,(int,float)) and not isinstance(ceiling,bool) and math.isfinite(ceiling) and budget<=ceiling)
-        if not permitted:return finish('READY_NOT_SENT',reason='explicit_paid_permission_required')
+        if not permitted:return finish('READY_FOR_AUTHORIZED_MULTIMODAL_VALIDATION',reason='explicit_paid_permission_required')
         if not allowed:return finish('BUDGET_OR_TRANSPORT_BLOCKED')
         check_cancel();report.update(status='REQUEST_PENDING',provider_attempted=True);persist(report)
         response,usage=ask(preview)

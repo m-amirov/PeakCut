@@ -38,7 +38,7 @@ ASR, audio, captions, or Smart Reframe V2. No default activation.
 ## Enablement and budget
 
 `editorial_direction_v22_enabled: true` is a strict, opt-in Story option in the
-native API/worker; no UI checkbox added yet. Default false. Existing explicit
+native API/worker and the compact experimental UI checkbox. Default false. Existing explicit
 `ai_mode=enabled`, `director_budget_permission=true` and positive configured
 budget are required before the live request. The stage must have remaining
 budget in the same persistent (possibly shared batch) ledger. Cached and
@@ -59,7 +59,8 @@ python tools/prepare_editorial_direction_v22.py --candidate-id editorial-v2-c02-
 ```
 
 This produces a sibling `c02b-v22-review.report.json` with the exact request
-scope and estimate; it does not contact the provider or produce a sealed review.
+scope and estimate; it also writes a `PREFLIGHT_ONLY` request artifact with no
+reservation and does not contact the provider or produce a sealed review.
 Only after explicit permission for a paid run, use a **new output filename**
 and `--allow-paid`. The command still requires the saved job's existing budget
 permission and positive remaining ledger budget, and never resets the ledger.

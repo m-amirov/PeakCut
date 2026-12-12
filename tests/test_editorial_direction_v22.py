@@ -59,6 +59,10 @@ class EditorialDirectorTests(unittest.TestCase):
         p=self.proposals(excluded=[{'source_start':26.,'source_end':29.}]);self.assertFalse(any(x['source_scene_id']=='alt1' for x in p))
     def test_crossfade_skips(self):
         self.plan['segments'][1]['transition']['duration']=.1;self.assertEqual(self.proposals(),[])
+    def test_playback_speed_is_out_of_scope(self):
+        self.plan['segments'][0]['playback_speed']=1.1
+        self.assertEqual(v.supported(self.plan,self.counts),'playback_speed_out_of_scope')
+        self.assertEqual(self.proposals(),[])
     def test_empty_dialogue_skips(self):
         self.plan['retained_dialogue_timeline']['words']=[];self.assertEqual(self.proposals(),[])
     def test_source_word_overrides_negative_vad(self):
@@ -104,6 +108,45 @@ class EditorialDirectorTests(unittest.TestCase):
     def test_template_ambiguous_rejected(self):
         b={'x':60/320,'y':70/180,'w':32/320,'h':32/180}
         with self.assertRaisesRegex(ValueError,'ambiguous'):v.object_track([textured_image(duplicate=True)]*5,b)
+    def test_object_scale_change_is_rejected_conservatively(self):
+        import numpy as np
+        from PIL import Image
+        base=np.asarray(textured_image()); patch=base[70:102,60:92]
+        changed=[Image.fromarray(base)]
+        scaled=np.zeros_like(base)+20
+        scaled[66:106,56:96]=np.asarray(Image.fromarray(patch).resize((40,40),Image.Resampling.NEAREST))
+        changed.extend(Image.fromarray(scaled) for _ in range(4))
+        with self.assertRaisesRegex(ValueError,'object_tracking_lost'):
+            v.object_track(changed,{'x':60/320,'y':70/180,'w':32/320,'h':32/180})
+    def test_object_fast_motion_is_rejected_before_camera_path(self):
+        with self.assertRaisesRegex(ValueError,'object_track_discontinuity'):
+            v.object_track([textured_image(i) for i in (0,100,150,160,170)],
+                           {'x':60/320,'y':70/180,'w':32/320,'h':32/180})
+    def test_object_occlusion_and_orientation_change_are_not_proven(self):
+        import numpy as np
+        from PIL import Image
+        base=np.asarray(textured_image()); patch=base[70:102,60:92]
+        occluded=[]; rotated=[]
+        for index in range(5):
+            a=base.copy()
+            if index==2:a[70:102,60:92]=80
+            occluded.append(Image.fromarray(a))
+            b=base.copy()
+            if index==2:b[70:102,60:92]=np.asarray(Image.fromarray(patch).rotate(45,fillcolor=20))
+            rotated.append(Image.fromarray(b))
+        for rows in (occluded,rotated):
+            with self.assertRaisesRegex(ValueError,'object_tracking_lost'):
+                v.object_track(rows,{'x':60/320,'y':70/180,'w':32/320,'h':32/180})
+    def test_object_seed_outside_source_is_rejected(self):
+        with self.assertRaisesRegex(ValueError,'invalid_source_face_box'):
+            v.object_track([textured_image()]*5,{'x':.98,'y':.70,'w':.10,'h':.18})
+    def test_tracking_loss_is_not_silence_or_containment(self):
+        import numpy as np
+        from PIL import Image
+        blank=Image.fromarray(np.zeros((180,320,3),dtype=np.uint8)+20)
+        with self.assertRaisesRegex(ValueError,'object_tracking_lost'):
+            v.object_track([textured_image(),textured_image(),blank,blank,blank],
+                           {'x':60/320,'y':70/180,'w':32/320,'h':32/180})
     @unittest.skipUnless(__import__('shutil').which('ffmpeg'),'FFmpeg required')
     def test_ffmpeg_actual_interval_object_motion(self):
         import subprocess
@@ -145,9 +188,9 @@ class EditorialDirectorTests(unittest.TestCase):
     def test_disabled_no_provider(self):
         d,r,a=self.runtime({'editorial_direction_v22_enabled':False});self.assertEqual(r['status'],'DISABLED');a.assert_not_called()
     def test_missing_permission_no_provider(self):
-        d,r,a=self.runtime({'director_budget_permission':False});self.assertEqual(r['status'],'READY_NOT_SENT');a.assert_not_called()
+        d,r,a=self.runtime({'director_budget_permission':False});self.assertEqual(r['status'],'READY_FOR_AUTHORIZED_MULTIMODAL_VALIDATION');a.assert_not_called()
     def test_no_budget_no_provider(self):
-        d,r,a=self.runtime({'ai_budget_usd':None});self.assertEqual(r['status'],'READY_NOT_SENT');a.assert_not_called()
+        d,r,a=self.runtime({'ai_budget_usd':None});self.assertEqual(r['status'],'READY_FOR_AUTHORIZED_MULTIMODAL_VALIDATION');a.assert_not_called()
     def test_recovery_no_provider(self):
         d,r,a=self.runtime({},recovery=True);self.assertEqual(r['status'],'NO_CALL_RECOVERY_OR_CACHE_MODE');a.assert_not_called()
     def test_preflight_block_no_provider(self):

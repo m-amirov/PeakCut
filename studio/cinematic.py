@@ -13494,6 +13494,8 @@ def public_job(job: dict) -> dict:
                               ("director-report.json", "director_report"), ("ai-failure-report.json", "ai_failure_report"),
                               ("crop-diagnostics.json", "crop_diagnostics"),
                               ("director-response.json", "director_response"), ("director-budget-report.json", "director_budget_report"),
+                              ("editorial-direction-v22-report.json", "editorial_v22_report"),
+                              ("ai-request-editorial-v22.json", "ai_request_editorial_v22"),
                               ("ai-request-discovery.json", "ai_request_discovery"), ("ai-request-director.json", "ai_request_director"),
                                ("director-input-package.json", "director_input_package"), ("cache-reuse.json", "cache_reuse"),
                                ("planning-recovery.json", "planning_recovery"),
@@ -17747,7 +17749,8 @@ def _prepare_story_publication(job: dict, plan: dict, options: dict, gate: dict)
         print(f"[PeakCut] publication preparation deferred for {job.get('id', '')}: {type(exc).__name__}", flush=True)
 
 
-def _maybe_prepare_editorial_v22(job, source, source_info, plan, options, scenes, events, cancel=None, *, report_path=None):
+def _maybe_prepare_editorial_v22(job, source, source_info, plan, options, scenes, events, cancel=None, *, report_path=None,
+                                 request_artifact_path=None):
     """Optional post-planner picture review. No new audio plan or provider route."""
     if options.get("editorial_direction_v22_enabled") is not True or plan.get("editorial_direction_v21") is not None:
         return None
@@ -17765,7 +17768,13 @@ def _maybe_prepare_editorial_v22(job, source, source_info, plan, options, scenes
             report = {"version": editorial_direction_v22.VERSION, "status": "UNSUPPORTED_BASE_PLAN", "reason": reason, "provider_attempted": False}
             persist(report)
             return report
-        detector = editorial_direction_v22.strict_face_detector(FACE_MODEL_PATH)
+        detector_cache = {}
+        def detector(image):
+            # Loading YuNet is deferred until a provider response actually
+            # requests a command. Preflight must remain local and model-free.
+            if "fn" not in detector_cache:
+                detector_cache["fn"] = editorial_direction_v22.strict_face_detector(FACE_MODEL_PATH)
+            return detector_cache["fn"](image)
         track = _selected_audio_stream(source_info, options)
         track_id = speech_index.audio_track_id(track) if track else ""
         ref = options.get("_speech_activity_map_reference") or {}
@@ -17784,8 +17793,25 @@ def _maybe_prepare_editorial_v22(job, source, source_info, plan, options, scenes
         def preflight(preview):
             value = {**preview, "max_input_tokens": AI_DIRECTOR_MAX_TEXT_TOKENS}
             estimate = _director_budget_plan(job, options, stages=("director",), request_previews={"director": value})
+            request_estimate = ((estimate.get("requests") or {}).get("director") or {})
+            cinematic_ai.write_preflight_artifact(
+                job, purpose="Cinematic Editorial Direction V2.2", model=preview["model"],
+                prompt=preview["prompt"], schema=preview["schema"], images=preview.get("images"),
+                audio=preview.get("audio"), output_token_limit=preview["output_token_limit"],
+                max_input_tokens=AI_DIRECTOR_MAX_TEXT_TOKENS,
+                structured_mode=preview.get("structured_mode", "json_object"),
+                estimate=request_estimate, budget_usd=float(options.get("director_budget_usd") or 0),
+                source_sha256=plan.get("source_sha256"), artifact_path=request_artifact_path)
+            if request_artifact_path is not None:
+                request_estimate["artifact_path"] = str(request_artifact_path)
+            budget_options = dict(options)
+            if not isinstance(budget_options.get("ai_budget_usd"), (int, float)) or budget_options.get("ai_budget_usd") <= 0:
+                budget_options["ai_budget_usd"] = float(options.get("director_budget_usd") or 0)
+            budget_allowed, budget_reason, remaining = _director_budget_preflight(job, budget_options, estimate)
             if options.get("ai_mode") != "enabled" or options.get("director_budget_permission") is not True or not options.get("ai_budget_usd"):
-                return False, {**estimate, "reason": "explicit_paid_permission_required"}
+                return False, {**estimate, "reason": "explicit_paid_permission_required",
+                               "budget_preflight_status": "AVAILABLE" if budget_allowed else "BLOCKED",
+                               "budget_preflight_reason": budget_reason, "remaining_usd": remaining}
             allowed, reason, remaining = _director_budget_preflight(job, options, estimate)
             return allowed, {**estimate, "reason": reason, "remaining_usd": remaining}
         def ask(preview):

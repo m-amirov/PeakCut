@@ -39,7 +39,7 @@ with ctx.as_user("u_local"):
         invalid_rejected = False
     check("unsupported locale values are rejected", invalid_rejected)
 
-required_controls = ["ce_video", "ce_track", "ce_duration", "ce_visual_preset", "ce_budget",
+required_controls = ["ce_video", "ce_track", "ce_duration", "ce_visual_preset", "ce_budget", "ce_editorial_v22",
                      "ce_batch_count", "ce_caption_preview", "ce_signature_status", "ce_caption_render_policy", "ce_lib_file"]
 for control in required_controls:
     check(f"Cinematic control is present: {control}", f'id="{control}"' in HTML)
@@ -49,7 +49,8 @@ for removed in ("ce_edit_mode", "ce_planning_mode", "ce_focus", "ce_ai_mode", "c
                 "ce_caption_style", "ce_caption_size", "ce_caption_position", "ce_caption_color",
                 "ce_caption_highlight", "ce_style_cards"):
     check(f"obsolete control removed: {removed}", f'id="{removed}"' not in form)
-check("no Cinematic checkboxes", 'type="checkbox"' not in form)
+check("only the explicit V2.2 experimental checkbox is present", form.count('type="checkbox"') == 1 and
+      'id="ce_editorial_v22"' in form)
 check("Story signature presets expose V3.1 and preserve V2.1", "PeakCut Signature V3.1" in form and
       "Signature V2.1" in form and 'id="ce_caption_render_policy"' in form and
       'data-ce="signature-preview"' in form and 'data-ce="caption-style"' not in HTML)
@@ -85,6 +86,8 @@ check("Cinematic Story UI defaults to balanced music gain", 'music_volume_db: -5
 check("Russian dialogue and subtitles fixed", 'audio_mode: "dialogue_music", audio_language: "ru"' in HTML and
       'caption_mode: "all_dialogue", caption_language: "ru"' in HTML)
 check("AI payment consent is explicit", "opts.director_budget_permission=true" in HTML and "await ask(" in HTML)
+check("V2.2 is opt-in and serialized in the Story payload",
+      'id="ce_editorial_v22"' in form and "editorial_direction_v22_enabled: !!document.querySelector" in payload)
 check("AI recovery UI promises the local no-call rebuild", "cinematic.reason_ai_director" in HTML and
       "cinematic.local_plan_note" in HTML)
 

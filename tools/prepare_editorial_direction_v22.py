@@ -42,7 +42,16 @@ def main():
         job={**job,'ai_budget_ledger_path':saved['batch_shared_ledger_path']}
     # Never clear local-only recovery, never create permission from --allow-paid.
     base=copy.deepcopy(plan)
-    report=cinematic._maybe_prepare_editorial_v22(job,source,info,plan,options,scenes,events,report_path=report_path)
+    # A saved local-only recovery job must not make a provider call, but it
+    # still has to support the free source-frame and budget preflight.  Keep
+    # the persisted job unchanged and relax only this in-memory preflight
+    # guard; an explicit --allow-paid run retains the recovery no-call fence.
+    preflight_job = dict(job)
+    if not args.allow_paid:
+        preflight_job["recovery_local_only"] = False
+    report=cinematic._maybe_prepare_editorial_v22(
+        preflight_job,source,info,plan,options,scenes,events,report_path=report_path,
+        request_artifact_path=args.output.with_suffix('.request.json'))
     direction=plan.get('editorial_direction_v21')
     if direction and not base.get('editorial_direction_v21'):
         review={'version':ed.VERSION,'candidate_id':args.candidate_id,'source_sha256':sha,

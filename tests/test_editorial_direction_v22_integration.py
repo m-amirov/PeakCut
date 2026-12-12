@@ -1,7 +1,9 @@
 """Native wiring checks (require full PeakCut checkout and dependencies)."""
 import inspect
+import json
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -22,6 +24,22 @@ class NativeEditorialV22Tests(unittest.TestCase):
     def test_request_artifact_is_separate_from_primary_director(self):
         self.assertEqual(cinematic_ai._artifact_path({'dir':'job'},'Cinematic Editorial Direction V2.2').name,'ai-request-editorial-v22.json')
         self.assertEqual(cinematic_ai._artifact_path({'dir':'job'},'Cinematic final semantic plan').name,'ai-request-director.json')
+    def test_preflight_artifact_is_written_without_reservation(self):
+        with tempfile.TemporaryDirectory() as td:
+            job={'dir':td,'source_sha256':'a'*64}
+            artifact_path=Path(td)/'candidate.request.json'
+            cinematic_ai.write_preflight_artifact(
+                job, purpose='Cinematic Editorial Direction V2.2', model='fixture-model',
+                prompt='{}', schema={'type':'object'}, images=[(b'image','image/jpeg')],
+                output_token_limit=256, max_input_tokens=100, structured_mode='json_object',
+                estimate={'status':'AVAILABLE','max_expected_usd':0.01}, budget_usd=0.1,
+                source_sha256='a'*64, artifact_path=artifact_path)
+            path=artifact_path
+            self.assertTrue(path.is_file())
+            artifact=json.loads(path.read_text(encoding='utf-8'))
+            self.assertEqual(artifact['status'],'PREFLIGHT_ONLY')
+            self.assertFalse(artifact['paid_call_made'])
+            self.assertNotIn('reservation_id',artifact)
     def test_worker_and_native_object_path_are_connected(self):
         # Structural regression; the actual native render is a separate test gate.
         worker=inspect.getsource(cinematic._run_job)

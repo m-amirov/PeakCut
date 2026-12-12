@@ -76,10 +76,10 @@ def payload_manifest(prompt: str, images=None, audio=None) -> dict:
             "image_count": len(image_rows), "images": image_rows, "audio": audio_row}
 
 
-def write_request_artifact(job: dict, purpose: str, payload: dict):
-    path = _artifact_path(job, purpose)
+def write_request_artifact(job: dict, purpose: str, payload: dict, path: Path | None = None):
+    path = path or _artifact_path(job, purpose)
     # A new attempt must not overwrite the only copy of a previous paid response.
-    if payload.get("status") == "PENDING_RESERVATION" and path.is_file():
+    if payload.get("status") in {"PREFLIGHT_ONLY", "PENDING_RESERVATION"} and path.is_file():
         previous = _json_read(path, None)
         if not isinstance(previous, dict):
             raise OSError("Existing AI request artifact is unreadable: " + str(path))
@@ -87,6 +87,55 @@ def write_request_artifact(job: dict, purpose: str, payload: dict):
             archive = path.parent / "recovery-history" / ("ai-attempt-" + uuid.uuid4().hex) / path.name
             _json_write(archive, previous)
     _json_write(path, payload)
+
+
+def write_preflight_artifact(job: dict, *, purpose: str, model: str, prompt: str,
+                             schema: dict | None, images=None, audio=None,
+                             output_token_limit: int, max_input_tokens: int,
+                             structured_mode: str, estimate: dict,
+                             budget_usd: float, source_sha256: str | None,
+                             artifact_path: Path | None = None):
+    """Persist the exact bounded request shape without reserving or calling AI."""
+    from . import ai as ai_layer
+
+    provider_prompt = str(prompt)
+    if str(structured_mode or "auto") == "json_object":
+        provider_prompt = ai_layer._json_object_prompt(provider_prompt, schema or {})
+    schema_json = json.dumps(schema or {}, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    try:
+        provider_name = ai_layer.provider()
+        provider_base_url = ai_layer.base_url()
+    except Exception:
+        provider_name, provider_base_url = "openrouter", "UNKNOWN"
+    transport = {
+        "mode": str(structured_mode or "auto"),
+        "schema_bytes": len(schema_json.encode("utf-8")),
+        "schema_sha256": hashlib.sha256(schema_json.encode("utf-8")).hexdigest(),
+        "provider": provider_name,
+        "base_url": provider_base_url,
+        "adapter": "json_object" if str(structured_mode or "auto") == "json_object" else "structured_or_prompt_json",
+        "response_format": ({"type": "json_object"} if str(structured_mode or "auto") == "json_object"
+                            else {"type": "json_schema", "strict": True}),
+        "estimator": "ai_budget.measure_transport_request",
+    }
+    for field in ("transport_text_bytes", "transport_text_tokens", "serialized_request_bytes",
+                  "serialized_request_sha256", "image_bytes", "image_base64_bytes",
+                  "system_instruction_bytes", "audio_bytes"):
+        if field in estimate:
+            transport[field] = estimate[field]
+    ledger_purpose = purpose
+    key = ai_budget.BudgetLedger.request_key(provider_prompt, model, ledger_purpose,
+                                             multimodal=bool(images or audio))
+    artifact = {
+        "version": "peakcut-ai-request-1", "purpose": purpose, "ledger_purpose": ledger_purpose,
+        "attempt_kind": "initial", "model": model, "budget_usd": round(float(budget_usd), 8),
+        "output_token_limit": int(output_token_limit), "payload": payload_manifest(provider_prompt, images, audio),
+        "transport": transport, "estimate": estimate, "status": "PREFLIGHT_ONLY",
+        "paid_call_made": False, "source_sha256": source_sha256, "request_key": key,
+        "authorization": "not_granted",
+    }
+    write_request_artifact(job, purpose, artifact, path=artifact_path)
+    return artifact
 
 
 def replay_paid_response(job: dict, prompt: str, *, purpose: str, model: str,

@@ -106,7 +106,9 @@ class SignatureV3Tests(unittest.TestCase):
     def test_v31_renderer_metadata_carries_font_and_policy(self):
         metadata = cinematic._caption_render_metadata(
             {"product_profile": cinematic.STORY_PRODUCT_PROFILE},
-            cinematic.normalize_options(cinematic.story_product_options({})),
+            cinematic.normalize_options(cinematic.story_product_options({
+                "caption_render_policy": sig.VERSION,
+            })),
         )
         self.assertEqual(metadata["render_policy"], sig.VERSION)
         self.assertEqual(metadata["font"], sig.FONT)

@@ -2,8 +2,9 @@
 
 The V4 RGBA caption policy (`peakcut-signature-v4`) now uses the approved C
 clustered chipped-ink texture rather than the rejected smooth brightness field.
-Select the existing Signature V4 option in the UI. V3.1 remains the default;
-V3.1 and V2.1, saved word timestamps, word reveal, font, layout, adaptive
+Select the existing Signature V4.3 option in the UI. V4.3 is recommended for new
+Story jobs; V3.1 remains available as a stable alternative. Saved word timestamps,
+word reveal, font, layout, adaptive
 placement, audio and render contracts are otherwise unchanged. Existing V4
 plans use the updated texture when rendered again; existing MP4s are untouched.
 

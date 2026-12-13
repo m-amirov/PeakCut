@@ -51,11 +51,13 @@ for removed in ("ce_edit_mode", "ce_planning_mode", "ce_focus", "ce_ai_mode", "c
     check(f"obsolete control removed: {removed}", f'id="{removed}"' not in form)
 check("only the explicit V2.2 experimental checkbox is present", form.count('type="checkbox"') == 1 and
       'id="ce_editorial_v22"' in form)
-check("Story signature presets expose V3.1/V4 and preserve V2.1", "PeakCut Signature V3.1" in form and
-      "Signature V4 · Animated Grunge" in form and 'value="peakcut-signature-v4"' in form and
+check("Story signature presets expose V4.3/V3.1 and preserve V2.1", "Signature V3.1 · Typography" in form and
+      "Signature V4.3 · Chipped Ink" in form and 'value="peakcut-signature-v4"' in form and
+      form.index('value="peakcut-signature-v4"') < form.index('value="peakcut-signature-v3.1"') and
       "Signature V2.1" in form and 'id="ce_caption_render_policy"' in form and
       'data-ce="signature-preview"' in form and 'data-ce="caption-style"' not in HTML)
 payload = HTML.split("function ceFormOptions() {", 1)[1].split("async function cePreviewCaption()", 1)[0]
+check("new Story payload defaults to V4.3", 'caption_render_policy: val("#ce_caption_render_policy") || "peakcut-signature-v4"' in payload)
 for removed in ("caption_style", "caption_size", "caption_position", "caption_color", "caption_highlight_color"):
     check(f"obsolete Story payload key removed: {removed}", not re.search(r"\b" + removed + r"\s*:", payload))
 check("Signature preview uses bundled fonts", 'url("/fonts/Oswald-Bold.ttf")' in HTML and

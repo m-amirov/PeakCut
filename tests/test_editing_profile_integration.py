@@ -7,7 +7,7 @@ import hashlib
 import json
 from unittest.mock import patch
 
-from studio import cinematic, editing_profile, render, signature_captions, signature_captions_v2, signature_captions_v21, signature_captions_v3
+from studio import cinematic, editing_profile, render, signature_captions, signature_captions_v2, signature_captions_v21, signature_captions_v3, signature_captions_v4
 
 
 class EditingProfileIntegrationTests(unittest.TestCase):
@@ -17,7 +17,7 @@ class EditingProfileIntegrationTests(unittest.TestCase):
         old = dict(new)
         del old["profile_editing_policy"]
         self.assertEqual(cinematic.normalize_options(old)["profile_editing_policy"], editing_profile.LEGACY_POLICY)
-        self.assertEqual(new["caption_render_policy"], signature_captions_v3.VERSION)
+        self.assertEqual(new["caption_render_policy"], signature_captions_v4.VERSION)
         self.assertEqual(cinematic.normalize_options({**new, "caption_render_policy": signature_captions_v2.VERSION})["caption_render_policy"], signature_captions_v21.VERSION)
         self.assertEqual(cinematic.normalize_options({**new, "caption_render_policy": signature_captions_v3.LEGACY_VERSION})["caption_render_policy"], signature_captions_v3.VERSION)
         del old["caption_render_policy"]
@@ -35,7 +35,7 @@ class EditingProfileIntegrationTests(unittest.TestCase):
                                          None, None, "", [], events=[{"id": "e"}])
         self.assertEqual(result["editing_profile"]["name"], "reveal_dialogue")
         self.assertEqual(result["editing_profile"]["source_unit_ids"], ["a", "b"])
-        self.assertEqual(result["caption_render_policy"], signature_captions_v3.VERSION)
+        self.assertEqual(result["caption_render_policy"], signature_captions_v4.VERSION)
         self.assertIn("narrative_pacing", result)
 
     def test_music_filter_uses_saved_profile_without_changing_gain(self):
@@ -94,8 +94,10 @@ class EditingProfileIntegrationTests(unittest.TestCase):
                     ass, timeline = cinematic._stage_current_render_captions(local_plan, opts, old_ass, target / "result.mp4")
                 data = json.loads(timeline.read_text(encoding="utf-8"))
                 payload = ass.read_bytes()
-                expected_policy = signature_captions_v3.VERSION if policy in (None, signature_captions_v3.VERSION, signature_captions_v3.LEGACY_VERSION) else signature_captions_v21.VERSION
-                expected_font = b"Oswald" if expected_policy == signature_captions_v3.VERSION else b"Montserrat Black"
+                expected_policy = (signature_captions_v4.VERSION if policy is None else
+                                   signature_captions_v3.VERSION if policy in (signature_captions_v3.VERSION, signature_captions_v3.LEGACY_VERSION)
+                                   else signature_captions_v21.VERSION)
+                expected_font = b"Oswald" if expected_policy in (signature_captions_v3.VERSION, signature_captions_v4.VERSION) else b"Montserrat Black"
                 self.assertIn(expected_font, payload)
                 self.assertNotIn(b"OLD ASS", payload)
                 self.assertNotIn(b"WRONG", payload)

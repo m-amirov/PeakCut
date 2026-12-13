@@ -98,13 +98,38 @@ class SignatureV4Tests(unittest.TestCase):
         self.assertEqual(renderer.word_positions(.20)[1]["visible"], False)
         self.assertTrue(renderer.word_positions(.70)[1]["visible"])
 
+    def test_long_cyrillic_lines_keep_outline_boxes_separate(self):
+        rows = [
+            {"w": "ЙЁЩЦ", "s": .20, "e": 1.80},
+            {"w": "ДЛИННЕЙШЕЕ", "s": .55, "e": 1.80},
+            {"w": "ЩЁЛКОВИСТЫЙ", "s": .90, "e": 1.80},
+            {"w": "ЦИФРОЙ", "s": 1.30, "e": 1.80},
+        ]
+        renderer = sig.SignatureV4Renderer(rows, 2.4)
+        ranges = {}
+        for spec in renderer._compiled[0]:
+            line_y = round(float(spec["y"]), 4)
+            glyph = spec["glyph"]
+            top = int(round(spec["y"] - glyph.outline.height / 2))
+            bottom = top + glyph.outline.height
+            row = ranges.setdefault(line_y, [top, bottom])
+            row[0], row[1] = min(row[0], top), max(row[1], bottom)
+        ordered = sorted(ranges.values())
+        self.assertTrue(all(left[1] <= right[0] for left, right in zip(ordered, ordered[1:])))
+
     def test_policy_persists_and_v3_remains_unchanged(self):
+        new = cinematic.normalize_options(cinematic.story_product_options({}))
+        self.assertEqual(new["caption_render_policy"], sig.VERSION)
         v4 = cinematic.normalize_options(cinematic.story_product_options({
             "caption_render_policy": sig.VERSION,
         }))
         self.assertEqual(v4["caption_render_policy"], sig.VERSION)
         self.assertEqual(cinematic._caption_render_metadata({}, v4)["render_engine"], "rgba_stream")
-        v3 = cinematic.normalize_options(cinematic.story_product_options({}))
+        v3 = cinematic.normalize_options({
+            "product_profile": cinematic.STORY_PRODUCT_PROFILE,
+            "duration_mode": "adaptive",
+            "caption_render_policy": "peakcut-signature-v3.1",
+        })
         self.assertEqual(v3["caption_render_policy"], "peakcut-signature-v3.1")
 
     def test_adaptive_placement_maps_persisted_crop_evidence_without_detector(self):

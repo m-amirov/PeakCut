@@ -82,9 +82,16 @@ def layout_group(group, measure=_measure, *, available_width: float = MAX_WIDTH)
         lines.append({**source, "word_sizes": sizes, "word_factors": factors,
                       "width": width, "scale": scale})
     max_size = max((max(line["word_sizes"]) for line in lines), default=v3.SIZE)
-    line_step = max(94.0, min(142.0, max_size * .74))
+    outline_pad = OUTLINE_PX + 3
+    line_heights = [max((ImageFont.truetype(str(FONT_PATH), int(size)).getbbox(
+        word[0], stroke_width=OUTLINE_PX)[3] -
+        ImageFont.truetype(str(FONT_PATH), int(size)).getbbox(
+            word[0], stroke_width=OUTLINE_PX)[1] + outline_pad * 2
+        for word, size in zip(line["words"], line["word_sizes"])), default=max_size)
+                    for line in lines]
+    line_step = max(94.0, max(line_heights, default=max_size) + 2.0)
     block_width = max((line["width"] * line["scale"] for line in lines), default=0.0) + 24
-    block_height = max_size + line_step * max(0, len(lines) - 1) + 34
+    block_height = max(line_heights, default=max_size) + line_step * max(0, len(lines) - 1) + 34
     return {**base, "lines": lines, "block_width": block_width,
             "block_height": block_height, "line_step": line_step,
             "min_scale": min(line["scale"] for line in lines) if lines else 1.0}

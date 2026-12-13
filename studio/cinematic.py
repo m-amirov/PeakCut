@@ -887,7 +887,7 @@ def story_product_options(options: dict | None) -> dict:
         "ducking_release_ms": raw.get("ducking_release_ms", 350),
         "caption_mode": "all_dialogue", "caption_language": "ru",
         "caption_display_policy": str(raw.get("caption_display_policy") or "story_preserve_profanity").strip().lower(),
-        "caption_render_policy": str(raw.get("caption_render_policy") or signature_captions_v3.VERSION).strip().lower(),
+        "caption_render_policy": str(raw.get("caption_render_policy") or signature_captions_v4.VERSION).strip().lower(),
         "profile_editing_policy": str(raw.get("profile_editing_policy") or editing_profile.PACING_POLICY).strip().lower(),
         "visual_editing_policy": str(raw.get("visual_editing_policy") or visual_finishing.POLICY).strip().lower(),
         "sound_design_policy": str(raw.get("sound_design_policy") or music_payoff.VERSION).strip().lower(),

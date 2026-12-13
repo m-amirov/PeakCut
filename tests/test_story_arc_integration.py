@@ -3,6 +3,7 @@ import hashlib
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from PIL import Image
 
@@ -221,8 +222,22 @@ class StoryArcIntegrationTests(unittest.TestCase):
         self.assertFalse(cinematic._local_story_fallback_allowed(opts))
         regular = cinematic.normalize_options(cinematic.story_product_options(
             {**raw, "story_arc_require_candidate": False}))
-        self.assertTrue(cinematic._local_story_fallback_allowed(regular))
+        self.assertFalse(cinematic._local_story_fallback_allowed(regular))
         self.assertNotEqual(cinematic._ai_cache_key(opts), cinematic._ai_cache_key(regular))
+
+    def test_story_first_does_not_promote_contiguous_local_candidate(self):
+        options = cinematic.normalize_options(cinematic.story_product_options({
+            "story_arc_mode": "story_first", "director_budget_usd": 0.0,
+        }))
+        with patch.object(cinematic, "_story_conversation_arc_candidates", return_value=[(
+                [], {"story_first": False, "speech_seconds": 30.0, "source_span_seconds": 30.0})]):
+            with self.assertRaises(cinematic.InsufficientSuitableFootage) as error:
+                cinematic._make_semantic_plan(
+                    Path("story-first-fallback-fixture.mkv"), {"duration": 100.0}, [], [],
+                    options, None, None, "", [], None)
+        self.assertEqual(error.exception.diagnostics["story_first_status"], "BLOCKED_NO_SOURCE_BOUND_ARC")
+        self.assertEqual(error.exception.diagnostics["fallback_policy"],
+                         "FAIL_CLOSED_NO_CONTIGUOUS_SCENE_SUBSTITUTION")
 
     def test_scene_first_cache_key_is_unchanged_by_story_first_only_flag(self):
         base = {"story_arc_mode": "scene_first", "director_budget_usd": 0.08}

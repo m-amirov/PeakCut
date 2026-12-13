@@ -364,8 +364,13 @@ def _local_story_fallback_allowed(options: dict, ai_notes: dict | None = None) -
     """Return true when the mode has a safe local planner and AI is optional."""
     if not isinstance(options, dict) or _is_active_speaker_vertical_story(options):
         return False
+    # Story First is a source-bound multi-event contract. A local contiguous
+    # conversation is a valid Scene First result, but it must never be
+    # silently published as a Story First result after Director/cache failure.
+    if str(options.get("story_arc_mode") or "scene_first").lower() == "story_first":
+        return False
     if (options.get("semantic_director_only") or options.get("ai_director_required") or
-            (options.get("story_arc_mode") == "story_first" and options.get("story_arc_require_candidate") is True)):
+            options.get("story_arc_require_candidate") is True):
         return False
     mode = str(options.get("edit_mode") or "")
     if mode in {"cinematic_story", "action_edit", "emotional_edit", "phonk_aura"}:
@@ -1223,7 +1228,7 @@ def _ai_cache_key(options: dict | None) -> str:
         payload["story_arc_require_candidate"] = True
     if value.get("story_arc_mode") == "story_first":
         payload["story_first_transport_version"] = story_arc_integration.DEDICATED_DISCOVERY_VERSION
-        payload["story_montage_integrity_policy"] = "source-run-integrity-v1"
+        payload["story_montage_integrity_policy"] = "source-montage-integrity-v2"
         payload["story_first_whole_arc_version"] = story_arc_integration.story_arc_whole_selection.VERSION
         payload["story_arc_expansion_allowed"] = value.get("story_arc_expansion_allowed") is True
     if value.get("product_profile") == STORY_PRODUCT_PROFILE:
@@ -6428,11 +6433,15 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
                     story_playback_speed = 1.0
                     story_source_target_duration = duration
         exact_story_selected = bool(candidate_pool and candidate_pool[0][1].get("story_first"))
-        if (options.get("story_arc_mode") == "story_first" and
-                options.get("story_arc_require_candidate") is True and not exact_story_selected):
+        if (str(options.get("story_arc_mode") or "scene_first").lower() == "story_first" and
+                not exact_story_selected):
             raise InsufficientSuitableFootage(
-                "Strict Story First pilot has no revalidated source-bound arc.",
-                diagnostics={"reason": "story_arc_candidate_unavailable"})
+                "Story First has no revalidated source-bound multi-event arc; a contiguous Scene Extract was not used as a fallback.",
+                diagnostics={"reason": "story_arc_candidate_unavailable",
+                             "story_first_status": "BLOCKED_NO_SOURCE_BOUND_ARC",
+                             "montage_classification": "NOT_MEASURED",
+                             "fallback_policy": "FAIL_CLOSED_NO_CONTIGUOUS_SCENE_SUBSTITUTION",
+                             "candidate_count": len(candidate_pool)})
         # A local Story solver must retain every selected complete dialogue
         # unit.  Prefer candidate windows whose canonical speech already fits
         # inside the requested duration; an overlong window cannot become
@@ -12377,6 +12386,9 @@ def _render_signature_v4_layer(base: Path, output: Path, plan: dict, timeline: P
     progress_state = {"frame": 0, "fraction": 0.0, "out_time_seconds": None}
     writer_error: list[BaseException] = []
     stream_lock = threading.Lock()
+    active_caption_frames = [0]
+    blank_caption_frames = [0]
+    raw_rgba_bytes = [0]
 
     def consume(stream, kind: str):
         try:
@@ -12426,7 +12438,14 @@ def _render_signature_v4_layer(base: Path, output: Path, plan: dict, timeline: P
             for frame_index in range(frame_count):
                 if cancel and cancel():
                     raise Cancelled()
-                process.stdin.write(renderer.frame_bytes(frame_index / FPS))
+                timestamp = frame_index / FPS
+                frame = renderer.frame_bytes(timestamp)
+                if frame is renderer._blank_frame_bytes:
+                    blank_caption_frames[0] += 1
+                else:
+                    active_caption_frames[0] += 1
+                raw_rgba_bytes[0] += len(frame)
+                process.stdin.write(frame)
                 with stream_lock:
                     last_activity[0] = time.monotonic()
                 if progress and frame_index % 4 == 0:
@@ -12490,6 +12509,7 @@ def _render_signature_v4_layer(base: Path, output: Path, plan: dict, timeline: P
         for reader in readers:
             reader.join(timeout=1)
         raise
+    wall_seconds = time.monotonic() - started
     report = {
         "version": signature_captions_v4.VERSION,
         "status": "PASS", "engine": "rgba_stream", "seed": renderer.seed,
@@ -12500,7 +12520,15 @@ def _render_signature_v4_layer(base: Path, output: Path, plan: dict, timeline: P
         "word_entrance_ms": signature_captions_v4.ENTRANCE_MS,
         "frames_rendered": frame_count, "frame_accounting": "exact_output_frame_count",
         "duration": round(duration, 6), "glyph_cache_size": renderer.glyph_cache_size,
-        "wall_seconds": round(time.monotonic() - started, 3),
+        "wall_seconds": round(wall_seconds, 3),
+        "render_fps": round(frame_count / wall_seconds, 3) if wall_seconds > 0 else None,
+        "realtime_factor": round(duration / wall_seconds, 4) if wall_seconds > 0 else None,
+        "raw_rgba_bytes": raw_rgba_bytes[0],
+        "raw_rgba_megabytes": round(raw_rgba_bytes[0] / 1048576, 3),
+        "raw_rgba_pipe_megabytes_per_second": round(raw_rgba_bytes[0] / 1048576 / wall_seconds, 3) if wall_seconds > 0 else None,
+        "active_caption_frames": active_caption_frames[0],
+        "blank_caption_frames": blank_caption_frames[0],
+        "video_encode_passes": 1,
         "peak_parent_rss_mb": round(peak_parent_rss / 1048576, 2) if peak_parent_rss else None,
         "peak_ffmpeg_rss_mb": round(peak_ffmpeg_rss / 1048576, 2) if peak_ffmpeg_rss else None,
         "temporary_png_files": 0,
@@ -14089,6 +14117,11 @@ def public_job(job: dict) -> dict:
     error_data = _json_read(_job_file(job, "error.json"), {})
     if not gate and isinstance(error_data, dict):
         gate = error_data.get("quality_gate") or {}
+    episode_diversity = ((gate.get("artistic_diagnostics") or {}).get("episode_diversity")
+                         if isinstance(gate, dict) else None)
+    if isinstance(episode_diversity, dict):
+        out["story_montage_integrity"] = episode_diversity.get("source_montage") or {}
+        out["story_montage_classification"] = episode_diversity.get("montage_classification") or "NOT_MEASURED"
     if isinstance(plan, dict):
         out["edit_mode"] = plan.get("edit_mode") or out["effective_options"].get("edit_mode")
         out["edit_concept"] = plan.get("semantic_concept", "")
@@ -18199,9 +18232,8 @@ def quality_gate(plan: dict, output: Path, captions_timeline: Path | None = None
                        any(bool(row.get("visual_subject_role")) for row in plan.get("segments") or [])))
     source_montage = None
     if story_contract:
-        source_montage = story_arc_integration.story_arc_intelligence.montage_source_metrics([
-            {"start": row.get("source_in"), "end": row.get("source_out")} for row in segments])
-        if not source_montage["has_editorial_source_cut"]:
+        source_montage = story_arc_integration.story_arc_intelligence.montage_source_metrics(segments)
+        if source_montage.get("montage_classification") in {"CONTIGUOUS_SOURCE_EXTRACT", "DOMINANT_CONTIGUOUS_EXTRACT"}:
             non_blocking_diagnostics.append("story_output_is_contiguous_source_or_unmeasured")
         modes = [str(row.get("mode") or "") for row in (crop_rows or [])]
         forbidden_modes = {"letterbox_safe", "adaptive_foreground", "blur_background", "pad", "horizontal_passthrough"}
@@ -18362,10 +18394,10 @@ def quality_gate(plan: dict, output: Path, captions_timeline: Path | None = None
                                   else "MEASURED_WITH_AI_AND_TEMPORAL_TRACK" if plan.get("target_character_present") is True else "NOT_RUN"),
         "episode_diversity": {"status": "MEASURED", "selected_event_count": diagnostics.get("selected_event_count", 0),
                               "source_montage": source_montage,
-                              "montage_classification": ("SOURCE_DISCONTINUITY_PRESENT"
-                                  if source_montage and source_montage["has_editorial_source_cut"] else
-                                  "CONTIGUOUS_SOURCE_EXTRACT" if source_montage and source_montage["status"] == "MEASURED"
-                                  else "NOT_MEASURED")},
+                              "montage_classification": (source_montage.get("montage_classification")
+                                  if source_montage else "NOT_MEASURED"),
+                              "structural_montage_score": (source_montage.get("structural_montage_score")
+                                  if source_montage else None)},
         "montage_pacing": {"status": "MEASURED", "selected_shot_count": diagnostics.get("selected_shot_count", 0)},
         "subject_visibility": {"status": "MEASURED", "crop_modes": sorted({str(x.get("mode") or "") for x in (crop_rows or [])}),
                                "target_time_coverage": coverage["target_presence_share"]},

@@ -63,10 +63,14 @@ class CinematicRecoveryTests(unittest.TestCase):
         self.assertEqual(local["new_paid_ai_calls_usd"], 0.0)
 
     def test_local_fallback_policy_covers_optional_modes_but_keeps_strict_gates(self):
-        for mode in ("cinematic_story", "action_edit", "emotional_edit", "phonk_aura"):
+        for mode in ("action_edit", "emotional_edit", "phonk_aura"):
             with self.subTest(mode=mode):
                 options = cinematic.normalize_options({"edit_mode": mode, "ai_mode": "enabled"})
                 self.assertTrue(cinematic._local_story_fallback_allowed(options))
+        story_first = cinematic.normalize_options({
+            "edit_mode": "cinematic_story", "ai_mode": "enabled", "story_arc_mode": "story_first",
+        })
+        self.assertFalse(cinematic._local_story_fallback_allowed(story_first))
 
         required = cinematic.normalize_options({
             "edit_mode": "action_edit", "ai_mode": "enabled", "semantic_director_only": True,

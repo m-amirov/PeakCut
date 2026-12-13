@@ -89,6 +89,23 @@ def layout_group(group, measure=_measure, *, available_width: float = MAX_WIDTH)
             scale = min(1.0, budget / max(width, 1.0))
         lines.append({**source, "word_sizes": sizes, "word_factors": factors,
                       "width": width, "scale": scale, "output_width": width * scale + gaps})
+    # V3 may isolate every word when one accent receives a separate line.
+    # Keep the approved accent colouring, but form a compact cluster when the
+    # actual raster bounds fit. This makes the V4 spacing contract observable
+    # on short phrases without changing long-line compression behavior.
+    if (len(lines) > 1 and all(len(line.get("words") or []) == 1 for line in lines)):
+        merged_width = sum(float(line.get("width") or 0) for line in lines) + (len(lines) - 1) * SPACING
+        if merged_width <= available_width:
+            words = [line["words"][0] for line in lines]
+            merged = {**lines[0], "words": words, "start_index": 0,
+                      "size": max(int(line.get("size") or v3.SIZE) for line in lines),
+                      "word_sizes": [size for line in lines for size in line.get("word_sizes") or []],
+                      "word_factors": [factor for line in lines for factor in line.get("word_factors") or []],
+                      "accent_words": dict(base.get("accent_words") or {}),
+                      "width": merged_width - (len(lines) - 1) * SPACING,
+                      "scale": 1.0, "output_width": merged_width,
+                      "role": "accent_mix" if base.get("accent_words") else "helper"}
+            lines = [merged]
     max_size = max((max(line["word_sizes"]) for line in lines), default=v3.SIZE)
     outline_pad = OUTLINE_PX + 3
     line_heights = [max((ImageFont.truetype(str(FONT_PATH), int(size)).getbbox(
@@ -175,6 +192,10 @@ class SignatureV4Renderer:
         self._ink_group_index = None
         self._ink_field = None
         self._ink_origin = (0, 0)
+        # Production feeds raw RGBA frames to FFmpeg. Empty frames are exact
+        # transparent RGBA and can be reused without allocating an 8.3 MB
+        # Pillow canvas for every pre-entrance or inter-group frame.
+        self._blank_frame_bytes = b"\x00" * (1080 * 1920 * 4)
         self._compiled = [self._compile_group(index, group, self.layouts[index])
                           for index, group in enumerate(self.groups)]
 
@@ -302,10 +323,10 @@ class SignatureV4Renderer:
                                x=left - origin_x, y=top - origin_y, opacity=opacity)
         frame.alpha_composite(Image.fromarray(rgba), (left, top))
 
-    def frame_image(self, timestamp: float) -> Image.Image:
+    def frame_image(self, timestamp: float, active_specs: list[dict] | None = None) -> Image.Image:
         timestamp = max(0.0, float(timestamp))
         frame = Image.new("RGBA", (1080, 1920), (0, 0, 0, 0))
-        for spec in self._active_specs(timestamp):
+        for spec in self._active_specs(timestamp) if active_specs is None else active_specs:
             entrance = max(0.0, min(1.0, (timestamp - float(spec["start"])) /
                                      max(0.001, ENTRANCE_MS / 1000.0)))
             opacity = entrance * entrance * (3.0 - 2.0 * entrance)
@@ -319,7 +340,11 @@ class SignatureV4Renderer:
         return frame
 
     def frame_bytes(self, timestamp: float) -> bytes:
-        return self.frame_image(timestamp).tobytes()
+        timestamp = max(0.0, float(timestamp))
+        active_specs = self._active_specs(timestamp)
+        if not active_specs:
+            return self._blank_frame_bytes
+        return self.frame_image(timestamp, active_specs=active_specs).tobytes()
 
 
 __all__ = [

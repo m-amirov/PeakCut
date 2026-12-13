@@ -42,6 +42,27 @@ class StoryArcTests(unittest.TestCase):
         self.assertEqual(distant["largest_source_gap_seconds"], 270.0)
         self.assertEqual(distant["largest_contiguous_source_run_ratio"], .75)
 
+    def test_metrics_distinguish_one_source_scene_from_semantic_event_count(self):
+        rows = [
+            {"source_scene_id": "scene-a", "source_id": f"shot-{i}",
+             "event_id": f"event-{i}", "start": i * 4.0, "end": i * 4.0 + 4.0}
+            for i in range(5)
+        ]
+        report = montage_source_metrics(rows)
+        self.assertEqual(report["unique_source_scenes"], 1)
+        self.assertEqual(report["unique_semantic_events"], 5)
+        self.assertEqual(report["montage_classification"], "CONTIGUOUS_SOURCE_EXTRACT")
+        self.assertEqual(report["structural_montage_score"], 0.0)
+
+    def test_dominant_run_with_random_cut_is_not_a_strong_montage(self):
+        report = montage_source_metrics([
+            {"source_scene_id": "scene-a", "event_id": "event-a", "start": 0.0, "end": 95.0},
+            {"source_scene_id": "scene-b", "event_id": "event-b", "start": 200.0, "end": 205.0},
+        ])
+        self.assertEqual(report["montage_classification"], "DOMINANT_CONTIGUOUS_EXTRACT")
+        self.assertEqual(report["meaningful_editorial_cut_count"], 1)
+        self.assertLess(report["structural_montage_score"], 50.0)
+
     def test_contiguous_source_is_not_montage_even_with_distinct_events(self):
         catalog = build_catalog([moment("a", 10., 25.), moment("b", 25., 40.),
                                  moment("c", 40.5, 55.), moment("d", 200., 215.)],

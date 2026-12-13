@@ -11,7 +11,7 @@ import math
 import re
 from collections import Counter, defaultdict
 
-VERSION = "story-arc-intelligence-v1"
+VERSION = "story-arc-intelligence-v2"
 RELATIONS = frozenset({"setup_payoff", "cause_effect", "callback", "contrast",
                        "character_development", "escalation", "revelation", "reaction"})
 ARC_TYPES = frozenset({"character_arc", "comedy_arc", "emotional_arc", "contrast_arc",
@@ -42,7 +42,10 @@ def _digest(value):
 def _interval(row):
     if not isinstance(row, dict):
         return None
-    a, b = _number(row.get("start")), _number(row.get("end"))
+    a = next((_number(row.get(key)) for key in ("start", "source_in", "source_start")
+              if _number(row.get(key)) is not None), None)
+    b = next((_number(row.get(key)) for key in ("end", "source_out", "source_end")
+              if _number(row.get(key)) is not None), None)
     return (a, b) if a is not None and b is not None and 0 <= a < b else None
 
 
@@ -54,6 +57,35 @@ def _overlaps(a, b):
 # evidence of a separate editorial cut. This is a minimum structural check,
 # not a substitute for semantic review or proof of a distinct film scene.
 MONTAGE_MIN_SOURCE_GAP = 3.0
+MONTAGE_DOMINANT_RUN_RATIO = 0.85
+
+
+def _distinct_values(rows, keys):
+    values = set()
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        for key in keys:
+            value = row.get(key)
+            if isinstance(value, str) and value.strip():
+                values.add(value.strip())
+                break
+    return values
+
+
+def _coherence_status(rows):
+    values = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        value = row.get("cross_scene_coherence")
+        if isinstance(value, bool):
+            values.append("PASS" if value else "FAIL")
+        elif isinstance(value, str) and value.strip():
+            values.append(value.strip().upper())
+    if not values:
+        return "NOT_MEASURED"
+    return "PASS" if all(value in {"PASS", "CONFIRMED", "MEASURED"} for value in values) else "BLOCKED"
 
 
 def montage_source_metrics(rows):
@@ -62,9 +94,15 @@ def montage_source_metrics(rows):
     Merge overlap and short omissions before calculating contiguous runs.
     This detects scene extracts, not narrative coherence.
     """
+    if not isinstance(rows, list):
+        return {"status": "NOT_MEASURED", "has_editorial_source_cut": False,
+                "invalid_interval_count": 1}
     intervals = [_interval(row) for row in rows]
     if not intervals or any(value is None for value in intervals):
-        return {"status": "NOT_MEASURED", "has_editorial_source_cut": False}
+        return {"status": "NOT_MEASURED", "has_editorial_source_cut": False,
+                "source_interval_count": len([value for value in intervals if value is not None]),
+                "invalid_interval_count": sum(value is None for value in intervals)}
+    ordered_rows = [row for _interval_value, row in sorted(zip(intervals, rows), key=lambda item: item[0])]
     intervals.sort()
     runs = [list(intervals[0])]
     gaps = []
@@ -76,12 +114,57 @@ def montage_source_metrics(rows):
         else:
             runs[-1][1] = max(runs[-1][1], end)
     durations = [end - start for start, end in runs]
-    return {"status": "MEASURED", "has_editorial_source_cut": bool(gaps),
-            "source_interval_count": len(intervals), "source_run_count": len(runs),
-            "source_span_seconds": round(runs[-1][1] - runs[0][0], 6),
-            "largest_source_gap_seconds": round(max(gaps, default=0.0), 6),
-            "largest_contiguous_source_run_ratio": round(max(durations) / sum(durations), 6),
-            "gap_threshold_seconds": MONTAGE_MIN_SOURCE_GAP}
+    selected_duration = sum(durations)
+    source_span = runs[-1][1] - runs[0][0]
+    dominant_ratio = max(durations) / selected_duration
+    meaningful_cuts = len(gaps)
+    scene_ids = _distinct_values(ordered_rows, ("source_scene_id", "scene_id"))
+    event_ids = _distinct_values(ordered_rows, ("semantic_event_id", "event_id", "_semantic_event_id"))
+    shot_ids = _distinct_values(ordered_rows, ("source_shot_id", "source_id", "shot_id"))
+    beat_values = _distinct_values(ordered_rows, ("narrative_role", "visual_role", "phase", "beat"))
+    payoff_values = {value.lower() for value in beat_values}
+    payoff_presence = ("PASS" if payoff_values.intersection({"payoff", "resolution", "ending", "climax"})
+                       else "NOT_MEASURED")
+    coherence = _coherence_status(ordered_rows)
+    score_components = [
+        (min(1.0, meaningful_cuts / 2.0), 0.35),
+        (max(0.0, 1.0 - dominant_ratio), 0.45),
+    ]
+    if event_ids:
+        score_components.append((min(1.0, max(0, len(event_ids) - 1) / 2.0), 0.20))
+    score_weight = sum(weight for _value, weight in score_components)
+    structural_score = (0.0 if len(runs) == 1 else
+                        round(100.0 * sum(value * weight for value, weight in score_components) / score_weight, 2))
+    if len(runs) == 1:
+        classification = "CONTIGUOUS_SOURCE_EXTRACT"
+    elif dominant_ratio >= MONTAGE_DOMINANT_RUN_RATIO:
+        classification = "DOMINANT_CONTIGUOUS_EXTRACT"
+    else:
+        classification = "MULTI_RUN_MONTAGE"
+    return {
+        "status": "MEASURED", "has_editorial_source_cut": bool(gaps),
+        "source_interval_count": len(intervals), "source_run_count": len(runs),
+        "source_time_span_seconds": round(source_span, 6),
+        "source_span_seconds": round(source_span, 6),
+        "selected_source_duration_seconds": round(selected_duration, 6),
+        "largest_source_gap_seconds": round(max(gaps, default=0.0), 6),
+        "meaningful_editorial_cut_count": meaningful_cuts,
+        "largest_contiguous_source_run_ratio": round(dominant_ratio, 6),
+        "single_scene_dominance": round(dominant_ratio, 6),
+        "unique_source_scenes": len(scene_ids) if scene_ids else None,
+        "source_scene_identity_status": "MEASURED" if scene_ids else "NOT_MEASURED",
+        "unique_source_shots": len(shot_ids) if shot_ids else None,
+        "unique_semantic_events": len(event_ids) if event_ids else 0,
+        "narrative_beats_covered": len(beat_values),
+        "narrative_beat_values": sorted(beat_values),
+        "cross_scene_coherence": coherence,
+        "payoff_presence": payoff_presence,
+        "montage_classification": classification,
+        "structural_montage_score": structural_score,
+        "score_scope": "source_interval_structure_only_not_artistic_acceptance",
+        "gap_threshold_seconds": MONTAGE_MIN_SOURCE_GAP,
+        "gap_threshold_policy": "gaps_at_or_below_threshold_merge; only larger gaps count as editorial cuts",
+    }
 
 
 def has_editorial_source_cut(rows):

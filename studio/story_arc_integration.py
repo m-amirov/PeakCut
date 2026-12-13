@@ -1065,7 +1065,7 @@ def candidate_to_story_inputs(graph: dict, arc_row: dict, events: list[dict],
         return None
     story_events.sort(key=lambda row: (float(row.get("start") or 0), str(row.get("id") or "")))
     units = [row for event in story_events for row in event.get("_story_units") or []]
-    report = {"status": "PASS", "method": "story_arc_intelligence_v1.1_hierarchical_expansion",
+    report = {"status": "PASS", "method": "story_arc_intelligence_v2_hierarchical_expansion",
               "story_first": True, "arc_id": arc_row.get("arc_id"),
               "arc_type": str(arc_row.get("arc_type") or ""),
               "event_ids": [str(row.get("id")) for row in story_events],

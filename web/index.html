@@ -2477,6 +2477,12 @@ const RU = {
   "cinematic.stage_alternative_moment": "Поиск альтернативного момента",
   "cinematic.stage_prepare_render": "Подготовка к рендеру",
   "cinematic.stage_rendering": "Рендеринг",
+  "cinematic.stage_audio_prepare": "Подготовка аудио для балансировки",
+  "cinematic.stage_balancing_music": "Балансировка музыки",
+  "cinematic.stage_signature": "Генерация Signature V4.3",
+  "cinematic.stage_mux": "Mux аудио без перекодирования видео",
+  "cinematic.stage_quality_gate": "Проверка качества",
+  "cinematic.frames": "кадры",
   "cinematic.stage_plan_validation": "Проверка монтажного плана",
   "cinematic.stage_search_limit": "Поиск остановлен по лимиту",
   "cinematic.stage_interrupted": "Прервано после остановки процесса",
@@ -3941,6 +3947,11 @@ function ceStageLabel(value) {
   if (/simplifying the edit plan/i.test(raw)) return tr("cinematic.stage_simplify_plan", "Simplifying the edit plan");
   if (/searching an alternative story moment/i.test(raw)) return tr("cinematic.stage_alternative_moment", "Searching an alternative story moment");
   if (/preparing (to )?render/i.test(raw)) return tr("cinematic.stage_prepare_render", "Preparing to render");
+  if (/preparing audio for rebalance/i.test(raw)) return tr("cinematic.stage_audio_prepare", "Preparing audio for rebalance");
+  if (/balancing music/i.test(raw)) return tr("cinematic.stage_balancing_music", "Balancing music");
+  if (/generating signature/i.test(raw)) return tr("cinematic.stage_signature", "Generating Signature V4.3");
+  if (/muxing rebalanced audio/i.test(raw)) return tr("cinematic.stage_mux", "Muxing rebalanced audio");
+  if (/^quality gate/i.test(raw)) return tr("cinematic.stage_quality_gate", "Quality Gate");
   if (/rendering( rebuilt)? mp4/i.test(raw)) return tr("cinematic.stage_rendering", "Rendering");
   if (/validating semantic plan/i.test(raw)) return tr("cinematic.stage_plan_validation", "Validating semantic plan");
   if (/search limit reached/i.test(raw)) return tr("cinematic.stage_search_limit", "Search limit reached");
@@ -3984,6 +3995,9 @@ function ceDurationSummary(j) {
 function ceJobHtml(j) {
   const done = j.status === "done", running = ["queued", "running"].includes(j.status), failed = ["error", "failed", "interrupted"].includes(j.status), pct = Math.round((j.progress || 0) * 100);
   const files = j.files || {};
+  const renderProgress = j.render_progress || {};
+  const renderHeartbeat = running && renderProgress.frame != null && renderProgress.total_frames
+    ? `<br>${Number(renderProgress.frame).toLocaleString()} / ${Number(renderProgress.total_frames).toLocaleString()} ${tr("cinematic.frames", "frames")}` : "";
   const selected = j.selected_music || {}, segment = selected.segment || {};
   const stage = j.status === "music_required" ? tr("cinematic.music_required", "Music required: choose a confirmed Library track or Upload music. Original Audio is available only when explicitly selected.")
     : j.status === "cancelled" ? tr("cinematic.cancelled", "Cancelled") : j.status === "done" ? tr("cinematic.ready", "Ready") : ceStageLabel(j.stage || j.status);
@@ -4011,7 +4025,7 @@ function ceJobHtml(j) {
   const ranking = done ? j.viral_batch_ranking : null;
   const viralRanking = ranking?.rows?.length > 1 ? `<details class="cin-note"><summary>${ceText("Рейтинг готовых клипов", "Completed clips ranking")} (${esc(ranking.completed_count)}/${esc(ranking.requested_count)})</summary>${ranking.rows.map(row => `<p>${esc(row.rank)}. ${ceText("Клип", "Clip")} ${Number(row.batch_index || 0) + 1} · ${Number.isFinite(row.score) ? Number(row.score).toFixed(1) + "/100" : ceText("нет оценки", "unscored")}</p>`).join("")}</details>` : "";
   const shownProgress = failed ? tr("cinematic.not_available", "not available") : `${pct}%`;
-  return `<article class="cin-job"><div>${done && files.video ? `<video controls preload="metadata" src="${esc(files.video)}"></video>` : draftAvailable ? `<video controls preload="metadata" src="${esc(files.draft)}"></video>` : `<div class="empty" style="min-height:220px;display:grid;place-items:center">${esc(stage)}</div>`}</div><div><h3>${esc(j.source?.name || tr("cinematic.edit_fallback", "Cinematic edit"))}</h3><p class="cin-note">${esc(stage)} · ${shownProgress}${j.selection_reason ? `<br>${esc(ceMessage(j.selection_reason))}` : ""}</p>${batchLine}${viralLine}${viralCandidate}${viralRanking}${budgetLine}${concept}${musicLine}${ceDurationSummary(j)}${audioPreview}${publicationPanel}${localPlan}${failureDetails}${draftNote}${running ? `<div class="bar"><i style="width:${pct}%"></i></div><button type="button" class="btn sm danger" data-ce="cancel" data-id="${esc(j.id)}">${tr("common.cancel", "Cancel")}</button>` : ""}${failed ? `<p class="bad">${esc(j.error || stage || tr("status.stopped", "The edit stopped."))}</p>` : ""}${j.warnings?.length ? `<p class="cin-note">${j.warnings.map(x => esc(ceMessage(x))).join("<br>")}</p>` : ""}<div class="cin-actions">${done && files.video ? `<a class="btn sm primary" href="${esc(files.video)}?download=1">${tr("cinematic.download", "Download MP4")}</a>` : ""}${draftDownload}${diagnosticLinks}${rebuild}${renderAgain}${budgetEdit}${remove}</div></div></article>`;
+  return `<article class="cin-job"><div>${done && files.video ? `<video controls preload="metadata" src="${esc(files.video)}"></video>` : draftAvailable ? `<video controls preload="metadata" src="${esc(files.draft)}"></video>` : `<div class="empty" style="min-height:220px;display:grid;place-items:center">${esc(stage)}</div>`}</div><div><h3>${esc(j.source?.name || tr("cinematic.edit_fallback", "Cinematic edit"))}</h3><p class="cin-note">${esc(stage)} · ${shownProgress}${renderHeartbeat}${j.selection_reason ? `<br>${esc(ceMessage(j.selection_reason))}` : ""}</p>${batchLine}${viralLine}${viralCandidate}${viralRanking}${budgetLine}${concept}${musicLine}${ceDurationSummary(j)}${audioPreview}${publicationPanel}${localPlan}${failureDetails}${draftNote}${running ? `<div class="bar"><i style="width:${pct}%"></i></div><button type="button" class="btn sm danger" data-ce="cancel" data-id="${esc(j.id)}">${tr("common.cancel", "Cancel")}</button>` : ""}${failed ? `<p class="bad">${esc(j.error || stage || tr("status.stopped", "The edit stopped."))}</p>` : ""}${j.warnings?.length ? `<p class="cin-note">${j.warnings.map(x => esc(ceMessage(x))).join("<br>")}</p>` : ""}<div class="cin-actions">${done && files.video ? `<a class="btn sm primary" href="${esc(files.video)}?download=1">${tr("cinematic.download", "Download MP4")}</a>` : ""}${draftDownload}${diagnosticLinks}${rebuild}${renderAgain}${budgetEdit}${remove}</div></div></article>`;
 }
 function ceJobsConnectionError(message) {
   const node = $("#ce_jobs_error"); if (!node) return;

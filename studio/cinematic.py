@@ -448,6 +448,10 @@ class Cancelled(RuntimeError):
     pass
 
 
+class FFmpegWatchdogTimeout(RuntimeError):
+    """FFmpeg stopped producing observable activity for the bounded watchdog."""
+
+
 class MusicRequired(RuntimeError):
     """The requested Auto edit cannot start without a confirmed music track."""
 
@@ -10336,24 +10340,135 @@ def _prepare_stage6e_narrative_candidates(words: list[dict], scenes: list[dict],
     return report
 
 
-def _ffmpeg_cancel(cmd: list[str], cancel=None):
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", creationflags=_NO_WINDOW)
-    while proc.poll() is None:
-        if cancel and cancel():
-            proc.terminate()
+def _ffmpeg_watchdog_seconds(expected_duration: float | None = None) -> float:
+    """Use a generous, duration-aware stall budget while requiring progress output."""
+    try:
+        duration = float(expected_duration or 0)
+    except (TypeError, ValueError):
+        duration = 0.0
+    if not math.isfinite(duration) or duration <= 0:
+        return 300.0
+    return max(300.0, min(1800.0, duration * 15.0 + 120.0))
+
+
+def _stop_ffmpeg_process(proc: subprocess.Popen, timeout: float = 5.0) -> None:
+    """Terminate a child and escalate only when it does not exit promptly."""
+    if proc.poll() is not None:
+        return
+    proc.terminate()
+    try:
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            pass
+
+
+def _ffmpeg_cancel(cmd: list[str], cancel=None, progress=None, stage: str = "FFmpeg",
+                   expected_duration: float | None = None, watchdog_seconds: float | None = None):
+    """Run FFmpeg while draining both pipes and observing real activity.
+
+    FFmpeg's progress protocol is enabled only for callers that provide a
+    progress callback.  stderr is always drained in a background thread so a
+    verbose encoder cannot block the worker before ``wait`` is reached.
+    """
+    run_cmd = list(cmd)
+    if progress and "-progress" not in run_cmd:
+        run_cmd = [*run_cmd[:-1], "-progress", "pipe:1", run_cmd[-1]]
+    watchdog = float(watchdog_seconds if watchdog_seconds is not None else
+                     _ffmpeg_watchdog_seconds(expected_duration))
+    started = time.monotonic()
+    last_activity = [started]
+    progress_state = {"frame": None, "out_time_seconds": None, "fraction": 0.0}
+    stderr_lines: list[str] = []
+    stream_lock = threading.Lock()
+    proc = subprocess.Popen(run_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, encoding="utf-8", errors="replace", bufsize=1,
+                            creationflags=_NO_WINDOW)
+
+    def consume(stream, kind: str):
+        try:
+            for line in iter(stream.readline, ""):
+                now = time.monotonic()
+                with stream_lock:
+                    last_activity[0] = now
+                    if kind == "stderr" and line.strip():
+                        stderr_lines.append(line.rstrip())
+                        del stderr_lines[:-200]
+                if kind != "stdout" or not progress:
+                    continue
+                key, _, value = line.partition("=")
+                key, value = key.strip(), value.strip()
+                if key == "frame":
+                    try:
+                        progress_state["frame"] = int(value)
+                    except ValueError:
+                        pass
+                elif key in {"out_time_ms", "out_time_us"}:
+                    try:
+                        divisor = 1_000_000.0
+                        progress_state["out_time_seconds"] = float(value) / divisor
+                        if expected_duration:
+                            progress_state["fraction"] = max(
+                                0.0, min(1.0, progress_state["out_time_seconds"] / float(expected_duration)))
+                    except (TypeError, ValueError):
+                        pass
+                elif key == "progress" and value == "end":
+                    progress_state["fraction"] = 1.0
+                if key in {"frame", "out_time_ms", "out_time_us", "progress"}:
+                    try:
+                        progress({"stage": stage, "phase": stage, "fraction": progress_state["fraction"],
+                                  "frame": progress_state["frame"],
+                                  "out_time_seconds": progress_state["out_time_seconds"],
+                                  "status": value if key == "progress" else "running"})
+                    except Exception:
+                        # Progress reporting must never change FFmpeg outcome.
+                        pass
+        finally:
             try:
-                proc.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-            raise Cancelled()
-        time.sleep(0.15)
-    stderr = proc.stderr.read()[-3000:]
-    if proc.stdout:
-        proc.stdout.close()
-    if proc.stderr:
-        proc.stderr.close()
-    if proc.returncode:
-        raise RuntimeError(f"FFmpeg render failed: {stderr[-1200:]}")
+                stream.close()
+            except Exception:
+                pass
+
+    readers = [threading.Thread(target=consume, args=(proc.stdout, "stdout"), daemon=True),
+               threading.Thread(target=consume, args=(proc.stderr, "stderr"), daemon=True)]
+    for reader in readers:
+        reader.start()
+    if progress:
+        try:
+            progress({"stage": stage, "phase": stage, "fraction": 0.0, "status": "starting"})
+        except Exception:
+            pass
+    try:
+        while proc.poll() is None:
+            if cancel and cancel():
+                _stop_ffmpeg_process(proc)
+                raise Cancelled()
+            if time.monotonic() - last_activity[0] > watchdog:
+                _stop_ffmpeg_process(proc)
+                raise FFmpegWatchdogTimeout(
+                    f"FFmpeg watchdog expired during {stage}; no pipe/progress activity for {watchdog:.1f}s.")
+            time.sleep(0.15)
+        code = proc.wait()
+        for reader in readers:
+            reader.join(timeout=5)
+        stderr = "\n".join(stderr_lines)
+        if progress:
+            try:
+                progress({"stage": stage, "phase": stage, "fraction": 1.0,
+                          "frame": progress_state["frame"],
+                          "out_time_seconds": progress_state["out_time_seconds"], "status": "complete"})
+            except Exception:
+                pass
+        if code:
+            raise RuntimeError(f"FFmpeg render failed during {stage}: {stderr[-1200:]}")
+    finally:
+        if proc.poll() is None:
+            _stop_ffmpeg_process(proc)
+        for reader in readers:
+            reader.join(timeout=1)
 
 
 def _ffmpeg_supports_filter_complex_script() -> bool:
@@ -11090,7 +11205,7 @@ def _filter_dialogue_after_final_asr(plan: dict, options: dict, verification: di
     return False
 
 
-def _render_dialogue_component(source: Path, plan: dict, options: dict, output: Path, cancel=None):
+def _render_dialogue_component(source: Path, plan: dict, options: dict, output: Path, cancel=None, progress=None):
     """Render the retained dialogue path independently for auditable comparison."""
     source_info = _probe(source)
     audio_ordinal = int((_selected_audio_stream(source_info, options) or {}).get("audio_ordinal") or 0)
@@ -11150,14 +11265,16 @@ def _render_dialogue_component(source: Path, plan: dict, options: dict, output: 
     filters.append(f"[{current}]{final_audio}[stem_out]")
     cmd += ["-filter_complex", ";".join(filters), "-map", "[stem_out]", "-t", f"{float(plan.get('total_duration') or 0):.3f}",
             "-c:a", "pcm_s16le", str(output)]
-    _ffmpeg_cancel(cmd, cancel=cancel)
+    _ffmpeg_cancel(cmd, cancel=cancel, progress=progress, stage="Rendering dialogue audio",
+                   expected_duration=float(plan.get("total_duration") or 0))
 
 
-def _render_music_component(music_path: Path, plan: dict, options: dict, output: Path, cancel=None):
+def _render_music_component(music_path: Path, plan: dict, options: dict, output: Path, cancel=None, progress=None):
     cmd = ["ffmpeg", "-y", "-v", "error", "-ss", f"{float(plan.get('music_offset') or 0):.3f}", "-i", str(music_path),
            "-filter_complex", _music_filter(plan, options, 0, float(plan.get("total_duration") or 0)),
            "-map", "[music]", "-t", f"{float(plan.get('total_duration') or 0):.3f}", "-c:a", "pcm_s16le", str(output)]
-    _ffmpeg_cancel(cmd, cancel=cancel)
+    _ffmpeg_cancel(cmd, cancel=cancel, progress=progress, stage="Balancing music",
+                   expected_duration=float(plan.get("total_duration") or 0))
 
 
 def _source_has_cinematic_bars(image) -> bool:
@@ -12191,7 +12308,7 @@ def _prepare_executable_editorial_video(source, plan, options, source_info, fram
 
 
 def _render_signature_v4_layer(base: Path, output: Path, plan: dict, timeline: Path,
-                               cancel=None) -> dict:
+                               cancel=None, progress=None) -> dict:
     """Stream the V4 transparent layer into FFmpeg without PNG intermediates."""
     data = _json_read(timeline, {})
     if not isinstance(data, dict):
@@ -12213,10 +12330,10 @@ def _render_signature_v4_layer(base: Path, output: Path, plan: dict, timeline: P
                "-thread_queue_size", "2", "-f", "rawvideo", "-pix_fmt", "rgba",
                "-s", "1080x1920", "-r", str(FPS), "-i", "-",
                "-filter_complex", "[0:v][1:v]overlay=shortest=1:format=auto[v]",
-               "-map", "[v]", "-map", "0:a?", "-frames:v", str(frame_count),
-               "-c:v", "libx264", "-preset", "medium", "-crf", "19",
-               "-pix_fmt", "yuv420p", "-r", str(FPS), "-fps_mode", "cfr",
-               "-c:a", "copy", "-movflags", "+faststart", str(output)]
+                "-map", "[v]", "-map", "0:a?", "-frames:v", str(frame_count),
+                "-c:v", "libx264", "-preset", "medium", "-crf", "19",
+                "-pix_fmt", "yuv420p", "-r", str(FPS), "-fps_mode", "cfr",
+                "-c:a", "copy", "-movflags", "+faststart", "-progress", "pipe:1", str(output)]
 
     def _rss_bytes(pid: int) -> int:
         """Read working-set bytes without adding a metrics-only dependency."""
@@ -12249,31 +12366,127 @@ def _render_signature_v4_layer(base: Path, output: Path, plan: dict, timeline: P
             return 0
 
     started = time.monotonic()
-    process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
-                               stderr=subprocess.PIPE, creationflags=_NO_WINDOW)
+    process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE, text=False, creationflags=_NO_WINDOW)
     peak_parent_rss = 0
     peak_ffmpeg_rss = 0
+    last_activity = [started]
+    stderr_lines: list[str] = []
+    progress_state = {"frame": 0, "fraction": 0.0, "out_time_seconds": None}
+    writer_error: list[BaseException] = []
+    stream_lock = threading.Lock()
+
+    def consume(stream, kind: str):
+        try:
+            for raw in iter(stream.readline, b""):
+                with stream_lock:
+                    last_activity[0] = time.monotonic()
+                if kind == "stderr":
+                    line = raw.decode("utf-8", "replace").rstrip()
+                    if line:
+                        stderr_lines.append(line)
+                        del stderr_lines[:-200]
+                    continue
+                line = raw.decode("utf-8", "replace")
+                key, _, value = line.partition("=")
+                if key == "frame":
+                    try:
+                        progress_state["frame"] = int(value.strip())
+                    except ValueError:
+                        pass
+                elif key in {"out_time_ms", "out_time_us"}:
+                    try:
+                        progress_state["out_time_seconds"] = float(value.strip()) / 1_000_000.0
+                    except ValueError:
+                        pass
+                elif key == "progress" and value.strip() == "end":
+                    progress_state["fraction"] = 1.0
+                if progress and key in {"frame", "out_time_ms", "out_time_us", "progress"}:
+                    if key == "frame":
+                        progress_state["fraction"] = max(
+                            0.0, min(1.0, progress_state["frame"] / max(1, frame_count)))
+                    try:
+                        progress({"stage": "Generating Signature V4.3", "phase": "signature_v4",
+                                  "fraction": progress_state["fraction"],
+                                  "frame": progress_state["frame"], "total_frames": frame_count,
+                                  "out_time_seconds": progress_state["out_time_seconds"],
+                                  "status": value.strip() if key == "progress" else "running"})
+                    except Exception:
+                        pass
+        finally:
+            try:
+                stream.close()
+            except Exception:
+                pass
+
+    def feed_frames():
+        try:
+            for frame_index in range(frame_count):
+                if cancel and cancel():
+                    raise Cancelled()
+                process.stdin.write(renderer.frame_bytes(frame_index / FPS))
+                with stream_lock:
+                    last_activity[0] = time.monotonic()
+                if progress and frame_index % 4 == 0:
+                    try:
+                        progress({"stage": "Generating Signature V4.3", "phase": "signature_v4",
+                                  "fraction": frame_index / max(1, frame_count), "frame": frame_index,
+                                  "total_frames": frame_count, "status": "feeding"})
+                    except Exception:
+                        pass
+            process.stdin.close()
+        except BaseException as exc:  # noqa: BLE001 - surfaced by the monitor thread
+            writer_error.append(exc)
+            try:
+                process.stdin.close()
+            except Exception:
+                pass
+
+    readers = [threading.Thread(target=consume, args=(process.stdout, "stdout"), daemon=True),
+               threading.Thread(target=consume, args=(process.stderr, "stderr"), daemon=True)]
+    writer = threading.Thread(target=feed_frames, daemon=True)
+    for reader in readers:
+        reader.start()
+    writer.start()
+    watchdog = _ffmpeg_watchdog_seconds(duration)
     try:
-        for frame_index in range(frame_count):
+        while writer.is_alive() or process.poll() is None:
             if cancel and cancel():
+                _stop_ffmpeg_process(process)
+                writer.join(timeout=5)
                 raise Cancelled()
-            process.stdin.write(renderer.frame_bytes(frame_index / FPS))
-            if frame_index % 4 == 0:
-                peak_parent_rss = max(peak_parent_rss, _rss_bytes(os.getpid()))
-                peak_ffmpeg_rss = max(peak_ffmpeg_rss, _rss_bytes(process.pid))
-        process.stdin.close()
-        stderr = process.stderr.read().decode("utf-8", errors="replace")
-        process.stderr.close()
-        code = process.wait(timeout=max(180, int(duration * 30) + 60))
+            if writer_error:
+                _stop_ffmpeg_process(process)
+                writer.join(timeout=5)
+                error = writer_error[0]
+                if isinstance(error, Cancelled):
+                    raise error
+                raise RuntimeError(f"Signature V4 frame pipe failed: {error}") from error
+            if time.monotonic() - last_activity[0] > watchdog:
+                _stop_ffmpeg_process(process)
+                writer.join(timeout=5)
+                raise FFmpegWatchdogTimeout(
+                    f"FFmpeg watchdog expired during Signature V4.3; no pipe/progress activity for {watchdog:.1f}s.")
+            peak_parent_rss = max(peak_parent_rss, _rss_bytes(os.getpid()))
+            peak_ffmpeg_rss = max(peak_ffmpeg_rss, _rss_bytes(process.pid))
+            time.sleep(0.1)
+        writer.join(timeout=5)
+        code = process.wait()
+        for reader in readers:
+            reader.join(timeout=5)
+        stderr = "\n".join(stderr_lines)
+        if writer_error:
+            error = writer_error[0]
+            if isinstance(error, Cancelled):
+                raise error
+            raise RuntimeError(f"Signature V4 frame pipe failed: {error}") from error
         if code:
             raise RuntimeError(f"Signature V4 FFmpeg layer failed ({code}): {stderr[-500:]}")
     except Exception:
-        if process.poll() is None:
-            process.kill()
-        try:
-            process.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            pass
+        _stop_ffmpeg_process(process, timeout=5)
+        writer.join(timeout=5)
+        for reader in readers:
+            reader.join(timeout=1)
         raise
     report = {
         "version": signature_captions_v4.VERSION,
@@ -12419,7 +12632,7 @@ def signature_preview() -> dict:
 
 
 def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict, output: Path,
-                captions_ass: Path | None = None, cancel=None) -> dict:
+                captions_ass: Path | None = None, cancel=None, progress=None) -> dict:
     errors = validate_plan(plan, float(plan.get("source_duration") or 0))
     if errors:
         raise ValueError("Invalid edit plan: " + " ".join(errors))
@@ -13194,9 +13407,13 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
     # The auditable stems are rendered locally below from the same source-bound
     # plan, so this split does not change the selected media or any AI state.
     began = time.monotonic()
+    if progress:
+        progress({"stage": "Rendering video", "phase": "rendering_video", "fraction": 0.0,
+                  "frame": 0, "total_frames": story_planned_frames, "status": "starting"})
     try:
         try:
-            _ffmpeg_cancel(cmd, cancel=cancel)
+            _ffmpeg_cancel(cmd, cancel=cancel, progress=progress, stage="Rendering video",
+                           expected_duration=planned_duration)
         except Cancelled:
             raise
         except RuntimeError as exc:
@@ -13222,7 +13439,8 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
             report["rows"] = effects_rows
             report["optional_visual_fallback"] = "SKIPPED_OPTIONAL_FILTER_ERROR"
             _json_write(report_path, report)
-            _ffmpeg_cancel(cmd, cancel=cancel)
+            _ffmpeg_cancel(cmd, cancel=cancel, progress=progress, stage="Rendering video",
+                           expected_duration=planned_duration)
         if original_audio_component_label:
             _render_dialogue_component(source, plan, {**options, "audio_mode": "original_audio",
                                                        "_raw_source_audio_component": True},
@@ -13241,7 +13459,7 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
             try:
                 if renderer is signature_captions_v4:
                     signature_v4_metrics = _render_signature_v4_layer(
-                        render_output, candidate, plan, caption_timeline_path, cancel=cancel)
+                        render_output, candidate, plan, caption_timeline_path, cancel=cancel, progress=progress)
                 else:
                     ass_file = str(captions_ass.resolve()).replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
                     fonts_dir = str(config.FONTS_DIR.resolve()).replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
@@ -13257,7 +13475,8 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
                     caption_cmd += cinematic_finishing.ffmpeg_metadata_args(options.get("export_metadata") or {},
                                                                               audio_language=options.get("audio_language") or options.get("caption_language") or "")
                     caption_cmd += ["-movflags", "+faststart", str(candidate)]
-                    _ffmpeg_cancel(caption_cmd, cancel=cancel)
+                    _ffmpeg_cancel(caption_cmd, cancel=cancel, progress=progress, stage="Rendering captions",
+                                   expected_duration=planned_duration)
             except Cancelled:
                 raise
             except RuntimeError as exc:
@@ -13271,9 +13490,10 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
                 original_caption_placement = None
                 if renderer is signature_captions_v4:
                     signature_v4_metrics = _render_signature_v4_layer(
-                        render_output, candidate, plan, caption_timeline_path, cancel=cancel)
+                        render_output, candidate, plan, caption_timeline_path, cancel=cancel, progress=progress)
                 else:
-                    _ffmpeg_cancel(caption_cmd, cancel=cancel)
+                    _ffmpeg_cancel(caption_cmd, cancel=cancel, progress=progress, stage="Rendering captions",
+                                   expected_duration=planned_duration)
         caption_comparison = _compare_caption_frames(candidate, render_output if render_output != candidate else None,
                                                       output.parent / "captions-timeline.json",
                                                       str((plan.get("captions") or {}).get("position") or options.get("caption_position") or "bottom"))
@@ -13286,9 +13506,10 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
             _json_write(caption_timeline_path, original_data)
             if _story_signature_renderer(plan, options) is signature_captions_v4:
                 signature_v4_metrics = _render_signature_v4_layer(
-                    render_output, candidate, plan, caption_timeline_path, cancel=cancel)
+                    render_output, candidate, plan, caption_timeline_path, cancel=cancel, progress=progress)
             else:
-                _ffmpeg_cancel(caption_cmd, cancel=cancel)
+                _ffmpeg_cancel(caption_cmd, cancel=cancel, progress=progress, stage="Rendering captions",
+                               expected_duration=planned_duration)
             caption_comparison = _compare_caption_frames(candidate, render_output, caption_timeline_path, "signature")
         _json_write(output.parent / "caption-pixel-comparison.json", caption_comparison)
         audio_stems = {"status": "NOT_APPLICABLE", "speech_component": None, "music_component": None}
@@ -13296,14 +13517,16 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
         if voice_component_label:
             stem_path = graph_speech_stem
             try:
-                _render_dialogue_component(source, plan, options, stem_path, cancel=cancel)
+                _render_dialogue_component(source, plan, options, stem_path, cancel=cancel,
+                                           progress=progress)
                 audio_stems["speech_component"] = {"file": stem_path.name, "graph": "same-final-filter-graph", **_audio_metrics(stem_path)}
             except Exception as exc:  # noqa: BLE001
                 stem_errors.append(f"speech_component: {str(exc)[:180]}")
         if music_component_label and music_path:
             stem_path = graph_music_stem
             try:
-                _render_music_component(music_path, plan, options, stem_path, cancel=cancel)
+                _render_music_component(music_path, plan, options, stem_path, cancel=cancel,
+                                        progress=progress)
                 audio_stems["music_component"] = {"file": stem_path.name, "graph": "same-final-filter-graph", **_audio_metrics(stem_path)}
             except Exception as exc:  # noqa: BLE001
                 stem_errors.append(f"music_component: {str(exc)[:180]}")
@@ -13817,6 +14040,12 @@ def public_job(job: dict) -> dict:
     source_meta = job.get("source") or {}
     out["source"] = {"name": source_meta.get("name", ""), "duration": source_meta.get("duration", 0),
                       "audio_streams": source_meta.get("audio_streams") or []}
+    render_progress = _json_read(_job_file(job, "render-progress.json"), {})
+    if isinstance(render_progress, dict) and render_progress:
+        out["render_progress"] = render_progress
+        if job.get("status") in {"queued", "running"}:
+            out["stage"] = render_progress.get("stage") or out.get("stage")
+            out["progress"] = render_progress.get("fraction")
     selected = dict(job.get("selected_music") or {})
     selected.pop("path", None)
     out["selected_music"] = selected
@@ -13952,6 +14181,8 @@ def public_job(job: dict) -> dict:
                               ("dialogue-component.wav", "dialogue_component"), ("original-audio-component.wav", "original_audio_component"),
                               ("music-component.wav", "music_component"), ("music-only-reference.wav", "music_only_reference"),
                               ("final-mix.wav", "final_mix"),
+                              ("audio-rebalance.json", "audio_rebalance"),
+                              ("render-progress.json", "render_progress"),
                               ("render-filter-graph.txt", "render_filter_graph"),
                               ("source-dialogue-excerpts.json", "source_dialogue_excerpts")):
         if public_name in {"publication_metadata", "publication_text", "publication_cover"} and job.get("status") != "done":
@@ -17643,6 +17874,200 @@ def _adaptive_music_balance_retry(job: dict, options: dict, gate: dict) -> dict 
     return job["speech_music_balance_retry"]
 
 
+def _render_progress_reporter(job: dict):
+    """Persist lightweight render heartbeat evidence without rewriting job.json."""
+    path = _job_file(job, "render-progress.json")
+    started = time.time()
+    last_write = [0.0]
+    latest = [{}]
+
+    def report(event: dict | None):
+        event = event if isinstance(event, dict) else {}
+        now = time.time()
+        status = str(event.get("status") or "running")
+        if status not in {"complete", "failed", "cancelled"} and now - last_write[0] < 0.5:
+            return
+        phase = str(event.get("phase") or event.get("stage") or "render")
+        stage = str(event.get("stage") or phase)
+        fraction = max(0.0, min(1.0, float(event.get("fraction") or 0.0)))
+        payload = {
+            "version": "peakcut-render-progress-1", "status": status, "stage": stage,
+            "phase": phase, "fraction": round(fraction, 4),
+            "frame": event.get("frame"), "total_frames": event.get("total_frames"),
+            "out_time_seconds": event.get("out_time_seconds"),
+            "heartbeat_at": now, "elapsed_seconds": round(max(0.0, now - started), 3),
+        }
+        if event.get("error"):
+            payload["error"] = str(event["error"])[:500]
+        latest[0] = payload
+        last_write[0] = now
+        _json_write(path, payload)
+
+    report({"stage": "Preparing render", "phase": "preparing_render", "fraction": 0.0, "status": "starting"})
+    return report
+
+
+def _preserve_rebalance_candidate(job: dict, candidate: Path) -> str:
+    """Keep the first usable candidate before an audio-only replacement is attempted."""
+    root = Path(job["dir"])
+    folder = root / "recovery-history" / ("audio-rebalance-" + uuid.uuid4().hex)
+    folder.mkdir(parents=True, exist_ok=False)
+    preserved = folder / "previous-candidate.mp4"
+    try:
+        os.link(candidate, preserved)
+        method = "hardlink"
+    except OSError:
+        shutil.copy2(candidate, preserved)
+        method = "copy"
+    _json_write(folder / "preservation.json", {
+        "version": "peakcut-audio-rebalance-preservation-1", "job_id": job.get("id"),
+        "source_candidate": candidate.name, "preserved_candidate": preserved.name,
+        "method": method, "reason": "first_render_before_audio_only_rebalance",
+        "created_at": _now(),
+    })
+    return str(preserved.relative_to(root)).replace("\\", "/")
+
+
+def _decoded_video_frame_digest(path: Path) -> dict:
+    """Hash FFmpeg's decoded frame checksums, independent of container/audio bytes."""
+    raw = media.run(["ffmpeg", "-v", "error", "-i", str(path), "-map", "0:v:0", "-an",
+                     "-f", "framemd5", "-"], timeout=600)
+    rows = [line.strip() for line in raw.splitlines()
+            if line.strip() and not line.lstrip().startswith("#")]
+    digest = hashlib.sha256("\n".join(rows).encode("utf-8")).hexdigest()
+    return {"status": "MEASURED", "sha256": digest, "decoded_frames": len(rows),
+            "method": "ffmpeg_framemd5_decoded_video_frames"}
+
+
+def _mux_rebalanced_audio(video: Path, speech_stem: Path, music_stem: Path, output: Path,
+                          duration: float, options: dict, cancel=None, progress=None,
+                          plan: dict | None = None) -> None:
+    """Mux a newly mixed AAC track while copying the already-rendered video stream."""
+    audio_format = "aresample=48000,aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo"
+    light_profile = light_uniquization.profile_for_plan(plan or {},
+                                                        force_mirror=options.get("mirror_video") is True)
+    graph = (f"[1:a]{audio_format}[voice];[2:a]{audio_format}[music];"
+             f"[music][voice]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0,"
+             f"{cinematic_contract.normalized_audio()},"
+             f"{light_uniquization.audio_filter(light_profile)}[aout]")
+    command = ["ffmpeg", "-y", "-v", "error", "-i", str(video), "-i", str(speech_stem),
+               "-i", str(music_stem), "-filter_complex", graph, "-map", "0:v:0", "-map", "[aout]",
+               "-t", f"{float(duration):.3f}", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-ac", "2"]
+    command += cinematic_finishing.ffmpeg_metadata_args(
+        options.get("export_metadata") or {},
+        audio_language=options.get("audio_language") or options.get("caption_language") or "")
+    command += ["-movflags", "+faststart", str(output)]
+    _ffmpeg_cancel(command, cancel=cancel, progress=progress, stage="Muxing rebalanced audio",
+                   expected_duration=duration)
+
+
+def _refresh_audio_metrics_after_rebalance(output: Path, speech_stem: Path, music_stem: Path,
+                                           plan: dict, options: dict, music_reference: Path | None) -> dict:
+    """Re-measure final audio evidence after replacing only the music gain."""
+    metrics_path = output.parent / "audio-metrics.json"
+    metrics = _json_read(metrics_path, {})
+    retained = plan.get("retained_dialogue_timeline") or {}
+    windows = (retained.get("immutable_speech_intervals") or retained.get("audio_windows") or
+               retained.get("windows") or [])
+    speech_windows = _audio_window_metrics(speech_stem, windows) if speech_stem.is_file() and windows else {"status": "NOT_APPLICABLE"}
+    music_windows = _audio_window_metrics(music_stem, windows) if music_stem.is_file() and windows else {"status": "NOT_APPLICABLE"}
+    balance = metrics.get("speech_music_balance") if isinstance(metrics, dict) else None
+    if music_stem.is_file() and speech_windows.get("status") == "MEASURED" and music_windows.get("status") == "MEASURED":
+        speech_db = speech_windows.get("speech_window_rms_dbfs")
+        music_db = music_windows.get("speech_window_rms_dbfs")
+        if speech_db is not None and music_db is not None:
+            difference = round(float(speech_db) - float(music_db), 3)
+            balance = {"status": "MEASURED", "active_speech_minus_music_db": difference,
+                       "target_db": [6, 10], "within_default_target": 6.0 <= difference <= 10.0,
+                       "method": "decoded component WAV stems over immutable retained-dialogue windows"}
+    final_mix = _audio_metrics(output)
+    final_mix["true_peak"] = _true_peak_metrics(output)
+    final_mix["loudness"] = _loudness_metrics(output)
+    language = str(options.get("audio_language") or options.get("caption_language") or "")
+    final_asr = _final_audio_asr(output, language) if options.get("audio_mode") in {
+        "dialogue_intro_music", "music_key_dialogue", "dialogue_music", "original_audio"} else {"status": "NOT_APPLICABLE"}
+    final_verification = _verify_final_audio_presence(
+        output, speech_stem, windows, final_asr.get("words") or [], music_reference)
+    final_mix_wav = output.parent / "final-mix.wav"
+    media.run(["ffmpeg", "-y", "-v", "error", "-i", str(output), "-vn", "-ac", "2", "-ar", "48000",
+               "-c:a", "pcm_s16le", str(final_mix_wav)], timeout=180)
+    if not isinstance(metrics, dict):
+        metrics = {}
+    stems = metrics.get("stems") if isinstance(metrics.get("stems"), dict) else {}
+    music_row = stems.get("music_component") if isinstance(stems.get("music_component"), dict) else {}
+    music_row.update({"file": music_stem.name, "graph": "audio_only_rebalance", **_audio_metrics(music_stem)})
+    stems["music_component"] = music_row
+    stems["status"] = "MEASURED"
+    metrics.update({"version": metrics.get("version") or "cinematic-audio-6f1", "stems": stems,
+                    "final_mix": final_mix, "final_mix_windows": _audio_window_metrics(output, windows),
+                    "speech_component_windows": speech_windows, "music_component_windows": music_windows,
+                    "speech_music_balance": balance, "final_audio_asr": final_asr,
+                    "final_audio_verification": final_verification,
+                    "audio_rebalance": {"status": "MEASURED", "video_stream": "COPIED"}})
+    _json_write(metrics_path, metrics)
+    return metrics
+
+
+def _audio_only_rebalance(job: dict, video: Path, music_path: Path, plan: dict, options: dict,
+                          output: Path, cancel=None, progress=None) -> dict:
+    """Reuse the rendered video and dialogue stem for a measured music-gain retry."""
+    root = output.parent
+    speech_stem = root / "dialogue-component.wav"
+    music_stem = root / "music-component.wav"
+    if not video.is_file() or not speech_stem.is_file() or not music_path.is_file():
+        raise RuntimeError("Audio-only rebalance requires the first candidate, dialogue stem and selected music.")
+    temporary_music = root / f"music-component.rebalance-{uuid.uuid4().hex}.wav"
+    previous_music = root / f"music-component.before-rebalance-{uuid.uuid4().hex}.wav"
+    preserved_path = _preserve_rebalance_candidate(job, video)
+    try:
+        if music_stem.is_file():
+            try:
+                os.link(music_stem, previous_music)
+            except OSError:
+                shutil.copy2(music_stem, previous_music)
+        if progress:
+            progress({"stage": "Preparing audio for rebalance", "phase": "preparing_audio",
+                      "fraction": 0.02, "status": "running"})
+        _render_music_component(music_path, plan, options, temporary_music, cancel=cancel, progress=progress)
+        if cancel and cancel():
+            raise Cancelled()
+        before = _decoded_video_frame_digest(video)
+        if progress:
+            progress({"stage": "Muxing rebalanced audio", "phase": "mux", "fraction": 0.55,
+                      "status": "running"})
+        _mux_rebalanced_audio(video, speech_stem, temporary_music, output, float(plan.get("total_duration") or 0),
+                              options, cancel=cancel, progress=progress, plan=plan)
+        after = _decoded_video_frame_digest(output)
+        identity = {"status": "PASS" if before.get("sha256") == after.get("sha256") else "FAIL",
+                    "before": before, "after": after, "video_stream": "COPIED",
+                    "decoded_video_frames_identical": before.get("sha256") == after.get("sha256")}
+        if identity["status"] != "PASS":
+            output.unlink(missing_ok=True)
+            raise RuntimeError("Audio-only rebalance changed decoded video frames.")
+        temporary_music.replace(music_stem)
+        metrics = _refresh_audio_metrics_after_rebalance(
+            output, speech_stem, music_stem, plan, options, root / "music-only-reference.wav")
+        report = {"version": "peakcut-audio-only-rebalance-1", "status": "PASS",
+                  "audio_only": True, "video_stream": "COPIED", "preserved_candidate": preserved_path,
+                  "video_frame_identity": identity, "new_paid_ai_calls": 0,
+                  "music_volume_db": options.get("music_volume_db"),
+                  "measured_balance": metrics.get("speech_music_balance")}
+        _json_write(root / "audio-rebalance.json", report)
+        if progress:
+            progress({"stage": "Muxing rebalanced audio", "phase": "mux", "fraction": 1.0,
+                      "status": "complete"})
+        return report
+    except Exception:
+        output.unlink(missing_ok=True)
+        if previous_music.is_file():
+            music_stem.unlink(missing_ok=True)
+            previous_music.replace(music_stem)
+        raise
+    finally:
+        temporary_music.unlink(missing_ok=True)
+        previous_music.unlink(missing_ok=True)
+
+
 def _editorial_v21_filter_graph_allowed(plan: dict, filter_graph: str, trace: dict | None) -> bool:
     """Allow only the V2.1 splice split emitted by the native adapter.
 
@@ -18375,6 +18800,16 @@ def _run_job(job: dict):
     def cancelled():
         return bool(job.get("cancel_requested"))
 
+    render_progress = _render_progress_reporter(job)
+
+    def render_terminal(status: str, stage: str | None = None, error: str | None = None):
+        try:
+            render_progress({"stage": stage or job.get("stage") or "Render",
+                             "phase": "terminal", "fraction": float(job.get("progress") or 0.0),
+                             "status": status, "error": error})
+        except Exception:
+            pass
+
     def planning_progress(phase, fraction, metrics):
         labels = {
             "variant_generation": "Generating semantic variants",
@@ -18597,7 +19032,8 @@ def _run_job(job: dict):
             _update(job, stage="Rendering rebuilt MP4", progress=0.68, warnings=warnings, selection_reason=reason)
             render_candidate = _job_file(job, f"result.candidate-{uuid.uuid4().hex}.mp4")
             metrics = render_plan(source, music_path, plan, options, render_candidate,
-                                  captions_ass=_job_file(job, "captions.ass"), cancel=cancelled)
+                                  captions_ass=_job_file(job, "captions.ass"), cancel=cancelled,
+                                  progress=render_progress)
         elif job.get("repeat") and saved_plan_path.is_file() and saved_plan_compatible:
             _update(job, status="running", stage="Rendering saved edit plan", progress=0.55)
             plan = saved_plan
@@ -18640,7 +19076,8 @@ def _run_job(job: dict):
             _ensure_renderable_plan(plan, source_info["duration"], music_path)
             render_candidate = _job_file(job, f"result.candidate-{uuid.uuid4().hex}.mp4")
             metrics = render_plan(source, music_path, plan, options, render_candidate,
-                                  captions_ass=_job_file(job, "captions.ass"), cancel=cancelled)
+                                  captions_ass=_job_file(job, "captions.ass"), cancel=cancelled,
+                                  progress=render_progress)
         else:
             if job.get("repeat") and saved_plan_path.is_file() and not saved_plan_compatible:
                 _update(job, status="running", stage="Rebuilding outdated edit plan", progress=0.18,
@@ -18957,7 +19394,8 @@ def _run_job(job: dict):
             _update(job, stage="Rendering MP4", progress=0.68)
             render_candidate = _job_file(job, f"result.candidate-{uuid.uuid4().hex}.mp4")
             metrics = render_plan(source, Path(music["path"]) if music else None, plan, options, render_candidate,
-                                  captions_ass=_job_file(job, "captions.ass"), cancel=cancelled)
+                                  captions_ass=_job_file(job, "captions.ass"), cancel=cancelled,
+                                  progress=render_progress)
         _update(job, stage="Verifying decoded crop and foreground pixels", progress=0.84)
         gate = quality_gate(plan, render_candidate, _job_file(job, "captions-timeline.json"),
                             _job_file(job, "captions.ass"), options)
@@ -18966,15 +19404,25 @@ def _run_job(job: dict):
                                                         "quality_gate": gate})
         balance_retry = _adaptive_music_balance_retry(job, options, gate)
         if balance_retry:
-            render_candidate.unlink(missing_ok=True)
-            _update(job, stage="Rebalancing measured dialogue/music mix", progress=0.78)
-            render_candidate = _job_file(job, f"result.candidate-{uuid.uuid4().hex}.mp4")
-            metrics = render_plan(source, Path(music["path"]) if music else None, plan, options, render_candidate,
-                                  captions_ass=_job_file(job, "captions.ass"), cancel=cancelled)
-            _update(job, stage="Verifying decoded crop and foreground pixels", progress=0.84)
+            _update(job, stage="Preparing audio for rebalance", progress=0.78)
+            first_candidate = render_candidate
+            rebalanced_candidate = _job_file(job, f"result.candidate-{uuid.uuid4().hex}.mp4")
+            try:
+                rebalance = _audio_only_rebalance(
+                    job, first_candidate, music_path, plan, options, rebalanced_candidate,
+                    cancel=cancelled, progress=render_progress)
+                render_candidate = rebalanced_candidate
+                balance_retry.update({"status": "PASS", "mode": "audio_only", "report": rebalance})
+                metrics = {**metrics, "audio_only_rebalance": rebalance}
+            except Exception:
+                balance_retry.update({"status": "FAILED_AUDIO_ONLY_REBALANCE", "mode": "audio_only"})
+                _json_write(_job_file(job, "speech-music-balance-retry.json"), balance_retry)
+                raise
+            _update(job, stage="Quality Gate", progress=0.92)
             gate = quality_gate(plan, render_candidate, _job_file(job, "captions-timeline.json"),
                                 _job_file(job, "captions.ass"), options)
-            balance_retry["status"] = "PASS" if gate.get("technical_status") == "PASS" else "FAILED_QUALITY_GATE"
+            if gate.get("technical_status") != "PASS":
+                balance_retry["status"] = "FAILED_QUALITY_GATE"
             _json_write(_job_file(job, "speech-music-balance-retry.json"), balance_retry)
             _json_write(_job_file(job, "quality-gate.json"), gate)
             _json_write(_job_file(job, "metrics.json"), {**metrics, "ai_usage": _json_read(_job_file(job, "ai-scene-selection.json"), {"status": "not_requested"}),
@@ -18989,6 +19437,7 @@ def _run_job(job: dict):
                                                          "quality_gate": gate, "draft": draft})
             _update(job, status="error", stage="Quality gate failed", progress=0.95, error=message,
                     repeat=False, finished_at=_now())
+            render_terminal("failed", "Quality Gate", message)
             if not draft:
                 render_candidate.unlink(missing_ok=True)
             render_candidate = None
@@ -19005,11 +19454,13 @@ def _run_job(job: dict):
         # recovery-history; leaving it beside a successful result makes the
         # persisted job look terminally failed to artifact readers.
         _job_file(job, "error.json").unlink(missing_ok=True)
+        render_progress({"stage": "Quality Gate", "phase": "quality_gate", "fraction": 1.0, "status": "complete"})
         _update(job, status="done", stage="Ready", progress=1.0, error="", repeat=False, finished_at=_now())
         _storage_cleanup(job, "success")
     except cinematic_stage6d.SearchCancelled:
         if render_candidate:
             render_candidate.unlink(missing_ok=True)
+        render_terminal("cancelled", "Cancelled", "Cancelled by you.")
         _update(job, status="cancelled", stage="Cancelled", resource_status="CANCELLED",
                 progress=job.get("progress", 0), error="Cancelled by you.", repeat=False,
                 finished_at=_now())
@@ -19018,6 +19469,7 @@ def _run_job(job: dict):
         if render_candidate:
             render_candidate.unlink(missing_ok=True)
         message = str(e)
+        render_terminal("failed", job.get("stage") or "Planning", message)
         job["error"] = message
         diagnostics = e.diagnostics if isinstance(e.diagnostics, dict) else {}
         if isinstance(diagnostics.get("capacity_audit"), dict) and diagnostics.get("capacity_audit"):
@@ -19084,16 +19536,19 @@ def _run_job(job: dict):
     except MusicRequired as e:
         if render_candidate:
             render_candidate.unlink(missing_ok=True)
+        render_terminal("failed", "Music required", str(e))
         _update(job, status="music_required", stage="Music required", progress=0.0, error=str(e), repeat=False)
         _storage_cleanup(job, "error")
     except Cancelled:
         if render_candidate:
             render_candidate.unlink(missing_ok=True)
+        render_terminal("cancelled", "Cancelled", "Cancelled by you.")
         _update(job, status="cancelled", stage="Cancelled", progress=job.get("progress", 0), error="Cancelled by you.", repeat=False)
         _storage_cleanup(job, "cancelled")
     except Exception as e:  # noqa: BLE001
         if render_candidate:
             render_candidate.unlink(missing_ok=True)
+        render_terminal("failed", job.get("stage") or "Render", str(e))
         _json_write(_job_file(job, "error.json"), {"error": str(e)[:1000]})
         _update(job, status="error", stage="Stopped", error=str(e)[:500], repeat=False)
         _storage_cleanup(job, "error")

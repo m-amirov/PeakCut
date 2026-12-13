@@ -101,6 +101,7 @@ def layout_group(group, measure=_measure, *, available_width: float = MAX_WIDTH)
     block_width = max((line["output_width"] for line in lines), default=0.0) + 24
     block_height = max(line_heights, default=max_size) + line_step * max(0, len(lines) - 1) + 34
     return {**base, "lines": lines, "block_width": block_width,
+            "max_width": block_width - 24,
             "block_height": block_height, "line_step": line_step,
             "min_scale": min(line["scale"] for line in lines) if lines else 1.0}
 

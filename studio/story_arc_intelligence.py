@@ -56,18 +56,38 @@ def _overlaps(a, b):
 MONTAGE_MIN_SOURCE_GAP = 3.0
 
 
+def montage_source_metrics(rows):
+    """Measure source discontinuities independently of shot/event labels.
+
+    Merge overlap and short omissions before calculating contiguous runs.
+    This detects scene extracts, not narrative coherence.
+    """
+    intervals = [_interval(row) for row in rows]
+    if not intervals or any(value is None for value in intervals):
+        return {"status": "NOT_MEASURED", "has_editorial_source_cut": False}
+    intervals.sort()
+    runs = [list(intervals[0])]
+    gaps = []
+    for start, end in intervals[1:]:
+        gap = start - runs[-1][1]
+        if gap > MONTAGE_MIN_SOURCE_GAP:
+            gaps.append(gap)
+            runs.append([start, end])
+        else:
+            runs[-1][1] = max(runs[-1][1], end)
+    durations = [end - start for start, end in runs]
+    return {"status": "MEASURED", "has_editorial_source_cut": bool(gaps),
+            "source_interval_count": len(intervals), "source_run_count": len(runs),
+            "source_span_seconds": round(intervals[-1][1] - intervals[0][0], 6)
+                if len(runs) > 1 else round(runs[0][1] - runs[0][0], 6),
+            "largest_source_gap_seconds": round(max(gaps, default=0.0), 6),
+            "largest_contiguous_source_run_ratio": round(max(durations) / sum(durations), 6),
+            "gap_threshold_seconds": MONTAGE_MIN_SOURCE_GAP}
+
+
 def has_editorial_source_cut(rows):
     """Reject contiguous source extracts even when split into many event IDs."""
-    intervals = [_interval(row) for row in rows]
-    if len(intervals) < 2 or any(value is None for value in intervals):
-        return False
-    intervals.sort()
-    right = intervals[0][1]
-    for start, end in intervals[1:]:
-        if start - right > MONTAGE_MIN_SOURCE_GAP:
-            return True
-        right = max(right, end)
-    return False
+    return montage_source_metrics(rows)["has_editorial_source_cut"]
 
 
 def _identifier(value):

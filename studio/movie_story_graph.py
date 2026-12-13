@@ -326,26 +326,37 @@ def discover_concepts(index: dict, *, max_concepts: int = 12) -> dict:
                                  key=lambda row: (row.get("source_start", 0), row.get("event_id", "")))[0]
     probe_candidates = []
     occupied = sorted(anchors)
-    for left_index, left_bucket in enumerate(occupied):
-        for right_bucket in occupied[left_index + 1:]:
-            first, second = anchors[left_bucket], anchors[right_bucket]
-            if first["event_id"] == second["event_id"]:
-                continue
-            probe_candidates.append({
-                "concept_id": "concept-" + arc._digest([index.get("index_digest"),
-                                                           first["event_id"], second["event_id"],
-                                                           "coverage_probe"])[:24],
-                "event_ids": [first["event_id"], second["event_id"]],
-                "seed_moment_ids": [first["moment_ids"][0], second["moment_ids"][0]],
-                "retrieval_terms": sorted(set(first.get("retrieval_terms") or []) &
-                                           set(second.get("retrieval_terms") or [])),
-                "retrieval_score": 0.0,
-                "retrieval_origin": "temporal_coverage_probe",
-                "semantic_status": "UNCONFIRMED",
-                "candidate_arc_types": sorted(arc.ARC_TYPES),
-                "source_distance_seconds": round(abs(float(second["source_start"]) -
-                                                      float(first["source_start"])), 6),
-            })
+    probe_pairs = [(anchors[left_bucket], anchors[right_bucket])
+                   for left_index, left_bucket in enumerate(occupied)
+                   for right_bucket in occupied[left_index + 1:]]
+    # Sparse indices can put all retained evidence in one region. Preserve
+    # exploration of disjoint events in that region instead of returning no
+    # candidates just because their dialogue shares no words.
+    for bucket in occupied:
+        ordered = sorted(by_bucket[bucket], key=lambda row: (
+            float(row["source_start"]), row["event_id"]))
+        if len(ordered) > 1:
+            first, second = ordered[0], ordered[-1]
+            if float(second["source_start"]) - float(first["source_end"]) > 3.0:
+                probe_pairs.append((first, second))
+    for first, second in probe_pairs:
+        if first["event_id"] == second["event_id"]:
+            continue
+        probe_candidates.append({
+            "concept_id": "concept-" + arc._digest([index.get("index_digest"),
+                                                       first["event_id"], second["event_id"],
+                                                       "coverage_probe"])[:24],
+            "event_ids": [first["event_id"], second["event_id"]],
+            "seed_moment_ids": [first["moment_ids"][0], second["moment_ids"][0]],
+            "retrieval_terms": sorted(set(first.get("retrieval_terms") or []) &
+                                       set(second.get("retrieval_terms") or [])),
+            "retrieval_score": 0.0,
+            "retrieval_origin": "temporal_coverage_probe",
+            "semantic_status": "UNCONFIRMED",
+            "candidate_arc_types": sorted(arc.ARC_TYPES),
+            "source_distance_seconds": round(abs(float(second["source_start"]) -
+                                                  float(first["source_start"])), 6),
+        })
     probe_candidates.sort(key=lambda row: (-row["source_distance_seconds"], row["concept_id"]))
     candidates.sort(key=lambda row: (-row["retrieval_score"], row["concept_id"]))
     selected, covered_events, buckets = [], set(), set()

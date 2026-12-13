@@ -131,6 +131,14 @@ def cinematic_jobs():
     return cinematic.list_jobs(ctx.uid())
 
 
+@router.post("/api/cinematic/signature-preview")
+def signature_preview():
+    try:
+        return cinematic.signature_preview()
+    except (OSError, RuntimeError, ValueError) as e:
+        raise HTTPException(500, f"Signature preview could not be rendered: {e}")
+
+
 @router.post("/api/cinematic/upload")
 def cinematic_upload_video(video: UploadFile = File(...), options: str = Form("{}")):
     path = _cinematic_upload(video, cinematic.VIDEO_EXTS)

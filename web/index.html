@@ -2251,14 +2251,11 @@ textarea.cpg-in{height:auto;padding:8px 12px;resize:vertical}.cpg-in:focus{borde
  @font-face{font-family:"PeakCut Signature V3.1";src:url("/fonts/Oswald-Bold.ttf") format("truetype");font-weight:700 900;font-style:normal;font-display:block}
 .ce-signature-preview{position:relative;margin:14px auto;aspect-ratio:9/16;width:min(100%,240px);background:#262a30;overflow:hidden;border-radius:10px;container-type:inline-size}
 .ce-signature-preview video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;transform:scaleX(-1)}
+.ce-signature-preview .ce-signature-layer{z-index:2;object-fit:fill;transform:none;pointer-events:none}
  .ce-signature-line{position:absolute;top:56.9792%;left:8%;right:8%;transform:translateY(-50%);display:flex;align-items:center;justify-content:center;gap:.12em;white-space:nowrap;visibility:hidden;color:#fff;font-family:"PeakCut Signature V3.1",sans-serif;font-weight:700;font-size:10.2cqw;letter-spacing:.08cqw;line-height:1.02;-webkit-text-stroke:.167cqw #101010;paint-order:stroke fill;text-shadow:0 .139cqw .56cqw #101010}
 .ce-signature-line.v21{font-family:"PeakCut Signature",sans-serif;line-height:1.18}
 .ce-signature-line.v3>span:nth-child(2){font-size:1.24em;color:#ffda53}
 .ce-signature-line.v3>span:nth-child(3){font-size:1.08em}
-.ce-signature-line.v4>span:nth-child(2){font-size:1.18em;color:#ffd84d}
-.ce-signature-line.v4>span:nth-child(3){font-size:1.06em}
-.ce-signature-line.v4>span{background:linear-gradient(115deg,#f5f5f5 0 42%,#c9c9c9 47%,#f5f5f5 56% 100%);background-size:180% 100%;background-clip:text;-webkit-background-clip:text;color:transparent;animation:ceGrunge 1.4s linear infinite}
-@keyframes ceGrunge{to{background-position:-180% 0}}
 .ce-signature-line[data-ready="true"]{visibility:visible}
 .ce-signature-line .accent{color:#ffda53}
 .ce-signature-line.v21 .accent{color:#ff8888}
@@ -3880,6 +3877,7 @@ function drawCinematic(preserveForm = false) {
         <p class="cin-note">${ceText("V4.3: Chipped Ink · V3.1: Oswald Bold · бело-жёлтые акценты · V2.1 доступен как совместимый preset","V4.3: Chipped Ink · V3.1: Oswald Bold · white/yellow accents · V2.1 remains available as a compatibility preset")}</p>
         <div id="ce_caption_preview" class="ce-signature-preview">
           <video id="ce_caption_preview_video" muted playsinline hidden></video>
+          <video id="ce_signature_layer" class="ce-signature-layer" muted playsinline loop preload="metadata" hidden aria-hidden="true"></video>
           <div id="ce_caption_preview_text" class="ce-signature-line v3" aria-label="НЕТ, ЭТО ВАЖНО."><span>НЕТ,</span><span class="accent">ЭТО</span><span>ВАЖНО.</span></div>
         </div>
         <button type="button" class="btn sm" data-ce="signature-preview" disabled>${ceText("Повторить анимацию","Replay animation")}</button>
@@ -4042,24 +4040,65 @@ function ceFormOptions() {
     visual_preset: val("#ce_visual_preset") || "natural_cinematic", effects_intensity_percent: Number(val("#ce_effect_percent") || 25)};
 
 }
+let ceSignaturePreviewRequest = 0;
 async function cePreviewCaption() {
-  const line = $("#ce_caption_preview_text"), status = $("#ce_signature_status");
+  const line = $("#ce_caption_preview_text"), layer = $("#ce_signature_layer"), status = $("#ce_signature_status");
   const replay = document.querySelector('[data-ce="signature-preview"]');
-  if (!line || !status || !replay) return;
+  if (!line || !layer || !status || !replay) return;
   const policy = $("#ce_caption_render_policy")?.value || "peakcut-signature-v4";
   const v4 = policy === "peakcut-signature-v4";
-  const v3 = policy === "peakcut-signature-v3.1" || v4;
-  line.classList.toggle("v3", v3 && !v4); line.classList.toggle("v4", v4); line.classList.toggle("v21", !v3);
+  const v3 = policy === "peakcut-signature-v3.1";
+  const request = ++ceSignaturePreviewRequest;
+  line.classList.toggle("v3", v3); line.classList.toggle("v4", v4); line.classList.toggle("v21", !v3 && !v4);
   $("#ce_signature_title").textContent = v4 ? "PeakCut Signature V4.3" : v3 ? "PeakCut Signature V3.1" : "PeakCut Signature V2.1";
   replay.disabled = true;
   line.dataset.ready = "false";
+  if (v4) {
+    line.hidden = true;
+    layer.hidden = false;
+    layer.loop = true;
+    try {
+      if (!layer.dataset.previewUrl) {
+        const preview = await api("/api/cinematic/signature-preview", {method:"POST", cache:"no-store", headers:{"Cache-Control":"no-cache"}});
+        if (request !== ceSignaturePreviewRequest || !layer.isConnected) return;
+        if (!preview?.url || preview.contract?.renderer !== "peakcut-signature-v4") throw new Error("Native Signature preview unavailable");
+        layer.dataset.previewUrl = preview.url;
+        layer.src = preview.url;
+        layer.load();
+      }
+      if (request !== ceSignaturePreviewRequest || !layer.isConnected) return;
+      if (layer.readyState < 1) await new Promise((resolve, reject) => {
+        const ready = () => { cleanup(); resolve(); };
+        const failed = () => { cleanup(); reject(new Error("Native Signature preview unavailable")); };
+        const cleanup = () => { layer.removeEventListener("loadedmetadata", ready); layer.removeEventListener("error", failed); };
+        layer.addEventListener("loadedmetadata", ready, {once:true});
+        layer.addEventListener("error", failed, {once:true});
+      });
+      if (request !== ceSignaturePreviewRequest || !layer.isConnected) return;
+      layer.currentTime = 0;
+      await layer.play();
+      if (request !== ceSignaturePreviewRequest || !layer.isConnected) return;
+      status.textContent = ceText("Рекомендуемый стиль · Chipped Ink Clustered C · native RGBA · покрытие 9% · 15 FPS",
+        "Recommended style · Chipped Ink Clustered C · native RGBA · 9% coverage · 15 FPS");
+      replay.disabled = false;
+    } catch (_) {
+      if (!layer.isConnected) return;
+      layer.hidden = true;
+      status.textContent = ceText("Не удалось загрузить native preview Signature V4.3.", "Native Signature V4.3 preview unavailable.");
+      replay.disabled = false;
+    }
+    return;
+  }
+  layer.pause();
+  layer.hidden = true;
+  line.hidden = false;
   try {
     const fontName = v3 ? "PeakCut Signature V3.1" : "PeakCut Signature";
     const faces = await document.fonts.load(`900 20px "${fontName}"`, "НЕТ, ЭТО ВАЖНО.");
     if (!faces.length || !faces.every(face => face.status === "loaded")) throw new Error("Signature font unavailable");
     if (!line.isConnected) return;
     line.dataset.ready = "true";
-    status.textContent = v4 ? ceText("Рекомендуемый стиль · Signature V4.3 · Chipped Ink · native RGBA layer","Recommended style · Signature V4.3 · Chipped Ink · native RGBA layer") : v3 ? ceText("Стабильный альтернативный стиль · Signature V3.1 · Oswald Bold","Stable alternative style · Signature V3.1 · Oswald Bold") : ceText("Совместимый preset · Signature V2.1 · Montserrat Black","Compatibility preset · Signature V2.1 · Montserrat Black");
+    status.textContent = v3 ? ceText("Стабильный альтернативный стиль · Signature V3.1 · Oswald Bold","Stable alternative style · Signature V3.1 · Oswald Bold") : ceText("Совместимый preset · Signature V2.1 · Montserrat Black","Compatibility preset · Signature V2.1 · Montserrat Black");
     const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     [...line.children].forEach((word, i) => {
       word.getAnimations().forEach(animation => animation.cancel());

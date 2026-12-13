@@ -1494,6 +1494,16 @@ def music_media(tid: str):
     return FileResponse(path, media_type=media_types.get(path.suffix.lower(), "application/octet-stream"), headers={"Cache-Control": "private, max-age=300"})
 
 
+@app.get("/media/signature-preview/{name}")
+def signature_preview_media(name: str):
+    try:
+        path = cinematic.signature_preview_file(name)
+    except FileNotFoundError:
+        raise HTTPException(404, "Signature preview not found.")
+    return FileResponse(path, media_type="video/webm",
+                        headers={"Cache-Control": "private, max-age=31536000, immutable"})
+
+
 @app.get("/media/cinematic/{jid}/{name}")
 def cinematic_media(jid: str, name: str):
     if not re.fullmatch(r"(?:result\.mp4|result\.draft\.mp4|draft-status\.json|edit-plan\.json|music-analysis\.json|scene-analysis\.json|event-analysis\.json|ai-scene-selection\.json|license\.json|metrics\.json|render-metrics\.json|captions-timeline\.json|captions-timeline-report\.json|captions\.ass|captions\.srt|quality-gate\.json|render-contract\.json|director-report\.json|director-shot-report\.json|selection-audit\.json|target-material-blocker\.json|crop-diagnostics\.json|crop-trajectory\.json|character-coverage\.json|audio-metrics\.json|speech-music-balance\.json|contact-sheet\.jpg|publication-metadata\.json|publication\.txt|publication-cover\.jpg|global-discovery\.json|dialogue-component\.wav|music-component\.wav|artifact-hash\.json|final-decode\.json|stage6c-comparison\.json|director-response\.json|director-budget-report\.json|editorial-direction-v22-report\.json|ai-request-editorial-v22\.json|ai-request-discovery\.json|ai-request-director\.json|director-input-package\.json|cache-reuse\.json|recovery-plan\.json|analysis-profile\.json|error\.json)", name):

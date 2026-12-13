@@ -49,6 +49,14 @@ AI_DISCOVERY_MAX_TEXT_TOKENS = 12_000
 STORY_FIRST_DISCOVERY_MAX_OUTPUT_TOKENS = 768
 AI_DIRECTOR_MAX_TEXT_TOKENS = 20_000
 FPS = 30
+SIGNATURE_PREVIEW_CACHE_VERSION = "signature-v43-native-preview-1"
+SIGNATURE_PREVIEW_DURATION = 5.2
+SIGNATURE_PREVIEW_ROWS = (
+    {"w": "НЕТ,", "s": 0.20, "e": 5.10},
+    {"w": "ЭТО", "s": 0.65, "e": 5.10},
+    {"w": "ВАЖНО.", "s": 1.10, "e": 5.10},
+)
+SIGNATURE_PREVIEW_CACHE_DIR = config.TMP_DIR / "signature-v43-native-preview"
 DURATION_TOLERANCE = 2 / FPS
 STORY_MIN_DURATION_SECONDS = 30.0
 STORY_MAX_DURATION_SECONDS = 60.0
@@ -12285,6 +12293,129 @@ def _render_signature_v4_layer(base: Path, output: Path, plan: dict, timeline: P
     }
     _json_write(output.parent / "signature-v4-render.json", report)
     return report
+
+
+def signature_preview_spec() -> dict:
+    """Return the complete contract that identifies the browser preview bytes."""
+    return {
+        "cache_version": SIGNATURE_PREVIEW_CACHE_VERSION,
+        "renderer": signature_captions_v4.VERSION,
+        "texture_style": signature_captions_v4.TEXTURE_STYLE,
+        "texture_seed": signature_captions_v4.TEXTURE_SEED,
+        "texture_coverage": signature_captions_v4.TEXTURE_COVERAGE,
+        "texture_update_rate": signature_captions_v4.TEXTURE_UPDATE_RATE,
+        "duration": SIGNATURE_PREVIEW_DURATION,
+        "fps": FPS,
+        "rows": [dict(row) for row in SIGNATURE_PREVIEW_ROWS],
+        "position": dict(signature_captions_v4.DEFAULT_POSITION),
+    }
+
+
+def signature_preview_cache_key() -> str:
+    payload = json.dumps(signature_preview_spec(), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def signature_preview_file(name: str) -> Path:
+    """Resolve only a content-addressed, generated preview file."""
+    if not re.fullmatch(r"[0-9a-f]{64}\.webm", str(name or "")):
+        raise FileNotFoundError("Signature preview not found.")
+    root = SIGNATURE_PREVIEW_CACHE_DIR.resolve()
+    path = (root / str(name)).resolve()
+    try:
+        path.relative_to(root)
+    except ValueError:
+        raise FileNotFoundError("Signature preview not found.")
+    if not path.is_file() or path.stat().st_size <= 0:
+        raise FileNotFoundError("Signature preview not found.")
+    return path
+
+
+def _render_signature_v4_preview(output: Path) -> dict:
+    """Encode a short transparent WebM from the same native renderer as production V4."""
+    spec = signature_preview_spec()
+    rows = [dict(row) for row in spec["rows"]]
+    duration = float(spec["duration"])
+    renderer = signature_captions_v4.SignatureV4Renderer(
+        rows, duration, seed=int(spec["texture_seed"]),
+        positions={0: dict(spec["position"])})
+    frame_count = max(1, round(duration * FPS))
+    output.parent.mkdir(parents=True, exist_ok=True)
+    command = [
+        "ffmpeg", "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgba",
+        "-s", "1080x1920", "-r", str(FPS), "-i", "-", "-an",
+        "-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p", "-auto-alt-ref", "0",
+        "-metadata:s:v:0", "alpha_mode=1", "-b:v", "0", "-crf", "20",
+        str(output),
+    ]
+    started = time.monotonic()
+    process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.PIPE, creationflags=_NO_WINDOW)
+    try:
+        for frame_index in range(frame_count):
+            process.stdin.write(renderer.frame_bytes(frame_index / FPS))
+        process.stdin.close()
+        stderr = process.stderr.read().decode("utf-8", errors="replace")
+        process.stderr.close()
+        code = process.wait(timeout=max(180, int(duration * 30) + 60))
+        if code:
+            raise RuntimeError(f"Signature V4 preview FFmpeg failed ({code}): {stderr[-500:]}")
+    except Exception:
+        if process.poll() is None:
+            process.kill()
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            pass
+        output.unlink(missing_ok=True)
+        raise
+    return {
+        "status": "PASS",
+        "engine": "rgba_stream",
+        "codec": "libvpx-vp9",
+        "alpha": True,
+        "frames_rendered": frame_count,
+        "duration": duration,
+        "fps": FPS,
+        "renderer": signature_captions_v4.VERSION,
+        "texture_style": signature_captions_v4.TEXTURE_STYLE,
+        "texture_seed": renderer.seed,
+        "texture_coverage": signature_captions_v4.TEXTURE_COVERAGE,
+        "texture_update_rate": signature_captions_v4.TEXTURE_UPDATE_RATE,
+        "glyph_cache_size": renderer.glyph_cache_size,
+        "wall_seconds": round(time.monotonic() - started, 3),
+    }
+
+
+def signature_preview() -> dict:
+    """Return a cache-keyed native V4 preview for the browser."""
+    cache_key = signature_preview_cache_key()
+    output = SIGNATURE_PREVIEW_CACHE_DIR / f"{cache_key}.webm"
+    cache_status = "reused"
+    try:
+        signature_preview_file(output.name)
+    except FileNotFoundError:
+        cache_status = "created"
+        SIGNATURE_PREVIEW_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(prefix=f".{cache_key}-", suffix=".webm",
+                                         dir=SIGNATURE_PREVIEW_CACHE_DIR, delete=False) as handle:
+            temporary = Path(handle.name)
+        try:
+            report = _render_signature_v4_preview(temporary)
+            os.replace(temporary, output)
+        finally:
+            temporary.unlink(missing_ok=True)
+    else:
+        report = None
+    return {
+        "status": "ready",
+        "url": f"/media/signature-preview/{cache_key}.webm?preview={cache_key}",
+        "file": output.name,
+        "cache_key": cache_key,
+        "cache_status": cache_status,
+        "contract": signature_preview_spec(),
+        "render": report,
+    }
 
 
 def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict, output: Path,

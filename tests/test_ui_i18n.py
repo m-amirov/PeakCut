@@ -64,6 +64,11 @@ check("Signature preview uses bundled fonts", 'url("/fonts/Oswald-Bold.ttf")' in
       'document.fonts.load' in HTML and '56.9792%' in HTML)
 check("Signature preview has progressive reveal and reduced-motion behavior",
       "delay:i*400" in HTML and 'prefers-reduced-motion: reduce' in HTML)
+check("V4.3 preview uses the native content-addressed RGBA layer",
+      'id="ce_signature_layer"' in form and '/api/cinematic/signature-preview' in HTML and
+      'cache:"no-store"' in HTML and 'preview.contract?.renderer' in HTML)
+check("legacy CSS V4 brightness simulation is removed",
+      "ceGrunge" not in HTML and "linear-gradient(115deg,#f5f5f5" not in HTML)
 font_response = server.caption_font("Montserrat-Black.ttf")
 check("bundled Signature font is served by existing allowlisted route",
       Path(font_response.path).name == "Montserrat-Black.ttf" and Path(font_response.path).is_file()

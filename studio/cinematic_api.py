@@ -240,7 +240,7 @@ def cinematic_render_again(jid: str, body: dict = Body(default={})):
         options = job.get("effective_options") or job.get("options") or {}
         if options.get("product_profile") != cinematic.STORY_PRODUCT_PROFILE:
             raise ValueError("This is a historical edit. Import its source to create a new Cinematic Story.")
-        changes = {key: body[key] for key in ("caption_style", "caption_size", "caption_position",
+        changes = {key: body[key] for key in ("caption_render_policy", "caption_style", "caption_size", "caption_position",
                                              "caption_color", "caption_highlight_color", "visual_preset",
                                              "effects_intensity_percent") if isinstance(body, dict) and key in body}
         return cinematic.rerender(ctx.uid(), jid, changes)

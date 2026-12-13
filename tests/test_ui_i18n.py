@@ -51,7 +51,8 @@ for removed in ("ce_edit_mode", "ce_planning_mode", "ce_focus", "ce_ai_mode", "c
     check(f"obsolete control removed: {removed}", f'id="{removed}"' not in form)
 check("only the explicit V2.2 experimental checkbox is present", form.count('type="checkbox"') == 1 and
       'id="ce_editorial_v22"' in form)
-check("Story signature presets expose V3.1 and preserve V2.1", "PeakCut Signature V3.1" in form and
+check("Story signature presets expose V3.1/V4 and preserve V2.1", "PeakCut Signature V3.1" in form and
+      "Signature V4 · Animated Grunge" in form and 'value="peakcut-signature-v4"' in form and
       "Signature V2.1" in form and 'id="ce_caption_render_policy"' in form and
       'data-ce="signature-preview"' in form and 'data-ce="caption-style"' not in HTML)
 payload = HTML.split("function ceFormOptions() {", 1)[1].split("async function cePreviewCaption()", 1)[0]

@@ -1,0 +1,191 @@
+"""Focused Signature V4 contract, pixel and native RGBA-layer checks."""
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+from PIL import Image, ImageFont
+
+from studio import cinematic
+from studio import signature_captions_v4 as sig
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class SignatureV4Tests(unittest.TestCase):
+    def test_contract_uses_bundled_cyrillic_font_and_grunge_policy(self):
+        self.assertEqual(sig.VERSION, "peakcut-signature-v4")
+        self.assertEqual(sig.FONT, "Oswald")
+        self.assertEqual(sig.FONT_FILE, "Oswald-Bold.ttf")
+        self.assertEqual(sig.FONT_LICENSE, "SIL Open Font License 1.1")
+        self.assertEqual(sig.FONT_LICENSE_FILE, "OFL-oswald.txt")
+        self.assertEqual(sig.COLORS, {"white": "#F5F5F5", "signature_yellow": "#FFD84D"})
+        self.assertGreaterEqual(sig.TEXTURE_INTENSITY, 0.10)
+        self.assertLessEqual(sig.TEXTURE_INTENSITY, 0.20)
+        self.assertEqual(sig.TEXTURE_UPDATE_RATE, 15.0)
+        self.assertTrue((ROOT / "studio" / "fonts" / sig.FONT_FILE).is_file())
+        self.assertTrue((ROOT / "studio" / "fonts" / sig.FONT_LICENSE_FILE).is_file())
+
+    def test_russian_english_layout_has_variable_word_sizes_and_safe_lines(self):
+        font = ImageFont.truetype(str(ROOT / "studio" / "fonts" / sig.FONT_FILE), 200)
+        measure = lambda text, size: font.getlength(text) * size / 200
+        rows = [
+            {"w": "Длинное", "s": .10, "e": .30},
+            {"w": "слово", "s": .31, "e": .52},
+            {"w": "MIXED", "s": .53, "e": .72},
+            {"w": "ПРИМЕР!", "s": .73, "e": 1.00},
+        ]
+        renderer = sig.SignatureV4Renderer(rows, 2.0, measure=measure)
+        self.assertLessEqual(len(renderer.layouts[0]["lines"]), 3)
+        sizes = [size for group in renderer.layouts for line in group["lines"]
+                 for size in line.get("word_sizes", [])]
+        self.assertGreater(len(set(sizes)), 1)
+        self.assertGreater(renderer.ink_mask(.8).getbbox()[2], 0)
+        self.assertGreater(renderer.glyph_cache_size, 0)
+
+    def test_texture_is_deterministic_moves_and_stays_inside_glyph_alpha(self):
+        rows = [{"w": "ПОТЁРТОСТЬ", "s": .10, "e": .80}]
+        a = sig.SignatureV4Renderer(rows, 1.5, seed=19).frame_image(.35)
+        b = sig.SignatureV4Renderer(rows, 1.5, seed=19).frame_image(.35)
+        c = sig.SignatureV4Renderer(rows, 1.5, seed=19).frame_image(.65)
+        a_bytes, b_bytes, c_bytes = a.tobytes(), b.tobytes(), c.tobytes()
+        self.assertEqual(a_bytes, b_bytes)
+        self.assertNotEqual(a_bytes, c_bytes)
+        alpha = np.asarray(a)[:, :, 3]
+        ink = np.asarray(sig.SignatureV4Renderer(rows, 1.5, seed=19).ink_mask(.35))
+        self.assertEqual(int(np.max(alpha[ink == 0])), 0)
+        self.assertGreater(int(np.count_nonzero(alpha)), 100)
+
+    def test_word_reveal_keeps_first_word_origin_fixed(self):
+        rows = [
+            {"w": "ПЕРВОЕ", "s": .10, "e": .35},
+            {"w": "ВТОРОЕ", "s": .55, "e": .85},
+        ]
+        renderer = sig.SignatureV4Renderer(rows, 1.5)
+        first_before = renderer.word_positions(.20)[0]
+        first_after = renderer.word_positions(.70)[0]
+        self.assertEqual(first_before["x"], first_after["x"])
+        self.assertEqual(first_before["y"], first_after["y"])
+        self.assertEqual(renderer.word_positions(.20)[1]["visible"], False)
+        self.assertTrue(renderer.word_positions(.70)[1]["visible"])
+
+    def test_policy_persists_and_v3_remains_unchanged(self):
+        v4 = cinematic.normalize_options(cinematic.story_product_options({
+            "caption_render_policy": sig.VERSION,
+        }))
+        self.assertEqual(v4["caption_render_policy"], sig.VERSION)
+        self.assertEqual(cinematic._caption_render_metadata({}, v4)["render_engine"], "rgba_stream")
+        v3 = cinematic.normalize_options(cinematic.story_product_options({}))
+        self.assertEqual(v3["caption_render_policy"], "peakcut-signature-v3.1")
+
+    def test_adaptive_placement_maps_persisted_crop_evidence_without_detector(self):
+        rows = [{"w": "ПРИВЕТ", "s": .10, "e": .60}, {"w": "МИР", "s": .62, "e": 1.05}]
+        plan = {"total_duration": 1.2, "segments": [{
+            "timeline_in": 0.0, "timeline_out": 1.2, "source_in": 0.0, "source_out": 1.2,
+            "crop": {"center_x": .5, "center_y": .5, "trajectory": [
+                {"time": .2, "box": {"x": .42, "y": .35, "w": .16, "h": .18}},
+                {"time": .8, "box": {"x": .42, "y": .35, "w": .16, "h": .18}},
+            ]},
+        }]}
+        source_info = {"width": 1920, "height": 1080}
+        with tempfile.TemporaryDirectory(prefix="peakcut-sigv4-placement-") as directory:
+            root = Path(directory)
+            ass = root / "captions.ass"
+            timeline = root / "captions-timeline.json"
+            ass.write_text(sig.build_ass(rows, 1.2, lambda text, size: len(text) * size), encoding="utf-8")
+            timeline.write_text(json.dumps({
+                "words": rows, "render_policy": sig.VERSION,
+                "caption_placement": {"groups": sig.default_placement_rows(rows, 1.2)},
+            }, ensure_ascii=False), encoding="utf-8")
+            data = json.loads(timeline.read_text(encoding="utf-8"))
+            result = cinematic._smart_story_caption_placement_v4(
+                plan, {}, data, ass, timeline, source_info,
+            )
+            self.assertIsNotNone(result)
+            placement = json.loads(timeline.read_text(encoding="utf-8"))["caption_placement"]
+            self.assertEqual(placement["status"], "EXISTING_SMART_REFRAME_EVIDENCE")
+            self.assertNotEqual(placement["groups"][0]["position"]["y"], sig.DEFAULT_POSITION["y"])
+            self.assertEqual(placement["groups"][0]["evidence"],
+                             "existing_smart_reframe_source_space_to_output_space")
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "FFmpeg unavailable")
+    def test_native_render_plan_uses_only_v4_rgba_layer_and_keeps_audio(self):
+        with tempfile.TemporaryDirectory(prefix="peakcut-sigv4-native-") as directory:
+            root = Path(directory)
+            source = root / "source.mp4"
+            output = root / "signature-v4.mp4"
+            subprocess.run([
+                "ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30",
+                "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000", "-t", "2",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", str(source),
+            ], check=True)
+            plan = {
+                "planner_version": cinematic.PLANNER_VERSION, "source_duration": 2.0, "total_duration": 2.0,
+                "caption_render_policy": sig.VERSION,
+                "segments": [{
+                    "source_id": "v4-native", "source_in": 0.0, "source_out": 2.0,
+                    "approved_source_start": 0.0, "approved_source_end": 2.0,
+                    "timeline_in": 0.0, "timeline_out": 2.0, "playback_speed": 1.0,
+                    "transition": {"duration": 0}, "crop": {"mode": "letterbox_safe"},
+                }],
+            }
+            options = cinematic.normalize_options({
+                "duration": 15, "music_source": "original_audio", "audio_mode": "original_audio",
+                "caption_mode": "all_dialogue", "caption_language": "ru",
+                "caption_render_policy": sig.VERSION, "smart_reframe": False,
+            })
+            job = {"dir": str(root)}
+            cinematic.prepare_captions(job, source, plan, options,
+                                       existing_words=[{"w": "Привет", "s": .25, "e": .70},
+                                                       {"w": "МИР", "s": .78, "e": 1.20}])
+            metrics = cinematic.render_plan(source, None, plan, options, output,
+                                            captions_ass=root / "captions.ass")
+            self.assertEqual(metrics["signature_v4"]["status"], "PASS")
+            self.assertEqual(metrics["signature_v4"]["temporary_png_files"], 0)
+            timeline = json.loads((root / "captions-timeline.json").read_text(encoding="utf-8"))
+            contract = json.loads((root / "render-contract.json").read_text(encoding="utf-8"))
+            self.assertEqual(timeline["render_engine"], "rgba_stream")
+            self.assertEqual(contract["caption_renderer"], "signature_v4_rgba_stream")
+            self.assertTrue(metrics["audio"])
+            subprocess.run(["ffmpeg", "-v", "error", "-i", str(output), "-f", "null", "-"], check=True)
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "FFmpeg unavailable")
+    def test_actual_ffmpeg_rgba_layer_render_changes_pixels_and_decodes(self):
+        with tempfile.TemporaryDirectory(prefix="peakcut-sigv4-layer-") as directory:
+            root = Path(directory)
+            base = root / "base.mp4"
+            output = root / "v4.mp4"
+            timeline = root / "captions-timeline.json"
+            subprocess.run([
+                "ffmpeg", "-y", "-v", "error", "-f", "lavfi",
+                "-i", "color=c=black:s=1080x1920:r=30:d=1.5",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", str(base),
+            ], check=True)
+            rows = [{"w": "Привет", "s": .20, "e": .55}, {"w": "WORLD", "s": .70, "e": 1.05}]
+            timeline.write_text(json.dumps({
+                "words": rows,
+                "render_policy": sig.VERSION,
+                "caption_placement": {"groups": sig.default_placement_rows(rows, 1.5)},
+            }, ensure_ascii=False), encoding="utf-8")
+            metrics = cinematic._render_signature_v4_layer(
+                base, output, {"total_duration": 1.5}, timeline,
+            )
+            self.assertEqual(metrics["status"], "PASS")
+            self.assertEqual(metrics["frames_rendered"], 45)
+            self.assertGreater(metrics["peak_parent_rss_mb"], 0)
+            self.assertGreater(metrics["peak_ffmpeg_rss_mb"], 0)
+            subprocess.run(["ffmpeg", "-v", "error", "-i", str(output), "-f", "null", "-"], check=True)
+            frame = root / "frame.png"
+            subprocess.run(["ffmpeg", "-y", "-v", "error", "-ss", "0.8", "-i", str(output), "-frames:v", "1", str(frame)], check=True)
+            pixels = np.asarray(Image.open(frame).convert("RGB"))
+            self.assertGreater(int(np.count_nonzero(pixels)), 100)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -2246,7 +2246,7 @@ textarea.cpg-in{height:auto;padding:8px 12px;resize:vertical}.cpg-in:focus{borde
 .cin-track small{color:var(--dim)}.cin-track audio{width:100%;height:30px;grid-column:1/-1}.cin-jobs{display:grid;gap:12px}.cin-job video{width:180px;max-width:100%;aspect-ratio:9/16;background:#1f1713;object-fit:contain}.cin-job{display:grid;grid-template-columns:180px minmax(0,1fr);gap:14px}.cin-job .bar{height:7px;background:var(--muted);border-radius:9px;overflow:hidden;margin:10px 0}.cin-job .bar i{display:block;height:100%;background:var(--brand)}
 @media (max-width:800px){.cin-grid{grid-template-columns:1fr}.cin-job{grid-template-columns:1fr}.cin-job video{width:150px}.cin-form .fields,.cin-checks{grid-template-columns:1fr}}
 .cin-form label,.cin-lib label{min-width:0}.cin-form select,.cin-form input,.cin-lib input{min-width:0;max-width:100%}.cin-caption-preview{overflow-wrap:anywhere}.cin-jobs,.cin-job,.cin-job>div,.cin-job .cin-actions{min-width:0}.cin-job h3,.cin-job p,.cin-job .cin-actions{overflow-wrap:anywhere}
-/* Signature V2.1/V3 demo; browser approximation of the native ASS styles. */
+/* Signature V2.1/V3/V4 demo; the native V4 renderer uses a streamed RGBA layer. */
 @font-face{font-family:"PeakCut Signature";src:url("/fonts/Montserrat-Black.ttf") format("truetype");font-weight:900;font-style:normal;font-display:block}
  @font-face{font-family:"PeakCut Signature V3.1";src:url("/fonts/Oswald-Bold.ttf") format("truetype");font-weight:700 900;font-style:normal;font-display:block}
 .ce-signature-preview{position:relative;margin:14px auto;aspect-ratio:9/16;width:min(100%,240px);background:#262a30;overflow:hidden;border-radius:10px;container-type:inline-size}
@@ -2255,6 +2255,10 @@ textarea.cpg-in{height:auto;padding:8px 12px;resize:vertical}.cpg-in:focus{borde
 .ce-signature-line.v21{font-family:"PeakCut Signature",sans-serif;line-height:1.18}
 .ce-signature-line.v3>span:nth-child(2){font-size:1.24em;color:#ffda53}
 .ce-signature-line.v3>span:nth-child(3){font-size:1.08em}
+.ce-signature-line.v4>span:nth-child(2){font-size:1.18em;color:#ffd84d}
+.ce-signature-line.v4>span:nth-child(3){font-size:1.06em}
+.ce-signature-line.v4>span{background:linear-gradient(115deg,#f5f5f5 0 42%,#c9c9c9 47%,#f5f5f5 56% 100%);background-size:180% 100%;background-clip:text;-webkit-background-clip:text;color:transparent;animation:ceGrunge 1.4s linear infinite}
+@keyframes ceGrunge{to{background-position:-180% 0}}
 .ce-signature-line[data-ready="true"]{visibility:visible}
 .ce-signature-line .accent{color:#ffda53}
 .ce-signature-line.v21 .accent{color:#ff8888}
@@ -3870,10 +3874,10 @@ function drawCinematic(preserveForm = false) {
         <label>${tr("cinematic.visual_preset", "Visual preset")}<select id="ce_visual_preset"><option value="natural_cinematic">${tr("cinematic.preset_natural", "Natural Cinematic")}</option><option value="dark_cinematic">${tr("cinematic.preset_dark", "Dark Cinematic")}</option><option value="emotional">${tr("cinematic.preset_emotional", "Emotional")}</option><option value="phonk_aura">${tr("cinematic.preset_phonk", "Phonk / Aura")}</option><option value="film_look">${tr("cinematic.preset_film", "Film Look")}</option></select></label>
         <label>${tr("cinematic.intensity", "Effects intensity")}<input id="ce_effect_percent" type="range" min="0" max="100" step="1" value="25"><output id="ce_effect_percent_value">25%</output></label>
       </div>
-      <label>${ceText("Стиль субтитров", "Caption style")}<select id="ce_caption_render_policy"><option value="peakcut-signature-v3.1">Signature V3.1 · Typography</option><option value="peakcut-signature-v2.1">Signature V2.1 · Compatibility</option></select></label>
-      <section class="ce-signature-info" aria-label="PeakCut Signature V3.1">
+      <label>${ceText("Стиль субтитров", "Caption style")}<select id="ce_caption_render_policy"><option value="peakcut-signature-v3.1">Signature V3.1 · Typography</option><option value="peakcut-signature-v4">Signature V4 · Animated Grunge</option><option value="peakcut-signature-v2.1">Signature V2.1 · Compatibility</option></select></label>
+      <section class="ce-signature-info" aria-label="PeakCut Signature">
         <b id="ce_signature_title">PeakCut Signature V3.1</b>
-        <p class="cin-note">${ceText("Typography · Oswald Bold · бело-жёлтые акценты · V2.1 доступен как совместимый preset","Typography · Oswald Bold · white/yellow accents · V2.1 remains available as a compatibility preset")}</p>
+        <p class="cin-note">${ceText("V3.1: Oswald Bold · V4: Animated Grunge · бело-жёлтые акценты · V2.1 доступен как совместимый preset","V3.1: Oswald Bold · V4: Animated Grunge · white/yellow accents · V2.1 remains available as a compatibility preset")}</p>
         <div id="ce_caption_preview" class="ce-signature-preview">
           <video id="ce_caption_preview_video" muted playsinline hidden></video>
           <div id="ce_caption_preview_text" class="ce-signature-line v3" aria-label="НЕТ, ЭТО ВАЖНО."><span>НЕТ,</span><span class="accent">ЭТО</span><span>ВАЖНО.</span></div>
@@ -4042,9 +4046,11 @@ async function cePreviewCaption() {
   const line = $("#ce_caption_preview_text"), status = $("#ce_signature_status");
   const replay = document.querySelector('[data-ce="signature-preview"]');
   if (!line || !status || !replay) return;
-  const v3 = $("#ce_caption_render_policy")?.value !== "peakcut-signature-v2.1";
-  line.classList.toggle("v3", v3); line.classList.toggle("v21", !v3);
-  $("#ce_signature_title").textContent = v3 ? "PeakCut Signature V3.1" : "PeakCut Signature V2.1";
+  const policy = $("#ce_caption_render_policy")?.value || "peakcut-signature-v3.1";
+  const v4 = policy === "peakcut-signature-v4";
+  const v3 = policy === "peakcut-signature-v3.1" || v4;
+  line.classList.toggle("v3", v3 && !v4); line.classList.toggle("v4", v4); line.classList.toggle("v21", !v3);
+  $("#ce_signature_title").textContent = v4 ? "PeakCut Signature V4" : v3 ? "PeakCut Signature V3.1" : "PeakCut Signature V2.1";
   replay.disabled = true;
   line.dataset.ready = "false";
   try {
@@ -4053,7 +4059,7 @@ async function cePreviewCaption() {
     if (!faces.length || !faces.every(face => face.status === "loaded")) throw new Error("Signature font unavailable");
     if (!line.isConnected) return;
     line.dataset.ready = "true";
-    status.textContent = v3 ? ceText("Рекомендуемый стиль · Signature V3.1 · Oswald Bold","Recommended style · Signature V3.1 · Oswald Bold") : ceText("Совместимый preset · Signature V2.1 · Montserrat Black","Compatibility preset · Signature V2.1 · Montserrat Black");
+    status.textContent = v4 ? ceText("Экспериментальный стиль · Signature V4 · Animated Grunge · native RGBA layer","Experimental style · Signature V4 · Animated Grunge · native RGBA layer") : v3 ? ceText("Рекомендуемый стиль · Signature V3.1 · Oswald Bold","Recommended style · Signature V3.1 · Oswald Bold") : ceText("Совместимый preset · Signature V2.1 · Montserrat Black","Compatibility preset · Signature V2.1 · Montserrat Black");
     const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     [...line.children].forEach((word, i) => {
       word.getAnimations().forEach(animation => animation.cancel());
@@ -6900,7 +6906,7 @@ document.addEventListener("click", async e => {
     if (a === "cancel") { await send(`/api/cinematic/jobs/${encodeURIComponent(id)}/cancel`, {}); toast("Cancellation requested.", "ok"); return refreshCinematicJobs(); }
     if (a === "delete") { if (!await ask("Remove this cinematic edit?", "Its source link and generated artifacts will be removed. Other edits sharing the source remain safe.", "Remove", true)) return; await send(`/api/cinematic/jobs/${encodeURIComponent(id)}`, {}, "DELETE"); toast("Cinematic edit removed.", "ok"); return refreshCinematicJobs(); }
     if (a === "rebuild") { await send(`/api/cinematic/jobs/${encodeURIComponent(id)}/rebuild`, {}); toast(tr("cinematic.rebuild_queued", "Rebuilding the edit…"), "ok"); return refreshCinematicJobs(); }
-    if (a === "rerender") { const captionName = ceFormOptions().caption_render_policy === "peakcut-signature-v2.1" ? "Signature V2.1" : "Signature V3.1"; await send(`/api/cinematic/jobs/${encodeURIComponent(id)}/render`, ceFormOptions()); toast(ceText(`Повторный рендер с ${captionName} и текущими настройками.`, `Rendering the saved plan with ${captionName} and current settings.`), "ok"); return refreshCinematicJobs(); }
+    if (a === "rerender") { const captionPolicy = ceFormOptions().caption_render_policy; const captionName = captionPolicy === "peakcut-signature-v2.1" ? "Signature V2.1" : captionPolicy === "peakcut-signature-v4" ? "Signature V4" : "Signature V3.1"; await send(`/api/cinematic/jobs/${encodeURIComponent(id)}/render`, ceFormOptions()); toast(ceText(`Повторный рендер с ${captionName} и текущими настройками.`, `Rendering the saved plan with ${captionName} and current settings.`), "ok"); return refreshCinematicJobs(); }
     if (a === "budget") {
       const current = S.ce.jobs.find(job => job.id === id)?.ai_budget?.budget_usd ?? 0;
       const value = window.prompt(ceText("Новый общий AI-бюджет, USD", "New total AI budget, USD"), String(current));

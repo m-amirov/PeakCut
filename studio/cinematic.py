@@ -28,7 +28,10 @@ import soundfile as sf
 from . import subject_framing_v2
 from . import editorial_direction_v21, editorial_direction_v22
 from . import ai_budget, audience_discovery, config, ctx, load, media, story_ranking, editing_profile, signature_captions, visual_editing, visual_finishing, music_payoff
-from . import narrative_pacing, signature_captions_v2, signature_captions_v21, signature_captions_v3, publishing_intelligence, viral_scene_intelligence, whole_story_intelligence, story_arc_integration, story_arc_retrieval
+from . import (narrative_pacing, signature_captions_v2, signature_captions_v21,
+               signature_captions_v3, signature_captions_v4, publishing_intelligence,
+               viral_scene_intelligence, whole_story_intelligence, story_arc_integration,
+               story_arc_retrieval)
 from . import (cinematic_contract, cinematic_stage6c, cinematic_stage6d, cinematic_stage6e,
                cinematic_ai, cinematic_audio, cinematic_recovery, cinematic_stage6f, cinematic_finishing,
                cinematic_active_speaker, speech_activity, speech_index, speech_vad, light_uniquization, caption_display)
@@ -1069,7 +1072,10 @@ def normalize_options(options: dict | None) -> dict:
     if out["caption_mode"] not in CAPTION_MODES:
         raise ValueError("Choose a supported cinematic caption mode.")
     out["caption_render_policy"] = str(out.get("caption_render_policy") or signature_captions.LEGACY).strip().lower()
-    if out["caption_render_policy"] not in {signature_captions.LEGACY, signature_captions.VERSION, signature_captions_v2.VERSION, signature_captions_v21.VERSION, signature_captions_v3.VERSION, signature_captions_v3.LEGACY_VERSION}:
+    if out["caption_render_policy"] not in {signature_captions.LEGACY, signature_captions.VERSION,
+                                             signature_captions_v2.VERSION, signature_captions_v21.VERSION,
+                                             signature_captions_v3.VERSION, signature_captions_v3.LEGACY_VERSION,
+                                             signature_captions_v4.VERSION}:
         raise ValueError("Choose a supported caption rendering policy.")
     if out["caption_render_policy"] == signature_captions_v3.LEGACY_VERSION:
         out["caption_render_policy"] = signature_captions_v3.VERSION
@@ -8251,13 +8257,16 @@ def _requires_story_signature(plan: dict, options: dict) -> bool:
              ((plan.get("edit_mode") or options.get("edit_mode")) == "cinematic_story" or
               (plan.get("caption_render_policy") or options.get("caption_render_policy")) in
                 {signature_captions.VERSION, signature_captions_v2.VERSION, signature_captions_v21.VERSION,
-                 signature_captions_v3.VERSION, signature_captions_v3.LEGACY_VERSION})))
+                 signature_captions_v3.VERSION, signature_captions_v3.LEGACY_VERSION,
+                 signature_captions_v4.VERSION})))
 
 
 def _story_signature_renderer(plan: dict, options: dict):
     """Resolve the actual versioned Story renderer, preserving V2.1 aliases."""
     requested = str((plan or {}).get("caption_render_policy") or
                     (options or {}).get("caption_render_policy") or signature_captions_v21.VERSION).strip().lower()
+    if requested == signature_captions_v4.VERSION:
+        return signature_captions_v4
     return signature_captions_v3 if requested in {signature_captions_v3.VERSION, signature_captions_v3.LEGACY_VERSION} else signature_captions_v21
 
 
@@ -8266,10 +8275,15 @@ def _caption_render_metadata(plan: dict, options: dict) -> dict:
         renderer = _story_signature_renderer(plan, options)
         metadata = {"style": renderer.VERSION, "position": "signature",
                     "render_policy": renderer.VERSION}
-        if renderer is signature_captions_v3:
+        if renderer in {signature_captions_v3, signature_captions_v4}:
             metadata.update({"font": renderer.FONT, "font_file": renderer.FONT_FILE,
                              "font_license": renderer.FONT_LICENSE,
                              "font_license_file": renderer.FONT_LICENSE_FILE})
+        if renderer is signature_captions_v4:
+            metadata.update({"render_engine": "rgba_stream", "texture_seed": signature_captions_v4.TEXTURE_SEED,
+                             "texture_intensity": signature_captions_v4.TEXTURE_INTENSITY,
+                             "texture_update_rate": signature_captions_v4.TEXTURE_UPDATE_RATE,
+                             "word_entrance_ms": signature_captions_v4.ENTRANCE_MS})
         return metadata
     return {"style": options.get("caption_style"), "position": options.get("caption_position") or "bottom",
             "render_policy": signature_captions.LEGACY}
@@ -8280,7 +8294,7 @@ def _build_story_caption_ass(words: list[dict], plan: dict, options: dict) -> st
     caption_render.install_fonts()
     duration = float(plan.get("total_duration") or 0)
     renderer = _story_signature_renderer(plan, options)
-    if renderer in (signature_captions_v21, signature_captions_v3):
+    if renderer in (signature_captions_v21, signature_captions_v3, signature_captions_v4):
         font = caption_render._Font.get(renderer.FONT)
         return renderer.build_ass(words, duration, font.hook_width)
     return caption_render.build_ass(
@@ -11629,6 +11643,7 @@ def _stage_render_caption_timeline(plan: dict, options: dict, captions_ass: Path
 def _stage_current_render_captions(plan: dict, options: dict, captions_ass: Path | None,
                                    output: Path) -> tuple[Path | None, Path]:
     """Stage the actual ASS consumed by FFmpeg; Story never reuses cached ASS."""
+    from . import render as caption_render
     if options.get("_locked_captions") and captions_ass and captions_ass.is_file():
         # Replay/A-B validation explicitly locks the saved caption render. It
         # is still copied and consumed by this render, but no new placement
@@ -11642,6 +11657,8 @@ def _stage_current_render_captions(plan: dict, options: dict, captions_ass: Path
     display_words = _clean_caption_display_words(_caption_words_for_mode(retained, plan, options), options)
     ass = _build_story_caption_ass(display_words, plan, options)
     metadata = _caption_render_metadata(plan, options)
+    renderer = _story_signature_renderer(plan, options)
+    duration = float(plan.get("total_duration") or 0)
     output.parent.mkdir(parents=True, exist_ok=True)
     source_timeline = captions_ass.with_name("captions-timeline.json") if captions_ass else None
     previous = _json_read(source_timeline, {}) if source_timeline and source_timeline.is_file() else {}
@@ -11654,6 +11671,12 @@ def _stage_current_render_captions(plan: dict, options: dict, captions_ass: Path
     original_words = previous.get("source_words")
     if not isinstance(original_words, list) or not original_words:
         original_words = retained
+    placement = {"version": whole_story_intelligence.VERSION, "status": "DEFAULT", "groups": []}
+    if renderer is signature_captions_v4:
+        font = caption_render._Font.get(renderer.FONT)
+        placement = {"version": whole_story_intelligence.VERSION, "status": "DEFAULT",
+                     "groups": renderer.default_placement_rows(display_words, duration,
+                                                                  measure=font.hook_width)}
     _json_write(target_timeline, {
         **previous,
         "version": "cinematic-captions-3", "mode": options.get("caption_mode"),
@@ -11664,7 +11687,7 @@ def _stage_current_render_captions(plan: dict, options: dict, captions_ass: Path
         "phrases": dialogue.get("phrases") or [], "audio_windows": dialogue.get("audio_windows") or [],
         "retained_dialogue": dialogue, "source_bound_recheck": plan.get("caption_source_bound_recheck") or {},
         "ass_sha256": hashlib.sha256(payload).hexdigest(),
-        "caption_placement": {"version": whole_story_intelligence.VERSION, "status": "DEFAULT", "groups": []},
+        "caption_placement": placement,
     })
     # The caller owns a local plan copy; do not mutate a saved source plan or its nested captions.
     plan["caption_render_policy"] = metadata["render_policy"]
@@ -11694,13 +11717,155 @@ def _signature_caption_roi(data: dict, timestamp: float, height: int) -> slice:
     return slice(int(height * 0.50), int(height * 0.64))
 
 
+def _signature_v4_existing_samples(plan: dict, windows: list[dict], source_info: dict | None) -> dict[int, list[list[dict]]]:
+    """Map persisted Smart Reframe boxes from source space into output space."""
+    if not isinstance(source_info, dict):
+        return {}
+    source_width, source_height = int(source_info.get("width") or 0), int(source_info.get("height") or 0)
+    if source_width <= 0 or source_height <= 0:
+        return {}
+    output_aspect = 1080.0 / 1920.0
+    visible_width = min(1.0, output_aspect * source_height / source_width)
+    visible_height = min(1.0, source_width / (output_aspect * source_height))
+    result: dict[int, list[list[dict]]] = {}
+    for window in windows:
+        window_start, window_end = float(window["start"]), float(window["end"])
+        samples: list[list[dict]] = []
+        for segment in plan.get("segments") or []:
+            segment_start = float(segment.get("timeline_in") or 0)
+            segment_end = float(segment.get("timeline_out") or 0)
+            if segment_end <= window_start or segment_start >= window_end:
+                continue
+            crop = segment.get("crop") or {}
+            anchor = crop.get("crop_anchor") if isinstance(crop.get("crop_anchor"), dict) else {}
+            evidence = segment.get("visual_subject_evidence") or {}
+            points = (crop.get("trajectory") or crop.get("crop_trajectory") or
+                      segment.get("crop_trajectory") or anchor.get("trajectory") or [])
+            if isinstance(points, dict):
+                points = points.get("points") or []
+            if not isinstance(points, list):
+                points = []
+            if not points:
+                fallback = ((evidence.get("selected_face_box") if isinstance(evidence, dict) else None) or
+                            crop.get("face_box") or segment.get("face_box"))
+                if isinstance(fallback, dict):
+                    points = [{"box": fallback, "time": (float(segment.get("source_in") or 0) +
+                                                              float(segment.get("source_out") or 0)) / 2.0,
+                               "center_x": crop.get("center_x", .5),
+                               "center_y": crop.get("center_y", .5)}]
+            speed = max(.01, float(segment.get("playback_speed") or 1.0))
+            source_in = float(segment.get("source_in") or 0)
+            center_x = float(crop.get("center_x") or crop.get("crop_anchor_center_x") or .5)
+            center_y = float(crop.get("center_y") or crop.get("crop_anchor_center_y") or .5)
+            for point in points:
+                if not isinstance(point, dict) or not isinstance(point.get("box"), dict):
+                    continue
+                box = point["box"]
+                try:
+                    source_time = float(point.get("time"))
+                    x, y = float(box["x"]), float(box["y"])
+                    width, height = float(box["w"]), float(box["h"])
+                    point_center_x = float(point.get("center_x", center_x))
+                    point_center_y = float(point.get("center_y", center_y))
+                except (KeyError, TypeError, ValueError):
+                    continue
+                output_time = segment_start + (source_time - source_in) / speed
+                if output_time < window_start - .08 or output_time > window_end + .08:
+                    continue
+                left = max(0.0, min(1.0 - visible_width, point_center_x - visible_width / 2.0))
+                top = max(0.0, min(1.0 - visible_height, point_center_y - visible_height / 2.0))
+                mapped = {"x": (x - left) / visible_width, "y": (y - top) / visible_height,
+                          "w": width / visible_width, "h": height / visible_height}
+                if (mapped["w"] > 0 and mapped["h"] > 0 and mapped["x"] < 1 and mapped["y"] < 1 and
+                        mapped["x"] + mapped["w"] > 0 and mapped["y"] + mapped["h"] > 0):
+                    samples.append([{"x": max(0.0, min(1.0, mapped["x"])),
+                                     "y": max(0.0, min(1.0, mapped["y"])),
+                                     "w": max(.001, min(1.0, mapped["w"])),
+                                     "h": max(.001, min(1.0, mapped["h"]))}])
+        if samples:
+            result[int(window["index"])] = samples
+    return result
+
+
+def _smart_story_caption_placement_v4(plan: dict, options: dict, data: dict,
+                                      ass: Path, timeline: Path, source_info: dict | None):
+    """Use already-persisted visual evidence; never invoke a second detector."""
+    duration = float(plan.get("total_duration") or 0)
+    windows = signature_captions_v4.group_windows(data.get("words") or [], duration)
+    if not windows:
+        return None
+    try:
+        from . import render as caption_render
+        font = caption_render._Font.get(signature_captions_v4.FONT)
+        layouts = signature_captions_v4.group_layouts(data["words"], duration, font.hook_width)
+        original = ass.read_bytes()
+        samples_by_group = _signature_v4_existing_samples(plan, windows, source_info)
+    except (OSError, KeyError, TypeError, ValueError, OverflowError):
+        return None
+    if not samples_by_group:
+        return None
+    current = (data.get("caption_placement") or {}).get("groups") or []
+    positions = {int(row["index"]): row["position"] for row in current
+                 if isinstance(row, dict) and isinstance(row.get("index"), int)
+                 and isinstance(row.get("position"), dict)}
+    if not positions:
+        positions = {row["index"]: row["position"] for row in
+                     signature_captions_v4.default_placement_rows(data["words"], duration,
+                                                                   measure=font.hook_width)}
+    placement_rows = []
+    moved = []
+    stable = dict(signature_captions_v4.DEFAULT_POSITION)
+    for index, window in enumerate(windows):
+        layout = layouts[index] if index < len(layouts) else {}
+        prior = positions.get(index, stable)
+        selected = signature_captions_v4.choose_position(samples_by_group.get(index) or [], prior,
+                                                         layout=layout)
+        changed = selected != prior
+        positions[index] = selected
+        stable = selected
+        row = {**window, "position": selected, "center": selected["y"],
+               "block_width": layout.get("block_width"), "block_height": layout.get("block_height"),
+               "line_count": len(layout.get("lines") or []),
+               "line_sizes": [max(line.get("word_sizes") or [line.get("size")])
+                              for line in layout.get("lines") or []],
+               "min_scale": layout.get("min_scale"), "changed": changed,
+               "sample_face_count": len(samples_by_group.get(index) or []),
+               "evidence": "existing_smart_reframe_source_space_to_output_space"}
+        placement_rows.append(row)
+        if changed:
+            moved.append(row)
+    new_ass = signature_captions_v4.build_ass(data["words"], duration, font.hook_width,
+                                              positions=positions).encode("utf-8")
+    if new_ass.count(b"Dialogue: ") != original.count(b"Dialogue: "):
+        return None
+    updated = {**data, "ass_sha256": hashlib.sha256(new_ass).hexdigest(),
+               "caption_placement": {"version": whole_story_intelligence.VERSION,
+                                     "status": "EXISTING_SMART_REFRAME_EVIDENCE",
+                                     "group_count": len(windows),
+                                     "sampled_group_count": len(samples_by_group),
+                                     "groups": placement_rows, "moved_groups": moved,
+                                     "artistic_acceptance": "NOT_RUN"}}
+    try:
+        ass.write_bytes(new_ass)
+        _json_write(timeline, updated)
+    except OSError:
+        ass.write_bytes(original)
+        _json_write(timeline, data)
+        return None
+    return original, data
+
+
 def _smart_story_caption_placement(video: Path, plan: dict, options: dict, ass: Path,
-                                   timeline: Path, cancel=None):
+                                   timeline: Path, cancel=None, source_info: dict | None = None):
     """Optional bounded sampling of the actual caption-free vertical render."""
     if not _is_adaptive_story(options) or not _requires_story_signature(plan, options):
         return None
     data = _json_read(timeline, {})
-    if not isinstance(data, dict) or not data.get("words") or not FACE_MODEL_PATH.is_file():
+    if not isinstance(data, dict) or not data.get("words"):
+        return None
+    if _story_signature_renderer(plan, options) is signature_captions_v4:
+        return _smart_story_caption_placement_v4(plan, options, data, ass, timeline, source_info)
+    if not FACE_MODEL_PATH.is_file():
         return None
     try:
         original = ass.read_bytes()
@@ -12013,6 +12178,109 @@ def _prepare_executable_editorial_video(source, plan, options, source_info, fram
     return prepared, {"version": editorial_direction_v21.VERSION, "status": "GRAPH_NOT_BUILT",
                       "audio_contract_sha256": editorial_direction_v21.audio_contract(plan),
                       "commands": trace, "artistic_acceptance": "PENDING_USER_REVIEW"}
+
+
+def _render_signature_v4_layer(base: Path, output: Path, plan: dict, timeline: Path,
+                               cancel=None) -> dict:
+    """Stream the V4 transparent layer into FFmpeg without PNG intermediates."""
+    data = _json_read(timeline, {})
+    if not isinstance(data, dict):
+        raise ValueError("Signature V4 caption timeline is invalid.")
+    words = data.get("words") or []
+    duration = float(plan.get("total_duration") or 0)
+    placement = data.get("caption_placement") or {}
+    positions = {int(row["index"]): row["position"] for row in placement.get("groups") or []
+                 if isinstance(row, dict) and isinstance(row.get("index"), int)
+                 and isinstance(row.get("position"), dict)}
+    renderer = signature_captions_v4.SignatureV4Renderer(
+        words, duration, seed=int(data.get("texture_seed") or signature_captions_v4.TEXTURE_SEED),
+        positions=positions)
+    frame_count = int((plan.get("semantic_timeline") or {}).get("total_frames") or
+                      round(duration * FPS))
+    frame_count = max(1, frame_count)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    command = ["ffmpeg", "-y", "-v", "error", "-i", str(base),
+               "-thread_queue_size", "2", "-f", "rawvideo", "-pix_fmt", "rgba",
+               "-s", "1080x1920", "-r", str(FPS), "-i", "-",
+               "-filter_complex", "[0:v][1:v]overlay=shortest=1:format=auto[v]",
+               "-map", "[v]", "-map", "0:a?", "-frames:v", str(frame_count),
+               "-c:v", "libx264", "-preset", "medium", "-crf", "19",
+               "-pix_fmt", "yuv420p", "-r", str(FPS), "-fps_mode", "cfr",
+               "-c:a", "copy", "-movflags", "+faststart", str(output)]
+
+    def _rss_bytes(pid: int) -> int:
+        """Read working-set bytes without adding a metrics-only dependency."""
+        if os.name != "nt":
+            return 0
+        try:
+            import ctypes
+
+            class _Counters(ctypes.Structure):
+                _fields_ = [("cb", ctypes.c_uint32), ("page_fault_count", ctypes.c_uint32),
+                            ("peak_working_set", ctypes.c_size_t), ("working_set", ctypes.c_size_t),
+                            ("quota_peak_paged_pool", ctypes.c_size_t), ("quota_paged_pool", ctypes.c_size_t),
+                            ("quota_peak_non_paged_pool", ctypes.c_size_t), ("quota_non_paged_pool", ctypes.c_size_t),
+                            ("pagefile_usage", ctypes.c_size_t), ("peak_pagefile_usage", ctypes.c_size_t)]
+
+            kernel32 = ctypes.windll.kernel32
+            psapi = ctypes.windll.psapi
+            kernel32.OpenProcess.restype = ctypes.c_void_p
+            handle = kernel32.OpenProcess(0x0400 | 0x0010, False, int(pid))
+            if not handle:
+                return 0
+            counters = _Counters()
+            counters.cb = ctypes.sizeof(counters)
+            psapi.GetProcessMemoryInfo.argtypes = [ctypes.c_void_p, ctypes.POINTER(_Counters), ctypes.c_uint32]
+            psapi.GetProcessMemoryInfo.restype = ctypes.c_bool
+            ok = psapi.GetProcessMemoryInfo(handle, ctypes.byref(counters), counters.cb)
+            kernel32.CloseHandle(handle)
+            return int(counters.working_set) if ok else 0
+        except Exception:  # noqa: BLE001 - metrics must never break rendering
+            return 0
+
+    started = time.monotonic()
+    process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.PIPE, creationflags=_NO_WINDOW)
+    peak_parent_rss = 0
+    peak_ffmpeg_rss = 0
+    try:
+        for frame_index in range(frame_count):
+            if cancel and cancel():
+                raise Cancelled()
+            process.stdin.write(renderer.frame_bytes(frame_index / FPS))
+            if frame_index % 4 == 0:
+                peak_parent_rss = max(peak_parent_rss, _rss_bytes(os.getpid()))
+                peak_ffmpeg_rss = max(peak_ffmpeg_rss, _rss_bytes(process.pid))
+        process.stdin.close()
+        stderr = process.stderr.read().decode("utf-8", errors="replace")
+        process.stderr.close()
+        code = process.wait(timeout=max(180, int(duration * 30) + 60))
+        if code:
+            raise RuntimeError(f"Signature V4 FFmpeg layer failed ({code}): {stderr[-500:]}")
+    except Exception:
+        if process.poll() is None:
+            process.kill()
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            pass
+        raise
+    report = {
+        "version": signature_captions_v4.VERSION,
+        "status": "PASS", "engine": "rgba_stream", "seed": renderer.seed,
+        "texture_intensity": signature_captions_v4.TEXTURE_INTENSITY,
+        "texture_update_rate": signature_captions_v4.TEXTURE_UPDATE_RATE,
+        "word_entrance_ms": signature_captions_v4.ENTRANCE_MS,
+        "frames_rendered": frame_count, "frame_accounting": "exact_output_frame_count",
+        "duration": round(duration, 6), "glyph_cache_size": renderer.glyph_cache_size,
+        "wall_seconds": round(time.monotonic() - started, 3),
+        "peak_parent_rss_mb": round(peak_parent_rss / 1048576, 2) if peak_parent_rss else None,
+        "peak_ffmpeg_rss_mb": round(peak_ffmpeg_rss / 1048576, 2) if peak_ffmpeg_rss else None,
+        "temporary_png_files": 0,
+        "note": "Streamed transparent subtitle layer; ASS remains diagnostic and was not burned.",
+    }
+    _json_write(output.parent / "signature-v4-render.json", report)
+    return report
 
 
 def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict, output: Path,
@@ -12706,8 +12974,15 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
     else:
         cmd += ["-an"]
     output.parent.mkdir(parents=True, exist_ok=True)
+    resolved_caption_policy = str(
+        (plan.get("caption_render_policy") or
+         (plan.get("captions") or {}).get("render_policy") or
+         options.get("caption_render_policy") or signature_captions.LEGACY)
+    ).strip().lower()
     render_contract = {"timeline_version": plan.get("timeline_version", TIMELINE_VERSION),
                        "fps": FPS, "planned_duration": round(planned_duration, 3),
+                       "caption_render_policy": resolved_caption_policy,
+                       "caption_renderer": "signature_v4_rgba_stream" if resolved_caption_policy == signature_captions_v4.VERSION else "ass",
                        "mirror_video": light_profile["mirror"],
                        "light_uniquization": {**light_profile, "audio_applied": bool(audio)},
                        "product_profile": options.get("product_profile", ""),
@@ -12820,38 +13095,50 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
         if music_only_reference_label and music_path:
             _render_music_component(music_path, plan, options, graph_music_only_reference, cancel=cancel)
         original_caption_placement = None
+        signature_v4_metrics = {"status": "NOT_APPLICABLE"}
         if render_output != candidate:
             if not options.get("_locked_captions"):
                 original_caption_placement = _smart_story_caption_placement(
-                    render_output, plan, options, captions_ass, caption_timeline_path, cancel=cancel)
-            ass_file = str(captions_ass.resolve()).replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
-            fonts_dir = str(config.FONTS_DIR.resolve()).replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
-            subtitle_filter = f"ass=filename='{ass_file}':fontsdir='{fonts_dir}'"
-            caption_cmd = ["ffmpeg", "-y", "-v", "error", "-i", str(render_output), "-vf", subtitle_filter,
-                           "-map", "0:v:0", "-map", "0:a?", "-c:v", "libx264", "-preset", "medium", "-crf", "19",
-                           "-pix_fmt", "yuv420p", "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", "-color_range", "tv",
-                           "-r", str(FPS), "-fps_mode", "cfr",
-                           "-c:a", "copy"]
-            if not cinematic_story_plan:
-                caption_cmd += ["-t", f"{planned_duration:.3f}"]
-            if cinematic_story_plan:
-                caption_cmd += ["-frames:v", str(story_planned_frames)]
-            caption_cmd += cinematic_finishing.ffmpeg_metadata_args(options.get("export_metadata") or {},
-                                                                      audio_language=options.get("audio_language") or options.get("caption_language") or "")
-            caption_cmd += ["-movflags", "+faststart", str(candidate)]
+                    render_output, plan, options, captions_ass, caption_timeline_path,
+                    cancel=cancel, source_info=source_info)
+            renderer = _story_signature_renderer(plan, options)
+            caption_cmd = None
             try:
-                _ffmpeg_cancel(caption_cmd, cancel=cancel)
+                if renderer is signature_captions_v4:
+                    signature_v4_metrics = _render_signature_v4_layer(
+                        render_output, candidate, plan, caption_timeline_path, cancel=cancel)
+                else:
+                    ass_file = str(captions_ass.resolve()).replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
+                    fonts_dir = str(config.FONTS_DIR.resolve()).replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
+                    subtitle_filter = f"ass=filename='{ass_file}':fontsdir='{fonts_dir}'"
+                    caption_cmd = ["ffmpeg", "-y", "-v", "error", "-i", str(render_output), "-vf", subtitle_filter,
+                                   "-map", "0:v:0", "-map", "0:a?", "-c:v", "libx264", "-preset", "medium", "-crf", "19",
+                                   "-pix_fmt", "yuv420p", "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", "-color_range", "tv",
+                                   "-r", str(FPS), "-fps_mode", "cfr", "-c:a", "copy"]
+                    if not cinematic_story_plan:
+                        caption_cmd += ["-t", f"{planned_duration:.3f}"]
+                    if cinematic_story_plan:
+                        caption_cmd += ["-frames:v", str(story_planned_frames)]
+                    caption_cmd += cinematic_finishing.ffmpeg_metadata_args(options.get("export_metadata") or {},
+                                                                              audio_language=options.get("audio_language") or options.get("caption_language") or "")
+                    caption_cmd += ["-movflags", "+faststart", str(candidate)]
+                    _ffmpeg_cancel(caption_cmd, cancel=cancel)
             except Cancelled:
                 raise
             except RuntimeError as exc:
-                # An optional ASS layout must never be the terminal reason.
-                if original_caption_placement is None or not any(token in str(exc).lower() for token in ("ass", "filter")):
+                # An optional placement/layout must never be the terminal reason.
+                if original_caption_placement is None or (renderer is not signature_captions_v4 and
+                        not any(token in str(exc).lower() for token in ("ass", "filter"))):
                     raise
                 original_ass, original_data = original_caption_placement
                 captions_ass.write_bytes(original_ass)
                 _json_write(caption_timeline_path, original_data)
                 original_caption_placement = None
-                _ffmpeg_cancel(caption_cmd, cancel=cancel)
+                if renderer is signature_captions_v4:
+                    signature_v4_metrics = _render_signature_v4_layer(
+                        render_output, candidate, plan, caption_timeline_path, cancel=cancel)
+                else:
+                    _ffmpeg_cancel(caption_cmd, cancel=cancel)
         caption_comparison = _compare_caption_frames(candidate, render_output if render_output != candidate else None,
                                                       output.parent / "captions-timeline.json",
                                                       str((plan.get("captions") or {}).get("position") or options.get("caption_position") or "bottom"))
@@ -12862,7 +13149,11 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
             original_ass, original_data = original_caption_placement
             captions_ass.write_bytes(original_ass)
             _json_write(caption_timeline_path, original_data)
-            _ffmpeg_cancel(caption_cmd, cancel=cancel)
+            if _story_signature_renderer(plan, options) is signature_captions_v4:
+                signature_v4_metrics = _render_signature_v4_layer(
+                    render_output, candidate, plan, caption_timeline_path, cancel=cancel)
+            else:
+                _ffmpeg_cancel(caption_cmd, cancel=cancel)
             caption_comparison = _compare_caption_frames(candidate, render_output, caption_timeline_path, "signature")
         _json_write(output.parent / "caption-pixel-comparison.json", caption_comparison)
         audio_stems = {"status": "NOT_APPLICABLE", "speech_component": None, "music_component": None}
@@ -13132,6 +13423,7 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
             if 0 <= index < len(crop_diagnostics):
                 crop_diagnostics[index]["foreground_pixel_verification"] = item
         render_contract["crop_diagnostics"] = crop_diagnostics
+        render_contract["signature_v4_render"] = signature_v4_metrics
         _json_write(output.parent / "render-contract.json", render_contract)
         _json_write(output.parent / "crop-diagnostics.json", {"version": "cinematic-crop-6c3",
                                                                   "segments": crop_diagnostics,
@@ -13158,6 +13450,7 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
             "fps": FPS, "audio": bool(audio), "music_verification": music_verification,
             "video_stream_duration": output_info.get("video_duration"), "audio_stream_duration": output_info.get("audio_duration"),
             "crop_diagnostics": crop_diagnostics, "caption_event_count": caption_events,
+            "signature_v4": signature_v4_metrics,
             "foreground_pixel_verification": foreground_pixels,
             "captions": bool(caption_events),
             "caption_file": str(captions_ass.name) if caption_events else "",
@@ -13712,7 +14005,7 @@ def rerender(uid: str, jid: str, changes: dict | None = None) -> dict:
         raise ValueError("This edit has no validated render to render again; use Rebuild edit instead.")
     if isinstance(changes, dict):
         old = normalize_options(job.get("effective_options") or job.get("options") or {})
-        allowed = {key: changes[key] for key in ("caption_mode", "caption_style", "caption_language", "caption_size", "caption_position",
+        allowed = {key: changes[key] for key in ("caption_mode", "caption_render_policy", "caption_style", "caption_language", "caption_size", "caption_position",
                                                    "caption_color", "caption_highlight_color", "audio_mode", "keep_original_dialogue",
                                                    "audio_ducking", "visual_preset", "effects_intensity_percent", "effect_color_grading",
                                                    "effect_micro_zoom", "effect_vignette", "effect_film_grain", "effect_music_accents",

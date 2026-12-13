@@ -37,7 +37,8 @@ def points(rows):
         try:
             t = float(r['time']); b = box(r['box']); c = float(r.get('confidence') or 0.)
             if b and math.isfinite(t) and math.isfinite(c):
-                out[t] = {'time': t, 'box': b, 'confidence': max(0., min(1., c))}
+                out[t] = {'time': t, 'box': b, 'confidence': max(0., min(1., c)),
+                          **{k: r[k] for k in ('track_id', 'speaker_confirmed', 'cut_before') if k in r}}
         except (TypeError, KeyError, ValueError):
             continue
     return [out[t] for t in sorted(out)]
@@ -157,9 +158,9 @@ def _speaker_windows(evidence, start, end):
     return sorted(rows, key=lambda row: (row['source_start'], row['source_end'], row['track_id']))
 
 
-def _track_evidence_support(track, window):
+def _track_evidence_support(track, window, *, allow_track_id=True):
     """Bind an ASD window to a local track by ID or source-box evidence."""
-    if str(track.get('id')) == str(window.get('track_id')):
+    if allow_track_id and not points(window.get('points')) and str(track.get('id')) == str(window.get('track_id')):
         return 1.0, 'track_id'
     evidence = points(window.get('points'))
     observations = points(track.get('observations'))
@@ -178,7 +179,7 @@ def _track_evidence_support(track, window):
 
 
 def choose_track_sequence(tracks, *, role, confirmed, reference_box, anchor_points, sample_times,
-                          start, end, speaker_evidence=None):
+                          start, end, speaker_evidence=None, allow_track_id=True):
     """Select a track path with confirmed ASD switching and hysteresis.
 
     A switch is admitted only when the evidence binds to a local face track and
@@ -191,13 +192,13 @@ def choose_track_sequence(tracks, *, role, confirmed, reference_box, anchor_poin
                           start=start, end=end)
     if result.get('status') != 'TRACK_SELECTED':
         return result
-    windows = _speaker_windows(speaker_evidence, start, end)
+    windows = _speaker_windows(speaker_evidence, start, end) if role == 'speaking_subject' else []
     track_rows = {str(track.get('id')): track for track in tracks or []}
     bound = []
     for window in windows:
         candidates = []
         for track in tracks or []:
-            support, method = _track_evidence_support(track, window)
+            support, method = _track_evidence_support(track, window, allow_track_id=allow_track_id)
             if support >= .20:
                 candidates.append((support, str(track.get('id')), method))
         candidates.sort(key=lambda row: (-row[0], row[1]))
@@ -252,6 +253,9 @@ def choose_track_sequence(tracks, *, role, confirmed, reference_box, anchor_poin
                              'speaker_confirmed': row['speaker_confirmed']})
     if not selected:
         selected = list(result.get('observed_points') or [])
+    for left, right in zip(selected, selected[1:]):
+        if left.get('track_id') != right.get('track_id') and right.get('speaker_confirmed'):
+            right['cut_before'] = True
     result.update({'observed_points': selected, 'speaker_windows': bound,
                    'track_sequence': sequence, 'switches': switches,
                    'switch_count': len(switches),
@@ -292,8 +296,12 @@ def camera_path(observations, width, height):
         return [], 'no_observations'
     out=[]; prev=None
     for i,p in enumerate(ps):
-        nearby=[j for j in range(i,min(i+4,len(ps))) if ps[j]['time']-p['time']<=.5]
-        desired=center(p['box']) if prev is None else prev
+        nearby = [i]
+        for j in range(i+1, min(i+4, len(ps))):
+            if ps[j].get('cut_before') or ps[j]['time']-p['time'] > .5:
+                break
+            nearby.append(j)
+        desired=center(p['box']) if prev is None or p.get('cut_before') else prev
         current=[]
         for axis in (0,1):
             low,high=bounds[i][axis]
@@ -305,6 +313,42 @@ def camera_path(observations, width, height):
         prev=tuple(current)
         out.append({**p,'center_x':prev[0],'center_y':prev[1]})
     return out, 'containment_constrained_lookahead'
+
+
+def visual_fallback_path(tracks, width, height, reference_box=None):
+    """Recover a locally visible face without claiming speaker identity."""
+    ref = box(reference_box)
+    ranked = []
+    for track in tracks or []:
+        ps = points(track.get('observations'))
+        if not ps:
+            continue
+        association = max((iou(p['box'], ref) for p in ps), default=0.) if ref else 0.
+        weight = sum(p['confidence'] * math.sqrt(p['box']['w'] * p['box']['h']) for p in ps)
+        ranked.append((association >= .20, weight, len(ps), str(track.get('id')), ps))
+    for _, _, _, _, ps in sorted(ranked, key=lambda row: row[:4], reverse=True):
+        path, reason = camera_path(ps, width, height)
+        if path:
+            return path, 'visual_face_fallback_identity_unconfirmed'
+    if ranked:
+        ps = max(ranked, key=lambda row: row[:4])[-1]
+        return [{**p, 'center_x': center(p['box'])[0], 'center_y': center(p['box'])[1]}
+                for p in ps], 'face_cannot_fit_full_frame'
+    return [], 'no_visible_face_track'
+
+
+def scene_boundary_path(path, start, center_xy, *, cut_before):
+    """Render-only anchors at real scene boundaries, never fabricated samples."""
+    rows = [dict(p) for p in path or []]
+    if not rows:
+        return [{'time': float(start), 'center_x': center_xy[0], 'center_y': center_xy[1],
+                 'cut_before': bool(cut_before), 'unmeasured_anchor': 'scene_without_face'}]
+    first = rows[0]
+    if first['time'] > start + .0005:
+        return [{'time': float(start), 'center_x': first['center_x'], 'center_y': first['center_y'],
+                 'cut_before': bool(cut_before), 'unmeasured_anchor': 'scene_boundary_hold'}, *rows]
+    first['cut_before'] = bool(cut_before or first.get('cut_before'))
+    return rows
 
 
 def interpolate(rows, t, fallback):
@@ -328,7 +372,7 @@ def audit_applied_path(observations, render_points, fallback, width, height):
         for r in render_points or []:
             t,cx,cy=(float(r[k]) for k in ('time','center_x','center_y'))
             if not all(map(math.isfinite,(t,cx,cy))):raise ValueError('nonfinite applied point')
-            rows.append({'time':t,'center_x':cx,'center_y':cy})
+            rows.append({'time':t,'center_x':cx,'center_y':cy,'cut_before':bool(r.get('cut_before'))})
         rows.sort(key=lambda r:r['time'])
         if any(b['time']<=a['time'] for a,b in zip(rows,rows[1:])):raise ValueError('duplicate applied timestamp')
         fallback=tuple(float(x) for x in fallback)

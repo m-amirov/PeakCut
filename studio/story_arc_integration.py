@@ -1060,7 +1060,8 @@ def candidate_to_story_inputs(graph: dict, arc_row: dict, events: list[dict],
         story_events.append(marked)
         used_units.update(str(row["id"]) for row in units)
         intervals.append(dict(moment))
-    if len(story_events) < 2 or len({str(row.get("id")) for row in story_events}) < 2:
+    if (len(story_events) < 2 or len({str(row.get("id")) for row in story_events}) < 2
+            or not story_arc_intelligence.has_editorial_source_cut(intervals)):
         return None
     story_events.sort(key=lambda row: (float(row.get("start") or 0), str(row.get("id") or "")))
     units = [row for event in story_events for row in event.get("_story_units") or []]

@@ -32,7 +32,7 @@ TEXTURE_INTENSITY = TEXTURE_COVERAGE  # legacy metadata key
 TEXTURE_UPDATE_RATE = TEXTURE_FPS
 ENTRANCE_MS = 120
 OUTLINE_PX = 4
-SPACING = 2.0
+SPACING = 12.0  # minimum visible gap in final 1080px output, after scaling
 MAX_WIDTH = v3.MAX_WIDTH
 MAX_HEIGHT = v3.MAX_HEIGHT
 _OUTLINE = (16, 16, 16)
@@ -59,7 +59,12 @@ def _word_factor(text: str, accented: bool) -> float:
 
 def layout_group(group, measure=_measure, *, available_width: float = MAX_WIDTH) -> dict:
     """Use V3.1's stable line choice and add bounded per-word sizing."""
+    available_width = max(1.0, min(float(available_width), MAX_WIDTH - 24))
     base = v3.layout_group(group, measure, available_width=available_width)
+
+    def outline_width(text, size):
+        box = ImageFont.truetype(str(FONT_PATH), int(size)).getbbox(text, stroke_width=OUTLINE_PX)
+        return float(box[2] - box[0])
     lines = []
     for source in base["lines"]:
         words = source["words"]
@@ -67,20 +72,23 @@ def layout_group(group, measure=_measure, *, available_width: float = MAX_WIDTH)
         factors = [_word_factor(word[0], index in accents)
                    for index, word in enumerate(words)]
         sizes = [max(1, int(round(float(source["size"]) * factor))) for factor in factors]
-        widths = [float(measure(word[0], size)) for word, size in zip(words, sizes)]
-        width = sum(widths) + max(0, len(words) - 1) * SPACING
-        scale = min(float(source.get("scale") or 1.0), float(available_width) / max(width, 1.0))
+        widths = [outline_width(word[0], size) for word, size in zip(words, sizes)]
+        # Keep the gap in output pixels, independent of glyph compression.
+        gaps = max(0, len(words) - 1) * SPACING
+        budget = max(1.0, available_width - gaps - 2 * len(words))
+        width = sum(widths)
+        scale = min(float(source.get("scale") or 1.0), budget / max(width, 1.0))
         if scale < v3.MIN_SCALE:
             # Keep whole words and readable glyph proportions.  Reduce the
             # selected word sizes before allowing x compression below V3's
             # established floor.
-            reduction = max(0.82, float(available_width) / max(width, 1.0) / v3.MIN_SCALE)
+            reduction = max(0.82, budget / max(width, 1.0) / v3.MIN_SCALE)
             sizes = [max(1, int(round(size * reduction))) for size in sizes]
-            widths = [float(measure(word[0], size)) for word, size in zip(words, sizes)]
-            width = sum(widths) + max(0, len(words) - 1) * SPACING
-            scale = min(1.0, float(available_width) / max(width, 1.0))
+            widths = [outline_width(word[0], size) for word, size in zip(words, sizes)]
+            width = sum(widths)
+            scale = min(1.0, budget / max(width, 1.0))
         lines.append({**source, "word_sizes": sizes, "word_factors": factors,
-                      "width": width, "scale": scale})
+                      "width": width, "scale": scale, "output_width": width * scale + gaps})
     max_size = max((max(line["word_sizes"]) for line in lines), default=v3.SIZE)
     outline_pad = OUTLINE_PX + 3
     line_heights = [max((ImageFont.truetype(str(FONT_PATH), int(size)).getbbox(
@@ -90,7 +98,7 @@ def layout_group(group, measure=_measure, *, available_width: float = MAX_WIDTH)
         for word, size in zip(line["words"], line["word_sizes"])), default=max_size)
                     for line in lines]
     line_step = max(94.0, max(line_heights, default=max_size) + 2.0)
-    block_width = max((line["width"] * line["scale"] for line in lines), default=0.0) + 24
+    block_width = max((line["output_width"] for line in lines), default=0.0) + 24
     block_height = max(line_heights, default=max_size) + line_step * max(0, len(lines) - 1) + 34
     return {**base, "lines": lines, "block_width": block_width,
             "block_height": block_height, "line_step": line_step,
@@ -187,14 +195,13 @@ class SignatureV4Renderer:
         if cached is not None:
             return cached
         font = ImageFont.truetype(str(FONT_PATH), int(size))
-        fill_box = font.getbbox(text)
         outline_box = font.getbbox(text, stroke_width=OUTLINE_PX)
         pad = OUTLINE_PX + 3
         width = max(1, outline_box[2] - outline_box[0] + pad * 2)
         height = max(1, outline_box[3] - outline_box[1] + pad * 2)
         fill = Image.new("L", (width, height), 0)
         outline = Image.new("L", (width, height), 0)
-        ImageDraw.Draw(fill).text((pad - fill_box[0], pad - fill_box[1]), text,
+        ImageDraw.Draw(fill).text((pad - outline_box[0], pad - outline_box[1]), text,
                                   font=font, fill=255)
         ImageDraw.Draw(outline).text((pad - outline_box[0], pad - outline_box[1]), text,
                                      font=font, fill=255, stroke_width=OUTLINE_PX,
@@ -219,20 +226,26 @@ class SignatureV4Renderer:
             line_scale = float(line.get("scale") or 1.0)
             glyphs = [self._glyph(word[0], int(size), line_scale)
                       for word, size in zip(words, sizes)]
-            advances = [glyph.advance for glyph in glyphs]
-            total = sum(advances) + max(0, len(glyphs) - 1) * SPACING * line_scale
-            x = float(position["x"]) - total / 2.0
+            # Position the actual raster ink bounds, not nominal font advances.
+            # Use the same origin formula as frame_image, including bearings.
+            boxes = [ImageChops.lighter(glyph.outline, glyph.fill).getbbox()
+                     or (0, 0, glyph.outline.width, glyph.outline.height)
+                     for glyph in glyphs]
+            widths = [box[2] - box[0] for box in boxes]
+            total = sum(widths) + max(0, len(glyphs) - 1) * SPACING
+            x = int(round(float(position["x"]) - total / 2.0))
             line_y = float(position["y"]) + (line_index - (len(layout["lines"]) - 1) / 2) * float(layout["line_step"])
             accent_words = line.get("accent_words") or {}
-            for local_index, (word, glyph, advance) in enumerate(zip(words, glyphs, advances)):
+            for local_index, (word, glyph, box, width) in enumerate(zip(words, glyphs, boxes, widths)):
                 original_index = int(line.get("start_index") or 0) + local_index
+                origin = x - box[0] - glyph.outline_left + glyph.pad
                 compiled.append({"text": word[0], "start": word[1], "end": word[2],
                                  "group_index": group_index, "word_index": original_index,
-                                 "x": x, "y": line_y, "glyph": glyph,
+                                 "x": origin, "y": line_y, "glyph": glyph,
                                  "color": _rgb(COLORS["signature_yellow"] if local_index in accent_words
                                                else COLORS["white"]),
                                  "visible": False})
-                x += advance + SPACING * line_scale
+                x += width + SPACING
         return compiled
 
     def _active_specs(self, timestamp: float) -> list[dict]:

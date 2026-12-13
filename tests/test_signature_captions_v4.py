@@ -98,6 +98,31 @@ class SignatureV4Tests(unittest.TestCase):
         self.assertEqual(renderer.word_positions(.20)[1]["visible"], False)
         self.assertTrue(renderer.word_positions(.70)[1]["visible"])
 
+    def test_final_raster_word_gaps_survive_compression_and_reveal(self):
+        for phrase in (["ЗДЕСЬ", "СТРАННО"], ["У", "НИХ", "ТУТ"],
+                       ["ЩЁЛКОВИСТЫЙ", "ДЛИННЕЙШЕЕ"], ["СЛЫШУ,", "КАК", "ДЕЛА"]):
+            rows = [{"w": word, "s": .1 + index * .2, "e": 1.4}
+                    for index, word in enumerate(phrase)]
+            renderer = sig.SignatureV4Renderer(rows, 2.0)
+            checked = 0
+            for group in renderer._compiled:
+                lines = {}
+                for spec in group:
+                    glyph = spec["glyph"]
+                    box = glyph.outline.getbbox()
+                    left = int(round(spec["x"] + glyph.outline_left - glyph.pad))
+                    lines.setdefault(spec["y"], []).append((left + box[0], left + box[2]))
+                for spans in lines.values():
+                    spans.sort()
+                    for left, right in zip(spans, spans[1:]):
+                        self.assertGreaterEqual(right[0] - left[1], 12)
+                        checked += 1
+            if phrase == ["У", "НИХ", "ТУТ"]:
+                self.assertGreater(checked, 0)
+            before = renderer.word_positions(.15)[0]
+            after = renderer.word_positions(1.0)[0]
+            self.assertEqual((before["x"], before["y"]), (after["x"], after["y"]))
+
     def test_long_cyrillic_lines_keep_outline_boxes_separate(self):
         rows = [
             {"w": "ЙЁЩЦ", "s": .20, "e": 1.80},

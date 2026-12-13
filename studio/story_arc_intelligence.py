@@ -50,6 +50,26 @@ def _overlaps(a, b):
     return a[0] < b[1] and b[0] < a[1]
 
 
+# Source gaps up to the existing semantic block merge tolerance are not
+# evidence of a separate editorial cut. This is a minimum structural check,
+# not a substitute for semantic review or proof of a distinct film scene.
+MONTAGE_MIN_SOURCE_GAP = 3.0
+
+
+def has_editorial_source_cut(rows):
+    """Reject contiguous source extracts even when split into many event IDs."""
+    intervals = [_interval(row) for row in rows]
+    if len(intervals) < 2 or any(value is None for value in intervals):
+        return False
+    intervals.sort()
+    right = intervals[0][1]
+    for start, end in intervals[1:]:
+        if start - right > MONTAGE_MIN_SOURCE_GAP:
+            return True
+        right = max(right, end)
+    return False
+
+
 def _identifier(value):
     return isinstance(value, str) and bool(value.strip())
 
@@ -156,7 +176,8 @@ def plan_arcs(catalog, review, *, excluded_intervals=(), minimum=30., maximum=60
                     continue
                 state = (ids + (nxt,), new_total, scores + (score,), relations + (relation,))
                 if (new_total >= lower - 1e-9 and
-                        len({by_id[k]["event_id"] for k in state[0]}) >= 2):
+                        len({by_id[k]["event_id"] for k in state[0]}) >= 2 and
+                        has_editorial_source_cut([by_id[k] for k in state[0]])):
                     candidates.append(state)
                 following.append(state)
             if result["limit_reached"]:
@@ -334,7 +355,8 @@ def plan_hierarchical_arcs(catalog, review, *, excluded_intervals=(), minimum=30
                 new_state = (new_ids, new_total, scores + (score,), relations + (relation,))
                 all_states.append(new_state)
                 following.append(new_state)
-                if new_total >= lower - 1e-9 and len({by_id[mid]["event_id"] for mid in new_ids}) >= 2:
+                if (new_total >= lower - 1e-9 and len({by_id[mid]["event_id"] for mid in new_ids}) >= 2
+                        and has_editorial_source_cut([by_id[mid] for mid in new_ids])):
                     seed_duration = duration(new_ids[:2])
                     stage = "expanded_arc" if seed_duration < lower else "complete_arc"
                     complete.append(row_for(new_state, seed_duration=seed_duration,
@@ -361,7 +383,8 @@ def plan_hierarchical_arcs(catalog, review, *, excluded_intervals=(), minimum=30
             row["status"] = "SHORT_SEED"
             row["missing_narrative_functions"] = ["context", "development", "payoff"]
             result["seed_candidates"].append(row)
-        elif not any(candidate["moment_ids"] == row["moment_ids"] for candidate in complete):
+        elif (has_editorial_source_cut(row["selected_source_intervals"]) and
+              not any(candidate["moment_ids"] == row["moment_ids"] for candidate in complete)):
             complete.append(row)
     result["short_seed_count"] = len(result["seed_candidates"])
     result["diagnostics"]["short_seed_count"] = len(result["seed_candidates"])

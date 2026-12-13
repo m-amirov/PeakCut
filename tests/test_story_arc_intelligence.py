@@ -28,6 +28,18 @@ class StoryArcTests(unittest.TestCase):
         return {"source_sha256": SOURCE, "catalog_digest": catalog["catalog_digest"],
                 "links": list(links)}
 
+    def test_contiguous_source_is_not_montage_even_with_distinct_events(self):
+        catalog = build_catalog([moment("a", 10., 25.), moment("b", 25., 40.),
+                                 moment("c", 40.5, 55.), moment("d", 200., 215.)],
+                                source_sha256=SOURCE, source_duration=300.)
+        review = self.bound_review(catalog, link("a", "b"), link("b", "c"), link("c", "d"))
+        for planner in (plan_arcs, plan_hierarchical_arcs):
+            result = planner(catalog, review, disjoint=False)
+            self.assertTrue(result["arcs"])
+            self.assertTrue(all("d" in row["moment_ids"] for row in result["arcs"]))
+            self.assertEqual(planner(catalog, self.bound_review(
+                catalog, link("a", "b"), link("b", "c")))["arcs"], [])
+
     def test_far_apart_moments_use_sum_not_envelope(self):
         r = plan_arcs(self.catalog, self.review(link("a", "b"), link("b", "c")))
         self.assertEqual(r["arcs"][0]["moment_ids"], ["a", "b"])

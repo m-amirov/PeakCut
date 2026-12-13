@@ -8282,6 +8282,8 @@ def _caption_render_metadata(plan: dict, options: dict) -> dict:
         if renderer is signature_captions_v4:
             metadata.update({"render_engine": "rgba_stream", "texture_seed": signature_captions_v4.TEXTURE_SEED,
                              "texture_intensity": signature_captions_v4.TEXTURE_INTENSITY,
+                             "texture_style": signature_captions_v4.TEXTURE_STYLE,
+                             "texture_coverage": signature_captions_v4.TEXTURE_COVERAGE,
                              "texture_update_rate": signature_captions_v4.TEXTURE_UPDATE_RATE,
                              "word_entrance_ms": signature_captions_v4.ENTRANCE_MS})
         return metadata
@@ -12269,6 +12271,8 @@ def _render_signature_v4_layer(base: Path, output: Path, plan: dict, timeline: P
         "version": signature_captions_v4.VERSION,
         "status": "PASS", "engine": "rgba_stream", "seed": renderer.seed,
         "texture_intensity": signature_captions_v4.TEXTURE_INTENSITY,
+        "texture_style": signature_captions_v4.TEXTURE_STYLE,
+        "texture_coverage": signature_captions_v4.TEXTURE_COVERAGE,
         "texture_update_rate": signature_captions_v4.TEXTURE_UPDATE_RATE,
         "word_entrance_ms": signature_captions_v4.ENTRANCE_MS,
         "frames_rendered": frame_count, "frame_accounting": "exact_output_frame_count",

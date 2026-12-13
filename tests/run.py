@@ -57,6 +57,7 @@ def main() -> int:
                 ("Executable Editorial Direction V2.1", ["tests/test_editorial_direction_v21.py", "tests/test_editorial_direction_v21_integration.py"]),
                 ("Bounded autonomous Editorial Director V2.2", ["tests/test_editorial_direction_v22.py", "tests/test_editorial_direction_v22_integration.py"]),
                 ("profile-aware Story music finishing and unified captions", ["tests/test_editing_profile.py", "tests/test_editing_profile_integration.py", "tests/test_signature_captions.py", "tests/test_profile_editing_v2.py", "tests/test_signature_captions_v21.py", "tests/test_signature_captions_v21_render.py", "tests/test_signature_captions_v3.py"]),
+                ("Signature V4 clustered chipped ink and native render", ["tests/test_chipped_ink.py", "tests/test_signature_captions_v4.py"]),
                 ("source-bound story ranking and batch selection", ["tests/test_story_ranking.py", "tests/test_viral_scene_intelligence.py", "tests/test_whole_story_intelligence.py"]),
                 ("Story Arc Intelligence V1: graph, source evidence, links, review and production adapter", ["tests/test_story_arc_intelligence.py", "tests/test_movie_story_graph.py", "tests/test_story_arc_review.py", "tests/test_story_arc_integration.py", "tests/test_story_arc_retrieval.py", "tests/test_story_first_discovery_transport.py", "tests/test_story_arc_expansion.py", "tests/test_story_arc_whole_selection.py"]),
                 ("cinematic strict vertical active-speaker contract", ["tests/test_cinematic_active_speaker.py"]),

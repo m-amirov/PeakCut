@@ -2,13 +2,11 @@
 
 Signature V4 deliberately keeps the V3.1 grouping and timestamp contract, but
 does not ask libass to fake an animated texture.  The layer renderer draws the
-already-planned glyph masks into a streamed RGBA frame sequence.  Texture is a
-smooth, seeded spatial field rather than per-frame random noise, so the same
-seed and timestamps produce the same pixels.
+already-planned glyph masks into a streamed RGBA frame sequence.  Texture uses the approved C clustered chipped-ink field, with discrete seeded
+exposures rather than a smooth brightness gradient.
 """
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -16,6 +14,7 @@ import numpy as np
 from PIL import Image, ImageChops, ImageDraw, ImageFont
 
 from . import signature_captions_v3 as v3
+from .chipped_ink import ChippedInk, COVERAGE, SEED, STYLE, TEXTURE_FPS
 
 
 VERSION = "peakcut-signature-v4"
@@ -26,9 +25,11 @@ FONT_LICENSE_FILE = "OFL-oswald.txt"
 FONT_PATH = Path(__file__).resolve().parent / "fonts" / FONT_FILE
 COLORS = {"white": "#F5F5F5", "signature_yellow": "#FFD84D"}
 DEFAULT_POSITION = dict(v3.DEFAULT_POSITION)
-TEXTURE_SEED = 24017
-TEXTURE_INTENSITY = 0.16
-TEXTURE_UPDATE_RATE = 15.0
+TEXTURE_SEED = SEED
+TEXTURE_COVERAGE = COVERAGE
+TEXTURE_STYLE = STYLE
+TEXTURE_INTENSITY = TEXTURE_COVERAGE  # legacy metadata key
+TEXTURE_UPDATE_RATE = TEXTURE_FPS
 ENTRANCE_MS = 120
 OUTLINE_PX = 4
 SPACING = 2.0
@@ -155,6 +156,9 @@ class SignatureV4Renderer:
         self.positions = {int(index): dict(value) for index, value in (positions or {}).items()
                           if isinstance(value, dict)}
         self._glyphs: dict[tuple[str, int, float], _Glyph] = {}
+        self._ink_group_index = None
+        self._ink_field = None
+        self._ink_origin = (0, 0)
         self._compiled = [self._compile_group(index, group, self.layouts[index])
                           for index, group in enumerate(self.groups)]
 
@@ -250,41 +254,32 @@ class SignatureV4Renderer:
             mask.paste(ImageChops.lighter(glyph.outline, glyph.fill), (left, top))
         return mask
 
-    def _field(self, width: int, height: int, origin_x: float, origin_y: float, timestamp: float) -> np.ndarray:
-        if width <= 0 or height <= 0:
-            return np.zeros((max(1, height), max(1, width)), dtype=np.float32)
-        yy, xx = np.mgrid[0:height, 0:width].astype(np.float32)
-        phase = (self.seed % 997) * 0.017
-
-        def field_at(t: float) -> np.ndarray:
-            gx, gy = xx + float(origin_x), yy + float(origin_y)
-            slow = np.sin(gx / 47.0 + t * 1.8 + phase) + np.cos(gy / 61.0 - t * 1.35 - phase)
-            medium = np.sin((gx + gy) / 23.0 + t * 2.7 + phase * .7)
-            spots = np.cos(gx / 13.0 - gy / 31.0 + t * 3.2 - phase)
-            return np.clip(.5 + .24 * slow / 2.0 + .18 * medium + .08 * spots, 0.0, 1.0)
-
-        # Interpolate deterministic 15 Hz keyframes.  There is no fresh random
-        # state per output frame and the spatial motion remains continuous.
-        tick = math.floor(float(timestamp) * TEXTURE_UPDATE_RATE)
-        fraction = float(timestamp) * TEXTURE_UPDATE_RATE - tick
-        left = field_at(tick / TEXTURE_UPDATE_RATE)
-        right = field_at((tick + 1) / TEXTURE_UPDATE_RATE)
-        return left * (1.0 - fraction) + right * fraction
+    def _group_ink(self, group_index: int):
+        # One bounded field for the whole phrase, including future words, so
+        # revealing a new word does not move or regenerate the existing ink.
+        if self._ink_group_index != group_index or self._ink_field is None:
+            specs = self._compiled[group_index]
+            boxes = []
+            for spec in specs:
+                glyph = spec["glyph"]
+                left = int(round(spec["x"] + glyph.outline_left - glyph.pad))
+                top = int(round(spec["y"] - glyph.outline.height / 2))
+                boxes.append((left, top, left + glyph.fill.width, top + glyph.fill.height))
+            left, top = min(b[0] for b in boxes), min(b[1] for b in boxes)
+            right, bottom = max(b[2] for b in boxes), max(b[3] for b in boxes)
+            self._ink_field = ChippedInk((bottom - top, right - left), seed=self.seed)
+            self._ink_origin = (left, top)
+            self._ink_group_index = group_index
+        return self._ink_field, self._ink_origin
 
     def _paste_fill(self, frame: Image.Image, spec: dict, opacity: float, timestamp: float) -> None:
         glyph = spec["glyph"]
-        mask = np.asarray(glyph.fill, dtype=np.float32) / 255.0
-        texture = self._field(glyph.fill.width, glyph.fill.height, spec["x"], spec["y"], timestamp)
-        rgb = np.asarray(spec["color"], dtype=np.float32)[None, None, :]
-        brightness = 0.90 + 0.12 * texture[:, :, None]
-        alpha_factor = 1.0 - TEXTURE_INTENSITY * (0.22 + 0.78 * (1.0 - texture))
-        rgba = np.empty((glyph.fill.height, glyph.fill.width, 4), dtype=np.uint8)
-        rgba[:, :, :3] = np.clip(rgb * brightness, 0, 255).astype(np.uint8)
-        rgba[:, :, 3] = np.clip(mask * alpha_factor * float(opacity) * 255.0, 0, 255).astype(np.uint8)
-        layer = Image.fromarray(rgba)
         left = int(round(spec["x"] + glyph.outline_left - glyph.pad))
         top = int(round(spec["y"] - glyph.outline.height / 2))
-        frame.alpha_composite(layer, (left, top))
+        ink, (origin_x, origin_y) = self._group_ink(spec["group_index"])
+        rgba = ink.paint_glyph(np.asarray(glyph.fill, dtype=np.uint8), spec["color"], timestamp,
+                               x=left - origin_x, y=top - origin_y, opacity=opacity)
+        frame.alpha_composite(Image.fromarray(rgba), (left, top))
 
     def frame_image(self, timestamp: float) -> Image.Image:
         timestamp = max(0.0, float(timestamp))
@@ -308,7 +303,8 @@ class SignatureV4Renderer:
 
 __all__ = [
     "VERSION", "FONT", "FONT_FILE", "FONT_LICENSE", "FONT_LICENSE_FILE", "COLORS",
-    "TEXTURE_SEED", "TEXTURE_INTENSITY", "TEXTURE_UPDATE_RATE", "ENTRANCE_MS",
+    "TEXTURE_SEED", "TEXTURE_INTENSITY", "TEXTURE_COVERAGE", "TEXTURE_STYLE",
+    "TEXTURE_UPDATE_RATE", "ENTRANCE_MS",
     "DEFAULT_POSITION", "group_windows", "group_layouts", "layout_group",
     "default_placement_rows", "choose_position", "build_ass", "SignatureV4Renderer",
 ]

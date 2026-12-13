@@ -26,8 +26,9 @@ class SignatureV4Tests(unittest.TestCase):
         self.assertEqual(sig.FONT_LICENSE, "SIL Open Font License 1.1")
         self.assertEqual(sig.FONT_LICENSE_FILE, "OFL-oswald.txt")
         self.assertEqual(sig.COLORS, {"white": "#F5F5F5", "signature_yellow": "#FFD84D"})
-        self.assertGreaterEqual(sig.TEXTURE_INTENSITY, 0.10)
-        self.assertLessEqual(sig.TEXTURE_INTENSITY, 0.20)
+        self.assertEqual(sig.TEXTURE_STYLE, "chipped_ink_clustered_c")
+        self.assertEqual(sig.TEXTURE_COVERAGE, .09)
+        self.assertEqual(sig.TEXTURE_INTENSITY, sig.TEXTURE_COVERAGE)
         self.assertEqual(sig.TEXTURE_UPDATE_RATE, 15.0)
         self.assertTrue((ROOT / "studio" / "fonts" / sig.FONT_FILE).is_file())
         self.assertTrue((ROOT / "studio" / "fonts" / sig.FONT_LICENSE_FILE).is_file())
@@ -61,6 +62,28 @@ class SignatureV4Tests(unittest.TestCase):
         ink = np.asarray(sig.SignatureV4Renderer(rows, 1.5, seed=19).ink_mask(.35))
         self.assertEqual(int(np.max(alpha[ink == 0])), 0)
         self.assertGreater(int(np.count_nonzero(alpha)), 100)
+
+    def test_clustered_chipped_ink_moves_after_reveal_without_alpha_change(self):
+        rows = [{"w": "ПОТЁРТОСТЬ", "s": .10, "e": .90}]
+        renderer = sig.SignatureV4Renderer(rows, 1.5)
+        a = np.asarray(renderer.frame_image(.35))
+        b = np.asarray(renderer.frame_image(.65))
+        np.testing.assert_array_equal(a[:, :, 3], b[:, :, 3])
+        spec = renderer._active_specs(.35)[0]
+        glyph = spec["glyph"]
+        left = int(round(spec["x"] + glyph.outline_left - glyph.pad))
+        top = int(round(spec["y"] - glyph.outline.height / 2))
+        inner = np.asarray(glyph.fill) == 255
+        ac = a[top:top + glyph.fill.height, left:left + glyph.fill.width, :3]
+        bc = b[top:top + glyph.fill.height, left:left + glyph.fill.width, :3]
+        dark_a = (ac.max(axis=2) < 40) & inner
+        dark_b = (bc.max(axis=2) < 40) & inner
+        self.assertGreater(float(dark_a.sum() / inner.sum()), .02)
+        self.assertLess(float(dark_a.sum() / inner.sum()), .22)
+        self.assertGreater(float(np.count_nonzero(dark_a ^ dark_b) / inner.sum()), .02)
+        field = renderer._ink_field
+        renderer.frame_image(.7)
+        self.assertIs(renderer._ink_field, field)
 
     def test_word_reveal_keeps_first_word_origin_fixed(self):
         rows = [

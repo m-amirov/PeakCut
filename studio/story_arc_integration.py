@@ -19,7 +19,7 @@ from pathlib import Path
 from . import movie_story_graph, story_arc_intelligence, story_arc_review, story_arc_expansion, story_arc_whole_selection
 
 VERSION = "story-arc-integration-v1.1.1"
-DEDICATED_DISCOVERY_VERSION = "story-arc-discovery-transport-v1.2.1"
+DEDICATED_DISCOVERY_VERSION = "story-arc-discovery-transport-v1.2.2"
 RELATION_MEANINGS = {
     "setup_payoff": "earlier setup has a later payoff or punchline",
     "cause_effect": "a specific action causes a later consequence",

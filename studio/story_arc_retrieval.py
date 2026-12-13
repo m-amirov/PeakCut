@@ -55,6 +55,7 @@ def choose_detail_moments(by_event, concept, *, max_moments, fits, terms_for):
             pair = sorted((a, b), key=lambda r: (r["start"], r["id"]))
             pairs.append((pair, total))
     pairs.sort(key=lambda item: (item[1] < 30.,
+                                not any(_distance(a, b) > 3.0 for a, b in zip(item[0], item[0][1:])),
                                 abs(item[1] - 30.) if item[1] >= 30. else -item[1],
                                 tuple(r["id"] for r in item[0])))
     witness = next((pair for pair, _ in pairs if fits([r["id"] for r in pair])), None)

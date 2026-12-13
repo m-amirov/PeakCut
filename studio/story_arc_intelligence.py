@@ -78,8 +78,7 @@ def montage_source_metrics(rows):
     durations = [end - start for start, end in runs]
     return {"status": "MEASURED", "has_editorial_source_cut": bool(gaps),
             "source_interval_count": len(intervals), "source_run_count": len(runs),
-            "source_span_seconds": round(intervals[-1][1] - intervals[0][0], 6)
-                if len(runs) > 1 else round(runs[0][1] - runs[0][0], 6),
+            "source_span_seconds": round(runs[-1][1] - runs[0][0], 6),
             "largest_source_gap_seconds": round(max(gaps, default=0.0), 6),
             "largest_contiguous_source_run_ratio": round(max(durations) / sum(durations), 6),
             "gap_threshold_seconds": MONTAGE_MIN_SOURCE_GAP}

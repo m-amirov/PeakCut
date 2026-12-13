@@ -1223,6 +1223,7 @@ def _ai_cache_key(options: dict | None) -> str:
         payload["story_arc_require_candidate"] = True
     if value.get("story_arc_mode") == "story_first":
         payload["story_first_transport_version"] = story_arc_integration.DEDICATED_DISCOVERY_VERSION
+        payload["story_montage_integrity_policy"] = "source-run-integrity-v1"
         payload["story_first_whole_arc_version"] = story_arc_integration.story_arc_whole_selection.VERSION
         payload["story_arc_expansion_allowed"] = value.get("story_arc_expansion_allowed") is True
     if value.get("product_profile") == STORY_PRODUCT_PROFILE:
@@ -6407,7 +6408,8 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
                 and isinstance(story_arc_report, dict) and story_arc_report.get("story_first") is True):
             block_by_id = {str(row.get("id")): row for row in semantic_blocks
                            if isinstance(row, dict) and row.get("id")}
-            valid_story_arc = True
+            valid_story_arc = (_story_first_direct_arc_validation(
+                story_arc_rows, story_arc_report).get("status") == "PASS")
             for row in story_arc_rows:
                 block = block_by_id.get(str(row.get("_story_block_id") or ""))
                 unit_ids = {str(value) for value in (row.get("_story_unit_ids") or [])}
@@ -16637,6 +16639,9 @@ def _story_first_direct_arc_validation(selected_events, report, *, minimum=STORY
         if left["end"] > right["start"]:
             errors.append("source_intervals_overlap")
             break
+    source_montage = story_arc_integration.story_arc_intelligence.montage_source_metrics(numeric_intervals)
+    if not source_montage["has_editorial_source_cut"]:
+        errors.append("contiguous_source_extract_not_story_arc")
     selected_by_id = {str(row.get("id")): row for row in rows if row.get("id")}
     interval_by_event = {str(row.get("event_id")): row for row in numeric_intervals if row.get("event_id")}
     if set(selected_by_id) != set(interval_by_event):
@@ -16675,6 +16680,7 @@ def _story_first_direct_arc_validation(selected_events, report, *, minimum=STORY
             "source_interval_count": len(intervals),
             "complete_dialogue_unit_count": len(units),
             "distinct_event_count": len({str(row.get("id")) for row in rows}),
+            "source_montage": source_montage,
             "source_gap_policy": "gaps_are_omitted; no filler_or_repetition"}
 
 
@@ -18191,7 +18197,12 @@ def quality_gate(plan: dict, output: Path, captions_timeline: Path | None = None
                       (plan.get("product_profile") == STORY_PRODUCT_PROFILE or
                        str(plan.get("semantic_status") or "") in {"local_conversation", "local_visual", "ai_semantic", "ai_character"} or
                        any(bool(row.get("visual_subject_role")) for row in plan.get("segments") or [])))
+    source_montage = None
     if story_contract:
+        source_montage = story_arc_integration.story_arc_intelligence.montage_source_metrics([
+            {"start": row.get("source_in"), "end": row.get("source_out")} for row in segments])
+        if not source_montage["has_editorial_source_cut"]:
+            non_blocking_diagnostics.append("story_output_is_contiguous_source_or_unmeasured")
         modes = [str(row.get("mode") or "") for row in (crop_rows or [])]
         forbidden_modes = {"letterbox_safe", "adaptive_foreground", "blur_background", "pad", "horizontal_passthrough"}
         roles = [str(row.get("visual_subject_role") or "") for row in (crop_rows or [])]
@@ -18349,7 +18360,12 @@ def quality_gate(plan: dict, output: Path, captions_timeline: Path | None = None
     artistic_diagnostics = {
         "character_consistency": ("MEASURED_WITH_CROSS_EVENT_TARGET_REFERENCE" if plan.get("target_identity_status") == "confirmed"
                                   else "MEASURED_WITH_AI_AND_TEMPORAL_TRACK" if plan.get("target_character_present") is True else "NOT_RUN"),
-        "episode_diversity": {"status": "MEASURED", "selected_event_count": diagnostics.get("selected_event_count", 0)},
+        "episode_diversity": {"status": "MEASURED", "selected_event_count": diagnostics.get("selected_event_count", 0),
+                              "source_montage": source_montage,
+                              "montage_classification": ("SOURCE_DISCONTINUITY_PRESENT"
+                                  if source_montage and source_montage["has_editorial_source_cut"] else
+                                  "CONTIGUOUS_SOURCE_EXTRACT" if source_montage and source_montage["status"] == "MEASURED"
+                                  else "NOT_MEASURED")},
         "montage_pacing": {"status": "MEASURED", "selected_shot_count": diagnostics.get("selected_shot_count", 0)},
         "subject_visibility": {"status": "MEASURED", "crop_modes": sorted({str(x.get("mode") or "") for x in (crop_rows or [])}),
                                "target_time_coverage": coverage["target_presence_share"]},
@@ -18394,6 +18410,9 @@ def quality_gate(plan: dict, output: Path, captions_timeline: Path | None = None
         }
         if target_share < 0.80:
             artistic_warnings.append("Narrative target identity is below the strict 80% reference; context frames are not credited and separate owner/director acceptance remains required.")
+    if source_montage and not source_montage["has_editorial_source_cut"]:
+        artistic_warnings.append("Story output is a contiguous source extract or source montage is unmeasured; "
+                                 "technical PASS does not establish a multi-episode edit.")
     if not plan.get("semantic_concept"):
         artistic_warnings.append("No AI edit concept was recorded; mechanical validation does not establish artistic coherence.")
     active_contract_keys = ("active_speaker_crop_modes", "active_speaker_filter_graph",

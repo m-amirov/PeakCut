@@ -41,6 +41,18 @@ class WholeArcSelectionTests(unittest.TestCase):
         return whole.validate(graph or self.graph, contract or self.contract,
                               {"reviews": rows}, **kwargs)
 
+    def test_contiguous_source_variant_rejected_before_provider_review(self):
+        graph = copy.deepcopy(self.graph)
+        rows = graph["catalog"]["moments"]
+        next(row for row in rows if row["id"] == "b").update(start=118.0, end=132.0)
+        graph["evidence"]["b"]["units"][0].update(start=118.0, end=132.0)
+        graph["catalog"]["catalog_digest"] = arc._digest({
+            k: v for k, v in graph["catalog"].items() if k != "catalog_digest"})
+        graph["graph_digest"] = arc._digest({k: v for k, v in graph.items() if k != "graph_digest"})
+        self.assertIsNone(whole.exact_candidate(graph, ["a", "b"]))
+        self.assertIsNone(whole.build_contract(graph, [self.variants[0]]))
+        self.assertIsNotNone(whole.build_contract(graph, [self.variants[1]]))
+
     def test_exact_whole_arc_selected_without_fabricated_links(self):
         out = self.validate([self.review(), self.review(1, accepted=False)])
         self.assertEqual(out["status"], "PASS")

@@ -50,6 +50,45 @@ def _overlaps(a, b):
     return a[0] < b[1] and b[0] < a[1]
 
 
+# Source gaps up to the existing semantic block merge tolerance are not
+# evidence of a separate editorial cut. This is a minimum structural check,
+# not a substitute for semantic review or proof of a distinct film scene.
+MONTAGE_MIN_SOURCE_GAP = 3.0
+
+
+def montage_source_metrics(rows):
+    """Measure source discontinuities independently of shot/event labels.
+
+    Merge overlap and short omissions before calculating contiguous runs.
+    This detects scene extracts, not narrative coherence.
+    """
+    intervals = [_interval(row) for row in rows]
+    if not intervals or any(value is None for value in intervals):
+        return {"status": "NOT_MEASURED", "has_editorial_source_cut": False}
+    intervals.sort()
+    runs = [list(intervals[0])]
+    gaps = []
+    for start, end in intervals[1:]:
+        gap = start - runs[-1][1]
+        if gap > MONTAGE_MIN_SOURCE_GAP:
+            gaps.append(gap)
+            runs.append([start, end])
+        else:
+            runs[-1][1] = max(runs[-1][1], end)
+    durations = [end - start for start, end in runs]
+    return {"status": "MEASURED", "has_editorial_source_cut": bool(gaps),
+            "source_interval_count": len(intervals), "source_run_count": len(runs),
+            "source_span_seconds": round(runs[-1][1] - runs[0][0], 6),
+            "largest_source_gap_seconds": round(max(gaps, default=0.0), 6),
+            "largest_contiguous_source_run_ratio": round(max(durations) / sum(durations), 6),
+            "gap_threshold_seconds": MONTAGE_MIN_SOURCE_GAP}
+
+
+def has_editorial_source_cut(rows):
+    """Reject contiguous source extracts even when split into many event IDs."""
+    return montage_source_metrics(rows)["has_editorial_source_cut"]
+
+
 def _identifier(value):
     return isinstance(value, str) and bool(value.strip())
 
@@ -156,7 +195,8 @@ def plan_arcs(catalog, review, *, excluded_intervals=(), minimum=30., maximum=60
                     continue
                 state = (ids + (nxt,), new_total, scores + (score,), relations + (relation,))
                 if (new_total >= lower - 1e-9 and
-                        len({by_id[k]["event_id"] for k in state[0]}) >= 2):
+                        len({by_id[k]["event_id"] for k in state[0]}) >= 2 and
+                        has_editorial_source_cut([by_id[k] for k in state[0]])):
                     candidates.append(state)
                 following.append(state)
             if result["limit_reached"]:
@@ -334,7 +374,8 @@ def plan_hierarchical_arcs(catalog, review, *, excluded_intervals=(), minimum=30
                 new_state = (new_ids, new_total, scores + (score,), relations + (relation,))
                 all_states.append(new_state)
                 following.append(new_state)
-                if new_total >= lower - 1e-9 and len({by_id[mid]["event_id"] for mid in new_ids}) >= 2:
+                if (new_total >= lower - 1e-9 and len({by_id[mid]["event_id"] for mid in new_ids}) >= 2
+                        and has_editorial_source_cut([by_id[mid] for mid in new_ids])):
                     seed_duration = duration(new_ids[:2])
                     stage = "expanded_arc" if seed_duration < lower else "complete_arc"
                     complete.append(row_for(new_state, seed_duration=seed_duration,
@@ -361,7 +402,8 @@ def plan_hierarchical_arcs(catalog, review, *, excluded_intervals=(), minimum=30
             row["status"] = "SHORT_SEED"
             row["missing_narrative_functions"] = ["context", "development", "payoff"]
             result["seed_candidates"].append(row)
-        elif not any(candidate["moment_ids"] == row["moment_ids"] for candidate in complete):
+        elif (has_editorial_source_cut(row["selected_source_intervals"]) and
+              not any(candidate["moment_ids"] == row["moment_ids"] for candidate in complete)):
             complete.append(row)
     result["short_seed_count"] = len(result["seed_candidates"])
     result["diagnostics"]["short_seed_count"] = len(result["seed_candidates"])

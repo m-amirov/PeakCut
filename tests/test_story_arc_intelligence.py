@@ -1,5 +1,7 @@
 import unittest
-from studio.story_arc_intelligence import build_catalog, plan_arcs, plan_hierarchical_arcs
+from studio.story_arc_intelligence import (
+    build_catalog, montage_source_metrics, plan_arcs, plan_hierarchical_arcs,
+)
 
 SOURCE = "a" * 64
 
@@ -27,6 +29,30 @@ class StoryArcTests(unittest.TestCase):
     def bound_review(catalog, *links):
         return {"source_sha256": SOURCE, "catalog_digest": catalog["catalog_digest"],
                 "links": list(links)}
+
+    def test_source_run_metrics_ignore_shot_labels_and_small_gaps(self):
+        rows = [moment("a", 0., 10.), moment("b", 10., 20.), moment("c", 21., 30.)]
+        contiguous = montage_source_metrics(rows)
+        self.assertEqual(contiguous["source_run_count"], 1)
+        self.assertEqual(contiguous["largest_contiguous_source_run_ratio"], 1.0)
+        self.assertFalse(contiguous["has_editorial_source_cut"])
+        distant = montage_source_metrics(rows + [moment("d", 300., 310.)])
+        self.assertTrue(distant["has_editorial_source_cut"])
+        self.assertEqual(distant["source_run_count"], 2)
+        self.assertEqual(distant["largest_source_gap_seconds"], 270.0)
+        self.assertEqual(distant["largest_contiguous_source_run_ratio"], .75)
+
+    def test_contiguous_source_is_not_montage_even_with_distinct_events(self):
+        catalog = build_catalog([moment("a", 10., 25.), moment("b", 25., 40.),
+                                 moment("c", 40.5, 55.), moment("d", 200., 215.)],
+                                source_sha256=SOURCE, source_duration=300.)
+        review = self.bound_review(catalog, link("a", "b"), link("b", "c"), link("c", "d"))
+        for planner in (plan_arcs, plan_hierarchical_arcs):
+            result = planner(catalog, review, disjoint=False)
+            self.assertTrue(result["arcs"])
+            self.assertTrue(all("d" in row["moment_ids"] for row in result["arcs"]))
+            self.assertEqual(planner(catalog, self.bound_review(
+                catalog, link("a", "b"), link("b", "c")))["arcs"], [])
 
     def test_far_apart_moments_use_sum_not_envelope(self):
         r = plan_arcs(self.catalog, self.review(link("a", "b"), link("b", "c")))

@@ -40,7 +40,7 @@ def exact_candidate(graph, ids, excluded_intervals=()):
             any(a["end"] > b["start"] for a, b in zip(rows, rows[1:]))):
         return None
     total = sum(row["end"] - row["start"] for row in rows)
-    if not 30. <= total <= 60.:
+    if not 30. <= total <= 60. or not arc.has_editorial_source_cut(rows):
         return None
     exclusions = [arc._interval(row) for row in excluded_intervals]
     if any(v is None for v in exclusions) or any(
@@ -176,6 +176,8 @@ def prompt(contract):
         "Read the entire exact ordered sequence using the moment dictionary. "
         "Judge hook, understandable context, development, payoff, connection between distant "
         "episodes, and whether every included utterance contributes to the story. "
+        "Reject ordinary continuous scenes or a single dialogue merely split into shots or event IDs. "
+        "Require independently meaningful linked narrative episodes; a source gap alone is not proof. "
         "The source intervals are fixed: do not propose replacements, new moments, or links. "
         "Accept only a coherent self-contained edit; reject filler, misleading causality, "
         "missing context and incomplete payoff. It is valid to reject all candidates. "

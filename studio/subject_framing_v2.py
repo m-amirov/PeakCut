@@ -202,7 +202,9 @@ def choose_track_sequence(tracks, *, role, confirmed, reference_box, anchor_poin
             if support >= .20:
                 candidates.append((support, str(track.get('id')), method))
         candidates.sort(key=lambda row: (-row[0], row[1]))
-        if candidates and (candidates[0][0] >= .45 or candidates[0][2] == 'track_id'):
+        if (candidates and (candidates[0][0] >= .45 or candidates[0][2] == 'track_id') and
+                (len(candidates) == 1 or candidates[0][2] == 'track_id' or
+                 candidates[0][0] - candidates[1][0] >= .12)):
             bound.append({**window, 'local_track_id': candidates[0][1],
                           'support': round(candidates[0][0], 4),
                           'binding': candidates[0][2]})
@@ -222,7 +224,8 @@ def choose_track_sequence(tracks, *, role, confirmed, reference_box, anchor_poin
             last_confirmed = timestamp
             candidate = winner['local_track_id']
             current_score = max((row['score'] for row in active if row['local_track_id'] == current), default=0.0)
-            if candidate != current and winner['score'] - current_score >= SWITCH_MIN_MARGIN:
+            exclusive = len({row['local_track_id'] for row in active}) == 1
+            if candidate != current and (exclusive or winner['score'] - current_score >= SWITCH_MIN_MARGIN):
                 if pending == candidate:
                     pending_count += 1
                 else:

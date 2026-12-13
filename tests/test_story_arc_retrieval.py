@@ -65,7 +65,7 @@ class StoryArcRetrievalTests(unittest.TestCase):
         self.assertEqual(restrict_gaps(gaps, None), gaps)
 
     def test_duration_capable_witness_prefers_real_source_discontinuity(self):
-        rows=[row("a_long","a",10,30),row("a_short","a",10,25),
+        rows=[row("a_long","a",10,30),row("a_short","a",15,30),
               row("b_near","b",30,45),row("b_far","b",100,115)]
         self.assertIn("b_far",choose(rows,cap=2)[1])
 

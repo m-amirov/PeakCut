@@ -183,6 +183,7 @@ def _encode_dedicated_contract(graph, base, *, max_links=24):
         "packet_capacity": base.get("packets", {}).get("packet_capacity", {}),
         "schema": story_first_response_schema(max_links=max_links),
         "semantic_understanding": (base.get("semantic_index") or {}).get("semantic_understanding"),
+        "narrative_discovery": (base.get("discovery") or {}).get("narrative_discovery"),
         "semantic_retrieval_index": (base.get("semantic_index") or {}),
         "prompt_instruction": "dedicated_story_first_discovery_v1.4.0",
     }

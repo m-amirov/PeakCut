@@ -166,6 +166,23 @@ class MovieGraphTests(unittest.TestCase):
         self.assertEqual(result["concepts"][0]["retrieval_origin"], "hybrid_semantic_retrieval")
         self.assertEqual(result["concepts"][0]["semantic_status"], "UNCONFIRMED")
 
+    def test_hybrid_packet_keeps_exact_units_and_budget(self):
+        built = graph([block("a", [unit("u1", 10, 25, "The car was stolen")]),
+                       block("b", [unit("u2", 2000, 2020, "Вернули машину владельцу")]),
+                       block("c", [unit("u3", 3500, 3520, "Погода солнечная")])])
+        def encode(chunks):
+            return [[0.,1.] if "Погода" in chunk else [1.,0.] for chunk in chunks]
+        detail = g.hierarchical_discovery_packets(
+            built, max_concepts=1, max_packets=1, max_moments=2,
+            max_bytes=14000, max_total_bytes=14000, encode=encode)
+        self.assertEqual(detail["semantic_index"]["semantic_understanding"]["mode"], "HYBRID_DENSE")
+        self.assertEqual(detail["concepts"][0]["event_ids"], ["a","b"])
+        self.assertLessEqual(detail["detail_packet_bytes"], 14000)
+        packet = detail["packets"][0]["payload"]
+        for moment in packet["moments"]:
+            self.assertEqual(moment["units"], built["evidence"][moment["id"]]["units"])
+        self.assertEqual(g.collect_links(built, detail, {})["links"], [])
+
     def test_hierarchical_packets_keep_complete_dialogue_and_bound_coverage(self):
         result = g.hierarchical_discovery_packets(
             self.graph, max_concepts=4, max_packets=2, max_moments=2, max_bytes=14000)

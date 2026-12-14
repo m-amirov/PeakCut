@@ -60,7 +60,7 @@ def _spread(rows, cap):
 
 def event_documents(graph, rows):
     """Deduplicate overlapping moment alternatives; keep source IDs and exact evidence.
-    
+
     Text excerpts are used only for local retrieval. Never replace canonical dialogue.
     Context fields are existing analysis estimates, not verified character identity.
     """
@@ -119,6 +119,10 @@ def model_signature(model_dir):
         files = [(str(p.relative_to(root)), p.stat().st_size, p.stat().st_mtime_ns)
                  for p in sorted(root.rglob("*")) if p.is_file()]
         available = importlib.util.find_spec("sentence_transformers") is not None
+        if not available:
+            return "dependency_missing"
+        if not (root / "model.safetensors").is_file():
+            return "safetensors_missing"
         return hashlib.sha256(json.dumps([str(root.resolve()), files, available],
                                          separators=(",", ":")).encode()).hexdigest()
     except (OSError, ValueError, ImportError):
@@ -130,21 +134,23 @@ def _encode(model_dir, signature, chunks):
     from sentence_transformers import SentenceTransformer
     if _MODEL is None or _MODEL[0] != signature:
         _MODEL = (signature, SentenceTransformer(str(Path(model_dir).resolve()), device="cpu",
-                                                local_files_only=True, trust_remote_code=False))
+                                                local_files_only=True, trust_remote_code=False,
+                                                model_kwargs={"use_safetensors": True}))
     return _MODEL[1].encode(chunks, batch_size=16, show_progress_bar=False,
                             normalize_embeddings=True, convert_to_numpy=True)
 
 
 def dense_neighbors(documents, *, model_dir=None, encode=None, signature=None):
     """Bounded chunk embedding + normalized event pooling + sparse nearest neighbors.
-    
+
     Only top neighbors are persisted in the index, never vectors or transcripts.
     An injected encoder is for offline tests; production uses a local model only.
     """
     signature = signature or model_signature(model_dir)
     if not documents:
         return {}, {"status": "NO_DOCUMENTS", "model_signature": signature}
-    if encode is None and signature in {"not_configured", "model_not_installed", "model_unavailable"}:
+    if encode is None and signature in {"not_configured", "model_not_installed", "model_unavailable",
+                                        "dependency_missing", "safetensors_missing"}:
         return {}, {"status": signature.upper(), "model_signature": signature}
     try:
         import numpy as np

@@ -228,6 +228,10 @@ def targeted_expansion_contract(graph, initial_contract, validation, *, max_pack
     rows = {m["id"]: {**m, **graph["evidence"][m["id"]]}
             for m in graph["catalog"]["moments"]}
     index = initial_contract.get("semantic_retrieval_index") or {}
+    if (index.get("graph_digest") != graph.get("graph_digest") or
+            story_arc_intelligence._digest({k: v for k, v in index.items() if k != "index_digest"})
+            != index.get("index_digest")):
+        index = {}
     # Retrieval hints are useful only for the exact graph's own event IDs.
     # They do not enter the alias proof or authorize any new source interval.
     event_rows = {row["event_id"]: row for row in index.get("rows") or []

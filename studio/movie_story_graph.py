@@ -250,6 +250,7 @@ def build_semantic_index(graph: dict, *, max_terms: int = 8, model_dir=None, enc
     source_event_count = int(graph.get("source_event_count") or len(rows))
     covered_event_count = len(grouped)
     index = {"version": SEMANTIC_INDEX_VERSION,
+             "graph_digest": graph["graph_digest"],
              "source_sha256": catalog.get("source_sha256"),
              "source_duration": catalog.get("source_duration"),
              "rows": rows,

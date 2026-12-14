@@ -3847,7 +3847,7 @@ document.addEventListener("change", async e => {
   catch (err) { toast(err.message, "bad"); } finally { b.disabled = false; $(".pv", p).textContent = "Add to a creator"; }
 });
 
-function ceTrackLabel(t) { return `${t.title || t.file_name || "Untitled"}${t.artist ? ` · ${t.artist}` : ""}${t.license?.status !== "confirmed" ? ` · ${tr("cinematic.license_unknown", "Licence unknown — excluded from Auto")}` : ""}`; }
+function ceTrackLabel(t) { return `${t.title || t.file_name || "Untitled"}${t.artist ? ` · ${t.artist}` : ""} · ${t.automatic_selection_allowed ? ceText("допущен в Auto", "Auto eligible") : ceText("только вручную", "Manual only")}`; }
 function ceFormSnapshot() {
   return CinematicUI.captureForm($("#cinematic"));
 }
@@ -3861,7 +3861,7 @@ function drawCinematic(preserveForm = false) {
   const box = $("#cinematic"); if (!box) return;
   const state = preserveForm ? ceFormSnapshot() : null;
   const ce = S.ce, tracks = [...(ce.tracks || [])].sort((a,b) => Number(b.last_used || 0) - Number(a.last_used || 0));
-  const trackOptions = tracks.map(t => `<option value="${esc(t.id)}">${esc(t.title || t.file_name)}${t.duration ? ` · ${fmt(t.duration)}` : ""}</option>`).join("");
+  const trackOptions = tracks.map(t => `<option value="${esc(t.id)}">${esc(ceTrackLabel(t))}${t.duration ? ` · ${fmt(t.duration)}` : ""}</option>`).join("");
   const oldPreview = $("#ce_caption_preview_video");
   if (oldPreview?.dataset.objectUrl) URL.revokeObjectURL(oldPreview.dataset.objectUrl);
   box.innerHTML = `<div class="cin-grid">
@@ -3899,7 +3899,7 @@ function drawCinematic(preserveForm = false) {
     <section class="card cin-lib"><h2>${tr("cinematic.library", "Music Library")}</h2><p class="cin-note">${ceText("Загрузи трек один раз и выбирай его для следующих монтажей. Используй музыку, на которую у тебя есть права; импорт не подтверждает лицензию.","Upload a track once and reuse it for later edits. Use music you have rights to; importing does not confirm a licence.")}</p>
       <label>${tr("cinematic.import_composition", "Import permitted composition")}<input id="ce_lib_file" type="file" accept="audio/mpeg,audio/wav,audio/mp4,audio/flac,audio/ogg,.mp3,.wav,.m4a,.flac,.ogg"></label>
       <button type="button" class="btn primary" data-ce="import">${ceText("Загрузить трек","Upload track")}</button>
-      <div style="margin-top:12px">${tracks.map(t => `<div class="cin-track"><div><b>${esc(t.title || t.file_name)}</b><br><small>${t.duration ? fmt(t.duration) : ""}</small></div><button type="button" class="btn sm" data-ce="select-track" data-id="${esc(t.id)}">${ceText("Выбрать","Select")}</button><audio controls preload="none" src="/media/music/${esc(t.id)}"></audio></div>`).join("") || `<p class="cin-note">${ceText("Загрузи первый трек.","Upload your first track.")}</p>`}</div>
+      <div style="margin-top:12px">${tracks.map(t => `<div class="cin-track"><div><b>${esc(t.title || t.file_name)}</b><br><small>${esc(ceTrackLabel(t))}${t.duration ? ` · ${fmt(t.duration)}` : ""}</small></div><button type="button" class="btn sm" data-ce="select-track" data-id="${esc(t.id)}">${ceText("Выбрать","Select")}</button>${t.source_type === "ncs_local" ? `<button type="button" class="btn sm" data-ce="confirm-ncs" data-id="${esc(t.id)}">${ceText("Проверить источник / права","Confirm source / rights")}</button><button type="button" class="btn sm" data-ce="revoke-ncs" data-id="${esc(t.id)}">${ceText("Исключить из Auto","Exclude from Auto")}</button>` : ""}<button type="button" class="btn sm" data-ce="edit-track" data-id="${esc(t.id)}">${ceText("Жанры и настроение","Genres and moods")}</button><audio controls preload="none" src="/media/music/${esc(t.id)}"></audio></div>`).join("") || `<p class="cin-note">${ceText("Загрузи первый трек.","Upload your first track.")}</p>`}</div>
     </section>
   </div><section class="card" style="margin-top:18px"><h2>${tr("cinematic.jobs", "Your Cinematic Edits")}</h2><p id="ce_jobs_error" class="bad" hidden></p><div class="cin-jobs" id="ce_jobs">${ce.jobs.length ? ce.jobs.map(ceJobHtml).join("") : `<p class="cin-note">${tr("cinematic.no_jobs", "No cinematic edits yet.")}</p>`}</div></section>`;
   ceRestoreFormSnapshot(state);
@@ -4158,7 +4158,7 @@ async function cePreviewMusic() {
       const preview = await send("/api/cinematic/music-preview", ceFormOptions());
       if (!preview.track_id) { player.hidden=true; player.removeAttribute("src"); note.textContent=ceMessage(preview.reason || ceText("Нет подходящего трека.", "No eligible track found.")); return; }
       player.hidden=false; const src=`/media/music/${encodeURIComponent(preview.track_id)}`; if(player.getAttribute("src")!==src) player.src=src;
-      note.textContent=`${preview.title || preview.track_id} · ${fmt(preview.duration || 0)} · ${ceText("автоматический подбор", "automatic selection")}`;
+      note.textContent=`${preview.title || preview.track_id} · ${fmt(preview.duration || 0)} · ${ceText("предварительный подбор; итоговый трек зависит от сцены", "preliminary selection; final track depends on the scene")}`;
       return;
     } catch (e) { note.textContent=e.message; player.hidden=true; return; }
   }
@@ -7005,6 +7005,38 @@ document.addEventListener("click", async e => {
     const track = S.ce.tracks.find(x => x.id === id);
     if (a === "fav" && track) { await send(`/api/music/${encodeURIComponent(id)}`, {favorite: !track.favorite}, "PUT"); return loadCinematic(); }
     if (a === "reanalyze") { await send(`/api/music/${encodeURIComponent(id)}/analyze`, {}); toast("Track analysis refreshed.", "ok"); return loadCinematic(); }
+    if (a === "confirm-ncs" && track && track.source_type === "ncs_local") {
+      const fields = [
+        ["source_url", ceText("Официальная страница конкретного трека NCS (HTTPS)", "Official NCS track page (HTTPS)"), track.license?.source_url || ""],
+        ["title", ceText("Название композиции", "Track title"), track.title || ""],
+        ["artist", ceText("Исполнитель", "Artist"), track.artist || ""],
+        ["version", ceText("Версия файла: Original / Instrumental / Slowed и т. п.", "Exact file version: Original / Instrumental / Slowed etc."), track.license?.version || ""],
+        ["attribution", ceText("Скопируй официальный credit со страницы NCS", "Paste the official credit from NCS"), track.license?.attribution || ""]
+      ];
+      const values = {};
+      for (const [key, label, initial] of fields) {
+        const value = window.prompt(label, initial);
+        if (value === null) return;
+        if (!value.trim()) return toast(ceText("Все поля обязательны.", "All fields are required."), "bad");
+        values[key] = value.trim();
+      }
+      const vocals = window.prompt(ceText("Вокал: yes / no / unknown", "Vocals: yes / no / unknown"), track.vocals === true ? "yes" : track.vocals === false ? "no" : "unknown");
+      if (vocals === null) return;
+      if (!["yes","no","unknown"].includes(vocals.trim().toLowerCase())) return toast(ceText("Введи yes, no или unknown.", "Enter yes, no or unknown."), "bad");
+      if (!await ask(ceText("Подтвердить происхождение?", "Confirm provenance?"),
+          ceText("Подтверди, что этот файл соответствует указанному официальному релизу и версии, и условия NCS разрешают твоё использование. Это не гарантия отсутствия Content ID.", "Confirm this exact file matches the official release/version and the NCS policy permits your use. This does not guarantee freedom from Content ID."),
+          ceText("Подтвердить", "Confirm"))) return;
+      const vocalValue = vocals.trim().toLowerCase();
+      await send(`/api/music/${encodeURIComponent(id)}`, {title:values.title, artist:values.artist,
+        version:values.version, vocals:vocalValue === "unknown" ? null : vocalValue === "yes",
+        license:{source_url:values.source_url, attribution:values.attribution, license_confirmed:true,
+          rights_scope:"independent_creator_ugc_only", automatic_selection_allowed:true}}, "PUT");
+      toast(ceText("Сведения о происхождении сохранены.", "Provenance recorded."), "ok"); return loadCinematic();
+    }
+    if (a === "revoke-ncs" && track && track.source_type === "ncs_local") {
+      await send(`/api/music/${encodeURIComponent(id)}`, {license:{license_confirmed:false, automatic_selection_allowed:false}}, "PUT");
+      return loadCinematic();
+    }
     if (a === "edit-track" && track) {
       const genres = window.prompt("Genres, comma-separated", (track.genres || []).join(", "));
       if (genres === null) return;

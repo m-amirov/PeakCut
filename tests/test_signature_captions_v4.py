@@ -225,6 +225,10 @@ class SignatureV4Tests(unittest.TestCase):
             contract = json.loads((root / "render-contract.json").read_text(encoding="utf-8"))
             self.assertEqual(timeline["render_engine"], "rgba_stream")
             self.assertEqual(contract["caption_renderer"], "signature_v4_rgba_stream")
+            report = json.loads((root / "caption-pixel-comparison.json").read_text(encoding="utf-8"))
+            self.assertEqual(report["status"], "PASS", report)
+            self.assertEqual(report["method"], "exact_cfr_frame_native_rgba_paired_composite")
+            self.assertEqual(cinematic._verify_caption_pixels(output, root / "captions-timeline.json", "signature")["status"], "PASS")
             self.assertTrue(metrics["audio"])
             subprocess.run(["ffmpeg", "-v", "error", "-i", str(output), "-f", "null", "-"], check=True)
 
@@ -253,6 +257,12 @@ class SignatureV4Tests(unittest.TestCase):
             self.assertEqual(metrics["frames_rendered"], 45)
             self.assertGreater(metrics["peak_parent_rss_mb"], 0)
             self.assertGreater(metrics["peak_ffmpeg_rss_mb"], 0)
+            report = cinematic._compare_caption_frames(output, base, timeline, "signature",
+                                                       native_duration=1.5, native_frame_count=45)
+            self.assertEqual(report["status"], "PASS", report)
+            missing = cinematic._compare_caption_frames(base, base, timeline, "signature",
+                                                        native_duration=1.5, native_frame_count=45)
+            self.assertEqual(missing["status"], "FAIL", missing)
             subprocess.run(["ffmpeg", "-v", "error", "-i", str(output), "-f", "null", "-"], check=True)
             frame = root / "frame.png"
             subprocess.run(["ffmpeg", "-y", "-v", "error", "-ss", "0.8", "-i", str(output), "-frames:v", "1", str(frame)], check=True)

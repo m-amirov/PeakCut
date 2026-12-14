@@ -1,0 +1,19 @@
+# Smart Reframe V3 and native caption pixel integrity
+
+Baseline: 8a7913b7d4b02bf84ab04fa6a92b044f1c7f6265. This change builds on Subject Framing V2; its downstream evidence field remains compatible.
+
+## Smart Reframe
+
+A sampled frame difference describes a pair of source timestamps. V2 could reject the first sampled frame of a known new scene as an unknown transition when the boundary fell between samples. V3 explains a transition only when the two endpoints lie in different known source scenes; an in-scene difference still remains unresolved. It rejects incomplete/overlapping source partitions, does not transfer a stale reference to later scenes, rechecks unique observed sample coverage after speaker switching, and keeps ambiguous unanchored reaction subjects unresolved. Context/action roles preserve the planned visual center rather than chasing unrelated faces. No new identity credit, new models, letterbox, blur or invented cut.
+
+The render records bounded decoded face-location checks (up to 24 exact output frame indices) projected through the applied crop, speed and mirror. This is sampled spatial evidence, not identity or active-speaker confirmation. Missing/ambiguous detections remain explicit. Editorial Quality V1 exposes unresolved decoded observations without modifying Technical Gate framing thresholds.
+
+## Caption integrity
+
+The legacy verifier tested brightness in a wide ROI at the first eight raw word midpoints. That can fail during the V4 120 ms entrance or for small visible glyphs; a bright background can also falsely pass. V4 now compares matched decoded frame indices before and after compositing against the actual native RGBA renderer, including its placement, seed, texture and animation. Samples cover early and later caption groups, with per-mask evidence and rejection of unrelated background frames. The proof binds to caption timeline bytes and video-stream SHA-256, so audio-only remux can preserve valid evidence but an absent/stale report cannot pass. Legacy caption policies retain their existing checks. No change to Signature typography, timing or artistic acceptance, and no bypass of caption_burned_pixels or caption_frame_comparison.
+
+## Validation
+
+Isolated exact Git blob copies: 13/13 tests passed (7 scene evidence, 6 caption evidence). Includes positive/negative FFmpeg synthetic RGBA layer render and stale evidence/remux checks; these are not a production Signature V4 render. On the uploaded 52.866667 s improved MP4, exact decoded sample indices 0, 30, 285, 600, 900, 1200, 1500, 1585 were recovered in 11.36 s in the Linux container; video-stream hashes of both earlier PR10 exports matched. No original film, native caption-free render, caption timeline or 11 unresolved source diagnostics were available here; the actual 6/8 failure and eleven source intervals cannot yet be attributed to the inspected defects. Full checkout blocked by GitHub DNS. No new paid AI requests.
+
+Before merge: run baseline and final full tests/run.py, integration framing and Signature V3/V4 native render tests, compileall, pip check, git diff --check. Replay both the prior caption 6/8 baseline and corrected output using the original source and caption-free comparison, exact production frame clock and unchanged caption contract. Prove the six/eight old result's root cause, actual paired pixel evidence on the failed frames and no false PASS for missing or stale captions. Review all eleven subject_focus_unproven intervals against original source, source-scene partition, ASD and decoded crop; resolve genuine crop defects only with proven source evidence, preserve intentional objects/offscreen speech and report remaining ambiguity. Measure runtime overhead, keep zero paid calls, preserve prior user results, and provide production A/B artifacts. Do not merge before mandatory gates pass.

@@ -422,6 +422,15 @@ def report(plan, render_contract=None, captions=None, *, tail=None):
             add("subject_focus_unproven", "P0", {"source_id": row.get("source_id"),
                 "status": decision.get("status"), "reason": decision.get("reason")},
                 interval=span, recommendation="Inspect source faces and intended subject; do not substitute a random face.")
+        decoded_subject = _dict(row.get("decoded_subject_verification"))
+        if decoded_subject.get("status") == "SAMPLED_NOT_CONFIRMED":
+            add("decoded_subject_unconfirmed", "P0", {"source_id": row.get("source_id"),
+                "samples": decoded_subject.get("samples"), "identity_credit": "NONE"},
+                interval=span, recommendation="Inspect decoded output against the source; a missed detection is not proof of wrong identity.")
+        elif decoded_subject.get("status") == "NOT_MEASURED" and decision.get("status") == "SAMPLED_PATH_PROVEN":
+            add("decoded_subject_not_measured", "P1", {"source_id": row.get("source_id"),
+                "reason": decoded_subject.get("reason")},
+                interval=span, recommendation="Inspect the unverified decoded interval; source geometry alone is not decoded subject proof.")
 
     if intervals:
         first, span = intervals[0]

@@ -108,6 +108,29 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(details['sampled_transition_scene_count'],1)
         self.assertNotIn('::cut-', ''.join(path and str(point) for point in path))
 
+    def test_known_source_cut_between_samples_is_not_rejected_as_unknown(self):
+        left=detection(.10,w=.10)
+        right=detection(.78,w=.10,appearance=[0.,1.])
+        seg={'source_id':'two-shots','source_in':0.,'source_out':2.,
+             'visual_subject_role':'listener_reaction'}
+        def extract(cmd,**kwargs):
+            for i in range(12):Path(cmd[-1].replace('%03d',f'{i+1:03d}')).touch()
+        frames=[np.zeros((360,640,3),np.uint8)]*6+[np.full((360,640,3),255,np.uint8)]*6
+        with tempfile.TemporaryDirectory() as tmp, patch.object(cinematic.config,'TMP_DIR',Path(tmp)), \
+             patch.object(cinematic.media,'run',side_effect=extract), \
+             patch('cv2.imread',side_effect=frames), \
+             patch.object(cinematic,'_source_has_cinematic_bars',return_value=False), \
+             patch.object(cinematic,'_detect_face_boxes',side_effect=[[left]]*6+[[right]]*6):
+            center,reason,path,details=cinematic._sample_segment_crop(
+                Path('fixture.mp4'),seg,{'width':640,'height':360,'sample_aspect_ratio':'1:1'},
+                reference_box=left,subject_aware=True,
+                scene_boundaries=[{'id':'a','start':0.,'end':.90},{'id':'b','start':.90,'end':2.}])
+        self.assertIsNotNone(center,reason)
+        self.assertEqual(details['sampled_transition_scene_count'],0)
+        self.assertEqual(details['subject_framing_v2']['status'],'SAMPLED_PATH_PROVEN')
+        self.assertEqual(len(details['subject_framing_v3']['transition_evidence']['explained']),1)
+        self.assertTrue(any(point.get('cut_before') and point['time']==.90 for point in path))
+
     def test_caption_mapping_uses_applied_crop_and_mirror(self):
         plan={'segments':[{'source_in':0.,'source_out':2.,'timeline_in':0.,'timeline_out':2.,
                            'crop':{'center_x':.2,'center_y':.5}}]}

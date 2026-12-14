@@ -52,6 +52,44 @@ class FramingTests(unittest.TestCase):
     def test_independent_shots(self):
         a,_=v.camera_path([p(0,.1),p(.2,.1)],1920,1080);b,_=v.camera_path([p(1,.8),p(1.2,.8)],1920,1080)
         self.assertGreater(b[0]['center_x']-a[-1]['center_x'],.5)
+    def test_audit_does_not_pan_through_a_hard_source_cut(self):
+        observations = [p(0., .1), p(.9, .1), p(1., .8), p(1.2, .8)]
+        render = [{'time':0., 'center_x':.15, 'center_y':.5},
+                  {'time':1., 'center_x':.85, 'center_y':.5, 'cut_before':True}]
+        self.assertEqual(v.audit_applied_path(observations, render, (.5,.5),1920,1080)['clipped_samples'],0)
+
+    def test_missing_scene_has_explicit_boundary_not_previous_face(self):
+        anchor = v.scene_boundary_path([], 2., (.45,.5), cut_before=True)
+        self.assertTrue(anchor[0]['cut_before'])
+        self.assertNotIn('box',anchor[0])
+        self.assertEqual(anchor[0]['unmeasured_anchor'],'scene_without_face')
+
+    def test_stale_reference_recovers_visible_face_without_identity_claim(self):
+        right=[p(t,.78) for t in T]
+        path,reason=v.visual_fallback_path([tr('new-local-track',right)],1920,1080,p(0,.1)['box'])
+        self.assertEqual(reason,'visual_face_fallback_identity_unconfirmed')
+        self.assertEqual(v.audit_applied_path(right,path,(.5,.5),1920,1080)['clipped_samples'],0)
+
+    def test_speaker_switch_not_tied_to_reused_local_id(self):
+        left=[p(t,.1) for t in T]; right=[p(t,.78) for t in T]
+        window={'track_id':'left','source_start':0.,'source_end':2.,'points':right}
+        self.assertLess(v._track_evidence_support(tr('left',left),window,allow_track_id=False)[0],.20)
+        self.assertGreater(v._track_evidence_support(tr('right',right),window,allow_track_id=False)[0],.45)
+
+    def test_local_track_id_without_spatial_proof_cannot_switch_speaker(self):
+        left=[p(t,.1) for t in T]; right=[p(t,.78) for t in T]
+        result=v.choose_track_sequence(
+            [tr('left',left),tr('right',right)], role='speaking_subject',
+            confirmed=True, reference_box=left[0]['box'], anchor_points=[],
+            sample_times=T, start=0., end=2., speaker_evidence={
+                'status':'CONFIRMED', 'windows':[{
+                    'source_start':0., 'source_end':2., 'face_track_id':'right',
+                    'score_logit':4.0,
+                }]})
+        self.assertEqual(result['switch_count'],0)
+        self.assertTrue(all(point.get('track_id') == 'left'
+                            for point in result['observed_points']))
+
     def test_missing_evidence(self):
         self.assertEqual(v.audit_applied_path([],[],(.5,.5),1920,1080)['status'],'NOT_MEASURED')
     def test_no_union_between_distant_faces(self):
@@ -61,8 +99,10 @@ class FramingTests(unittest.TestCase):
     def test_confirmed_active_speaker_switch_uses_hysteresis(self):
         left=[p(t,.1) for t in T]; right=[p(t,.78) for t in T]
         evidence={'status':'CONFIRMED','windows':[
-            {'source_start':0.0,'source_end':0.9,'face_track_id':'left','score_logit':1.0},
-            {'source_start':0.9,'source_end':2.0,'face_track_id':'right','score_logit':1.8},
+            {'source_start':0.0,'source_end':0.9,'face_track_id':'left','score_logit':1.0,
+             'points':left},
+            {'source_start':0.9,'source_end':2.0,'face_track_id':'right','score_logit':1.8,
+             'points':right},
         ]}
         r=v.choose_track_sequence([tr('left',left),tr('right',right)], role='speaking_subject',
                                   confirmed=True, reference_box=left[0]['box'], anchor_points=[],

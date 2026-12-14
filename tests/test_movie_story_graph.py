@@ -134,6 +134,27 @@ class MovieGraphTests(unittest.TestCase):
         self.assertEqual(review["status"], "NO_LINK_EVIDENCE")
         self.assertEqual(arc.plan_arcs(self.graph["catalog"], review)["arcs"], [])
 
+    def test_global_probe_reaches_sparse_late_regions_without_shared_words(self):
+        index = {"source_duration": 8000., "index_digest": "fixture",
+                 "rows": [{"event_id": name, "moment_ids": [name], "source_start": start,
+                           "source_end": start+20., "retrieval_terms": [name]}
+                          for name,start in (("early",0.),("middle",4000.),("late",7800.))]}
+        result=g.discover_concepts(index,max_concepts=3)
+        self.assertTrue(any(row["event_ids"] == ["early","late"] for row in result["concepts"]))
+        self.assertTrue(all(row["retrieval_origin"] == "temporal_coverage_probe"
+                            and row["semantic_status"] == "UNCONFIRMED" for row in result["concepts"]))
+
+    def test_sparse_single_region_keeps_disjoint_nonlexical_probe(self):
+        index = {"source_duration": 8000., "index_digest": "fixture",
+                 "rows": [{"event_id": name, "moment_ids": [name],
+                           "source_start": start, "source_end": start+20.,
+                           "retrieval_terms": [name]}
+                          for name, start in (("setup", 10.), ("payoff", 500.))]}
+        result = g.discover_concepts(index, max_concepts=1)
+        self.assertEqual(len(result["concepts"]), 1)
+        self.assertEqual(result["concepts"][0]["event_ids"], ["setup", "payoff"])
+        self.assertEqual(result["concepts"][0]["semantic_status"], "UNCONFIRMED")
+
     def test_hierarchical_packets_keep_complete_dialogue_and_bound_coverage(self):
         result = g.hierarchical_discovery_packets(
             self.graph, max_concepts=4, max_packets=2, max_moments=2, max_bytes=14000)

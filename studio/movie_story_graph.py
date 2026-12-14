@@ -6,6 +6,7 @@ The caller must validate the full-source ASR/semantic cache before use.
 from __future__ import annotations
 
 import json
+import math
 import re
 from collections import Counter, defaultdict
 from copy import deepcopy
@@ -280,20 +281,24 @@ def discover_concepts(index: dict, *, max_concepts: int = 12) -> dict:
                 "status": "insufficient_discovery_coverage", "covered_event_count": 0,
                 "total_event_count": len(all_rows), "semantic_proof": "NOT_PROVIDED"}
     candidates = []
+    frequency = Counter(term for row in rows for term in set(row.get("retrieval_terms") or []))
+    weights = {term: math.log((len(rows) + 1) / (count + 1)) + 1.0
+               for term, count in frequency.items()}
     for left, first in enumerate(rows):
         first_terms = set(first.get("retrieval_terms") or [])
         for second in rows[left + 1:]:
             second_terms = set(second.get("retrieval_terms") or [])
             shared = sorted(first_terms & second_terms)
             union = first_terms | second_terms
-            lexical = len(shared) / max(1, len(union))
-            distance = abs(float(second.get("source_start") or 0) - float(first.get("source_start") or 0))
-            # A no-overlap pair is still a coverage probe, but it is never
-            # represented as semantic evidence.  Keep only distant probes so
-            # adjacent speech does not crowd out separate story regions.
-            if not shared and distance < 30:
+            if not shared:
                 continue
+            lexical = sum(weights[term] for term in shared) / max(
+                1.0, sum(weights[term] for term in union))
+            distance = abs(float(second.get("source_start") or 0) - float(first.get("source_start") or 0))
+            gap = max(0.0, float(second.get("source_start") or 0) - float(first.get("source_end") or 0))
             score = lexical * 100.0 + min(20.0, distance / max(1.0, float(index.get("source_duration") or 1)) * 20.0)
+            if gap <= 3.0:
+                score *= .65
             concept_id = "concept-" + arc._digest([index.get("index_digest"), first["event_id"], second["event_id"]])[:24]
             candidates.append({
                 "concept_id": concept_id,
@@ -306,7 +311,7 @@ def discover_concepts(index: dict, *, max_concepts: int = 12) -> dict:
                 "candidate_arc_types": sorted(arc.ARC_TYPES),
                 "source_distance_seconds": round(distance, 6),
             })
-    # Reserve deterministic adjacent-region probes before lexical hits.  This
+    # Reserve deterministic cross-region probes before lexical hits.  This
     # gives a compact index a chance to expose setup/payoff pairs whose wording
     # differs completely; the probes remain retrieval-only until the model
     # supplies exact source-bound semantic evidence.
@@ -320,11 +325,21 @@ def discover_concepts(index: dict, *, max_concepts: int = 12) -> dict:
         anchors[bucket] = sorted(bucket_rows,
                                  key=lambda row: (row.get("source_start", 0), row.get("event_id", "")))[0]
     probe_candidates = []
-    for left_bucket in sorted(anchors):
-        right_bucket = left_bucket + 1
-        if right_bucket not in anchors:
-            continue
-        first, second = anchors[left_bucket], anchors[right_bucket]
+    occupied = sorted(anchors)
+    probe_pairs = [(anchors[left_bucket], anchors[right_bucket])
+                   for left_index, left_bucket in enumerate(occupied)
+                   for right_bucket in occupied[left_index + 1:]]
+    # Sparse indices can put all retained evidence in one region. Preserve
+    # exploration of disjoint events in that region instead of returning no
+    # candidates just because their dialogue shares no words.
+    for bucket in occupied:
+        ordered = sorted(by_bucket[bucket], key=lambda row: (
+            float(row["source_start"]), row["event_id"]))
+        if len(ordered) > 1:
+            first, second = ordered[0], ordered[-1]
+            if float(second["source_start"]) - float(first["source_end"]) > 3.0:
+                probe_pairs.append((first, second))
+    for first, second in probe_pairs:
         if first["event_id"] == second["event_id"]:
             continue
         probe_candidates.append({
@@ -342,15 +357,20 @@ def discover_concepts(index: dict, *, max_concepts: int = 12) -> dict:
             "source_distance_seconds": round(abs(float(second["source_start"]) -
                                                   float(first["source_start"])), 6),
         })
+    probe_candidates.sort(key=lambda row: (-row["source_distance_seconds"], row["concept_id"]))
     candidates.sort(key=lambda row: (-row["retrieval_score"], row["concept_id"]))
     selected, covered_events, buckets = [], set(), set()
     selected_pairs = set()
     # Probes are exploration, not higher-priority semantic hypotheses.
     # Preserve the remaining concept budget for targeted retrieval.
-    for row in probe_candidates[:max(1, max_concepts // 3) if max_concepts > 1 else 0]:
+    for _ in range(max(1, max_concepts // 3) if max_concepts > 1 else 0):
+        available = [row for row in probe_candidates if tuple(row["event_ids"]) not in selected_pairs]
+        if not available:
+            break
+        row = min(available, key=lambda value: (
+            -sum(event not in covered_events for event in value["event_ids"]),
+            -value["source_distance_seconds"], value["concept_id"]))
         pair = tuple(row["event_ids"])
-        if pair in selected_pairs:
-            continue
         selected.append(row)
         selected_pairs.add(pair)
         covered_events.update(row["event_ids"])
@@ -374,7 +394,7 @@ def discover_concepts(index: dict, *, max_concepts: int = 12) -> dict:
         if len(selected) >= max_concepts:
             break
     if len(selected) < max_concepts:
-        for row in candidates:
+        for row in candidates + probe_candidates:
             if row in selected:
                 continue
             pair = tuple(row["event_ids"])

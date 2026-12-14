@@ -120,6 +120,24 @@ class StoryArcIntegrationTests(unittest.TestCase):
         self.assertEqual([(row["source_start"], row["source_end"]) for row in solver_blocks],
                          [(0.0, 10.0), (100.0, 110.0), (200.0, 210.0)])
 
+    def test_candidate_conversion_rejects_contiguous_source_extract(self):
+        graph = {
+            "catalog": {"moments": [
+                {"id": "m1", "event_id": "e1", "start": 0.0, "end": 10.0},
+                {"id": "m2", "event_id": "e2", "start": 10.0, "end": 20.0},
+            ]},
+            "evidence": {
+                "m1": {"block_id": "b1", "units": [{"id": "u1", "complete": True}]},
+                "m2": {"block_id": "b2", "units": [{"id": "u2", "complete": True}]},
+            },
+        }
+        events = [{"id": "e1", "start": 0.0, "end": 10.0},
+                  {"id": "e2", "start": 10.0, "end": 20.0}]
+        source_blocks = [{"id": "b1", "source_event_id": "e1"},
+                         {"id": "b2", "source_event_id": "e2"}]
+        self.assertIsNone(story_arc_integration.candidate_to_story_inputs(
+            graph, {"moment_ids": ["m1", "m2"]}, events, source_blocks))
+
     def test_validated_story_arc_skips_director_and_reaches_existing_local_planner(self):
         rows = blocks()
         semantic_blocks = [{**row, "id": f"block-{index + 1}",

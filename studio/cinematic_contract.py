@@ -286,8 +286,25 @@ def crop_filter_trajectory(points, source_in=0.0, playback_speed=1.0, width=1080
     video chain has already applied playback speed, so the expression maps
     output time back to source time before interpolating between points.
     """
-    rows = [point for point in (points or []) if isinstance(point, dict) and point.get("center_x") is not None]
-    rows.sort(key=lambda point: float(point.get("time") or 0))
+    # Render trajectories can be assembled from adjacent source scenes.  Their
+    # endpoint and the next scene's boundary anchor may share a timestamp.  A
+    # zero-length interpolation branch is not a real source interval; keep a
+    # single boundary row, preferring the explicit hard-cut marker.
+    deduped = {}
+    for point in (points or []):
+        if not isinstance(point, dict) or point.get("center_x") is None:
+            continue
+        try:
+            timestamp = float(point.get("time"))
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(timestamp):
+            continue
+        key = round(timestamp, 6)
+        previous = deduped.get(key)
+        if previous is None or bool(point.get("cut_before")) or not bool(previous.get("cut_before")):
+            deduped[key] = {**point, "time": timestamp}
+    rows = sorted(deduped.values(), key=lambda point: float(point.get("time") or 0))
     if not rows:
         return crop_filter(0.5, 0.5, width, height)
     speed = max(0.01, float(playback_speed or 1.0))

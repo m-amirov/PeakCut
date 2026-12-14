@@ -42,6 +42,84 @@ class IntegrationTests(unittest.TestCase):
         self.assertTrue(cinematic_contract.trajectory_crop_safe(path,640,360))
         self.assertGreater(path[-1]['center_x']-path[0]['center_x'],.10)
 
+    def test_second_shot_reacquires_face_when_old_speaker_anchor_does_not_match(self):
+        left=detection(.1,w=.10); right=detection(.78,w=.10,appearance=[0.,1.])
+        seg={'source_id':'two-shots','source_in':0.,'source_out':2.,
+             'visual_subject_role':'speaking_subject','visual_subject_evidence':{'status':'CONFIRMED'}}
+        def extract(cmd,**kwargs):
+            for i in range(12):Path(cmd[-1].replace('%03d',f'{i+1:03d}')).touch()
+        with tempfile.TemporaryDirectory() as tmp, patch.object(cinematic.config,'TMP_DIR',Path(tmp)), \
+             patch.object(cinematic.media,'run',side_effect=extract), \
+             patch('cv2.imread',return_value=np.full((360,640,3),90,np.uint8)), \
+             patch.object(cinematic,'_source_has_cinematic_bars',return_value=False), \
+             patch.object(cinematic,'_detect_face_boxes',side_effect=[[left]]*6+[[right]]*6):
+            center,reason,path,details=cinematic._sample_segment_crop(Path('fixture.mp4'),seg,
+                {'width':640,'height':360,'sample_aspect_ratio':'1:1'},reference_box=left,subject_aware=True,
+                scene_boundaries=[{'id':'a','start':0.,'end':1.},{'id':'b','start':1.,'end':2.}])
+        self.assertIsNotNone(center,reason)
+        framing=details['subject_framing_v2']
+        self.assertEqual(framing['status'],'SAMPLED_PATH_PROVEN_PARTIAL')
+        self.assertEqual(framing['identity_credit'],'NOT_CONFIRMED')
+        self.assertTrue(any(point.get('cut_before') and point['time']==1. for point in path))
+        audit=subject_framing_v2.audit_applied_path(framing['observed_points'],path,center,640,360)
+        self.assertEqual(audit['clipped_samples'],0)
+
+    def test_confirmed_speaker_does_not_fallback_to_unrelated_bystander(self):
+        stale=detection(.10,w=.10)
+        bystander=detection(.70,w=.24,appearance=[0.,1.])
+        seg={'source_id':'one-shot','source_in':0.,'source_out':2.,
+             'visual_subject_role':'speaking_subject',
+             'visual_subject_evidence':{'status':'CONFIRMED'}}
+        def extract(cmd,**kwargs):
+            for i in range(12):Path(cmd[-1].replace('%03d',f'{i+1:03d}')).touch()
+        with tempfile.TemporaryDirectory() as tmp, patch.object(cinematic.config,'TMP_DIR',Path(tmp)), \
+             patch.object(cinematic.media,'run',side_effect=extract), \
+             patch('cv2.imread',return_value=np.full((360,640,3),90,np.uint8)), \
+             patch.object(cinematic,'_source_has_cinematic_bars',return_value=False), \
+             patch.object(cinematic,'_detect_face_boxes',side_effect=[[bystander]]*12):
+            center,reason,path,details=cinematic._sample_segment_crop(
+                Path('fixture.mp4'),seg,{'width':640,'height':360,'sample_aspect_ratio':'1:1'},
+                reference_box=stale,subject_aware=True,
+                scene_boundaries=[{'id':'one','start':0.,'end':2.}])
+        self.assertIsNone(center)
+        self.assertEqual(details['subject_framing_v2']['identity_credit'],'NOT_CONFIRMED')
+        self.assertEqual(details['subject_framing_v2']['reason'],
+                         'confirmed_speaker_not_reacquired_from_current_evidence')
+
+    def test_sampled_transition_never_becomes_fake_source_cut(self):
+        left=detection(.10,w=.10)
+        right=detection(.78,w=.10,appearance=[0.,1.])
+        seg={'source_id':'merged-scene','source_in':0.,'source_out':2.,
+             'visual_subject_role':'listener_reaction'}
+        def extract(cmd,**kwargs):
+            for i in range(12):Path(cmd[-1].replace('%03d',f'{i+1:03d}')).touch()
+        frames=[np.zeros((360,640,3),np.uint8)]*6+[np.full((360,640,3),255,np.uint8)]*6
+        with tempfile.TemporaryDirectory() as tmp, patch.object(cinematic.config,'TMP_DIR',Path(tmp)), \
+             patch.object(cinematic.media,'run',side_effect=extract), \
+             patch('cv2.imread',side_effect=frames), \
+             patch.object(cinematic,'_source_has_cinematic_bars',return_value=False), \
+             patch.object(cinematic,'_detect_face_boxes',side_effect=[[left]]*6+[[right]]*6):
+            center,reason,path,details=cinematic._sample_segment_crop(
+                Path('fixture.mp4'),seg,{'width':640,'height':360,'sample_aspect_ratio':'1:1'},
+                subject_aware=True,
+                scene_boundaries=[{'id':'merged','start':0.,'end':2.}])
+        self.assertIsNone(center)
+        self.assertEqual(details['source_cut_policy'],'authoritative_scene_boundaries_only')
+        self.assertEqual(details['sampled_transition_scene_count'],1)
+        self.assertNotIn('::cut-', ''.join(path and str(point) for point in path))
+
+    def test_caption_mapping_uses_applied_crop_and_mirror(self):
+        plan={'segments':[{'source_in':0.,'source_out':2.,'timeline_in':0.,'timeline_out':2.,
+                           'crop':{'center_x':.2,'center_y':.5}}]}
+        face={'time':.5,'box':{'x':.65,'y':.2,'w':.10,'h':.25}}
+        crop={'center_x':.72,'center_y':.5,'rendered_trajectory':[],
+              'subject_framing_v2':{'observed_points':[face]}}
+        args=(plan,[{'index':0,'start':0.,'end':1.}],{'width':1920,'height':1080})
+        normal=cinematic._signature_v4_existing_samples(*args,applied_crops=[crop])[0][0][0]
+        mirror=cinematic._signature_v4_existing_samples(*args,applied_crops=[crop],mirror=True)[0][0][0]
+        self.assertAlmostEqual(mirror['x'],1-normal['x']-normal['w'])
+        self.assertGreater(normal['w'],0.)
+
     def test_actual_contract_accepts_motion(self):
         ps=[{'time':i/6,'box':detection(.1+i*.025,w=.10),'confidence':.95} for i in range(30)]
         path,_=subject_framing_v2.camera_path(ps,1920,1080)

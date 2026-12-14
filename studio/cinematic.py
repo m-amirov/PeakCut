@@ -19012,7 +19012,19 @@ def quality_gate(plan: dict, output: Path, captions_timeline: Path | None = None
     active_contract_status = ("PASS" if active_speaker_required and all(checks.get(key) is True
                                                                          for key in active_contract_keys)
                               else "NOT_APPLICABLE" if not active_speaker_required else "BLOCKED")
+    from . import editorial_quality_v1
+    editorial_quality = {"version": editorial_quality_v1.VERSION, "status": "NOT_APPLICABLE"}
+    if str(plan.get("edit_mode") or "") == "cinematic_story":
+        try:
+            tail = (editorial_quality_v1.decoded_tail_cuts(output, actual_duration)
+                    if checks.get("mp4_bytes") and actual_duration else None)
+            editorial_quality = editorial_quality_v1.report(plan, render_contract, caption_data, tail=tail)
+        except Exception as exc:  # diagnostics must not weaken or replace the mechanical gate
+            editorial_quality = {"version": editorial_quality_v1.VERSION, "status": "NOT_MEASURED",
+                                 "reason": type(exc).__name__, "artistic_acceptance": "NOT_RUN",
+                                 "listening_acceptance": "NOT_RUN"}
     return {"technical_status": "PASS" if not technical_errors else "FAIL", "checks": checks,
+            "editorial_quality": editorial_quality,
             "requested_duration": requested_duration, "planned_duration": planned_duration,
             "timeline_duration": timeline_duration,
             "actual_duration": actual_duration, "character_coverage": coverage if character_edit else None,

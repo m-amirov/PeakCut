@@ -138,6 +138,7 @@ def main() -> int:
                 ("a style without captions or heading: never asked of the AI", ["tests/test_style_parts.py"]),
                 ("YouTube limits wait instead of failing; videos gone from YouTube stop showing as posted", ["tests/test_yt_limits.py"]),
                 ("video quality follows the style", ["tests/test_quality.py"]),
+                ("editorial quality evidence diagnostics", ["tests/test_editorial_quality_v1.py"]),
                 ("the streamer's cam found by the AI on real frames, checked", ["tests/test_facecam_ai.py"]),
                 ("admin account list, any size", ["tests/test_admin_users.py"]),
                 ("feedback: seen on view, removable", ["tests/test_feedback.py"]),

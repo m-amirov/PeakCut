@@ -134,18 +134,25 @@ def draft(plan, options, job, *, asset_sha256, duration, cover=None, license_dat
         candidates = [{"title": "Кинофрагмент" + (f" — {film_title}" if film_title and len(film_title) <= 84 else ""),
                        "origin": "neutral_fallback_needs_editor"}]
     title = candidates[0]["title"]
+    rights = license_data if isinstance(license_data, dict) else {}
     description = manual_description or (f"Фрагмент фильма «{film_title}»." if film_title else "Кинофрагмент с оригинальной сценой.")
     if quotes and not manual_description:
         description += "\n\nРеплика из начала сцены: " + quotes[0]["title"]
+    selected_music = job.get("selected_music") or {}
+    ncs_music = str(selected_music.get("source_type") or rights.get("source_type") or "").lower() == "ncs_local"
+    music_credit = _text(rights.get("attribution"))[:1000] if ncs_music else ""
+    if music_credit and music_credit not in description:
+        description += "\n\nМузыка:\n" + music_credit
     tags = ["#кино", "#shorts", "#фильмы"]
     if quotes:
         tags.append("#диалог")
+    if ncs_music:
+        tags.append("#ncs")
     film_tag = "".join(c for c in film_title if c.isalnum())
     if 2 <= len(film_tag) <= 30 and "#" + film_tag.casefold() not in [tag.casefold() for tag in tags]:
         tags.append("#" + film_tag)
     comment = ("Как бы вы ответили на этот вопрос?" if quotes and quotes[0]["question"] else
                "Как вы поняли этот момент?")
-    rights = license_data if isinstance(license_data, dict) else {}
     intervals = []
     for row in plan.get("segments") or []:
         a, b = _number(row.get("source_in")), _number(row.get("source_out"))
@@ -164,15 +171,17 @@ def draft(plan, options, job, *, asset_sha256, duration, cover=None, license_dat
             "source_intervals": intervals, "output_duration_seconds": round(duration, 6),
             "job_id": str(job.get("id") or ""), "batch_id": options.get("batch_id") or None,
             "batch_index": options.get("batch_index"), "batch_total": options.get("batch_total"),
-            "language": "ru", "music": {"title": _text((job.get("selected_music") or {}).get("title"))[:240],
-                                           "artist": _text((job.get("selected_music") or {}).get("artist"))[:240]},
+            "language": "ru", "music": {"title": _text(selected_music.get("title"))[:240],
+                                           "artist": _text(selected_music.get("artist"))[:240],
+                                           "source_type": _text(selected_music.get("source_type"))[:80],
+                                           "credit": music_credit},
             "attribution": _text(metadata.get("attribution") or rights.get("attribution"))[:1000],
             "licensing": {"status": "REVIEW_REQUIRED", "music_license_status": rights.get("status") or "NOT_PROVIDED",
                           "reason": "Music evidence alone does not establish film or publication rights."},
             "platform_variants": {"youtube": {"title": title, "description": description + "\n\n" + " ".join(tags),
                                               "pinned_comment": comment},
                                   "instagram": {"caption": description + "\n\n" + " ".join(tags)},
-                                  "tiktok": {"caption": title + " " + " ".join(tags)}},
+                                   "tiktok": {"caption": title + " " + " ".join(tags) + ("\n" + music_credit if music_credit else "")}},
             "feedback": {"platform_video_id": None, "published_at": None, "metrics_status": "NOT_COLLECTED"},
             "publication_allowed": False, "new_paid_ai_calls_usd": 0.0,
             "limitations": ["Local opening-ASR suggestions are not semantic spoiler or profanity guarantees.",

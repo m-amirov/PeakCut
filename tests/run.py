@@ -51,6 +51,7 @@ def main() -> int:
             return 1
         runs = [("permissions", ["tests/test_permissions.py", BASE, str(ROOT), sys.executable]),
                 ("cinematic edit engine: media, music, plan and decode", ["tests/test_cinematic.py"]),
+                ("Adaptive Music Intelligence V1: discovery, render manifest and local replacement", ["tests/test_adaptive_music_intelligence.py"]),
                 ("cinematic single Russian Story product profile", ["tests/test_cinematic_story_product.py"]),
                 ("audience discovery editorial ranking", ["tests/test_audience_discovery.py"]),
                 ("Editorial Intelligence V1: hook, pacing and payoff", ["tests/test_editorial_intelligence.py"]),

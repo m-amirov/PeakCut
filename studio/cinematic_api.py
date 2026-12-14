@@ -81,7 +81,8 @@ def cinematic_music_preview(body: dict = Body(...)):
         minimum_duration, maximum_duration = cinematic._story_duration_bounds(options)
         music, reason, warnings = cinematic.choose_music(options, options["duration"], record_usage=False)
         if not music:
-            return {"status": "original_audio" if options["music_source"] == "original_audio" else "music_required",
+            return {"status": ("original_audio" if options["music_source"] == "original_audio" else
+                                "no_music" if options["music_source"] == "none" else "music_required"),
                     "title": "", "reason": reason, "warnings": warnings}
         decoded = cinematic.verify_music_decode(Path(music["path"]))
         return {"status": "selected", "title": music.get("title") or Path(music["path"]).stem,
@@ -249,8 +250,10 @@ def cinematic_render_again(jid: str, body: dict = Body(default={})):
         if options.get("product_profile") != cinematic.STORY_PRODUCT_PROFILE:
             raise ValueError("This is a historical edit. Import its source to create a new Cinematic Story.")
         changes = {key: body[key] for key in ("caption_render_policy", "caption_style", "caption_size", "caption_position",
-                                             "caption_color", "caption_highlight_color", "visual_preset",
-                                             "effects_intensity_percent") if isinstance(body, dict) and key in body}
+                                              "caption_color", "caption_highlight_color", "visual_preset",
+                                              "effects_intensity_percent", "music_source", "music_track_id",
+                                              "music_sync_mode", "music_mood", "music_start_offset")
+                   if isinstance(body, dict) and key in body}
         return cinematic.rerender(ctx.uid(), jid, changes)
     except FileNotFoundError as e:
         raise HTTPException(404, str(e))

@@ -87,7 +87,8 @@ else:
 check("translation helper has an English fallback", "UI_LOCALE === \"ru\"" in HTML and "fallback = key" in HTML)
 check("interface locale is separate from media language contracts", "ui_locale" in HTML and 'caption_language: "ru"' in HTML and "o_lang" in HTML)
 check("single cinematic profile", 'edit_mode: "cinematic_story", planning_mode: "stage6c5"' in HTML and
-      'ai_mode: "enabled"' in HTML and 'music_source: "library"' in HTML)
+      ('ai_mode: "enabled"' in HTML or 'ai_mode: Number.isFinite(budget)' in HTML) and
+      ('music_source: musicSource' in HTML or 'music_source: "library"' in HTML))
 check("Cinematic Story UI uses adaptive duration", 'id="ce_duration" disabled' in HTML and "Автоматически (30–60 сек.)" in HTML and
       'duration_mode: "adaptive", duration: 0' in HTML)
 check("Cinematic Story UI defaults to balanced music gain", 'music_volume_db: -5.5, ducking_depth_db: 6' in HTML)

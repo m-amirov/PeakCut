@@ -29,6 +29,12 @@ class CaptionPixelIntegrityTests(unittest.TestCase):
         self.assertEqual(rows[-1]["group_index"], 99)
         self.assertEqual(rows[0]["group_index"], 0)
 
+    def test_samples_include_word_entrance_without_exceeding_bound(self):
+        rows = cap.sample_indices([{"start": .12, "end": .41}], 30, 30,
+                                  include_entrance=True)
+        self.assertTrue(any(row["phase"] == "word_entrance" for row in rows))
+        self.assertLessEqual(len(rows), cap.MAX_SAMPLES)
+
     def test_bright_background_without_ink_cannot_pass(self):
         base = np.full((960,540,3), 195, np.uint8)
         report = cap.measure_frame(base, base.copy(), self.overlay())
@@ -38,6 +44,15 @@ class CaptionPixelIntegrityTests(unittest.TestCase):
         base = np.zeros((960,540,3), np.uint8)
         final = np.full_like(base, 245)
         self.assertEqual(cap.measure_frame(base, final, self.overlay())["status"], "FAIL")
+
+    def test_missing_one_word_cannot_pass_full_native_layer(self):
+        base_image = Image.new("RGBA", (1080,1920), (40,40,40,255))
+        expected = self.overlay()
+        actual_layer = Image.new("RGBA", (1080,1920), (0,0,0,0))
+        ImageDraw.Draw(actual_layer).rectangle((420,800,540,850), fill=(245,245,245,255))
+        actual = np.array(Image.alpha_composite(base_image, actual_layer).convert("RGB").resize((540,960), Image.Resampling.BOX))
+        base = np.array(base_image.convert("RGB").resize((540,960)))
+        self.assertEqual(cap.measure_frame(base, actual, expected)["status"], "FAIL")
 
     def test_native_alpha_composite_matches(self):
         base_image = Image.new("RGBA", (1080,1920), (40,40,40,255))

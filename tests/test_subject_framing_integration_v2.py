@@ -86,6 +86,27 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(details['subject_framing_v2']['reason'],
                          'confirmed_speaker_not_reacquired_from_current_evidence')
 
+    def test_unbound_listener_reference_does_not_fallback_to_random_face(self):
+        reference=detection(.10,w=.10)
+        poster_or_bystander=detection(.70,w=.24,appearance=[0.,1.])
+        seg={'source_id':'one-shot','source_in':0.,'source_out':2.,
+             'visual_subject_role':'listener_reaction'}
+        def extract(cmd,**kwargs):
+            for i in range(12):Path(cmd[-1].replace('%03d',f'{i+1:03d}')).touch()
+        with tempfile.TemporaryDirectory() as tmp, patch.object(cinematic.config,'TMP_DIR',Path(tmp)), \
+             patch.object(cinematic.media,'run',side_effect=extract), \
+             patch('cv2.imread',return_value=np.full((360,640,3),90,np.uint8)), \
+             patch.object(cinematic,'_source_has_cinematic_bars',return_value=False), \
+             patch.object(cinematic,'_detect_face_boxes',side_effect=[[poster_or_bystander]]*12):
+            center,reason,path,details=cinematic._sample_segment_crop(
+                Path('fixture.mp4'),seg,{'width':640,'height':360,'sample_aspect_ratio':'1:1'},
+                reference_box=reference,subject_aware=True,
+                scene_boundaries=[{'id':'one','start':0.,'end':2.}])
+        self.assertIsNone(center)
+        self.assertEqual(details['subject_framing_v2']['identity_credit'],'NOT_CONFIRMED')
+        self.assertEqual(details['subject_framing_v2']['reason'],
+                         'confirmed_speaker_not_reacquired_from_current_evidence')
+
     def test_sampled_transition_never_becomes_fake_source_cut(self):
         left=detection(.10,w=.10)
         right=detection(.78,w=.10,appearance=[0.,1.])

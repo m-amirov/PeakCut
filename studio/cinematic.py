@@ -840,6 +840,12 @@ def _probe(path: Path) -> dict:
         duration = 0.0
     if duration <= 0:
         raise ValueError("This file has no usable duration.")
+    try:
+        rate = str((video or {}).get("avg_frame_rate") or (video or {}).get("r_frame_rate") or "0/1")
+        numerator, denominator = rate.split("/", 1)
+        video_fps = float(numerator) / float(denominator)
+    except (AttributeError, TypeError, ValueError, ZeroDivisionError):
+        video_fps = 0.0
     tracks = []
     for ordinal, stream in enumerate(audio_streams):
         tags = stream.get("tags") or {}
@@ -855,6 +861,7 @@ def _probe(path: Path) -> dict:
             "width": int(video.get("width") or 0) if video else 0,
             "height": int(video.get("height") or 0) if video else 0,
             "video_frames": int(video.get("nb_frames") or 0) if video else 0,
+            "video_fps": round(video_fps, 9),
             "audio_codec": audio.get("codec_name", "") if audio else "",
             "video_duration": cinematic_contract.stream_duration(video),
             "audio_duration": cinematic_contract.stream_duration(audio),
@@ -11363,7 +11370,7 @@ def _verify_caption_pixels(output: Path, captions_timeline: Path | None, positio
 
 def _compare_caption_frames(with_captions: Path, without_captions: Path | None,
                             captions_timeline: Path | None, position: str = "bottom", *,
-                            native_duration=None, native_frame_count=None) -> dict:
+                            native_duration=None, native_frame_count=None, native_fps=None) -> dict:
     """Compare decoded burned-in frames with the caption-free render at same times."""
     if not without_captions or not without_captions.is_file():
         return {"status": "NOT_AVAILABLE", "checked_frames": 0, "reason": "caption-free render was not retained"}
@@ -11375,6 +11382,7 @@ def _compare_caption_frames(with_captions: Path, without_captions: Path | None,
         try:
             if native_duration is None or native_frame_count is None:
                 raise ValueError("native render frame clock required")
+            native_fps = float(native_fps or FPS)
             placement = data.get("caption_placement") or {}
             positions = {int(row["index"]): row["position"] for row in placement.get("groups") or []
                          if isinstance(row, dict) and isinstance(row.get("index"), int)
@@ -11383,7 +11391,7 @@ def _compare_caption_frames(with_captions: Path, without_captions: Path | None,
                 words, native_duration, seed=int(data.get("texture_seed") or signature_captions_v4.TEXTURE_SEED),
                 positions=positions)
             return caption_pixel_integrity.compare(without_captions, with_captions, captions_timeline,
-                                                   renderer, native_frame_count, FPS)
+                                                   renderer, native_frame_count, native_fps)
         except Exception as exc:
             return {"version": caption_pixel_integrity.VERSION, "status": "NOT_AVAILABLE",
                     "checked_frames": 0, "reason": str(exc)[:180]}
@@ -11943,7 +11951,13 @@ def _sample_segment_crop(source: Path, segment: dict, info: dict, cancel=None, t
                     # speaker with whichever bystander happens to be larger
                     # or easier to fit into 9:16.
                     fallback_tracks = [] if confirmed or local_decision.get("reason") in {
-                        "ambiguous_reference_match", "ambiguous_scene_visual_subject"} else local_tracks
+                        "ambiguous_reference_match", "ambiguous_scene_visual_subject",
+                        # A saved source reference that cannot be reacquired is
+                        # fail-closed evidence.  Falling back to the largest
+                        # detector face here can select a poster, screen, or
+                        # unrelated bystander and silently change the shot's
+                        # subject.
+                        "no_reference_bound_track"} else local_tracks
                     if local_decision.get("status") == "TRACK_SELECTED" and local_decision.get("observed_points"):
                         # Do not replace a known speaker just because a smaller
                         # bystander fits the portrait crop more easily.
@@ -13950,12 +13964,20 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
                 else:
                     _ffmpeg_cancel(caption_cmd, cancel=cancel, progress=progress, stage="Rendering captions",
                                    expected_duration=planned_duration)
-        native_frame_count = max(1, int((plan.get("semantic_timeline") or {}).get("total_frames") or
-                                        round(planned_duration * FPS)))
+        # Native caption evidence must use the encoded output clock, not the
+        # pre-render semantic estimate. The same count is later used by the
+        # decoded subject verifier.
+        native_info = _probe(candidate)
+        native_frame_count = int(native_info.get("video_frames") or 0)
+        native_fps = float(native_info.get("video_fps") or 0.0)
+        native_duration = float(native_info.get("video_duration") or planned_duration)
+        if native_frame_count < 1 or native_fps <= 0:
+            raise RuntimeError("Native caption evidence requires an encoded CFR frame clock.")
         caption_comparison = _compare_caption_frames(candidate, render_output if render_output != candidate else None,
                                                       output.parent / "captions-timeline.json",
                                                       str((plan.get("captions") or {}).get("position") or options.get("caption_position") or "bottom"),
-                                                      native_duration=planned_duration, native_frame_count=native_frame_count)
+                                                      native_duration=native_duration, native_frame_count=native_frame_count,
+                                                      native_fps=native_fps)
         native_paired = caption_comparison.get("version") == caption_pixel_integrity.VERSION
         if original_caption_placement is not None and (caption_comparison.get("status") != "PASS" or
                 (not native_paired and _verify_caption_pixels(candidate, caption_timeline_path, "signature").get("status") != "PASS")):
@@ -13971,7 +13993,8 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
                 _ffmpeg_cancel(caption_cmd, cancel=cancel, progress=progress, stage="Rendering captions",
                                expected_duration=planned_duration)
             caption_comparison = _compare_caption_frames(candidate, render_output, caption_timeline_path, "signature",
-                                                          native_duration=planned_duration, native_frame_count=native_frame_count)
+                                                          native_duration=native_duration, native_frame_count=native_frame_count,
+                                                          native_fps=native_fps)
         _json_write(output.parent / "caption-pixel-comparison.json", caption_comparison)
         audio_stems = {"status": "NOT_APPLICABLE", "speech_component": None, "music_component": None}
         stem_errors = []

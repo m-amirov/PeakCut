@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 import subprocess
+from fractions import Fraction
 
 import numpy as np
 
@@ -39,3 +40,31 @@ def video_stream_sha256(path, *, ffmpeg="ffmpeg", timeout=30):
     if not match:
         raise ValueError("video stream hash unavailable")
     return match.group(1).lower()
+
+
+def frame_clock(path, *, ffprobe="ffprobe", timeout=30):
+    """Return the encoded CFR clock used by bounded decoded-frame evidence."""
+    result = subprocess.run(
+        [ffprobe, "-v", "error", "-count_frames", "-select_streams", "v:0",
+         "-show_entries", "stream=nb_read_frames,nb_frames,avg_frame_rate,r_frame_rate,duration,width,height",
+         "-of", "default=noprint_wrappers=1:nokey=0", str(path)],
+        capture_output=True, text=True, timeout=timeout, check=True)
+    values = {}
+    for line in result.stdout.splitlines():
+        key, separator, value = line.partition("=")
+        if separator:
+            values[key.strip()] = value.strip()
+    frame_value = values.get("nb_read_frames") or values.get("nb_frames")
+    try:
+        frame_count = int(frame_value or 0)
+        rate = Fraction(values.get("avg_frame_rate") or values.get("r_frame_rate") or "0/1")
+        fps = float(rate)
+        duration = float(values.get("duration") or 0.0)
+        width = int(values.get("width") or 0)
+        height = int(values.get("height") or 0)
+    except (TypeError, ValueError, ZeroDivisionError):
+        raise ValueError("encoded frame clock unavailable")
+    if frame_count < 1 or fps <= 0 or width <= 0 or height <= 0:
+        raise ValueError("encoded frame clock unavailable")
+    return {"frame_count": frame_count, "fps": round(fps, 9),
+            "duration": round(duration, 9), "width": width, "height": height}

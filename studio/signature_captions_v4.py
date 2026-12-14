@@ -211,6 +211,10 @@ class SignatureV4Renderer:
             return dict(DEFAULT_POSITION)
         return {"x": x, "y": y}
 
+    def group_position(self, index: int) -> dict:
+        """Return the persisted/native position for evidence manifests."""
+        return self._position(int(index))
+
     def _glyph(self, text: str, size: int, scale: float) -> _Glyph:
         key = (str(text), int(size), round(float(scale), 5))
         cached = self._glyphs.get(key)
@@ -286,6 +290,10 @@ class SignatureV4Renderer:
                               "visible": timestamp >= float(spec["start"]),
                               "group_index": index})
         return specs
+
+    def visible_word_specs(self, timestamp: float) -> list[dict]:
+        """Expose the exact native glyph specs used for this frame."""
+        return list(self._active_specs(float(timestamp)))
 
     def ink_mask(self, timestamp: float) -> Image.Image:
         mask = Image.new("L", (1080, 1920), 0)

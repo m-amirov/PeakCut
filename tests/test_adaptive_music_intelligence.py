@@ -13,7 +13,7 @@ from unittest import mock
 import numpy as np
 import soundfile as sf
 
-from studio import cinematic
+from studio import adaptive_music, cinematic
 
 
 class AdaptiveMusicIntelligenceTest(unittest.TestCase):
@@ -43,6 +43,17 @@ class AdaptiveMusicIntelligenceTest(unittest.TestCase):
         shutil.copy2(cls.root / "tone.wav", cls.files["wav"])
         subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(cls.root / "tone.wav"), str(cls.files["flac"])], check=True)
 
+        # Synthetic transport fixtures only. These attestations are test data,
+        # not evidence that these tones are NCS releases.
+        for key, path in cls.files.items():
+            path.with_suffix(path.suffix + ".json").write_text(json.dumps({
+                "title": f"Fixture {key}", "artist": "Test artist", "version": "Original",
+                "license_status": "confirmed", "license_confirmed": True,
+                "source_url": f"https://ncs.io/test-fixture-{key}",
+                "attribution": "Synthetic test fixture; never publish",
+                "sha256": cinematic._sha256(path),
+                "rights_scope": "independent_creator_ugc_only",
+            }), encoding="utf-8")
         cls.source = cls.root / "source.mp4"
         subprocess.run([
             "ffmpeg", "-y", "-v", "error",
@@ -108,9 +119,10 @@ class AdaptiveMusicIntelligenceTest(unittest.TestCase):
         self.assertFalse(cinematic._music_automatic_allowed(blocked))
         options = cinematic.normalize_options({"duration": 15, "music_source": "auto", "audio_mode": "music_only"})
         selected, _, _ = cinematic.choose_music(options, 15, record_usage=False, duration_requirement=10)
-        self.assertNotEqual(selected["track_id"], blocked["id"] if selected else blocked["id"])
+        self.assertIsNotNone(selected)
+        self.assertNotEqual(selected["track_id"], blocked["id"])
 
-    def test_three_real_renders_have_distinct_manifest_music_and_ducking(self):
+    def test_three_synthetic_format_renders_have_distinct_manifest_music_and_ducking(self):
         rows = cinematic._library()
         opts = cinematic.normalize_options({
             "duration": 15, "music_source": "library", "music_track_id": rows[0]["id"],
@@ -159,6 +171,76 @@ class AdaptiveMusicIntelligenceTest(unittest.TestCase):
             output_hashes.append(row["sha256"])
         self.assertEqual(len(set(output_hashes)), 3)
 
+    def test_ncs_folder_does_not_grant_rights_and_attestation_is_byte_bound(self):
+        path = self.files["mp3"]
+        digest = cinematic._sha256(path)
+        lic = cinematic._ncs_license(path, {}, digest)
+        row = {"source_type": "ncs_local", "sha256": digest, "license": lic}
+        self.assertFalse(cinematic._music_automatic_allowed(row))
+        self.assertEqual(lic["status"], "policy_recorded")
+        attestation = cinematic._ncs_sidecar(path)
+        self.assertTrue(adaptive_music.ncs_provenance(attestation, digest))
+        self.assertFalse(adaptive_music.ncs_provenance(attestation, "0" * 64))
+        self.assertFalse(adaptive_music.ncs_provenance({**attestation, "source_url": "https://ncs.io/usage-policy"}, digest))
+        self.assertFalse(adaptive_music.ncs_provenance({**attestation, "source_url": "https://ncs.io.evil.test/track"}, digest))
+        self.assertFalse(adaptive_music.ncs_provenance({**attestation, "license_confirmed": "true"}, digest))
+        self.assertTrue(cinematic._music_automatic_allowed({**row, "license": cinematic._ncs_license(path, attestation, digest)}))
+        self.assertFalse(cinematic._music_automatic_allowed({**row, "license": cinematic._ncs_license(
+            path, {**attestation, "content_id_status": "claimed"}, digest)}))
+        with mock.patch.object(cinematic, "_library", return_value=[row]):
+            selected, reason, warnings = cinematic.choose_music(
+                cinematic.normalize_options({"duration": 15, "music_source": "auto"}),
+                15, record_usage=False, duration_requirement=10)
+        self.assertIsNone(selected)
+        self.assertIn("music_library_empty_or_not_eligible", warnings)
+
+    def test_scene_selection_ranks_distinct_profiles_not_just_formats(self):
+        rows = [dict(x) for x in cinematic._library()[:2]]
+        for row, mood, energy, label, vocals in zip(rows, ["playful", "emotional"], [.4, .32],
+                                                    ["cinematic_energetic", "melancholic_ambient"], [False, True]):
+            row["moods"] = [mood]
+            row["vocals"] = vocals
+            row["analysis"] = {**(row.get("analysis") or cinematic.analyze_audio(cinematic._track_path(row))),
+                               "energy_profile": {"score": energy},
+                               "emotional_profile": {"label": label}, "rhythm_confidence": .5}
+        opts = cinematic.normalize_options({"duration": 15, "music_source": "auto"})
+        plan = {"total_duration": 15, "segments": [{"event_id": "selected", "timeline_in": 10, "visual_role": "payoff"}],
+                "selected_event_ids": ["selected"],
+                "music_event_evidence": [{"id": "selected", "scene_type": "comedy"},
+                                         {"id": "unselected", "scene_type": "action"}]}
+        context = adaptive_music.scene_context(plan, opts)
+        self.assertEqual(context["mood"], "comedy")
+        self.assertEqual(context["payoff"]["time"], 10)
+        with mock.patch.object(cinematic, "_library", return_value=rows), mock.patch.object(cinematic, "_music_history", return_value=[]):
+            selected, _, _ = cinematic.choose_music(opts, 15, record_usage=False, duration_requirement=15, context=context)
+            self.assertEqual(selected["track_id"], rows[0]["id"])
+            self.assertEqual(len(selected["selection_ranking"]), 2)
+            drama = adaptive_music.scene_context({**plan, "music_event_evidence": [{"id": "selected", "scene_type": "emotional"}]}, opts)
+            selected, _, _ = cinematic.choose_music(opts, 15, record_usage=False, duration_requirement=15, context=drama)
+            self.assertEqual(selected["track_id"], rows[1]["id"])
+
+    def test_peak_requires_novelty_and_alignment_requires_feasible_source_span(self):
+        times = np.arange(0, 40, .05)
+        energy = np.full_like(times, .1)
+        flux = np.zeros_like(times)
+        bass = np.full_like(times, .1)
+        energy[(times >= 10) & (times < 14)] = .8
+        energy[(times >= 25) & (times < 29)] = .6
+        no_novelty = adaptive_music.structure(energy, flux, bass, times, 40)
+        self.assertEqual(no_novelty["climax_candidates"], [])
+        self.assertEqual(no_novelty["climax"]["kind"], "energy_peak_only")
+        flux[(times >= 10) & (times < 10.3)] = .2
+        flux[(times >= 25) & (times < 25.3)] = .2
+        bass[(times >= 10) & (times < 14)] = .5
+        bass[(times >= 25) & (times < 29)] = .4
+        structure = adaptive_music.structure(energy, flux, bass, times, 40)
+        self.assertGreaterEqual(len(structure["climax_candidates"]), 2)
+        result = adaptive_music.alignment({"duration": 40, "structure": structure}, 20, 30)
+        self.assertEqual(result["status"], "MEASURED_HEURISTIC")
+        self.assertAlmostEqual(result["track_climax_time"] - result["music_start_offset"], 20, places=2)
+        self.assertEqual(adaptive_music.alignment({"duration": 30, "structure": structure}, 1, 30)["status"], "NOT_AVAILABLE")
+        self.assertFalse(result["musical_drop_verified"])
+
     def test_saved_plan_music_replacement_is_local_only(self):
         rows = cinematic._library()
         first, second = rows[:2]
@@ -190,6 +272,7 @@ class AdaptiveMusicIntelligenceTest(unittest.TestCase):
             self.assertEqual(job["status"], "queued")
         persisted_plan = json.loads((Path(job["dir"]) / "edit-plan.json").read_text(encoding="utf-8"))
         self.assertEqual([row["source_id"] for row in persisted_plan["segments"]], original_source_ids)
+        self.assertEqual(persisted_plan["track_id"], second["id"])
         self.assertFalse(list(Path(job["dir"]).glob("ai-request-*.json")))
         manifest = json.loads((Path(job["dir"]) / "music-manifest.json").read_text(encoding="utf-8"))
         self.assertEqual(manifest["source"]["sha256"], second["sha256"])

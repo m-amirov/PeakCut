@@ -25,7 +25,7 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 
-from . import subject_framing_v2
+from . import subject_framing_v2, adaptive_music
 from . import editorial_direction_v21, editorial_direction_v22
 from . import ai_budget, audience_discovery, config, ctx, load, media, story_ranking, editing_profile, signature_captions, visual_editing, visual_finishing, music_payoff
 from . import (narrative_pacing, signature_captions_v2, signature_captions_v21,
@@ -37,8 +37,8 @@ from . import (cinematic_contract, cinematic_stage6c, cinematic_stage6d, cinemat
                cinematic_active_speaker, speech_activity, speech_index, speech_vad, light_uniquization, caption_display)
 
 
-ANALYZER_VERSION = "cinematic-audio-2-adaptive-music-v1"
-ADAPTIVE_MUSIC_VERSION = "adaptive-music-intelligence-v1"
+ANALYZER_VERSION = "cinematic-audio-3-adaptive-music-v1.1"
+ADAPTIVE_MUSIC_VERSION = adaptive_music.VERSION
 PLANNER_VERSION = "cinematic-planner-6d"
 SEMANTIC_VERSION = cinematic_stage6d.SEMANTIC_VERSION
 TIMELINE_VERSION = "cinematic-timeline-1"
@@ -1288,34 +1288,39 @@ def _ncs_sidecar(path: Path) -> dict:
     return value if isinstance(value, dict) else {}
 
 
-def _ncs_license(path: Path, sidecar: dict) -> dict:
+def _ncs_license(path: Path, sidecar: dict, digest: str | None = None) -> dict:
+    digest = digest or _sha256(path)
+    verified = adaptive_music.ncs_provenance(sidecar, digest)
     content_id = str(sidecar.get("content_id_status") or "unknown").lower()
     if content_id not in {"known", "unknown", "registered", "blocked", "claimed"}:
         content_id = "unknown"
-    automatic = sidecar.get("automatic_selection_allowed")
-    if automatic is None:
-        automatic = content_id not in {"registered", "blocked", "claimed"}
-    title, artist = _ncs_filename_parts(path)
-    attribution = str(sidecar.get("attribution") or
-                      f"Song: {artist + ' - ' if artist else ''}{title} [NCS Release]\n"
-                      "Music provided by NoCopyrightSounds\n"
-                      "Track page: verify the official NCS page before publication at https://ncs.io/")[:1400]
+    automatic = (verified and sidecar.get("automatic_selection_allowed") is not False
+                 and content_id not in {"registered", "blocked", "claimed"})
+    platforms = sidecar.get("allowed_platforms")
+    if platforms is None:
+        platforms = ["youtube", "twitch", "facebook", "instagram", "snapchat", "tiktok"]
+    elif isinstance(platforms, str):
+        platforms = platforms.split(",")
+    if not isinstance(platforms, list):
+        platforms = []
     return {"source_type": "ncs_local",
-            "status": str(sidecar.get("license_status") or "policy_recorded")[:40],
-            "confirmed_by_user": bool(sidecar.get("license_confirmed", False)),
+            "status": "confirmed" if verified else "policy_recorded",
+            "confirmed_by_user": verified,
             "type": str(sidecar.get("license_type") or "NCS Usage Policy")[:160],
-            "source_url": str(sidecar.get("source_url") or "local:data/music/ncs")[:500],
+            "source_url": str(sidecar.get("source_url") or "")[:500],
             "license_url": str(sidecar.get("license_url") or NCS_POLICY_URL)[:500],
             "terms_url": str(sidecar.get("terms_url") or NCS_TERMS_URL)[:500],
             "text": str(sidecar.get("license_text") or
-                        "Local NCS file. Usage policy and track-specific credit must be checked before publication.")[:5000],
-            "attribution": attribution,
-            "allowed_platforms": [str(x).lower()[:30] for x in (sidecar.get("allowed_platforms") or
-                                   ["youtube", "twitch", "facebook", "instagram", "snapchat", "tiktok"])[:20]],
+                        "User must verify track-specific rights and credit before publication.")[:5000],
+            "attribution": str(sidecar.get("attribution") or "")[:1400],
+            "version": str(sidecar.get("version") or "")[:100],
+            "sha256": digest if verified else "",
+            "allowed_platforms": [str(x).strip().lower()[:30] for x in platforms[:20] if str(x).strip()],
             "content_id": content_id,
-            "automatic_selection_allowed": bool(automatic),
-            "rights_scope": "independent_creator_ugc_only",
-            "provenance_status": "filename_and_official_policy_recorded_not_track_page_verified"}
+            "automatic_selection_allowed": automatic,
+            "rights_scope": str(sidecar.get("rights_scope") or ""),
+            "provenance_status": ("user_attested_official_track_and_exact_sha256" if verified
+                                  else "unverified_track_provenance")}
 
 
 def _sync_ncs_library(items: list[dict]) -> tuple[list[dict], bool]:
@@ -1337,12 +1342,14 @@ def _sync_ncs_library(items: list[dict]) -> tuple[list[dict], bool]:
         track_id = "ncs-" + digest[:14]
         old = next((row for row in items if row.get("id") == track_id or
                     (row.get("sha256") == digest and row.get("source_type") == "ncs_local")), {})
-        genres = sidecar.get("genres") or ["ncs", "electronic"]
-        moods = sidecar.get("moods") or ["energetic"]
+        genres = sidecar.get("genres") or ["ncs"]
+        moods = sidecar.get("moods") or []
         if isinstance(genres, str):
             genres = [x.strip().lower() for x in genres.split(",") if x.strip()]
         if isinstance(moods, str):
             moods = [x.strip().lower() for x in moods.split(",") if x.strip()]
+        genres = genres if isinstance(genres, list) else []
+        moods = moods if isinstance(moods, list) else []
         discovered[track_id] = {"id": track_id, "title": str(sidecar.get("title") or title)[:200],
                                 "artist": str(sidecar.get("artist") or artist)[:160],
                                 "genres": [str(x).lower()[:40] for x in genres[:20]],
@@ -1351,7 +1358,8 @@ def _sync_ncs_library(items: list[dict]) -> tuple[list[dict], bool]:
                                 "source_type": "ncs_local", "source_path": str(path.relative_to(MUSIC_DIR)).replace("\\", "/"),
                                 "sha256": digest, "bytes": int(path.stat().st_size), "imported_at": old.get("imported_at", _now()),
                                 "favorite": bool(old.get("favorite", False)), "use_count": int(old.get("use_count") or 0),
-                                "last_used": float(old.get("last_used") or 0), "license": _ncs_license(path, sidecar),
+                                "last_used": float(old.get("last_used") or 0), "license": _ncs_license(path, sidecar, digest),
+                                "vocals": sidecar.get("vocals") if isinstance(sidecar.get("vocals"), bool) else None,
                                 "duration": round(float(info["duration"]), 3), "analysis": old.get("analysis")
                                 if old.get("sha256") == digest else None}
     preserved = [row for row in items if row.get("source_type") != "ncs_local" and
@@ -1367,6 +1375,11 @@ def _library() -> list[dict]:
         data = _json_read(MUSIC_INDEX, [])
         items = data if isinstance(data, list) else []
         items, changed = _sync_ncs_library(items)
+        for row in items:
+            analysis = row.get("analysis") or {}
+            if analysis.get("analyzer_version") and analysis.get("analyzer_version") != ANALYZER_VERSION:
+                row["analysis"] = None
+                changed = True
         if changed:
             _json_write(MUSIC_INDEX, items)
         return items
@@ -1388,6 +1401,7 @@ def _track_path(track: dict) -> Path:
 def _public_track(track: dict) -> dict:
     out = {k: v for k, v in track.items() if k not in ("file", "analysis_file")}
     out["file_name"] = Path(str(track.get("file") or "")).name
+    out["automatic_selection_allowed"] = _music_automatic_allowed(track)
     return out
 
 
@@ -1520,7 +1534,13 @@ def _music_automatic_allowed(track: dict) -> bool:
     if str(license_data.get("content_id") or "unknown").lower() in {"registered", "blocked", "claimed"}:
         return False
     if track.get("source_type") == "ncs_local":
-        return str(license_data.get("rights_scope") or "independent_creator_ugc_only") == "independent_creator_ugc_only"
+        return (license_data.get("provenance_status") == "user_attested_official_track_and_exact_sha256"
+                and license_data.get("rights_scope") == "independent_creator_ugc_only"
+                and license_data.get("sha256") == track.get("sha256")
+                and bool(track.get("sha256"))
+                and adaptive_music.official_track_url(license_data.get("source_url"))
+                and license_data.get("status") == "confirmed"
+                and license_data.get("confirmed_by_user") is True)
     return license_data.get("status") == "confirmed" and bool(license_data.get("confirmed_by_user"))
 
 
@@ -1579,6 +1599,31 @@ def update_music(tid: str, changes: dict) -> dict:
         if track.get("id") != tid:
             continue
         changes = changes if isinstance(changes, dict) else {}
+        if track.get("source_type") == "ncs_local":
+            path = _track_path(track)
+            sidecar = _ncs_sidecar(path)
+            for key in ("title", "artist", "version", "genres", "moods", "vocals"):
+                if key in changes:
+                    sidecar[key] = changes[key]
+            if isinstance(changes.get("license"), dict):
+                meta = changes["license"]
+                for key in ("source_url", "license_url", "license_type", "license_text", "attribution",
+                            "license_confirmed", "license_status", "rights_scope", "allowed_platforms",
+                            "automatic_selection_allowed", "content_id_status", "version"):
+                    if key in meta:
+                        sidecar[key] = meta[key]
+                if meta.get("license_confirmed") is True:
+                    sidecar["sha256"] = _sha256(path)
+                    sidecar["license_status"] = "confirmed"
+                    if not adaptive_music.ncs_provenance(sidecar, sidecar["sha256"]):
+                        raise ValueError("Confirm the exact NCS track URL, artist, title, version, credit and rights scope.")
+                elif "license_confirmed" in meta:
+                    sidecar["license_status"] = "policy_recorded"
+            if "favorite" in changes:
+                track["favorite"] = bool(changes["favorite"])
+            _json_write(path.with_suffix(path.suffix + ".json"), sidecar)
+            _save_library(items)
+            return _public_track(_library_track(tid))
         for key in ("title", "artist"):
             if key in changes:
                 track[key] = str(changes[key] or "")[:200 if key == "title" else 160]
@@ -4682,35 +4727,13 @@ def _sections(values: np.ndarray, timestamps: np.ndarray, predicate) -> list[lis
     return out
 
 
-def _music_structure(energy: np.ndarray, times: np.ndarray, duration: float) -> dict:
-    """Produce source-bound structural cues from the measured energy curve."""
-    if not len(energy) or not len(times):
-        return {"sections": [], "climax": None, "method": "energy_curve_unavailable"}
-    smoothed = np.convolve(energy, np.ones(9, dtype=np.float32) / 9.0, mode="same") if len(energy) >= 9 else energy
-    peak_index = int(np.argmax(smoothed))
-    peak_time = float(times[min(peak_index, len(times) - 1)])
-    high_sections = _sections(smoothed, times, lambda x: x >= np.percentile(smoothed, 75))
-    quiet_sections = _sections(smoothed, times, lambda x: x <= np.percentile(smoothed, 25))
-    peak_section = next((row for row in high_sections if row[0] <= peak_time <= row[1]), None)
-    if peak_section is None:
-        half = max(0.5, min(4.0, duration * 0.08))
-        peak_section = [max(0.0, peak_time - half), min(duration, peak_time + half)]
-    build_sections = _sections(np.gradient(smoothed), times, lambda x: x >= max(0.0, np.percentile(np.gradient(smoothed), 72)))
-    break_section = max(quiet_sections, key=lambda row: row[1] - row[0], default=None)
-    intro_end = min(duration, max(0.5, duration * 0.10))
-    outro_start = max(0.0, duration * 0.90)
-    sections = [{"label": "intro", "start": 0.0, "end": round(intro_end, 3), "confidence": 0.55}]
-    if build_sections:
-        build = min(build_sections, key=lambda row: abs(((row[0] + row[1]) / 2) - duration * 0.40))
-        sections.append({"label": "build_up", "start": round(build[0], 3), "end": round(build[1], 3), "confidence": 0.65})
-    if break_section and break_section[1] - break_section[0] >= 0.5:
-        sections.append({"label": "break", "start": round(break_section[0], 3), "end": round(break_section[1], 3), "confidence": 0.60})
-    sections.append({"label": "climax", "start": round(peak_section[0], 3), "end": round(peak_section[1], 3),
-                     "peak_time": round(peak_time, 3), "confidence": 0.78})
-    sections.append({"label": "outro", "start": round(outro_start, 3), "end": round(duration, 3), "confidence": 0.55})
-    return {"sections": sections, "climax": {"start": round(peak_section[0], 3), "end": round(peak_section[1], 3),
-                                                "peak_time": round(peak_time, 3), "confidence": 0.78},
-            "method": "measured_rms_energy_and_spectral_flux"}
+def _music_structure(energy: np.ndarray, times: np.ndarray, duration: float,
+                     flux=None, bass=None) -> dict:
+    if flux is None:
+        flux = np.zeros_like(energy)
+    if bass is None:
+        bass = np.zeros_like(energy)
+    return adaptive_music.structure(energy, flux, bass, times, duration)
 
 
 def analyze_audio(path: Path, digest: str | None = None) -> dict:
@@ -4726,7 +4749,7 @@ def analyze_audio(path: Path, digest: str | None = None) -> dict:
         media.run(["ffmpeg", "-y", "-v", "error", "-i", str(path), "-vn", "-ac", "1", "-ar", "22050", "-c:a", "pcm_s16le", str(wav)], timeout=900)
         frame, hop, sr = 2048, 512, 22050
         window = np.hanning(frame).astype(np.float32)
-        energies, flux, centroids = [], [], []
+        energies, flux, centroids, bass = [], [], [], []
         previous = None
         carry = np.zeros(0, dtype=np.float32)
         frequencies = np.fft.rfftfreq(frame, 1.0 / sr)
@@ -4745,6 +4768,7 @@ def analyze_audio(path: Path, digest: str | None = None) -> dict:
                     mag = np.abs(np.fft.rfft(x))
                     mag /= max(1e-6, float(mag.sum()))
                     centroids.append(float(np.sum(frequencies * mag) / max(1.0, sr / 2)))
+                    bass.append(float(mag[frequencies <= 180.0].sum()))
                     flux.append(float(np.maximum(0, mag - previous).sum()) if previous is not None else 0.0)
                     previous = mag
                 carry = samples[count * hop:]
@@ -4795,7 +4819,7 @@ def analyze_audio(path: Path, digest: str | None = None) -> dict:
         flux_high = float(np.percentile(env, 95)) if len(env) else 1.0
         flux_score = max(0.0, min(1.0, flux_mean / max(1e-6, flux_high)))
         brightness = max(0.0, min(1.0, float(np.mean(centroids)) if centroids else 0.0))
-        structure = _music_structure(energy, times, float(info["duration"]))
+        structure = _music_structure(energy, times, float(info["duration"]), env, np.asarray(bass))
         valence = max(0.0, min(1.0, brightness * 0.55 + energy_score * 0.25 + confidence * 0.20))
         tension = max(0.0, min(1.0, energy_score * 0.45 + flux_score * 0.35 + (1.0 - brightness) * 0.20))
         if energy_score >= 0.72 and brightness >= 0.52:
@@ -4850,28 +4874,20 @@ def music_path(tid: str) -> Path:
     return _track_path(_library_track(tid))
 
 
-def _align_music_climax_offset(analysis: dict | None, options: dict, duration: float) -> dict:
-    """Align a measured track climax with the montage climax without retiming audio."""
+def _align_music_climax_offset(analysis: dict | None, options: dict, duration: float,
+                               context: dict | None = None) -> dict:
+    """Align a measured cue to a real selected montage payoff, without retiming."""
     if options.get("product_profile") != STORY_PRODUCT_PROFILE:
         return {"status": "NOT_APPLIED", "reason": "legacy_non_story_plan"}
     if not analysis or str(options.get("music_sync_mode") or "auto") != "auto":
-        return {"status": "NOT_APPLIED", "reason": "manual_music_sync"}
-    climax = ((analysis.get("structure") or {}).get("climax") or {}).get("peak_time")
-    try:
-        climax = float(climax)
-        track_duration = float(analysis.get("duration") or 0)
-        duration = float(duration)
-    except (TypeError, ValueError):
-        return {"status": "NOT_AVAILABLE", "reason": "climax_measurement_missing"}
-    if not math.isfinite(climax) or track_duration <= 0 or duration <= 0:
-        return {"status": "NOT_AVAILABLE", "reason": "climax_measurement_invalid"}
-    target_time = duration * 0.70
-    maximum_offset = max(0.0, track_duration - duration - DURATION_TOLERANCE)
-    offset = max(0.0, min(maximum_offset, climax - target_time))
-    options["music_start_offset"] = round(offset, 3)
-    return {"status": "MEASURED_HEURISTIC", "track_climax_time": round(climax, 3),
-            "target_montage_time": round(target_time, 3), "music_start_offset": round(offset, 3),
-            "method": "energy_structure_climax_to_montage_70_percent", "speed": 1.0, "pitch_shift": 0.0}
+        return {"status": "NOT_APPLIED", "reason": "manual_music_sync_or_no_music"}
+    context = context or {}
+    target = (context.get("payoff") or {}).get("time")
+    alignment = adaptive_music.alignment(analysis, target, duration,
+                                          delay=context.get("music_delay", 0))
+    if alignment.get("status") == "MEASURED_HEURISTIC":
+        options["music_start_offset"] = alignment["music_start_offset"]
+    return alignment
 
 
 def _music_selection_target(options: dict) -> tuple[set[str], float, str]:
@@ -4891,7 +4907,8 @@ def _music_selection_target(options: dict) -> tuple[set[str], float, str]:
 
 
 def choose_music(options: dict, duration: float, record_usage: bool = True,
-                 duration_requirement: float | None = None) -> tuple[dict | None, str, list[str]]:
+                 duration_requirement: float | None = None,
+                 context: dict | None = None) -> tuple[dict | None, str, list[str]]:
     source = options["music_source"]
     duration_requirement = (float(duration_requirement) if duration_requirement is not None else
                             max(_story_duration_bounds(options)) if _is_adaptive_story(options) else float(duration or 0))
@@ -4930,8 +4947,12 @@ def choose_music(options: dict, duration: float, record_usage: bool = True,
             warnings.append("This track has recorded Content ID risk or no automatic-selection permission; it remains manual-only.")
         return {"track_id": track["id"], "path": str(path), "title": track.get("title", path.stem), "license": track.get("license", {}),
                 "artist": track.get("artist", ""), "source_type": track.get("source_type", "local"),
+                "source_path": track.get("source_path") or track.get("file", ""), "sha256": track.get("sha256"),
                 "analysis": track["analysis"]}, "Manually selected from the local music library.", warnings
     tags, target_energy, target_mood = _music_selection_target(options)
+    context = context or {}
+    if context.get("tags"):
+        tags, target_energy, target_mood = set(context["tags"]), float(context["energy"]), context["mood"]
     requested_genre = options.get("music_genre")
     target = options.get("target_platform", "local")
     candidates = []
@@ -4945,35 +4966,47 @@ def choose_music(options: dict, duration: float, record_usage: bool = True,
             continue
         if allowed and target not in allowed and "any" not in allowed and target != "local":
             continue
-        path = _track_path(track)
-        if not track.get("analysis"):
-            track["analysis"] = analyze_audio(path, digest=track.get("sha256"))
+        try:
+            path = _track_path(track)
+            if not track.get("analysis"):
+                track["analysis"] = analyze_audio(path, digest=track.get("sha256"))
+        except (OSError, ValueError, RuntimeError) as exc:
+            warnings.append("Skipped unavailable or undecodable music: " + str(track.get("id") or "") + ": " + str(exc)[:160])
+            continue
         remaining = float(track["analysis"]["duration"]) - float(options.get("music_start_offset") or 0)
         if remaining + 0.25 < duration_requirement:
             continue
         all_tags = {str(x).lower() for x in (track.get("genres") or []) + (track.get("moods") or [])}
         tag_score = len(tags & all_tags) / max(1, len(tags))
         profile = track["analysis"].get("emotional_profile") or {}
-        energy = float((track["analysis"].get("energy_profile") or {}).get("score") or 0.5)
+        energy = adaptive_music.finite((track["analysis"].get("energy_profile") or {}).get("score"), 0.5)
         energy_fit = max(0.0, 1.0 - abs(energy - target_energy))
-        mood_score = 1.0 if target_mood in all_tags or target_mood == str(profile.get("label") or "") else 0.0
+        mood_score = 1.0 if target_mood in all_tags or str(profile.get("label") or "") in tags else 0.0
         genre_score = 1.0 if requested_genre and requested_genre in all_tags else 0.0 if requested_genre else 0.5
         rhythm = float(track["analysis"].get("rhythm_confidence") or 0)
         history = 1.0 / (1 + int(track.get("use_count") or 0))
-        structure_score = 1.0 if ((track["analysis"].get("structure") or {}).get("climax") or {}).get("peak_time") is not None else 0.0
-        recent_penalty = 0.0 if track.get("id") not in recent_ids else 0.35
-        score = (tag_score * 0.25 + genre_score * 0.10 + mood_score * 0.15 + energy_fit * 0.22 +
-                 rhythm * 0.10 + structure_score * 0.10 + history * 0.08 - recent_penalty)
+        cue = adaptive_music.alignment(track["analysis"], (context.get("payoff") or {}).get("time"),
+                                       duration_requirement, delay=context.get("music_delay", 0))
+        structure_score = 1.0 if cue.get("status") == "MEASURED_HEURISTIC" else 0.0
+        recent_penalty = 0.0 if track.get("id") not in recent_ids else 0.12
+        density = context.get("dialogue_density")
+        vocal_penalty = 0.18 if density is not None and density >= .5 and track.get("vocals") is True else 0.0
+        score = (tag_score * 0.25 + genre_score * 0.10 + mood_score * 0.15 + energy_fit * 0.30 +
+                 rhythm * 0.07 + structure_score * 0.10 + history * 0.03 - recent_penalty - vocal_penalty)
         candidates.append((score, track, {"tag": round(tag_score, 4), "mood": round(mood_score, 4),
                                           "energy_fit": round(energy_fit, 4), "rhythm": round(rhythm, 4),
-                                          "structure": round(structure_score, 4), "recent_penalty": recent_penalty}))
+                                          "structure": structure_score, "recent_penalty": recent_penalty,
+                                          "vocal_penalty": vocal_penalty, "cue": cue}))
     if not candidates:
-        return None, "No automatically eligible local track is long enough; choose a confirmed manual track, upload music or use No Music.", ["music_library_empty_or_not_eligible"]
-    fresh = [row for row in candidates if row[1].get("id") not in recent_ids]
-    if len(fresh) >= 1:
-        candidates = fresh
+        return None, "No automatically eligible local track fits the required duration and rights.", warnings + ["music_library_empty_or_not_eligible"]
     candidates.sort(key=lambda x: (-x[0], float(x[1].get("last_used") or 0), str(x[1].get("id") or "")))
-    score, track, components = candidates[0]
+    fresh = [row for row in candidates if row[1].get("id") not in recent_ids]
+    score, track, components = (fresh[0] if fresh and fresh[0][0] >= candidates[0][0] - .15 else candidates[0])
+    ranking = [{"track_id": row[1].get("id"), "title": row[1].get("title"),
+                "score": round(row[0], 4), "components": row[2],
+                "selected": row[1].get("id") == track.get("id")} for row in candidates[:20]]
+    if context and score < .20:
+        return None, "No Music: all eligible tracks scored below the conservative scene-fit threshold.", warnings + ["music_scene_fit_too_low"]
     if record_usage:
         _record_music_use(items, track)
         _save_library(items)
@@ -4983,8 +5016,10 @@ def choose_music(options: dict, duration: float, record_usage: bool = True,
         warnings.append("Music start offset exceeded the auto-selected track; it was reset to 0 seconds.")
     return {"track_id": track["id"], "path": str(path), "title": track.get("title", path.stem), "artist": track.get("artist", ""),
             "source_type": track.get("source_type", "local"), "license": track.get("license", {}),
+            "source_path": track.get("source_path") or track.get("file", ""), "sha256": track.get("sha256"),
             "analysis": track["analysis"], "selection_score": round(score, 4),
-            "selection_components": components}, (f"Auto-selected '{track.get('title', path.stem)}': local mood/energy/structure/rhythm/history score {score:.3f}."), warnings
+            "selection_components": components, "selection_context": context,
+            "selection_ranking": ranking}, (f"Auto-selected '{track.get('title', path.stem)}': local mood/energy/structure/rhythm/history score {score:.3f}."), warnings
 
 
 def _scene_score(scene: dict, atmosphere: str, max_motion: float, max_sharp: float) -> float:
@@ -14551,8 +14586,8 @@ def public_job(job: dict) -> dict:
                             else "Cinematic edit stopped."))[:500]
         out["progress"] = None
     out["music_status"] = ("required" if job.get("status") == "music_required" else
-                           "no_music" if (job.get("options") or {}).get("music_source") == "none" else
-                           "original_audio" if (job.get("options") or {}).get("music_source") == "original_audio" else
+                           "no_music" if (job.get("effective_options") or job.get("options") or {}).get("music_source") == "none" else
+                           "original_audio" if (job.get("effective_options") or job.get("options") or {}).get("music_source") == "original_audio" else
                            "selected" if selected.get("title") else "pending")
     out["files"] = {}
     for name, public_name in (("result.mp4", "video"), ("result.draft.mp4", "draft"),
@@ -14640,14 +14675,16 @@ def create_job(uid: str, source_path: Path, filename: str, options: dict | None 
     opts = normalize_options(options)
     if opts.get("product_profile") == STORY_PRODUCT_PROFILE:
         _selected_audio_stream(info, opts)
-    music, reason, warnings = choose_music(opts, opts["duration"])
+    story_auto = opts.get("product_profile") == STORY_PRODUCT_PROFILE and opts["music_source"] == "auto"
+    music, reason, warnings = choose_music(opts, opts["duration"], record_usage=not story_auto)
     selected = {}
     music_required = False
     if music:
         verify_music_decode(Path(music["path"]))
     elif opts["music_source"] == "auto":
-        music_required = True
-        warnings.append("Music is required for Auto. Choose a confirmed library track or upload music; Original Audio requires an explicit choice.")
+        music_required = not story_auto
+        warnings.append("No eligible music; Cinematic Story will preserve original dialogue without background music."
+                        if story_auto else "Music is required for Auto. Choose a confirmed library track or upload music; Original Audio requires an explicit choice.")
     jid = "cin-" + uuid.uuid4().hex[:14]
     root = config.user_dir(uid) / "cinematic" / jid
     root.mkdir(parents=True, exist_ok=False)
@@ -14658,10 +14695,10 @@ def create_job(uid: str, source_path: Path, filename: str, options: dict | None 
             selected = _snapshot_music(root, music)
         elif opts["music_source"] == "original_audio":
             selected = {"track_id": "", "title": "Original Audio", "source": "original_audio"}
-        elif opts["music_source"] == "none":
+        elif opts["music_source"] == "none" or (story_auto and not music):
             selected = {"track_id": "", "title": "No Music", "source": "none",
                         "source_type": "none", "license": {"status": "not_applicable"}}
-        effective = _effective_options(opts, music)
+        effective = _effective_options({**opts, "music_source": "none"} if story_auto and not music else opts, music)
         ledger_path = str(opts.get("batch_shared_ledger_path") or (root / "ai-budget-ledger.json"))
         job = {"id": jid, "user": uid, "dir": str(root), "created": _now(), "kind": "cinematic_edit", "status": "music_required" if music_required else "queued",
                "stage": "Music required" if music_required else "Waiting", "progress": 0.0, "error": "", "options": opts, "effective_options": effective,
@@ -14800,7 +14837,14 @@ def rerender(uid: str, jid: str, changes: dict | None = None) -> dict:
             updated = normalize_options({**old, **allowed})
             new_music, reason, warnings = choose_music(
                 updated, float(plan.get("total_duration") or old.get("duration") or 0),
-                duration_requirement=float(plan.get("total_duration") or old.get("duration") or 0))
+                duration_requirement=float(plan.get("total_duration") or old.get("duration") or 0),
+                context=adaptive_music.scene_context(plan, updated))
+            if not new_music and updated["music_source"] == "auto":
+                updated["music_source"] = "none"
+                updated["music_start_offset"] = 0.0
+                warnings.append("Auto fallback: no eligible soundtrack; original audio preserved.")
+                if updated.get("audio_mode") == "music_only":
+                    updated.update(audio_mode="original_audio", keep_original_dialogue=True)
             previous = job.get("selected_music") or {}
             previous_path = Path(str(previous.get("path") or ""))
             if previous_path.is_file() and previous.get("sha256"):
@@ -14813,7 +14857,7 @@ def rerender(uid: str, jid: str, changes: dict | None = None) -> dict:
                 verify_music_decode(Path(new_music["path"]))
                 selected = _snapshot_music(Path(job["dir"]), new_music)
                 analysis = new_music.get("analysis") or analyze_audio(Path(new_music["path"]))
-                updated_plan = _rebind_music_plan(plan, updated, analysis)
+                updated_plan = _rebind_music_plan(plan, updated, analysis, music=new_music)
                 selected["segment"] = updated_plan.get("music_segment")
                 _json_write(_job_file(job, "music-analysis.json"), {"track_id": new_music.get("track_id"), **analysis})
                 license_meta = new_music.get("license") or {"status": "unknown"}
@@ -18194,13 +18238,20 @@ def _effective_options(options: dict, music: dict | None) -> dict:
     return out
 
 
-def _rebind_music_plan(plan: dict, options: dict, analysis: dict | None) -> dict:
+def _rebind_music_plan(plan: dict, options: dict, analysis: dict | None, *, music: dict | None = None) -> dict:
     """Rebind only music-owned fields while retaining the saved scene timeline."""
     updated = copy.deepcopy(plan)
     total = float(updated.get("total_duration") or 0.0)
     source = str(options.get("music_source") or "none")
     if analysis and source not in {"none", "original_audio"}:
-        alignment = _align_music_climax_offset(analysis, options, total)
+        context = adaptive_music.scene_context(updated, options)
+        if options.get("audio_mode") == "dialogue_intro_music":
+            context["music_delay"] = (updated.get("retained_dialogue_timeline") or {}).get("music_start_after_intro") or 0
+        alignment = _align_music_climax_offset(analysis, options, total, context=context)
+        if music:
+            updated["track_id"] = str(music.get("track_id") or "")
+            updated["track_title"] = str(music.get("title") or "Selected music")
+            updated["music_source"] = "upload" if music.get("track_id") == "upload" else "library"
         offset = float(options.get("music_start_offset") or 0.0)
         updated["music_offset"] = round(offset, 3)
         updated["music_duration"] = round(float(analysis.get("duration") or 0.0), 3)
@@ -18212,12 +18263,14 @@ def _rebind_music_plan(plan: dict, options: dict, analysis: dict | None) -> dict
         for segment in updated.get("segments") or []:
             timeline_in = float(segment.get("timeline_in") or 0.0)
             marker = _nearest_music_marker(analysis, timeline_in, offset, bool(options.get("beat_sync")))
+            if marker is not None and abs((marker - offset) - timeline_in) * FPS > 1.5:
+                marker = None
             segment["music_beat_reference"] = round(marker, 6) if marker is not None else None
             segment["sync_point"] = round(timeline_in, 3) if marker is not None else None
             transition = float((segment.get("transition") or {}).get("duration") or 0.0)
             segment["sync_point_type"] = ("crossfade_start" if marker is not None and transition else
                                            "hard_cut" if marker is not None else "natural")
-            segment["sync_error_frames"] = 0.0 if marker is not None else None
+            segment["sync_error_frames"] = round((timeline_in - (marker - offset)) * FPS, 3) if marker is not None else None
     else:
         updated["track_id"] = ""
         updated["track_title"] = "No Music" if source == "none" else "Original Audio"
@@ -18234,6 +18287,55 @@ def _rebind_music_plan(plan: dict, options: dict, analysis: dict | None) -> dict
             segment["sync_point_type"] = "natural"
             segment["sync_error_frames"] = None
     return updated
+
+
+def _finalize_auto_story_music(job: dict, plan: dict, options: dict, music: dict | None,
+                               analysis: dict | None, reason: str, warnings: list, cancel=None,
+                               ai_notes: dict | None = None):
+    """Reselect against the actual source-bound edit; never change visual cuts or call AI."""
+    if (options.get("product_profile") != STORY_PRODUCT_PROFILE
+            or (job.get("options") or {}).get("music_source") != "auto"):
+        # Manual music still gets measured payoff alignment on the final plan.
+        if options.get("product_profile") == STORY_PRODUCT_PROFILE and music and analysis:
+            plan = _rebind_music_plan(plan, options, analysis, music=music)
+        return plan, music, analysis, reason, warnings
+    total = float(plan.get("total_duration") or 0)
+    # Copy only labels bound to actually selected source events; never classify the whole movie.
+    selected_ids = {str(x) for x in plan.get("selected_event_ids") or []}
+    selected_ids.update(str(x.get("event_id") or "") for x in plan.get("segments") or [] if isinstance(x, dict))
+    plan["music_event_evidence"] = [{k: row[k] for k in ("id", "scene_type", "mood", "emotion", "genre") if k in row}
+                                    for row in (ai_notes or {}).get("story_arc_selected_events") or []
+                                    if isinstance(row, dict) and str(row.get("id") or "") in selected_ids]
+    context = adaptive_music.scene_context(plan, options)
+    if options.get("audio_mode") == "dialogue_intro_music":
+        context["music_delay"] = (plan.get("retained_dialogue_timeline") or {}).get("music_start_after_intro") or 0
+    request = {**options, "music_source": "auto", "music_start_offset": 0.0}
+    chosen, reason, extra = choose_music(request, total, duration_requirement=total, context=context)
+    warnings = list(warnings) + extra
+    if chosen:
+        if cancel and cancel():
+            raise Cancelled()
+        verify_music_decode(Path(chosen["path"]), cancel=cancel)
+        snapshot = _snapshot_music(Path(job["dir"]), chosen)
+        analysis = chosen["analysis"]
+        music = {**snapshot, "analysis": analysis}
+        options.update(music_source="library", music_track_id=music["track_id"],
+                       music_title=music["title"], music_start_offset=0.0)
+        plan = _rebind_music_plan(plan, options, analysis, music=music)
+        _json_write(_job_file(job, "music-analysis.json"), {"track_id": music["track_id"], **analysis})
+    else:
+        music, analysis = None, None
+        options.update(music_source="none", music_track_id="", music_title="No Music", music_start_offset=0.0)
+        plan = _rebind_music_plan(plan, options, None)
+        snapshot = {"track_id": "", "title": "No Music", "source_type": "none",
+                    "license": {"status": "not_applicable"}, "selection_context": context}
+        _json_write(_job_file(job, "music-analysis.json"), {"source": "none", "reason": reason, "analysis": "NOT APPLICABLE"})
+        warnings.append("Auto fallback: no eligible soundtrack; original dialogue preserved.")
+    plan["selection_reason"] = reason
+    plan["warnings"] = warnings
+    _update(job, selected_music=snapshot, effective_options=_effective_options(options, music),
+            warnings=warnings, selection_reason=reason)
+    return plan, music, analysis, reason, warnings
 
 
 def _write_music_manifest(job: dict, plan: dict, options: dict, music_path: Path | None,
@@ -18257,7 +18359,10 @@ def _write_music_manifest(job: dict, plan: dict, options: dict, music_path: Path
                        "track_id": str(selected.get("track_id") or ""),
                        "title": str(selected.get("title") or ("No Music" if not music_path else "Selected music")),
                        "artist": str(selected.get("artist") or ""),
-                       "reason": str(job.get("selection_reason") or "")[:500]},
+                       "reason": str(job.get("selection_reason") or "")[:500],
+                       "context": selected.get("selection_context") or {},
+                       "ranking": selected.get("selection_ranking") or [],
+                       "components": selected.get("selection_components") or {}},
         "source": {"source_type": str(selected.get("source_type") or ""),
                    "source_path": str(selected.get("source_path") or ""),
                    "file": file_name, "sha256": file_sha,
@@ -19612,6 +19717,9 @@ def _run_job(job: dict):
             plan, caption_result = _make_plan_with_dialogue_boundaries(
                 source, source_info, scenes, options, music, music_analysis, reason, warnings,
                 ai_notes, events, job, dialogue, cancel=cancelled, progress=planning_progress)
+            plan, music, music_analysis, reason, warnings = _finalize_auto_story_music(
+                job, plan, options, music, music_analysis, reason, warnings, cancel=cancelled, ai_notes=ai_notes)
+            music_path = Path(music["path"]) if music else None
             if music:
                 selected_with_segment = dict(music)
                 selected_with_segment["segment"] = plan.get("music_segment")
@@ -19973,6 +20081,9 @@ def _run_job(job: dict):
             plan, caption_result = _make_plan_with_dialogue_boundaries(
                 source, source_info, scenes, options, music, music_analysis, reason, warnings,
                 ai_notes, events, job, dialogue, cancel=cancelled, progress=planning_progress)
+            plan, music, music_analysis, reason, warnings = _finalize_auto_story_music(
+                job, plan, options, music, music_analysis, reason, warnings, cancel=cancelled, ai_notes=ai_notes)
+            music_path = Path(music["path"]) if music else None
             if music:
                 selected_with_segment = dict(music)
                 selected_with_segment["segment"] = plan.get("music_segment")

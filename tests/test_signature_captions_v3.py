@@ -63,6 +63,14 @@ class SignatureV3Tests(unittest.TestCase):
         self.assertTrue(any(line["accent_words"] for line in layout["lines"]))
         self.assertTrue(any(line["color"] in {"#FFDA53", "#FFD500"} for line in layout["lines"]))
 
+    def test_service_words_do_not_receive_standalone_fallback_accents(self):
+        for tokens, expected in ((["В", "ИЗ", "НА"], set()),
+                                 (["ИЗ", "ЗНАМЕНИТОСТИ"], {1}),
+                                 (["НИ", "ЗА", "ЧТО"], {0, 1, 2})):
+            with self.subTest(tokens=tokens):
+                group = [(token, i * .2, (i+1) * .2) for i, token in enumerate(tokens)]
+                self.assertEqual(set(sig._accent_map(group)), expected)
+
     def test_ass_is_uppercase_white_yellow_and_progressively_masked(self):
         rows = [
             {"w": "Не", "s": .10, "e": .38},

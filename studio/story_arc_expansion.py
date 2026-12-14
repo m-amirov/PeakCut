@@ -113,7 +113,7 @@ def _non_overlapping(rows):
 def contextual_boundary_alternatives(rows, seed_ids, *, fits, seen_ids=(), protected_ids=(),
                                      max_variants=8, max_moments=8, minimum=30., maximum=60.,
                                      preferred_minimum=32., preferred_maximum=45., local_window=45.,
-                                     max_states=12000):
+                                     max_states=12000, semantic_for=None):
     """Find source-bound contextual variants for an already reviewed short seed.
 
     This is deliberately different from :func:`expand_seed`: alternatives may
@@ -168,18 +168,28 @@ def contextual_boundary_alternatives(rows, seed_ids, *, fits, seen_ids=(), prote
             return False
         return bool(_scene_ids(anchor) & _scene_ids(row)) or gap <= float(local_window)
 
-    candidates = []
+    candidates, semantic_candidates = [], []
     for row in rows:
         if (row.get("id") not in by_id or row.get("id") in forbidden or
-                row.get("id") in seed_ids):
+                row.get("id") in seed_ids or row.get("event_id") in seed_events):
             continue
         if any(local_to(anchor, row) for anchor in seeds):
             candidates.append(row)
+        elif semantic_for and _non_overlapping([*seeds, row]):
+            relevance = max(semantic_for(anchor["event_id"], row["event_id"]) for anchor in seeds)
+            if relevance >= .48:
+                semantic_candidates.append((relevance, row))
     candidates.sort(key=lambda row: (
         min(abs(row["end"] - anchor["start"]) if row["end"] <= anchor["start"] else
             abs(row["start"] - anchor["end"]) if row["start"] >= anchor["end"] else 1e9
             for anchor in seeds),
         -(row["end"] - row["start"]), row["id"]))
+    semantic_candidates.sort(key=lambda item: (-item[0], -(item[1]["end"] - item[1]["start"]), item[1]["id"]))
+    semantic_ids = {row["id"] for _, row in semantic_candidates[:8]}
+    # Reserve bounded space for distant meaning-based alternatives; do not
+    # let a long list of nearby dialogue exclude every remote hypothesis.
+    if semantic_ids:
+        candidates = candidates[:24] + [row for _, row in semantic_candidates[:8]]
 
     variants = []
     seen_variants = set()
@@ -221,6 +231,9 @@ def contextual_boundary_alternatives(rows, seed_ids, *, fits, seen_ids=(), prote
                     "anchor_selected_ids": [row["id"] for row in chosen_anchors],
                     "new_moment_ids": [mid for mid in ids if mid not in seed_ids],
                     "context_moment_ids": [row["id"] for row in context_rows],
+                    **({"semantic_context_moment_ids": [row["id"] for row in context_rows
+                                                        if row["id"] in semantic_ids]}
+                       if semantic_ids else {}),
                     "natural_duration_seconds": round(total, 6),
                     "preferred_duration": preferred_minimum - 1e-6 <= total <= preferred_maximum + 1e-6,
                     "semantic_status": "UNCONFIRMED",
@@ -235,7 +248,13 @@ def contextual_boundary_alternatives(rows, seed_ids, *, fits, seen_ids=(), prote
     variants.sort(key=lambda row: (len(row["context_moment_ids"]),
                                   row["natural_duration_seconds"] - seed_duration,
                                   not row["preferred_duration"], row["variant_id"]))
-    return variants[:max_variants]
+    selected = variants[:max_variants]
+    if max_variants > 1 and semantic_ids and not any(
+            row.get("semantic_context_moment_ids") for row in selected):
+        remote = next((row for row in variants if row.get("semantic_context_moment_ids")), None)
+        if remote:
+            selected = selected[:max_variants-1] + [remote]
+    return selected
 
 
 def _digest(value):

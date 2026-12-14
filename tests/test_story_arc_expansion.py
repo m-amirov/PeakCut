@@ -160,5 +160,23 @@ class StoryArcExpansionTests(unittest.TestCase):
             rows, ("seed", "payoff"), fits=lambda ids: True), [])
 
 
+
+class SemanticExpansionTests(unittest.TestCase):
+    def test_remote_semantic_context_requires_fresh_review(self):
+        from studio import story_arc_expansion as expansion
+        def row(mid, event, a, b):
+            return {"id":mid,"event_id":event,"start":a,"end":b,
+                    "units":[{"id":"u-"+mid,"text":mid,"complete":True,"start":a,"end":b}]}
+        rows=[row("a","e1",10.,18.),row("b","e2",300.,308.),
+              row("c","e3",1500.,1520.),row("d","e4",2000.,2025.)]
+        variants=expansion.contextual_boundary_alternatives(
+            rows,["a","b"],fits=lambda _:True,
+            semantic_for=lambda a,b:.9 if b=="e3" else 0.)
+        self.assertTrue(variants)
+        self.assertEqual(variants[0]["moment_ids"],["a","b","c"])
+        self.assertEqual(variants[0]["semantic_context_moment_ids"],["c"])
+        self.assertEqual(variants[0]["semantic_status"],"UNCONFIRMED")
+        self.assertTrue(all("d" not in v["moment_ids"] for v in variants))
+
 if __name__ == "__main__":
     unittest.main()

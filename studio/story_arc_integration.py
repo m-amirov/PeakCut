@@ -183,6 +183,7 @@ def _encode_dedicated_contract(graph, base, *, max_links=24):
         "packet_capacity": base.get("packets", {}).get("packet_capacity", {}),
         "schema": story_first_response_schema(max_links=max_links),
         "semantic_understanding": (base.get("semantic_index") or {}).get("semantic_understanding"),
+        "semantic_retrieval_index": (base.get("semantic_index") or {}),
         "prompt_instruction": "dedicated_story_first_discovery_v1.3.0",
     }
 
@@ -191,10 +192,10 @@ def targeted_expansion_contract(graph, initial_contract, validation, *, max_pack
                                 max_moments=8, max_bytes=9000, max_total_bytes=18000):
     """Build one bounded fresh review round around short validated seeds.
 
-    Contextual boundary expansion is preferred when the graph carries exact
-    source-scene intervals.  The old distant retrieval remains a compatibility
-    fallback for legacy packets that do not contain those intervals; it is not
-    used to pad a production contextual contract when local evidence exists.
+    Contextual boundary expansion is preferred. The same source-bound
+    semantic index may nominate distant context, but all variants still
+    require fresh review. Legacy lexical expansion remains a fallback only
+    for packets without production contextual evidence.
     """
     if (initial_contract.get("graph_digest") != graph.get("graph_digest") or
             not validation.get("retrieval_hypotheses")):
@@ -226,6 +227,19 @@ def targeted_expansion_contract(graph, initial_contract, validation, *, max_pack
                   and edge.get("to") in scope.get(edge.get("packet_request_id"), ())]
     rows = {m["id"]: {**m, **graph["evidence"][m["id"]]}
             for m in graph["catalog"]["moments"]}
+    index = initial_contract.get("semantic_retrieval_index") or {}
+    # Retrieval hints are useful only for the exact graph's own event IDs.
+    # They do not enter the alias proof or authorize any new source interval.
+    event_rows = {row["event_id"]: row for row in index.get("rows") or []
+                  if isinstance(row, dict) and row.get("event_id")}
+    neighbors = index.get("semantic_neighbors") or {}
+    def semantic_for(left, right):
+        a, b = event_rows.get(left), event_rows.get(right)
+        if not a or not b:
+            return 0.
+        if a["source_start"] > b["source_start"]:
+            a, b = b, a
+        return movie_story_graph.semantic_movie_understanding.pair_hint(a, b, neighbors)["score"]
     seen = {mid for ids in scope.values() for mid in ids}
     paths = story_arc_expansion.seed_paths(list(rows.values()), hypotheses)
     seed_pool = {mid for path in paths for mid in path}
@@ -254,7 +268,8 @@ def targeted_expansion_contract(graph, initial_contract, validation, *, max_pack
 
         variants = story_arc_expansion.contextual_boundary_alternatives(
             list(rows.values()), seed, fits=fits, seen_ids=covered,
-            protected_ids=seed_pool - set(seed), max_variants=8, max_moments=max_moments)
+            protected_ids=seed_pool - set(seed), max_variants=8, max_moments=max_moments,
+            semantic_for=semantic_for if event_rows else None)
         expansion_mode = "contextual_boundary"
         if not variants:
             # Legacy synthetic/old contracts have no source-scene evidence.

@@ -1348,6 +1348,8 @@ def _sync_ncs_library(items: list[dict]) -> tuple[list[dict], bool]:
             genres = [x.strip().lower() for x in genres.split(",") if x.strip()]
         if isinstance(moods, str):
             moods = [x.strip().lower() for x in moods.split(",") if x.strip()]
+        genres = genres if isinstance(genres, list) else []
+        moods = moods if isinstance(moods, list) else []
         discovered[track_id] = {"id": track_id, "title": str(sidecar.get("title") or title)[:200],
                                 "artist": str(sidecar.get("artist") or artist)[:160],
                                 "genres": [str(x).lower()[:40] for x in genres[:20]],
@@ -1399,6 +1401,7 @@ def _track_path(track: dict) -> Path:
 def _public_track(track: dict) -> dict:
     out = {k: v for k, v in track.items() if k not in ("file", "analysis_file")}
     out["file_name"] = Path(str(track.get("file") or "")).name
+    out["automatic_selection_allowed"] = _music_automatic_allowed(track)
     return out
 
 
@@ -4944,6 +4947,7 @@ def choose_music(options: dict, duration: float, record_usage: bool = True,
             warnings.append("This track has recorded Content ID risk or no automatic-selection permission; it remains manual-only.")
         return {"track_id": track["id"], "path": str(path), "title": track.get("title", path.stem), "license": track.get("license", {}),
                 "artist": track.get("artist", ""), "source_type": track.get("source_type", "local"),
+                "source_path": track.get("source_path") or track.get("file", ""), "sha256": track.get("sha256"),
                 "analysis": track["analysis"]}, "Manually selected from the local music library.", warnings
     tags, target_energy, target_mood = _music_selection_target(options)
     context = context or {}
@@ -5012,6 +5016,7 @@ def choose_music(options: dict, duration: float, record_usage: bool = True,
         warnings.append("Music start offset exceeded the auto-selected track; it was reset to 0 seconds.")
     return {"track_id": track["id"], "path": str(path), "title": track.get("title", path.stem), "artist": track.get("artist", ""),
             "source_type": track.get("source_type", "local"), "license": track.get("license", {}),
+            "source_path": track.get("source_path") or track.get("file", ""), "sha256": track.get("sha256"),
             "analysis": track["analysis"], "selection_score": round(score, 4),
             "selection_components": components, "selection_context": context,
             "selection_ranking": ranking}, (f"Auto-selected '{track.get('title', path.stem)}': local mood/energy/structure/rhythm/history score {score:.3f}."), warnings
@@ -14581,8 +14586,8 @@ def public_job(job: dict) -> dict:
                             else "Cinematic edit stopped."))[:500]
         out["progress"] = None
     out["music_status"] = ("required" if job.get("status") == "music_required" else
-                           "no_music" if (job.get("options") or {}).get("music_source") == "none" else
-                           "original_audio" if (job.get("options") or {}).get("music_source") == "original_audio" else
+                           "no_music" if (job.get("effective_options") or job.get("options") or {}).get("music_source") == "none" else
+                           "original_audio" if (job.get("effective_options") or job.get("options") or {}).get("music_source") == "original_audio" else
                            "selected" if selected.get("title") else "pending")
     out["files"] = {}
     for name, public_name in (("result.mp4", "video"), ("result.draft.mp4", "draft"),
@@ -18285,7 +18290,8 @@ def _rebind_music_plan(plan: dict, options: dict, analysis: dict | None, *, musi
 
 
 def _finalize_auto_story_music(job: dict, plan: dict, options: dict, music: dict | None,
-                               analysis: dict | None, reason: str, warnings: list, cancel=None):
+                               analysis: dict | None, reason: str, warnings: list, cancel=None,
+                               ai_notes: dict | None = None):
     """Reselect against the actual source-bound edit; never change visual cuts or call AI."""
     if (options.get("product_profile") != STORY_PRODUCT_PROFILE
             or (job.get("options") or {}).get("music_source") != "auto"):
@@ -18294,6 +18300,12 @@ def _finalize_auto_story_music(job: dict, plan: dict, options: dict, music: dict
             plan = _rebind_music_plan(plan, options, analysis, music=music)
         return plan, music, analysis, reason, warnings
     total = float(plan.get("total_duration") or 0)
+    # Copy only labels bound to actually selected source events; never classify the whole movie.
+    selected_ids = {str(x) for x in plan.get("selected_event_ids") or []}
+    selected_ids.update(str(x.get("event_id") or "") for x in plan.get("segments") or [] if isinstance(x, dict))
+    plan["music_event_evidence"] = [{k: row[k] for k in ("id", "scene_type", "mood", "emotion", "genre") if k in row}
+                                    for row in (ai_notes or {}).get("story_arc_selected_events") or []
+                                    if isinstance(row, dict) and str(row.get("id") or "") in selected_ids]
     context = adaptive_music.scene_context(plan, options)
     if options.get("audio_mode") == "dialogue_intro_music":
         context["music_delay"] = (plan.get("retained_dialogue_timeline") or {}).get("music_start_after_intro") or 0
@@ -19706,7 +19718,7 @@ def _run_job(job: dict):
                 source, source_info, scenes, options, music, music_analysis, reason, warnings,
                 ai_notes, events, job, dialogue, cancel=cancelled, progress=planning_progress)
             plan, music, music_analysis, reason, warnings = _finalize_auto_story_music(
-                job, plan, options, music, music_analysis, reason, warnings, cancel=cancelled)
+                job, plan, options, music, music_analysis, reason, warnings, cancel=cancelled, ai_notes=ai_notes)
             music_path = Path(music["path"]) if music else None
             if music:
                 selected_with_segment = dict(music)
@@ -20070,7 +20082,7 @@ def _run_job(job: dict):
                 source, source_info, scenes, options, music, music_analysis, reason, warnings,
                 ai_notes, events, job, dialogue, cancel=cancelled, progress=planning_progress)
             plan, music, music_analysis, reason, warnings = _finalize_auto_story_music(
-                job, plan, options, music, music_analysis, reason, warnings, cancel=cancelled)
+                job, plan, options, music, music_analysis, reason, warnings, cancel=cancelled, ai_notes=ai_notes)
             music_path = Path(music["path"]) if music else None
             if music:
                 selected_with_segment = dict(music)

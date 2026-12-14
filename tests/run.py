@@ -139,6 +139,7 @@ def main() -> int:
                 ("YouTube limits wait instead of failing; videos gone from YouTube stop showing as posted", ["tests/test_yt_limits.py"]),
                 ("video quality follows the style", ["tests/test_quality.py"]),
                 ("editorial quality evidence diagnostics", ["tests/test_editorial_quality_v1.py"]),
+                ("scene-aware Smart Reframe V3 and native caption pixel integrity", ["tests/test_smart_reframe_v3.py", "tests/test_caption_pixel_integrity.py"]),
                 ("the streamer's cam found by the AI on real frames, checked", ["tests/test_facecam_ai.py"]),
                 ("admin account list, any size", ["tests/test_admin_users.py"]),
                 ("feedback: seen on view, removable", ["tests/test_feedback.py"]),

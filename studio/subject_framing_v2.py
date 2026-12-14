@@ -419,7 +419,7 @@ def audit_applied_path(observations, render_points, fallback, width, height):
         overlap=max(0.,min(left+vw,b['x']+b['w'])-max(left,b['x']))*max(0.,min(top+vh,b['y']+b['h'])-max(top,b['y']))
         fraction=min(1.,overlap/(b['w']*b['h']))
         samples.append({'source_time':p['time'],'visible_fraction':round(fraction,5),'center_x':round(cx,6),'center_y':round(cy,6)})
-    velocities=[math.hypot(b['center_x']-a['center_x'],b['center_y']-a['center_y'])/(b['time']-a['time']) for a,b in zip(rows,rows[1:]) if b['time']>a['time']]
+    velocities=[math.hypot(b['center_x']-a['center_x'],b['center_y']-a['center_y'])/(b['time']-a['time']) for a,b in zip(rows,rows[1:]) if b['time']>a['time'] and not b.get('cut_before')]
     return {'status': 'NOT_MEASURED' if not samples else 'SAMPLED_FACE_CLIPPED' if any(r['visible_fraction']<.999 for r in samples) else 'SAMPLED_FACE_CONTAINED',
             'evidence_scope':'source_box_vs_actual_base_crop_not_decoded_pixels', 'sample_count':len(samples),
             'clipped_samples':sum(r['visible_fraction']<.999 for r in samples),

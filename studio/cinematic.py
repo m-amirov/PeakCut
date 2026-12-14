@@ -25,7 +25,7 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 
-from . import subject_framing_v2
+from . import subject_framing_v2, subject_framing_v3, decoded_frame_evidence, caption_pixel_integrity
 from . import editorial_quality_v1
 from . import editorial_direction_v21, editorial_direction_v22
 from . import ai_budget, audience_discovery, config, ctx, load, media, story_ranking, editing_profile, signature_captions, visual_editing, visual_finishing, music_payoff, adaptive_music
@@ -840,6 +840,12 @@ def _probe(path: Path) -> dict:
         duration = 0.0
     if duration <= 0:
         raise ValueError("This file has no usable duration.")
+    try:
+        rate = str((video or {}).get("avg_frame_rate") or (video or {}).get("r_frame_rate") or "0/1")
+        numerator, denominator = rate.split("/", 1)
+        video_fps = float(numerator) / float(denominator)
+    except (AttributeError, TypeError, ValueError, ZeroDivisionError):
+        video_fps = 0.0
     tracks = []
     for ordinal, stream in enumerate(audio_streams):
         tags = stream.get("tags") or {}
@@ -855,6 +861,7 @@ def _probe(path: Path) -> dict:
             "width": int(video.get("width") or 0) if video else 0,
             "height": int(video.get("height") or 0) if video else 0,
             "video_frames": int(video.get("nb_frames") or 0) if video else 0,
+            "video_fps": round(video_fps, 9),
             "audio_codec": audio.get("codec_name", "") if audio else "",
             "video_duration": cinematic_contract.stream_duration(video),
             "audio_duration": cinematic_contract.stream_duration(audio),
@@ -11313,6 +11320,9 @@ def _verify_caption_pixels(output: Path, captions_timeline: Path | None, positio
     words = data.get("words") if isinstance(data, dict) else []
     if not words:
         return {"status": "NOT_APPLICABLE", "checked_frames": 0}
+    if data.get("render_policy") == signature_captions_v4.VERSION:
+        report = _json_read(output.parent / "caption-pixel-comparison.json", {})
+        return caption_pixel_integrity.verify_report(report, captions_timeline, output)
     try:
         import cv2
         times = []
@@ -11359,7 +11369,8 @@ def _verify_caption_pixels(output: Path, captions_timeline: Path | None, positio
 
 
 def _compare_caption_frames(with_captions: Path, without_captions: Path | None,
-                            captions_timeline: Path | None, position: str = "bottom") -> dict:
+                            captions_timeline: Path | None, position: str = "bottom", *,
+                            native_duration=None, native_frame_count=None, native_fps=None) -> dict:
     """Compare decoded burned-in frames with the caption-free render at same times."""
     if not without_captions or not without_captions.is_file():
         return {"status": "NOT_AVAILABLE", "checked_frames": 0, "reason": "caption-free render was not retained"}
@@ -11367,6 +11378,23 @@ def _compare_caption_frames(with_captions: Path, without_captions: Path | None,
     words = data.get("words") if isinstance(data, dict) else []
     if not words:
         return {"status": "NOT_APPLICABLE", "checked_frames": 0}
+    if data.get("render_policy") == signature_captions_v4.VERSION:
+        try:
+            if native_duration is None or native_frame_count is None:
+                raise ValueError("native render frame clock required")
+            native_fps = float(native_fps or FPS)
+            placement = data.get("caption_placement") or {}
+            positions = {int(row["index"]): row["position"] for row in placement.get("groups") or []
+                         if isinstance(row, dict) and isinstance(row.get("index"), int)
+                         and isinstance(row.get("position"), dict)}
+            renderer = signature_captions_v4.SignatureV4Renderer(
+                words, native_duration, seed=int(data.get("texture_seed") or signature_captions_v4.TEXTURE_SEED),
+                positions=positions)
+            return caption_pixel_integrity.compare(without_captions, with_captions, captions_timeline,
+                                                   renderer, native_frame_count, native_fps)
+        except Exception as exc:
+            return {"version": caption_pixel_integrity.VERSION, "status": "NOT_AVAILABLE",
+                    "checked_frames": 0, "reason": str(exc)[:180]}
     try:
         import cv2
         times = sorted({round((float(word.get("s") or 0) + float(word.get("e") or 0)) / 2, 3) for word in words})[:8]
@@ -11725,6 +11753,7 @@ def _sample_segment_crop(source: Path, segment: dict, info: dict, cancel=None, t
     sample_times = []
     source_bars = False
     previous_gray = None
+    previous_sample_time = None
     sampled_transition_scenes = set()
     scene_rows = []
     for row in scene_boundaries or []:
@@ -11738,16 +11767,17 @@ def _sample_segment_crop(source: Path, segment: dict, info: dict, cancel=None, t
                                "start": left, "end": right})
     scene_rows.sort(key=lambda row: (row["start"], row["end"], row["id"]))
     def scene_contains(rows, index, timestamp):
-        row = rows[index]
-        if timestamp < row["start"] - 0.001:
-            return False
-        if index == len(rows) - 1:
-            return timestamp <= row["end"] + 0.001
-        return timestamp < row["end"] - 0.0005
+        return subject_framing_v3.scene_index(rows, timestamp) == index
     subject_aware = bool(subject_aware and not target_reference and not require_target and
                          segment.get("visual_subject_role") in subject_framing_v2.FACE_ROLES)
     if subject_aware and not scene_rows:
         scene_rows = [{"id": str(segment.get("source_id") or "segment"), "start": a, "end": b}]
+    if subject_aware and not subject_framing_v3.partition_covers(scene_rows, a, b):
+        reason = "source_scene_partition_incomplete_or_overlapping"
+        return None, reason, [], {"sample_count": 0, "matched_count": 0, "coverage": 0.0,
+            "subject_framing_v2": {"version": subject_framing_v2.VERSION, "status": "UNRESOLVED",
+                                   "reason": reason, "identity_credit": "NOT_CONFIRMED"},
+            "subject_framing_v3": {"version": subject_framing_v3.VERSION, "partition_status": "UNRESOLVED"}}
     duration = max(0.25, b - a)
     sample_count = max(6, min(24, int(math.ceil(duration * 6.0))))
     sampling_fps = min(8, max(6, int(math.ceil(sample_count / duration))))
@@ -11771,12 +11801,14 @@ def _sample_segment_crop(source: Path, segment: dict, info: dict, cancel=None, t
                     continue
                 source_bars = source_bars or _source_has_cinematic_bars(image)
                 cut_score = 0.0
+                prior_sample_time = previous_sample_time
                 if subject_aware:
                     gray = cv2.resize(cv2.cvtColor(image, cv2.COLOR_BGR2GRAY), (32, 18),
                                       interpolation=cv2.INTER_AREA)
                     if previous_gray is not None:
                         cut_score = float(np.mean(cv2.absdiff(previous_gray, gray))) / 255.0
                     previous_gray = gray
+                    previous_sample_time = round(min(b, a + index / sampling_fps), 3)
                 detections = [detection for detection in _detect_face_boxes(image)
                               if isinstance(detection, dict) and
                               all(float(detection.get(key) or 0) >= 0 for key in ("x", "y", "w", "h")) and
@@ -11795,7 +11827,8 @@ def _sample_segment_crop(source: Path, segment: dict, info: dict, cancel=None, t
                             shot_id = scene_row["id"] or shot_id
                             break
                     observations.append({"time": point_time, "detections": detections,
-                                         "shot_id": shot_id, "cut_score": round(cut_score, 5)})
+                                         "shot_id": shot_id, "cut_score": round(cut_score, 5),
+                                         "previous_sample_time": prior_sample_time})
                     continue
                 selected, reason = cinematic_stage6c.match_reference_detections(detections, target_reference)
                 if target_reference:
@@ -11828,12 +11861,13 @@ def _sample_segment_crop(source: Path, segment: dict, info: dict, cancel=None, t
     # Keep the observation for diagnostics and fail closed for that approved
     # scene until an authoritative source scene boundary is available.
     if subject_aware and scene_rows:
-        for scene_row in scene_rows:
-            if any(scene_row["start"] + 0.08 < row["time"] <= scene_row["end"] + 0.001 and
-                   row.get("cut_score", 0.0) >= 0.16 for row in observations):
-                sampled_transition_scenes.add(scene_row["id"])
+        transition_report = subject_framing_v3.transition_evidence(observations, scene_rows)
+        sampled_transition_scenes.update(transition_report["suspected_indices"])
         details.update(sampled_transition_scene_count=len(sampled_transition_scenes),
-                       sampled_transition_scenes=sorted(sampled_transition_scenes))
+                       sampled_transition_scenes=[scene_rows[index]["id"] for index in sorted(sampled_transition_scenes)],
+                       subject_framing_v3={"version": subject_framing_v3.VERSION,
+                                          "partition_status": "COVERED",
+                                          "transition_evidence": transition_report})
     tracks = cinematic_stage6c.assign_subject_tracks(observations)
     if not tracks:
         return None, "no YuNet subject track", [], details
@@ -11852,7 +11886,6 @@ def _sample_segment_crop(source: Path, segment: dict, info: dict, cancel=None, t
             render_points = []
             scene_paths = []
             all_candidates = []
-            reference_used = False
             planned_crop = segment.get("crop") or {}
             planned_center = (float(planned_crop.get("center_x") or .5),
                               float(planned_crop.get("center_y") or .5))
@@ -11860,7 +11893,7 @@ def _sample_segment_crop(source: Path, segment: dict, info: dict, cancel=None, t
                                 segment.get("active_speaker_evidence") or
                                 (segment.get("crop") or {}).get("active_speaker_evidence"))
             for scene_index, scene_row in enumerate(scene_rows):
-                if scene_row["id"] in sampled_transition_scenes:
+                if scene_index in sampled_transition_scenes:
                     scene_paths.append({"scene_id": scene_row["id"], "status": "UNRESOLVED",
                                         "reason": "sampled_transition_without_authoritative_boundary"})
                     render_points.extend(subject_framing_v2.scene_boundary_path(
@@ -11877,17 +11910,33 @@ def _sample_segment_crop(source: Path, segment: dict, info: dict, cancel=None, t
                         [], scene_row["start"], planned_center, cut_before=bool(scene_index)))
                     continue
                 local_tracks = cinematic_stage6c.assign_subject_tracks(local_observations)
-                local_reference = reference_box if not reference_used else None
+                # A static reference belongs to its original scene, not the next
+                # scene merely because the first one failed to reacquire a face.
+                local_reference = reference_box if scene_index == 0 else None
+                local_anchors = [point for point in subject_framing_v2.points(anchor_points)
+                                 if scene_contains(scene_rows, scene_index, point["time"])]
                 local_decision = subject_framing_v2.choose_track(
                     local_tracks, role=role, confirmed=confirmed, reference_box=local_reference,
-                    anchor_points=anchor_points, sample_times=local_times,
+                    anchor_points=local_anchors, sample_times=local_times,
                     start=scene_row["start"], end=scene_row["end"])
                 if speaker_evidence:
                     local_decision = subject_framing_v2.choose_track_sequence(
                         local_tracks, role=role, confirmed=confirmed, reference_box=local_reference,
-                        anchor_points=anchor_points, sample_times=local_times,
+                        anchor_points=local_anchors, sample_times=local_times,
                         start=scene_row["start"], end=scene_row["end"],
                         speaker_evidence=speaker_evidence, allow_track_id=False)
+                temporal_coverage = subject_framing_v3.track_coverage(
+                    local_decision, local_times, scene_row["start"], scene_row["end"])
+                local_decision["temporal_coverage_v3"] = temporal_coverage
+                if local_decision.get("status") == "TRACK_SELECTED" and temporal_coverage["status"] != "PASS":
+                    local_decision.update(status="UNRESOLVED", reason="insufficient_unique_temporal_coverage")
+                if role == "listener_reaction" and not local_reference and not local_anchors:
+                    ranked = sorted((float(item.get("score") or 0.) for item in
+                                     local_decision.get("candidate_tracks") or []
+                                     if float(item.get("coverage") or 0.) >= .70), reverse=True)
+                    if len(ranked) > 1 and ranked[0]-ranked[1] < .12:
+                        local_decision.update(status="UNRESOLVED", reason="ambiguous_scene_visual_subject",
+                                              observed_points=[], selected_track_id=None)
                 all_candidates.extend({**candidate, "scene_id": scene_row["id"]}
                                       for candidate in local_decision.get("candidate_tracks") or [])
                 local_path, local_reason = [], local_decision.get("reason", "track_not_selected")
@@ -11901,7 +11950,14 @@ def _sample_segment_crop(source: Path, segment: dict, info: dict, cancel=None, t
                     # current interval's evidence.  Never replace a lost
                     # speaker with whichever bystander happens to be larger
                     # or easier to fit into 9:16.
-                    fallback_tracks = [] if confirmed else local_tracks
+                    fallback_tracks = [] if confirmed or local_decision.get("reason") in {
+                        "ambiguous_reference_match", "ambiguous_scene_visual_subject",
+                        # A saved source reference that cannot be reacquired is
+                        # fail-closed evidence.  Falling back to the largest
+                        # detector face here can select a poster, screen, or
+                        # unrelated bystander and silently change the shot's
+                        # subject.
+                        "no_reference_bound_track"} else local_tracks
                     if local_decision.get("status") == "TRACK_SELECTED" and local_decision.get("observed_points"):
                         # Do not replace a known speaker just because a smaller
                         # bystander fits the portrait crop more easily.
@@ -11909,7 +11965,6 @@ def _sample_segment_crop(source: Path, segment: dict, info: dict, cancel=None, t
                                             "observations": local_decision["observed_points"]}]
                     local_path, local_reason = subject_framing_v2.visual_fallback_path(
                         fallback_tracks, info["width"], info["height"], local_reference)
-                reference_used = reference_used or bool(local_path)
                 local_path = [{**point, "scene_id": scene_row["id"]} for point in local_path]
                 all_points.extend(local_path)
                 render_points.extend(subject_framing_v2.scene_boundary_path(
@@ -11917,7 +11972,8 @@ def _sample_segment_crop(source: Path, segment: dict, info: dict, cancel=None, t
                 scene_paths.append({"scene_id": scene_row["id"],
                                     "status": "PROVEN" if proven else "VISUAL_FALLBACK_UNCONFIRMED"
                                               if local_path else "UNRESOLVED",
-                                    "reason": local_reason, "sample_count": len(local_path)})
+                                    "reason": local_reason, "selection_reason": local_decision.get("reason"),
+                                    "temporal_coverage": temporal_coverage, "sample_count": len(local_path)})
             if render_points and all_points:
                 render_points = sorted(render_points, key=lambda row: float(row.get("time") or 0))
                 all_points = sorted(all_points, key=lambda row: float(row.get("time") or 0))
@@ -13217,6 +13273,9 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
         adaptive_foreground = False
         crop_details = {"sample_count": 0, "matched_count": 0, "coverage": 0.0,
                         "source_letterbox_detected": False, "target_reference_id": (target_reference or {}).get("id", "")}
+        preserve_story_context = bool(cinematic_story_plan and story_visual_contract and not external_anchor
+                                      and not require_target and seg.get("visual_subject_role") in
+                                      subject_framing_v3.CONTEXT_ROLES)
         if saved_anchor and (external_anchor or crop_verified) and not subject_aware:
             saved_center = saved_anchor.get("crop_anchor_center") or [center_x, center_y]
             center_x, center_y = float(saved_center[0]), float(saved_center[1])
@@ -13229,6 +13288,13 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
                             if anchor_class == "target_character" else 0.0,
                             "source_letterbox_detected": False,
                             "target_reference_id": (target_reference or {}).get("id", "")}
+        elif preserve_story_context:
+            # Offscreen dialogue and a purposeful object/action are not
+            # instructions to switch to a random visible face.
+            crop_reason = "Story context/action: preserve planned visual center"
+            crop_details["composition_status"] = "PLANNED_CONTEXT_NOT_PROVEN"
+            crop_details["subject_framing_v3"] = {"version": subject_framing_v3.VERSION,
+                "context_policy": "preserve_planned_visual_center_no_face_identity_credit"}
         elif options["smart_reframe"] and (strict_vertical or not safe_letterbox):
             sampled_center, crop_reason, trajectory, crop_details = _sample_segment_crop(
                 source, seg, source_info, cancel=cancel,
@@ -13361,6 +13427,7 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
                                  "subject_framing_v2": (crop_details.get("subject_framing_v2") or
                                      {"version": subject_framing_v2.VERSION, "status": "UNRESOLVED",
                                       "reason": crop_reason}) if subject_aware else None,
+                                 "subject_framing_v3": crop_details.get("subject_framing_v3"),
                                  "fallback_reason": crop_reason if safe_letterbox else "none",
                                  "foreground_geometry": foreground_geometry,
                                  "target_subject": crop_meta.get("target_subject") or {},
@@ -13897,11 +13964,23 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
                 else:
                     _ffmpeg_cancel(caption_cmd, cancel=cancel, progress=progress, stage="Rendering captions",
                                    expected_duration=planned_duration)
+        # Native caption evidence must use the encoded output clock, not the
+        # pre-render semantic estimate. The same count is later used by the
+        # decoded subject verifier.
+        native_info = _probe(candidate)
+        native_frame_count = int(native_info.get("video_frames") or 0)
+        native_fps = float(native_info.get("video_fps") or 0.0)
+        native_duration = float(native_info.get("video_duration") or planned_duration)
+        if native_frame_count < 1 or native_fps <= 0:
+            raise RuntimeError("Native caption evidence requires an encoded CFR frame clock.")
         caption_comparison = _compare_caption_frames(candidate, render_output if render_output != candidate else None,
                                                       output.parent / "captions-timeline.json",
-                                                      str((plan.get("captions") or {}).get("position") or options.get("caption_position") or "bottom"))
+                                                      str((plan.get("captions") or {}).get("position") or options.get("caption_position") or "bottom"),
+                                                      native_duration=native_duration, native_frame_count=native_frame_count,
+                                                      native_fps=native_fps)
+        native_paired = caption_comparison.get("version") == caption_pixel_integrity.VERSION
         if original_caption_placement is not None and (caption_comparison.get("status") != "PASS" or
-                _verify_caption_pixels(candidate, caption_timeline_path, "signature").get("status") != "PASS"):
+                (not native_paired and _verify_caption_pixels(candidate, caption_timeline_path, "signature").get("status") != "PASS")):
             # Keep the existing caption gate unchanged; discard the optional
             # placement if decoded pixels do not pass its real checks.
             original_ass, original_data = original_caption_placement
@@ -13913,7 +13992,9 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
             else:
                 _ffmpeg_cancel(caption_cmd, cancel=cancel, progress=progress, stage="Rendering captions",
                                expected_duration=planned_duration)
-            caption_comparison = _compare_caption_frames(candidate, render_output, caption_timeline_path, "signature")
+            caption_comparison = _compare_caption_frames(candidate, render_output, caption_timeline_path, "signature",
+                                                          native_duration=native_duration, native_frame_count=native_frame_count,
+                                                          native_fps=native_fps)
         _json_write(output.parent / "caption-pixel-comparison.json", caption_comparison)
         audio_stems = {"status": "NOT_APPLICABLE", "speech_component": None, "music_component": None}
         stem_errors = []
@@ -14183,6 +14264,21 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
             index = int(item.get("segment_index") or 0)
             if 0 <= index < len(crop_diagnostics):
                 crop_diagnostics[index]["foreground_pixel_verification"] = item
+        if cinematic_story_plan and story_visual_contract:
+            try:
+                subject_report = subject_framing_v3.verify_decoded_subjects(
+                    candidate, segments, crop_diagnostics, source_info["width"], source_info["height"],
+                    FPS, native_frame_count, mirror=bool(light_profile["mirror"]),
+                    interpolate=subject_framing_v2.interpolate, iou=subject_framing_v2.iou,
+                    detect=_detect_face_boxes, read_frames=decoded_frame_evidence.read_frames, cancel=cancel)
+                if subject_report.get("status") == "CANCELLED":
+                    raise Cancelled()
+            except Cancelled:
+                raise
+            except Exception as exc:
+                subject_report = {"version": subject_framing_v3.VERSION, "status": "NOT_MEASURED",
+                                  "reason": type(exc).__name__}
+            render_contract["decoded_subject_verification"] = subject_report
         render_contract["crop_diagnostics"] = crop_diagnostics
         render_contract["signature_v4_render"] = signature_v4_metrics
         _json_write(output.parent / "render-contract.json", render_contract)

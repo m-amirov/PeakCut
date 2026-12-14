@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import copy
+import bisect
 import gc
 import json
 import math
@@ -84,6 +85,12 @@ SOURCE_DIALOGUE_CONTINUITY_GAP = 0.12
 STORY_BOUNDED_ASR_ALGORITHM_VERSION = f"{speech_index.ALGORITHM_VERSION}-story-overlap24-stride12-v5-boundary-preserving"
 STORY_BOUNDED_ASR_WINDOW_SECONDS = 24.0
 STORY_BOUNDED_ASR_STRIDE_SECONDS = 12.0
+SCENE_ANALYSIS_VERSION = "cinematic-scenes-2"
+SCENE_ANALYSIS_CHECKPOINT_VERSION = "cinematic-scenes-checkpoint-1"
+SCENE_ANALYSIS_CONFIG_VERSION = "fps2-linear-aggregation-batched-representatives-v1"
+SCENE_ANALYSIS_FPS = 2.0
+SCENE_ANALYSIS_CHECKPOINT_FILE = "scene-analysis-checkpoint.json"
+SCENE_ANALYSIS_RECOVERY_FILE = "scene-analysis-recovery.json"
 MUSIC_EXTS = {".mp3", ".wav", ".m4a", ".flac", ".ogg"}
 NCS_MUSIC_EXTS = {".mp3", ".wav", ".flac"}
 NCS_POLICY_URL = "https://ncs.io/usage-policy"
@@ -470,6 +477,18 @@ class Cancelled(RuntimeError):
 
 class FFmpegWatchdogTimeout(RuntimeError):
     """FFmpeg stopped producing observable activity for the bounded watchdog."""
+
+
+class FFmpegSubprocessTimeout(RuntimeError):
+    """An FFmpeg operation exceeded its own bounded runtime."""
+
+
+class SceneAnalysisFailure(RuntimeError):
+    """A bounded scene-analysis failure with persisted stage diagnostics."""
+
+    def __init__(self, message: str, diagnostics: dict | None = None):
+        super().__init__(message)
+        self.diagnostics = diagnostics or {}
 
 
 class MusicRequired(RuntimeError):
@@ -1672,31 +1691,51 @@ def _saliency_center(path: Path) -> tuple[float, float, str]:
         return 0.5, 0.5, "center_fallback"
 
 
+def _focus_center_from_image(image, boxes: list[dict] | None = None) -> tuple[float, float, str, bool, dict | None]:
+    """Resolve focus from one already-decoded image and one detector result."""
+    import cv2
+    if image is None:
+        return 0.5, 0.5, "center_fallback", False, None
+    small = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    small = cv2.resize(small, (96, 54), interpolation=cv2.INTER_AREA).astype(np.float32) / 255.0
+    gx = np.abs(np.diff(small, axis=1, prepend=small[:, :1]))
+    gy = np.abs(np.diff(small, axis=0, prepend=small[:1, :]))
+    weights = 0.35 * small + 0.65 * np.sqrt(gx * gx + gy * gy) + 0.02
+    yy, xx = np.mgrid[0:weights.shape[0], 0:weights.shape[1]]
+    total = float(weights.sum()) or 1.0
+    saliency_x = round(max(0.2, min(0.8, float((weights * xx).sum() / total / 95.0))), 4)
+    saliency_y = round(max(0.2, min(0.8, float((weights * yy).sum() / total / 53.0))), 4)
+    if boxes:
+        face = max(boxes, key=lambda x: float(x.get("confidence") or 0) * float(x.get("w") or 0) * float(x.get("h") or 0))
+        return (round(float(face["x"]) + float(face["w"]) / 2, 4),
+                round(float(face["y"]) + float(face["h"]) / 2, 4), "face_yunet", True,
+                {k: face[k] for k in ("x", "y", "w", "h")})
+    try:
+        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+        cascade = cv2.CascadeClassifier(str(Path(cv2.data.haarcascades) / "haarcascade_frontalface_default.xml"))
+        faces = cascade.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=4, minSize=(18, 18))
+        if len(faces):
+            face = max(faces, key=lambda x: int(x[2]) * int(x[3]))
+            x, y, w, h = [int(v) for v in face]
+            width, height = max(1, image.shape[1]), max(1, image.shape[0])
+            return (round((x + w / 2) / width, 4), round((y + h / 2) / height, 4),
+                    "face_haar", True, {"x": round(x / width, 4), "y": round(y / height, 4),
+                                        "w": round(w / width, 4), "h": round(h / height, 4)})
+    except Exception:  # noqa: BLE001 - optional local detector, never a hard dependency
+        pass
+    return saliency_x, saliency_y, "saliency_heuristic", False, None
+
+
 def _focus_center(path: Path) -> tuple[float, float, str, bool, dict | None]:
-    """Use local YuNet first, then Haar only as a compatibility fallback."""
-    saliency_x, saliency_y, saliency_mode = _saliency_center(path)
+    """Use local YuNet first, then Haar, without running a detector twice."""
     try:
         import cv2
         image = cv2.imread(str(path), cv2.IMREAD_COLOR)
         if image is not None:
-            boxes = _detect_face_boxes(image)
-            if boxes:
-                face = max(boxes, key=lambda x: float(x.get("confidence") or 0) * float(x.get("w") or 0) * float(x.get("h") or 0))
-                return (round(float(face["x"]) + float(face["w"]) / 2, 4), round(float(face["y"]) + float(face["h"]) / 2, 4),
-                        "face_yunet", True, {k: face[k] for k in ("x", "y", "w", "h")})
-            gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-            cascade = cv2.CascadeClassifier(str(Path(cv2.data.haarcascades) / "haarcascade_frontalface_default.xml"))
-            faces = cascade.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=4, minSize=(18, 18))
-            if len(faces):
-                face = max(faces, key=lambda x: int(x[2]) * int(x[3]))
-                x, y, w, h = [int(v) for v in face]
-                width, height = max(1, image.shape[1]), max(1, image.shape[0])
-                return (round((x + w / 2) / width, 4), round((y + h / 2) / height, 4),
-                        "face_haar", True, {"x": round(x / width, 4), "y": round(y / height, 4),
-                                             "w": round(w / width, 4), "h": round(h / height, 4)})
+            return _focus_center_from_image(image, _detect_face_boxes(image))
     except Exception:  # noqa: BLE001 - optional local detector, never a hard dependency
         pass
-    return saliency_x, saliency_y, saliency_mode, False, None
+    return _saliency_center(path) + (False, None)
 
 
 def _detection_color_cues(image, x, y, w, h) -> dict:
@@ -1841,94 +1880,518 @@ def _detect_face_boxes(image) -> list[dict]:
         return []
 
 
-def _frame_features(path: Path, out_dir: Path, cancel=None, progress=None) -> list[dict]:
-    info = validate_video(path)
-    duration = info["duration"]
-    started = time.monotonic()
+def _scene_analysis_config_fingerprint() -> str:
+    payload = {"version": SCENE_ANALYSIS_CONFIG_VERSION, "analysis_fps": SCENE_ANALYSIS_FPS,
+               "feature_size": [320, 180], "scene_version": SCENE_ANALYSIS_VERSION,
+               "face_detector": FACE_MODEL_PATH.name, "face_embedding": FACE_RECOGNITION_MODEL_PATH.name}
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _checkpoint_digest(payload: dict) -> str:
+    return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _load_scene_checkpoint(path: Path, source_sha256: str, config_fingerprint: str) -> tuple[dict | None, str]:
+    data = _json_read(path, None)
+    if not isinstance(data, dict):
+        return None, "missing_or_invalid_json"
+    if data.get("version") != SCENE_ANALYSIS_CHECKPOINT_VERSION:
+        return None, "version_mismatch"
+    if str(data.get("source_fingerprint", {}).get("sha256") or "") != str(source_sha256 or ""):
+        return None, "source_fingerprint_mismatch"
+    if str(data.get("configuration_fingerprint") or "") != str(config_fingerprint):
+        return None, "configuration_fingerprint_mismatch"
+    integrity = data.get("integrity_metadata") if isinstance(data.get("integrity_metadata"), dict) else {}
+    expected = str(integrity.get("payload_sha256") or "")
+    body = dict(data)
+    body.pop("integrity_metadata", None)
+    if not expected or expected != _checkpoint_digest(body):
+        return None, "integrity_mismatch"
+    return data, "accepted"
+
+
+def _write_scene_checkpoint(path: Path, *, source: Path, source_sha256: str, config_fingerprint: str,
+                            started: float, stage: str, records: list[dict], scenes: list[dict],
+                            processed_representatives: int, total_representatives: int,
+                            detector_calls: int, status: str = "PARTIAL") -> None:
+    payload = {
+        "version": SCENE_ANALYSIS_CHECKPOINT_VERSION,
+        "source_fingerprint": {"sha256": source_sha256, "name": source.name, "bytes": source.stat().st_size},
+        "configuration_fingerprint": config_fingerprint,
+        "completed_stages": (["scene_features", "scene_boundaries"] if stage in {"scene_boundaries", "scene_representatives", "complete"} else []),
+        "stage": stage, "status": status,
+        "processed_source_range": {"start": 0.0, "end": round(float(records[-1]["t"]) if records else 0.0, 3),
+                                   "total": round(float(max(0.0, validate_video(source)["duration"])), 3)},
+        "frame_features": records,
+        "scene_boundaries": [{"id": row.get("id"), "start": row.get("start"), "end": row.get("end")}
+                             for row in scenes],
+        "representative_frames": [{"id": row.get("id"), "path": row.get("representative_frame"),
+                                   "integrity": row.get("representative_integrity")}
+                                  for row in scenes if row.get("representative_frame")],
+        "scenes": scenes,
+        "detector_evidence": {"calls": int(detector_calls), "method": "yunet_then_haar_fallback"},
+        "processed_representatives": int(processed_representatives),
+        "total_representatives": int(total_representatives),
+        "created_at": time.time(),
+        "elapsed_seconds": round(time.monotonic() - started, 3),
+    }
+    body = dict(payload)
+    payload["integrity_metadata"] = {"payload_sha256": _checkpoint_digest(body), "atomic": True}
+    _json_write(path, payload)
+
+
+def _scene_recovery_report(path: Path, *, source_sha256: str, stage: str, reason: str,
+                           records: list[dict], scenes: list[dict], total: int, started: float,
+                           checkpoint_status: str, last_activity: float | None = None) -> dict:
+    now = time.monotonic()
+    speed = len(records) / max(0.001, now - started)
+    report = {"version": "scene-analysis-recovery-1", "status": "INCOMPLETE", "source_sha256": source_sha256,
+              "stage": stage, "reason": reason, "processed": len(records) if stage == "scene_features" else len(scenes),
+              "total": int(total), "remaining": max(0, int(total) - (len(records) if stage == "scene_features" else len(scenes))),
+              "elapsed_seconds": round(now - started, 3), "speed_per_second": round(speed, 4),
+              "checkpoint_status": checkpoint_status, "last_activity_seconds_ago":
+              round(max(0.0, now - last_activity), 3) if last_activity else None,
+              "resume_possible": checkpoint_status in {"WRITTEN", "accepted"},
+              "paid_ai_calls": 0}
+    _json_write(path, report)
+    return report
+
+
+def _read_scene_features(path: Path, duration: float, cancel, progress, started: float, state: dict) -> list[dict]:
     frame_size = 320 * 180 * 3
-    proc = subprocess.Popen(["ffmpeg", "-v", "error", "-i", str(path), "-an", "-sn", "-vf", "fps=2,scale=320:180:flags=bilinear,format=rgb24",
-                             "-f", "rawvideo", "pipe:1"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=_NO_WINDOW)
-    records, previous, index = [], None, 0
+    command = ["ffmpeg", "-v", "error", "-i", str(path), "-map", "0:v:0", "-an", "-sn",
+               "-vf", "fps=2,scale=320:180:flags=bilinear,format=rgb24", "-f", "rawvideo", "pipe:1"]
+    proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            creationflags=_NO_WINDOW)
+    frames: queue.Queue = queue.Queue(maxsize=2)
+    stop = threading.Event()
+    last_activity = [time.monotonic()]
+    stderr_lines: list[str] = []
+
+    def read_stdout():
+        try:
+            while not stop.is_set():
+                raw = proc.stdout.read(frame_size)
+                if not raw:
+                    frames.put(None)
+                    return
+                last_activity[0] = time.monotonic()
+                while not stop.is_set():
+                    try:
+                        frames.put(raw, timeout=0.25)
+                        break
+                    except queue.Full:
+                        continue
+        except Exception as exc:  # pragma: no cover - platform pipe failure
+            state["reader_error"] = str(exc)
+            try:
+                frames.put(None, timeout=0.25)
+            except queue.Full:
+                pass
+
+    def read_stderr():
+        try:
+            for line in iter(proc.stderr.readline, b""):
+                if line.strip():
+                    stderr_lines.append(line.decode("utf-8", "replace").rstrip())
+                    del stderr_lines[:-100]
+                last_activity[0] = time.monotonic()
+        finally:
+            try:
+                proc.stderr.close()
+            except Exception:
+                pass
+
+    readers = [threading.Thread(target=read_stdout, daemon=True), threading.Thread(target=read_stderr, daemon=True)]
+    for reader in readers:
+        reader.start()
+    records: list[dict] = []
+    previous = None
+    candidate = None
+    candidate_score = float("-inf")
+    candidate_time = None
+    last_cut = 0.0
+    online_representatives = []
+
+    def save_candidate():
+        nonlocal candidate, candidate_score, candidate_time
+        if candidate is None or not state.get("frame_dir"):
+            candidate = None
+            candidate_score = float("-inf")
+            candidate_time = None
+            return
+        try:
+            import cv2
+            frame_dir = Path(state["frame_dir"])
+            frame_dir.mkdir(parents=True, exist_ok=True)
+            frame_path = frame_dir / f"scene-v2-{len(online_representatives) + 1:04d}.jpg"
+            if cv2.imwrite(str(frame_path), candidate):
+                online_representatives.append({"path": str((Path("frames") / frame_path.name).as_posix()),
+                                               "timestamp": round(float(candidate_time or 0), 3)})
+        except Exception:
+            pass
+        candidate = None
+        candidate_score = float("-inf")
+        candidate_time = None
+
+    state["online_representatives"] = online_representatives
     try:
         while True:
-            if cancel and cancel():
-                proc.terminate()
-                raise Cancelled()
             elapsed = time.monotonic() - started
+            if cancel and cancel():
+                _stop_ffmpeg_process(proc)
+                raise SceneAnalysisFailure("Scene analysis was cancelled during scene_features.",
+                                           {"stage": "scene_features", "reason": "cancelled"})
             if elapsed > config.CINEMATIC_ANALYSIS_TIMEOUT_SECONDS:
-                proc.terminate()
-                raise TimeoutError("Cinematic scene analysis exceeded its configured time limit.")
-            raw = proc.stdout.read(frame_size)
-            if len(raw) != frame_size:
+                _stop_ffmpeg_process(proc)
+                raise SceneAnalysisFailure("Cinematic scene analysis exceeded its configured time limit.",
+                                           {"stage": "scene_features", "reason": "overall_timeout"})
+            try:
+                raw = frames.get(timeout=0.25)
+            except queue.Empty:
+                if proc.poll() is not None and frames.empty():
+                    break
+                if time.monotonic() - last_activity[0] > config.CINEMATIC_ANALYSIS_STALL_TIMEOUT_SECONDS:
+                    _stop_ffmpeg_process(proc)
+                    raise SceneAnalysisFailure("FFmpeg scene feature extraction stalled.",
+                                               {"stage": "scene_features", "reason": "ffmpeg_stall",
+                                                "stall_timeout_seconds": config.CINEMATIC_ANALYSIS_STALL_TIMEOUT_SECONDS})
+                continue
+            if raw is None:
                 break
             frame = np.frombuffer(raw, dtype=np.uint8).reshape(180, 320, 3)
             gray = frame.mean(axis=2)
+            index = len(records)
             diff = float(np.mean(np.abs(frame.astype(np.float32) - previous.astype(np.float32))) / 255.0) if previous is not None else 0.0
             gx = np.diff(gray, axis=1)
             gy = np.diff(gray, axis=0)
             sharp = float((gx[:, :-1] ** 2).mean() + (gy[:-1, :] ** 2).mean())
-            records.append({"t": round(index / 2.0, 3), "motion": round(diff, 6), "sharpness": round(sharp, 4),
-                            "brightness": round(float(gray.mean() / 255.0), 6), "black_ratio": round(float((gray < 8).mean()), 6)})
+            timestamp = round(index / SCENE_ANALYSIS_FPS, 3)
+            black_ratio = float((gray < 8).mean())
+            if (diff >= 0.18 and timestamp - last_cut >= 0.75 and timestamp < duration - 0.4):
+                save_candidate()
+                last_cut = timestamp
+            score = sharp * (1.0 - min(1.0, black_ratio))
+            if candidate is None or score > candidate_score:
+                candidate = frame.copy()
+                candidate_score = score
+                candidate_time = timestamp
+            records.append({"t": timestamp, "motion": round(diff, 6), "sharpness": round(sharp, 4),
+                            "brightness": round(float(gray.mean() / 255.0), 6),
+                            "black_ratio": round(black_ratio, 6)})
+            state["records"] = records
             if progress and index % 120 == 0:
-                progress(min(0.82, float(records[-1]["t"]) / max(1.0, duration) * 0.82),
-                         "scene_features", index, max(1, int(duration * 2)), elapsed)
-            previous, index = frame, index + 1
+                progress(min(0.74, float(records[-1]["t"]) / max(1.0, duration) * 0.74),
+                         "scene_features", index, max(1, int(math.ceil(duration * SCENE_ANALYSIS_FPS))), elapsed)
+            if index and index % 600 == 0 and state.get("checkpoint_callback"):
+                try:
+                    state["checkpoint_callback"](records)
+                except Exception:
+                    pass
+            previous = frame
+        save_candidate()
     finally:
+        stop.set()
         if proc.poll() is None:
-            proc.terminate()
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
+            _stop_ffmpeg_process(proc)
+        for stream in (proc.stdout, proc.stderr):
+            try:
+                stream.close()
+            except Exception:
+                pass
+        for reader in readers:
+            reader.join(timeout=2)
+    if proc.returncode:
+        raise SceneAnalysisFailure(f"FFmpeg did not return video frames: {' '.join(stderr_lines[-4:])}",
+                                   {"stage": "scene_features", "reason": "ffmpeg_exit", "stderr": stderr_lines[-20:]})
     if not records:
-        raise RuntimeError("FFmpeg did not return any video frames.")
-    out_dir.mkdir(parents=True, exist_ok=True)
-    cuts = []
+        raise SceneAnalysisFailure("FFmpeg did not return any video frames.",
+                                   {"stage": "scene_features", "reason": "no_frames"})
+    return records
+
+
+def _aggregate_scene_records(records: list[dict], duration: float) -> tuple[list[dict], list[float]]:
+    """Aggregate each frame exactly once; scene lookup is indexed, not rescanned."""
+    cuts: list[float] = []
     last = 0.0
     for row in records[1:]:
         if row["motion"] >= 0.18 and row["t"] - last >= 0.75 and row["t"] < duration - 0.4:
             cuts.append(row["t"])
             last = row["t"]
     points = [0.0] + cuts + [duration]
+    times = [float(row["t"]) for row in records]
     scenes = []
-    frame_dir = out_dir / "frames"
-    frame_dir.mkdir(parents=True, exist_ok=True)
+    cursor = 0
     for n, (a, b) in enumerate(zip(points, points[1:]), 1):
-        if time.monotonic() - started > config.CINEMATIC_ANALYSIS_TIMEOUT_SECONDS:
-            raise TimeoutError("Cinematic scene analysis exceeded its configured time limit.")
-        rows = [x for x in records if a <= x["t"] < b] or [min(records, key=lambda x: abs(x["t"] - (a + b) / 2))]
+        start = bisect.bisect_left(times, a, cursor)
+        end = bisect.bisect_left(times, b, start)
+        cursor = end
+        if end <= start:
+            nearest = min(len(records) - 1, max(0, bisect.bisect_left(times, (a + b) / 2)))
+            rows = [records[nearest]]
+        else:
+            rows = records[start:end]
         black = float(np.mean([x["black_ratio"] for x in rows]))
         excluded = black >= 0.94 or b - a < 0.65
-        mid = max(0.0, min(duration - 0.05, (a + b) / 2))
-        frame_name = f"scene-{n:04d}.jpg"
-        if not excluded:
-            try:
-                media.run(["ffmpeg", "-y", "-v", "error", "-ss", f"{mid:.3f}", "-i", str(path), "-frames:v", "1",
-                           "-vf", "scale=320:-2", "-q:v", "5", str(frame_dir / frame_name)], timeout=30)
-            except Exception:
-                frame_name = ""
-        reframe_x, reframe_y, reframe_mode, face_detected, face_box = _focus_center(frame_dir / frame_name) if frame_name else (0.5, 0.5, "center_fallback", False, None)
-        subject_detections = []
-        if frame_name:
-            try:
-                import cv2
-                subject_detections = _detect_face_boxes(cv2.imread(str(frame_dir / frame_name), cv2.IMREAD_COLOR))
-            except Exception:  # noqa: BLE001
-                subject_detections = []
-        scenes.append({"id": f"scene-{n:04d}", "start": round(a, 3), "end": round(b, 3), "duration": round(b - a, 3),
-                       "representative_frame": str((Path("frames") / frame_name).as_posix()) if frame_name else "",
-                       "motion_intensity": round(float(np.mean([x["motion"] for x in rows])), 6),
+        scenes.append({"id": f"scene-{n:04d}", "start": round(a, 3), "end": round(b, 3),
+                       "duration": round(b - a, 3), "motion_intensity": round(float(np.mean([x["motion"] for x in rows])), 6),
                        "sharpness": round(float(np.mean([x["sharpness"] for x in rows])), 4),
                        "brightness": round(float(np.mean([x["brightness"] for x in rows])), 6),
-                       "reframe_center_x": reframe_x, "reframe_center_y": reframe_y, "reframe_mode": reframe_mode,
-                       "focus_mode": reframe_mode, "face_detected": face_detected, "face_box": face_box,
-                       "subject_detections": subject_detections, "subject_detector": "yunet" if subject_detections else "none",
+                       "representative_source_timestamp": round(max(0.0, min(duration - 0.05, (a + b) / 2)), 3),
                        "black_frame": black >= 0.94, "excluded": excluded,
                        "exclusion_reason": "black-frame" if black >= 0.94 else "too-short" if b - a < 0.65 else ""})
-        if progress and n % 32 == 0:
-            progress(0.82 + 0.18 * n / max(1, len(points) - 1),
-                     "scene_representatives", n, max(1, len(points) - 1), time.monotonic() - started)
-    return scenes
+    return scenes, points
+
+
+def _extract_scene_representatives(path: Path, frame_dir: Path, scenes: list[dict], duration: float,
+                                   cancel, progress, started: float, state: dict,
+                                   detector_calls: int, source_sha256: str, config_fingerprint: str,
+                                   checkpoint_path: Path) -> tuple[list[dict], int]:
+    frame_dir.mkdir(parents=True, exist_ok=True)
+    missing = []
+    for index, scene in enumerate(scenes, 1):
+        existing = frame_dir / Path(str(scene.get("representative_frame") or "")).name
+        if scene.get("representative_frame") and existing.is_file() and existing.stat().st_size > 0:
+            continue
+        if scene.get("excluded"):
+            scene["representative_frame"] = ""
+            continue
+        missing.append((index, scene))
+    state["representative_ffmpeg_subprocesses"] = 1 if missing else 0
+    if missing:
+        indexes = [max(0, int(round(max(0.0, min(duration - 0.05, (row["start"] + row["end"]) / 2)) * SCENE_ANALYSIS_FPS)))
+                   for _, row in missing]
+        unique_indexes = list(dict.fromkeys(indexes))
+        select = "+".join(f"eq(n\\,{value})" for value in unique_indexes)
+        with tempfile.TemporaryDirectory(prefix="scene-reps-", dir=str(frame_dir)) as temp:
+            pattern = str(Path(temp) / "representative-%04d.jpg")
+            command = ["ffmpeg", "-y", "-v", "error", "-i", str(path), "-map", "0:v:0", "-an", "-sn",
+                       "-vf", f"fps={SCENE_ANALYSIS_FPS:g},select='{select}',scale=320:-2", "-fps_mode", "vfr",
+                       "-q:v", "5", pattern]
+            def ff_progress(payload):
+                if progress:
+                    progress(0.74 + 0.16 * float(payload.get("fraction") or 0), "scene_representatives",
+                             state.get("processed_representatives", 0), len(scenes), time.monotonic() - started)
+            try:
+                _ffmpeg_cancel(command, cancel=cancel, progress=ff_progress, stage="scene_representatives",
+                               expected_duration=duration,
+                               watchdog_seconds=config.CINEMATIC_ANALYSIS_STALL_TIMEOUT_SECONDS,
+                               timeout_seconds=config.CINEMATIC_ANALYSIS_SUBPROCESS_TIMEOUT_SECONDS)
+            except Cancelled:
+                raise SceneAnalysisFailure("Scene analysis was cancelled during scene_representatives.",
+                                           {"stage": "scene_representatives", "reason": "cancelled"})
+            except (FFmpegWatchdogTimeout, FFmpegSubprocessTimeout) as exc:
+                raise SceneAnalysisFailure(str(exc), {"stage": "scene_representatives",
+                                                       "reason": "ffmpeg_stall" if isinstance(exc, FFmpegWatchdogTimeout) else "subprocess_timeout"})
+            outputs = sorted(Path(temp).glob("representative-*.jpg"))
+            by_index = {}
+            for output, source_index in zip(outputs, unique_indexes):
+                by_index[source_index] = output
+            for (scene_index, scene), source_index in zip(missing, indexes):
+                output = by_index.get(source_index)
+                frame_path = None
+                if output and output.is_file():
+                    frame_path = frame_dir / f"scene-v2-{int(scene['id'].split('-')[-1]):04d}.jpg"
+                    shutil.copy2(output, frame_path)
+                if not frame_path or not frame_path.is_file():
+                    continue
+                try:
+                    import cv2
+                    image = cv2.imread(str(frame_path), cv2.IMREAD_COLOR)
+                    detector_started = time.monotonic()
+                    boxes = _detect_face_boxes(image)
+                    detector_elapsed = time.monotonic() - detector_started
+                    if detector_elapsed > config.CINEMATIC_ANALYSIS_DETECTOR_TIMEOUT_SECONDS:
+                        raise SceneAnalysisFailure(
+                            "Face detector exceeded its configured time limit.",
+                            {"stage": "face_detection", "reason": "detector_timeout",
+                             "detector_elapsed_seconds": round(detector_elapsed, 3)})
+                    detector_calls += 1
+                    reframe_x, reframe_y, reframe_mode, face_detected, face_box = _focus_center_from_image(image, boxes)
+                    scene.update({"representative_frame": str((Path("frames") / frame_path.name).as_posix()),
+                                  "reframe_center_x": reframe_x, "reframe_center_y": reframe_y,
+                                  "reframe_mode": reframe_mode, "focus_mode": reframe_mode,
+                                  "face_detected": face_detected, "face_box": face_box,
+                                  "subject_detections": boxes, "subject_detector": "yunet" if boxes else "none",
+                                  "representative_integrity": {"bytes": frame_path.stat().st_size,
+                                                                "sha256": _sha256(frame_path),
+                                                                "file_id": list(_file_id(frame_path))}})
+                except SceneAnalysisFailure:
+                    raise
+                except Exception:  # noqa: BLE001 - frame evidence remains explicitly unavailable
+                    scene.update({"representative_frame": str((Path("frames") / frame_path.name).as_posix()),
+                                  "reframe_center_x": 0.5, "reframe_center_y": 0.5,
+                                  "reframe_mode": "center_fallback", "focus_mode": "center_fallback",
+                                  "face_detected": False, "face_box": None, "subject_detections": [],
+                                  "subject_detector": "none"})
+                state["processed_representatives"] = sum(1 for row in scenes if row.get("representative_frame"))
+                if progress:
+                    progress(0.74 + 0.16 * state["processed_representatives"] / max(1, len(scenes)),
+                             "scene_representatives", state["processed_representatives"], len(scenes),
+                             time.monotonic() - started)
+                if state["processed_representatives"] % 16 == 0:
+                    _write_scene_checkpoint(checkpoint_path, source=path, source_sha256=source_sha256,
+                                            config_fingerprint=config_fingerprint, started=started,
+                                            stage="scene_representatives", records=state["records"], scenes=scenes,
+                                            processed_representatives=state["processed_representatives"],
+                                            total_representatives=len(scenes), detector_calls=detector_calls)
+    # Online representatives were decoded during the feature pass.  Decorate
+    # those files here so a resumed checkpoint never invokes a second FFmpeg
+    # decode merely to run the face/reframe evidence stage.
+    for scene in scenes:
+        relative = str(scene.get("representative_frame") or "")
+        frame_path = frame_dir / Path(relative).name if relative else None
+        if not frame_path or not frame_path.is_file() or "subject_detections" in scene:
+            continue
+        try:
+            import cv2
+            image = cv2.imread(str(frame_path), cv2.IMREAD_COLOR)
+            detector_started = time.monotonic()
+            boxes = _detect_face_boxes(image)
+            detector_elapsed = time.monotonic() - detector_started
+            if detector_elapsed > config.CINEMATIC_ANALYSIS_DETECTOR_TIMEOUT_SECONDS:
+                raise SceneAnalysisFailure(
+                    "Face detector exceeded its configured time limit.",
+                    {"stage": "face_detection", "reason": "detector_timeout",
+                     "detector_elapsed_seconds": round(detector_elapsed, 3)})
+            detector_calls += 1
+            reframe_x, reframe_y, reframe_mode, face_detected, face_box = _focus_center_from_image(image, boxes)
+            scene.update({"reframe_center_x": reframe_x, "reframe_center_y": reframe_y,
+                          "reframe_mode": reframe_mode, "focus_mode": reframe_mode,
+                          "face_detected": face_detected, "face_box": face_box,
+                          "subject_detections": boxes, "subject_detector": "yunet" if boxes else "none",
+                          "representative_integrity": {"bytes": frame_path.stat().st_size,
+                                                        "sha256": _sha256(frame_path),
+                                                        "file_id": list(_file_id(frame_path))}})
+        except SceneAnalysisFailure:
+            raise
+        except Exception:
+            scene.update({"reframe_center_x": 0.5, "reframe_center_y": 0.5,
+                          "reframe_mode": "center_fallback", "focus_mode": "center_fallback",
+                          "face_detected": False, "face_box": None, "subject_detections": [],
+                          "subject_detector": "none"})
+        state["processed_representatives"] = sum(1 for row in scenes if row.get("representative_frame"))
+    return scenes, detector_calls
+
+
+def _frame_features(path: Path, out_dir: Path, cancel=None, progress=None, source_sha256: str = "") -> list[dict]:
+    info = validate_video(path)
+    duration = info["duration"]
+    source_sha256 = source_sha256 or _sha256(path)
+    started = time.monotonic()
+    config_fingerprint = _scene_analysis_config_fingerprint()
+    checkpoint_path = out_dir / SCENE_ANALYSIS_CHECKPOINT_FILE
+    checkpoint, checkpoint_status = _load_scene_checkpoint(checkpoint_path, source_sha256, config_fingerprint)
+    state = {"records": [], "processed_representatives": 0}
+    state["frame_dir"] = out_dir / "frames"
+    Path(state["frame_dir"]).mkdir(parents=True, exist_ok=True)
+    state["checkpoint_callback"] = lambda rows: _write_scene_checkpoint(
+        checkpoint_path, source=path, source_sha256=source_sha256,
+        config_fingerprint=config_fingerprint, started=started, stage="scene_features",
+        records=rows, scenes=[], processed_representatives=0, total_representatives=0,
+        detector_calls=0)
+    detector_calls = 0
+    representatives_started = None
+    try:
+        checkpoint_has_representatives = bool((checkpoint or {}).get("representative_frames"))
+        can_reuse_feature_pass = (checkpoint and checkpoint.get("frame_features") and
+                                  checkpoint.get("stage") in {"scene_features", "scene_boundaries", "scene_representatives", "complete"} and
+                                  (checkpoint.get("stage") == "complete" or checkpoint_has_representatives))
+        if can_reuse_feature_pass:
+            records = list(checkpoint.get("frame_features") or [])
+            state["records"] = records
+        else:
+            records = _read_scene_features(path, duration, cancel, progress, started, state)
+        scenes = list(checkpoint.get("scenes") or []) if checkpoint and checkpoint.get("scenes") else []
+        if not scenes or not checkpoint or checkpoint.get("stage") == "scene_features":
+            scenes, _ = _aggregate_scene_records(records, duration)
+        online = list(state.get("online_representatives") or [])
+        if online:
+            for scene, candidate in zip(scenes, online):
+                candidate_path = out_dir / str(candidate.get("path") or "")
+                if candidate_path.is_file():
+                    scene["representative_frame"] = str(candidate["path"])
+                    scene["representative_source_timestamp"] = candidate.get("timestamp")
+                    scene["representative_integrity"] = {"bytes": candidate_path.stat().st_size,
+                                                          "sha256": _sha256(candidate_path),
+                                                          "file_id": list(_file_id(candidate_path))}
+        detector_calls = int(((checkpoint or {}).get("detector_evidence") or {}).get("calls") or 0)
+        _write_scene_checkpoint(checkpoint_path, source=path, source_sha256=source_sha256,
+                                config_fingerprint=config_fingerprint, started=started,
+                                stage="scene_boundaries", records=records, scenes=scenes,
+                                processed_representatives=sum(1 for row in scenes if row.get("representative_frame")),
+                                total_representatives=len(scenes), detector_calls=detector_calls)
+        representatives_started = time.monotonic()
+        scenes, detector_calls = _extract_scene_representatives(
+            path, out_dir / "frames", scenes, duration, cancel, progress, started, state,
+            detector_calls, source_sha256, config_fingerprint, checkpoint_path)
+        _write_scene_checkpoint(checkpoint_path, source=path, source_sha256=source_sha256,
+                                config_fingerprint=config_fingerprint, started=started,
+                                stage="complete", records=records, scenes=scenes,
+                                processed_representatives=sum(1 for row in scenes if row.get("representative_frame")),
+                                total_representatives=len(scenes), detector_calls=detector_calls,
+                                status="COMPLETE")
+        _json_write(out_dir / "analysis-profile.json", {
+            "version": "peakcut-analysis-profile-2", "source_sha256": source_sha256,
+            "analysis_version": SCENE_ANALYSIS_VERSION,
+            "stages": {"scene_features": round((representatives_started or time.monotonic()) - started, 3),
+                        "scene_representatives": round(time.monotonic() - (representatives_started or time.monotonic()), 3)},
+            "frame_count": len(records), "scene_count": len(scenes), "detector_calls": detector_calls,
+            "ffmpeg_subprocesses": 1 + int(state.get("representative_ffmpeg_subprocesses") or 0),
+            "representative_extraction": "online_feature_pass" if not state.get("representative_ffmpeg_subprocesses") else "single_batched_ffmpeg_select",
+            "duplicate_detector_calls": 0,
+            "peak_ram_bytes": None, "cpu_gpu_utilization": "NOT_RECORDED",
+            "hardware_decode": "CPU_FALLBACK_CONFIRMED",
+            "cache_status": "CHECKPOINT_REUSED" if checkpoint else "COLD_START",
+        })
+        return scenes
+    except SceneAnalysisFailure as exc:
+        diagnostics = dict(exc.diagnostics or {})
+        stage = str(diagnostics.get("stage") or "scene_analysis")
+        records = list(state.get("records") or [])
+        scenes = locals().get("scenes") if isinstance(locals().get("scenes"), list) else []
+        try:
+            _write_scene_checkpoint(checkpoint_path, source=path, source_sha256=source_sha256,
+                                    config_fingerprint=config_fingerprint, started=started,
+                                    stage=stage, records=records, scenes=scenes,
+                                    processed_representatives=sum(1 for row in scenes if row.get("representative_frame")),
+                                    total_representatives=len(scenes), detector_calls=detector_calls)
+            _json_write(out_dir / "analysis-profile.json", {
+                "version": "peakcut-analysis-profile-2", "source_sha256": source_sha256,
+                "analysis_version": SCENE_ANALYSIS_VERSION, "status": "INCOMPLETE", "failed_stage": stage,
+                "frame_count": len(records), "scene_count": len(scenes), "detector_calls": detector_calls,
+                "ffmpeg_subprocesses": 1 + (1 if representatives_started else 0),
+                "duplicate_detector_calls": 0, "cache_status": "CHECKPOINT_WRITTEN"})
+            diagnostics.update(_scene_recovery_report(out_dir / SCENE_ANALYSIS_RECOVERY_FILE,
+                                                      source_sha256=source_sha256, stage=stage,
+                                                      reason=str(diagnostics.get("reason") or str(exc)),
+                                                      records=records, scenes=scenes,
+                                                      total=(int(math.ceil(duration * SCENE_ANALYSIS_FPS)) if stage == "scene_features" else len(scenes)), started=started,
+                                                      checkpoint_status="WRITTEN", last_activity=None))
+            exc.diagnostics = diagnostics
+        finally:
+            raise
+    except Exception as exc:
+        records = list(state.get("records") or [])
+        scenes = locals().get("scenes") if isinstance(locals().get("scenes"), list) else []
+        diagnostics = {"stage": "scene_analysis", "reason": "unexpected_error", "error_type": type(exc).__name__}
+        _write_scene_checkpoint(checkpoint_path, source=path, source_sha256=source_sha256,
+                                config_fingerprint=config_fingerprint, started=started, stage="scene_analysis",
+                                records=records, scenes=scenes,
+                                processed_representatives=sum(1 for row in scenes if row.get("representative_frame")),
+                                total_representatives=len(scenes), detector_calls=detector_calls)
+        _json_write(out_dir / "analysis-profile.json", {
+            "version": "peakcut-analysis-profile-2", "source_sha256": source_sha256,
+            "analysis_version": SCENE_ANALYSIS_VERSION, "status": "INCOMPLETE", "failed_stage": "scene_analysis",
+            "frame_count": len(records), "scene_count": len(scenes), "detector_calls": detector_calls,
+            "ffmpeg_subprocesses": 1 + (1 if representatives_started else 0),
+            "duplicate_detector_calls": 0, "cache_status": "CHECKPOINT_WRITTEN"})
+        diagnostics.update(_scene_recovery_report(out_dir / SCENE_ANALYSIS_RECOVERY_FILE,
+                                                  source_sha256=source_sha256, stage="scene_analysis",
+                                                  reason=str(exc), records=records, scenes=scenes,
+                                                  total=(int(math.ceil(duration * SCENE_ANALYSIS_FPS)) if diagnostics.get("stage") == "scene_features" else len(scenes)), started=started,
+                                                  checkpoint_status="WRITTEN"))
+        raise SceneAnalysisFailure(str(exc), diagnostics) from exc
 
 
 def _visual_signature(path: Path) -> np.ndarray | None:
@@ -1973,11 +2436,47 @@ def _assign_visual_groups(scenes: list[dict], output_dir: Path) -> list[dict]:
     return scenes
 
 
-def analyze_scenes(path: Path, output_dir: Path, cancel=None, progress=None) -> list[dict]:
-    scenes = _frame_features(path, output_dir, cancel=cancel, progress=progress)
+def analyze_scenes(path: Path, output_dir: Path, cancel=None, progress=None, source_sha256: str = "") -> list[dict]:
+    scenes = _frame_features(path, output_dir, cancel=cancel, progress=progress, source_sha256=source_sha256)
     scenes = _assign_visual_groups(scenes, output_dir)
-    _json_write(output_dir / "scene-analysis.json", {"version": "cinematic-scenes-1", "source": path.name, "scenes": scenes})
+    source_sha256 = source_sha256 or _sha256(path)
+    payload = {"version": SCENE_ANALYSIS_VERSION, "source": path.name, "source_sha256": source_sha256,
+               "configuration_fingerprint": _scene_analysis_config_fingerprint(),
+               "completed_stages": ["scene_features", "scene_boundaries", "scene_representatives", "visual_groups"],
+               "scene_count": len(scenes), "scenes": scenes}
+    _json_write(output_dir / "scene-analysis.json", payload)
+    _json_write(output_dir / SCENE_ANALYSIS_RECOVERY_FILE,
+                {"version": "scene-analysis-recovery-1", "status": "COMPLETE", "source_sha256": source_sha256,
+                 "stage": "complete", "scene_count": len(scenes), "resume_possible": False,
+                 "paid_ai_calls": 0})
     return scenes
+
+
+def _cached_scene_analysis_is_current(payload: dict, job: dict, root: Path | None = None) -> bool:
+    """Accept only a complete, same-source V2 analysis with intact frames."""
+    if not isinstance(payload, dict):
+        return False
+    source_sha = str(job.get("source_sha256") or "")
+    # Older unit fixtures and already-persisted local-only edits may not carry
+    # a source hash.  They are accepted only when the caller explicitly marks
+    # the analysis as a saved cache; production jobs with a fingerprint always
+    # require the V2 provenance below.
+    legacy_reuse = (not source_sha and bool(job.get("reuse_cached_scene_analysis")) and
+                    payload.get("version") in {None, "", "cinematic-scenes-1", "cinematic-scenes-6c"})
+    if not legacy_reuse and payload.get("version") != SCENE_ANALYSIS_VERSION:
+        return False
+    if source_sha and str(payload.get("source_sha256") or "") != source_sha:
+        return False
+    if not legacy_reuse and str(payload.get("configuration_fingerprint") or "") != _scene_analysis_config_fingerprint():
+        return False
+    if not legacy_reuse and set(payload.get("completed_stages") or []) < {"scene_features", "scene_boundaries", "scene_representatives", "visual_groups"}:
+        return False
+    scenes = payload.get("scenes")
+    if not isinstance(scenes, list) or not scenes:
+        return False
+    root = root or Path(str(job.get("dir") or ""))
+    return all(not row.get("representative_frame") or row.get("excluded") or
+               (root / str(row["representative_frame"])).is_file() for row in scenes)
 
 
 def _speech_job_context(job: dict, source: Path | None = None, options: dict | None = None,
@@ -10705,7 +11204,8 @@ def _stop_ffmpeg_process(proc: subprocess.Popen, timeout: float = 5.0) -> None:
 
 
 def _ffmpeg_cancel(cmd: list[str], cancel=None, progress=None, stage: str = "FFmpeg",
-                   expected_duration: float | None = None, watchdog_seconds: float | None = None):
+                   expected_duration: float | None = None, watchdog_seconds: float | None = None,
+                   timeout_seconds: float | None = None):
     """Run FFmpeg while draining both pipes and observing real activity.
 
     FFmpeg's progress protocol is enabled only for callers that provide a
@@ -10784,6 +11284,10 @@ def _ffmpeg_cancel(cmd: list[str], cancel=None, progress=None, stage: str = "FFm
             if cancel and cancel():
                 _stop_ffmpeg_process(proc)
                 raise Cancelled()
+            if timeout_seconds is not None and time.monotonic() - started > float(timeout_seconds):
+                _stop_ffmpeg_process(proc)
+                raise FFmpegSubprocessTimeout(
+                    f"FFmpeg subprocess exceeded {float(timeout_seconds):.1f}s during {stage}.")
             if time.monotonic() - last_activity[0] > watchdog:
                 _stop_ffmpeg_process(proc)
                 raise FFmpegWatchdogTimeout(
@@ -14584,6 +15088,17 @@ def public_job(job: dict) -> dict:
     plan = {} if job.get("status") in {"queued", "running"} else _json_read(_job_file(job, "edit-plan.json"), {})
     gate = _json_read(_job_file(job, "quality-gate.json"), {})
     error_data = _json_read(_job_file(job, "error.json"), {})
+    scene_recovery = _json_read(_job_file(job, SCENE_ANALYSIS_RECOVERY_FILE), {})
+    scene_checkpoint = _json_read(_job_file(job, SCENE_ANALYSIS_CHECKPOINT_FILE), {})
+    if isinstance(scene_recovery, dict) and scene_recovery:
+        out["scene_analysis_recovery"] = scene_recovery
+    if isinstance(scene_checkpoint, dict) and scene_checkpoint:
+        out["scene_analysis_checkpoint"] = {
+            "status": scene_checkpoint.get("status"), "stage": scene_checkpoint.get("stage"),
+            "processed_representatives": scene_checkpoint.get("processed_representatives", 0),
+            "total_representatives": scene_checkpoint.get("total_representatives", 0),
+            "source_sha256": scene_checkpoint.get("source_fingerprint", {}).get("sha256"),
+        }
     if not gate and isinstance(error_data, dict):
         gate = error_data.get("quality_gate") or {}
     if isinstance(gate.get("editorial_quality"), dict):
@@ -14668,6 +15183,8 @@ def public_job(job: dict) -> dict:
                                ("director-input-package.json", "director_input_package"), ("cache-reuse.json", "cache_reuse"),
                                ("planning-recovery.json", "planning_recovery"),
                               ("analysis-profile.json", "analysis_profile"),
+                              (SCENE_ANALYSIS_CHECKPOINT_FILE, "scene_analysis_checkpoint"),
+                              (SCENE_ANALYSIS_RECOVERY_FILE, "scene_analysis_recovery"),
                               ("recovery-plan.json", "recovery_plan"),
                               ("stage6e-narrative-candidates.json", "narrative_candidates"),
                               ("semantic-timeline-report.json", "semantic_timeline_report"),
@@ -15004,6 +15521,30 @@ def rebuild(uid: str, jid: str) -> dict:
         raise ValueError("This cinematic edit is still running.")
     if not Path(str(job.get("source_path") or "")).is_file():
         raise ValueError("The saved source video is no longer available; upload it again to rebuild the edit.")
+    scene_payload = _json_read(_job_file(job, "scene-analysis.json"), {})
+    checkpoint, checkpoint_reason = _load_scene_checkpoint(
+        _job_file(job, SCENE_ANALYSIS_CHECKPOINT_FILE), str(job.get("source_sha256") or ""),
+        _scene_analysis_config_fingerprint())
+    scene_rows = scene_payload.get("scenes") if isinstance(scene_payload, dict) else None
+    # A historical job may have a legacy complete scene list and can still be
+    # replayed by the existing local planner.  Only a missing scene list (the
+    # persisted Rush Hour failure) enters the scene-only recovery path.
+    if not isinstance(scene_rows, list) or not scene_rows:
+        snapshot = _preserve_recovery_snapshot(job)
+        _enqueue_saved_edit(job, "Waiting to resume scene analysis", repeat=False,
+                            # Keep the public rebuild contract for older UI and
+                            # API clients; scene_analysis_only takes precedence
+                            # in _run_job and prevents plan/AI work here.
+                            rebuild_plan=True, scene_analysis_only=True,
+                            recovery_local_only=True,
+                            recovery_snapshot=snapshot)
+        _json_write(_job_file(job, "recovery-plan.json"), {
+            "version": "cinematic-scene-analysis-recovery-1", "status": "QUEUED_SCENE_ANALYSIS",
+            "paid_operations_allowed": False, "new_paid_ai_call_made": False,
+            "source_sha256": job.get("source_sha256"), "checkpoint": SCENE_ANALYSIS_CHECKPOINT_FILE,
+            "checkpoint_validation": checkpoint_reason, "failed_diagnostics_preserved_at": snapshot,
+            "next_action": "После завершения локального анализа явно продолжить batch через кнопку возобновления."})
+        return public_job(job)
     required = ("scene-analysis.json", "event-analysis.json", "music-analysis.json")
     missing = [name for name in required if not _job_file(job, name).is_file()]
     if missing:
@@ -15234,14 +15775,16 @@ def _source_analysis_cache_job(job: dict) -> dict | None:
         if str(candidate.get("status") or "").lower() in {"queued", "running", "live"}:
             continue
         candidate_dir = Path(str(candidate.get("dir") or ""))
-        if not (candidate_dir / "scene-analysis.json").is_file() or not (candidate_dir / "event-analysis.json").is_file():
+        candidate_scene = _json_read(candidate_dir / "scene-analysis.json", {})
+        if not _cached_scene_analysis_is_current(candidate_scene, candidate, candidate_dir):
             continue
+        event_available = (candidate_dir / "event-analysis.json").is_file()
         same = bool(source_sha and str(candidate.get("source_sha256") or "") == source_sha)
         if not same:
             other = Path(str(candidate.get("source_path") or ""))
             same = source_path.is_file() and other.is_file() and _same_file(source_path, other)
         if same:
-            complete_speech = _compatible_source_speech_index(candidate_dir, source_sha) is not None
+            complete_speech = event_available and _compatible_source_speech_index(candidate_dir, source_sha) is not None
             # Prefer a complete source-wide canonical index over a newer job
             # that only has partial/in-progress speech evidence.  If no full
             # index exists, ordinary scene/event reuse remains available and
@@ -15365,8 +15908,8 @@ def _seed_source_analysis_cache(job: dict) -> dict | None:
     source_dir = Path(str(source_job.get("dir") or ""))
     copied = []
     artifact_refs = []
-    for name in ("scene-analysis.json", "event-analysis.json", "music-analysis.json",
-                 "dialogue-search.json", "analysis-provenance.json"):
+    for name in ("scene-analysis.json", "scene-analysis-checkpoint.json", "scene-analysis-recovery.json",
+                 "event-analysis.json", "music-analysis.json", "dialogue-search.json", "analysis-provenance.json"):
         source = source_dir / name
         if source.is_file():
             _link_source_bound(source, _job_file(job, name))
@@ -19614,16 +20157,45 @@ def _run_job(job: dict):
         base = 0.24 if phase.startswith("scene") else 0.32 if phase.startswith("event") else 0.34
         span = 0.08 if phase.startswith("scene") else 0.04
         value = max(0.0, min(1.0, float(fraction or 0)))
+        measured_elapsed = max(0.0, float(time.monotonic() - analysis_started))
+        processed = max(0, int(current or 0))
+        total_value = max(0, int(total or 0))
+        speed = processed / measured_elapsed if measured_elapsed >= 5.0 and processed else None
+        eta = ((total_value - processed) / speed if speed and total_value >= processed else None)
+        checkpoint = _json_read(_job_file(job, SCENE_ANALYSIS_CHECKPOINT_FILE), {})
         _update(job, stage=labels.get(phase, "Analyzing source"),
                 progress=round(base + span * value, 4),
-                analysis_progress={"phase": phase, "current": int(current or 0), "total": int(total or 0),
-                                  "elapsed_seconds": round(float(time.monotonic() - analysis_started), 3),
-                                  "time_limit_seconds": float(config.CINEMATIC_ANALYSIS_TIMEOUT_SECONDS)})
+                analysis_progress={"phase": phase, "current": processed, "total": total_value,
+                                  "elapsed_seconds": round(measured_elapsed, 3),
+                                  "speed_per_second": round(speed, 4) if speed else None,
+                                  "eta_seconds": round(eta, 3) if eta is not None and measured_elapsed >= 5.0 else None,
+                                  "last_activity_at": _now(),
+                                  "checkpoint_status": str(checkpoint.get("status") or "NOT_WRITTEN"),
+                                  "time_limit_seconds": float(config.CINEMATIC_ANALYSIS_TIMEOUT_SECONDS),
+                                  "stall_timeout_seconds": float(config.CINEMATIC_ANALYSIS_STALL_TIMEOUT_SECONDS)})
 
     try:
         if cancelled():
             raise Cancelled()
         source_info = validate_video(source)
+        if job.pop("scene_analysis_only", False):
+            _update(job, status="running", stage="Resuming source scene analysis", progress=0.20,
+                    recovery_ready=False, effective_options=dict(options))
+            scenes = analyze_scenes(source, Path(job["dir"]), cancel=cancelled, progress=analysis_progress,
+                                    source_sha256=str(job.get("source_sha256") or ""))
+            summary = {"version": "scene-analysis-recovery-1", "status": "READY_FOR_CONTINUATION",
+                       "source_sha256": str(job.get("source_sha256") or ""), "scene_count": len(scenes),
+                       "checkpoint": SCENE_ANALYSIS_CHECKPOINT_FILE, "analysis_version": SCENE_ANALYSIS_VERSION,
+                       "paid_ai_calls": 0, "new_paid_ai_call_made": False, "resume_possible": True,
+                       "next_action": "Explicitly resume the saved batch after reviewing the completed source analysis."}
+            _json_write(_job_file(job, SCENE_ANALYSIS_RECOVERY_FILE), summary)
+            message = "Source scene analysis completed. The saved batch is ready to continue; no paid AI request was made."
+            _json_write(_job_file(job, "error.json"), {"kind": "scene_analysis_ready", "error": message,
+                                                         "scene_analysis": summary, "new_paid_ai_calls": 0})
+            _update(job, status="error", stage="Scene analysis ready — continue batch", progress=0.36,
+                    error=message, recovery_ready=True, scene_analysis_complete=True,
+                    recovery_required=False, finished_at=_now(), repeat=False)
+            return
         if _is_active_speaker_vertical_story(options):
             # The strict Story analysis is local and source-bound.  Its cache
             # lives beside the job artifacts and never changes paid AI files.
@@ -19901,14 +20473,13 @@ def _run_job(job: dict):
                     selected_music={k: v for k, v in (music or selected or {}).items() if k != "analysis"})
             cached_scene_data = _json_read(_job_file(job, "scene-analysis.json"), {})
             cached_scenes = cached_scene_data.get("scenes") if isinstance(cached_scene_data, dict) else None
-            cached_frames_ok = isinstance(cached_scenes, list) and bool(cached_scenes) and all(
-                not scene.get("representative_frame") or (_job_file(job, str(scene["representative_frame"])).is_file()) or bool(scene.get("excluded"))
-                for scene in cached_scenes)
+            cached_frames_ok = _cached_scene_analysis_is_current(cached_scene_data, job, Path(job["dir"]))
             if cached_frames_ok:
                 scenes = cached_scenes
                 _update(job, stage="Reusing cached bounded scene analysis", progress=0.28)
             else:
-                scenes = analyze_scenes(source, Path(job["dir"]), cancel=cancelled, progress=analysis_progress)
+                scenes = analyze_scenes(source, Path(job["dir"]), cancel=cancelled, progress=analysis_progress,
+                                        source_sha256=str(job.get("source_sha256") or ""))
             dialogue = _read_existing_dialogue(job)
             dialogue = _preplan_dialogue_context(source, scenes, options, job, dialogue, cancel=cancelled)
             if options.get("edit_mode") == "cinematic_story":
@@ -19969,7 +20540,14 @@ def _run_job(job: dict):
                                                                   "blocks": semantic_blocks,
                                                                   "dialogue_units": [unit for block in semantic_blocks
                                                                                      for unit in (block.get("dialogue_units") or [])]})
-            _json_write(_job_file(job, "scene-analysis.json"), {"version": "cinematic-scenes-6c", "source": source.name, "scenes": scenes})
+            current_scene_payload = _json_read(_job_file(job, "scene-analysis.json"), {})
+            _json_write(_job_file(job, "scene-analysis.json"), {
+                **(current_scene_payload if isinstance(current_scene_payload, dict) else {}),
+                "version": SCENE_ANALYSIS_VERSION, "source": source.name,
+                "source_sha256": str(job.get("source_sha256") or current_scene_payload.get("source_sha256") or ""),
+                "configuration_fingerprint": _scene_analysis_config_fingerprint(),
+                "completed_stages": ["scene_features", "scene_boundaries", "scene_representatives", "visual_groups"],
+                "scene_count": len(scenes), "scenes": scenes})
             if options.get("semantic_director_v3"):
                 base_notes = job.get("cached_director_notes") if isinstance(job.get("cached_director_notes"), dict) else {}
                 if _is_narrative_character_edit(options):
@@ -20344,6 +20922,19 @@ def _run_job(job: dict):
         _json_write(_job_file(job, "error.json"), error_payload)
         _update(job, status="error", stage="Search limit reached" if search_limited else "Insufficient suitable footage", progress=0.95, error=message,
                 repeat=False, finished_at=_now())
+        _storage_cleanup(job, "error")
+    except SceneAnalysisFailure as e:
+        if render_candidate:
+            render_candidate.unlink(missing_ok=True)
+        diagnostics = dict(e.diagnostics or {})
+        message = str(e)[:500]
+        payload = {"kind": "scene_analysis_failure", "error": message,
+                   "scene_analysis": diagnostics, "new_paid_ai_calls": 0,
+                   "resume_possible": bool(diagnostics.get("resume_possible"))}
+        _json_write(_job_file(job, "error.json"), payload)
+        _update(job, status="error", stage=f"Scene analysis stopped: {diagnostics.get('stage', 'unknown')}",
+                error=message, repeat=False, recovery_required=True, recovery_ready=bool(diagnostics.get("resume_possible")),
+                finished_at=_now())
         _storage_cleanup(job, "error")
     except MusicRequired as e:
         if render_candidate:

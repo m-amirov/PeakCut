@@ -77,6 +77,7 @@ def main() -> int:
                 ("cinematic Stage 6D: persisted capacity fixture regression", ["tests/test_cinematic_stage6d_r42.py"]),
                 ("cinematic Stage 6D: bounded search, stress and cancellation", ["tests/test_cinematic_stage6d_limits.py"]),
                 ("cinematic jobs: cancellation and restart recovery", ["tests/test_cinematic_job_recovery.py"]),
+                ("scene analysis performance, checkpoints and saved-job recovery", ["tests/test_scene_analysis_performance_recovery.py"]),
                 ("cinematic Stage 6E.0/6E.3: speech states, provenance and narrative Director", ["tests/test_cinematic_stage6e.py"]),
                 ("cinematic Stage 6F: finishing, crop policy, metadata and AAC peak", ["tests/test_cinematic_stage6f.py"]),
                 ("reference visual editing: profiles, reserve, accents and frame clock", ["tests/test_visual_editing.py"]),

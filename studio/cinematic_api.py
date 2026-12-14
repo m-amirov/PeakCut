@@ -229,6 +229,20 @@ def cinematic_rebuild(jid: str):
         raise HTTPException(409, str(e))
 
 
+@router.post("/api/cinematic/jobs/{jid}/resume-batch")
+def cinematic_resume_batch(jid: str):
+    try:
+        job = cinematic_or_404(jid)
+        options = job.get("effective_options") or job.get("options") or {}
+        if options.get("product_profile") != cinematic.STORY_PRODUCT_PROFILE:
+            raise ValueError("This is a historical edit. Import its source to create a new Cinematic Story.")
+        return cinematic.resume_batch(ctx.uid(), jid)
+    except FileNotFoundError as e:
+        raise HTTPException(404, str(e))
+    except ValueError as e:
+        raise HTTPException(409, str(e))
+
+
 @router.patch("/api/cinematic/jobs/{jid}/budget")
 def cinematic_budget_update(jid: str, body: dict = Body(default={} )):
     try:

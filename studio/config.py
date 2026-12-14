@@ -177,6 +177,16 @@ LIVE_AI_TIMEOUT = float(env("PEAKCUT_LIVE_AI_TIMEOUT", "45"))
 # exact-duration fixture; deployments can tighten or raise them explicitly.
 CINEMATIC_SOLVER_TIMEOUT_SECONDS = max(1.0, float(env("PEAKCUT_CINEMATIC_SOLVER_TIMEOUT_SECONDS", "120")))
 CINEMATIC_ANALYSIS_TIMEOUT_SECONDS = max(60.0, float(env("PEAKCUT_CINEMATIC_ANALYSIS_TIMEOUT_SECONDS", "3600")))
+# Scene analysis has separate budgets for the whole operation, a quiet pipe,
+# and one FFmpeg/detector operation.  The historical 3600 second ceiling stays
+# the compatibility default; these guards make a slow decoder observable
+# without treating normal long-running work as a stall.
+CINEMATIC_ANALYSIS_STALL_TIMEOUT_SECONDS = max(
+    30.0, float(env("PEAKCUT_CINEMATIC_ANALYSIS_STALL_TIMEOUT_SECONDS", "180")))
+CINEMATIC_ANALYSIS_SUBPROCESS_TIMEOUT_SECONDS = max(
+    30.0, float(env("PEAKCUT_CINEMATIC_ANALYSIS_SUBPROCESS_TIMEOUT_SECONDS", "1800")))
+CINEMATIC_ANALYSIS_DETECTOR_TIMEOUT_SECONDS = max(
+    5.0, float(env("PEAKCUT_CINEMATIC_ANALYSIS_DETECTOR_TIMEOUT_SECONDS", "60")))
 CINEMATIC_SOLVER_MAX_STATES = max(128, int(env("PEAKCUT_CINEMATIC_SOLVER_MAX_STATES", "8192")))
 CINEMATIC_SOLVER_MAX_COMBINATIONS = max(1000, int(env("PEAKCUT_CINEMATIC_SOLVER_MAX_COMBINATIONS", "1000000")))
 CINEMATIC_SOLVER_MAX_MEMORY_BYTES = max(

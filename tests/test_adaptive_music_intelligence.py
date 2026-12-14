@@ -159,6 +159,18 @@ class AdaptiveMusicIntelligenceTest(unittest.TestCase):
             output_hashes.append(row["sha256"])
         self.assertEqual(len(set(output_hashes)), 3)
 
+    def test_rebind_measures_real_marker_error_and_does_not_move_source(self):
+        plan={"total_duration":40., "segments":[{"source_id":"s","source_in":1.,"source_out":3.,
+              "timeline_in":10.,"timeline_out":12.,"transition":{"duration":0.}}]}
+        opts={"music_source":"library","music_sync_mode":"manual","music_start_offset":0.,
+              "beat_sync":True,"audio_mode":"dialogue_music"}
+        analysis={"duration":60.,"rhythm_confidence":.8,"beat_timestamps":[11.]}
+        updated=cinematic._rebind_music_plan(plan,opts,analysis)
+        self.assertEqual(updated["segments"][0]["sync_error_frames"],-30.)
+        self.assertEqual(updated["segments"][0]["source_in"],1.)
+        self.assertEqual(updated["segments"][0]["timeline_in"],10.)
+        self.assertNotIn("sync_error_frames",plan["segments"][0])
+
     def test_saved_plan_music_replacement_is_local_only(self):
         rows = cinematic._library()
         first, second = rows[:2]

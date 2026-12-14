@@ -27,7 +27,7 @@ import soundfile as sf
 
 from . import subject_framing_v2
 from . import editorial_direction_v21, editorial_direction_v22
-from . import ai_budget, audience_discovery, config, ctx, load, media, story_ranking, editing_profile, signature_captions, visual_editing, visual_finishing, music_payoff
+from . import ai_budget, audience_discovery, config, ctx, load, media, story_ranking, editing_profile, signature_captions, visual_editing, visual_finishing, music_payoff, adaptive_music
 from . import (narrative_pacing, signature_captions_v2, signature_captions_v21,
                signature_captions_v3, signature_captions_v4, publishing_intelligence,
                viral_scene_intelligence, whole_story_intelligence, story_arc_integration,
@@ -38,7 +38,7 @@ from . import (cinematic_contract, cinematic_stage6c, cinematic_stage6d, cinemat
 
 
 ANALYZER_VERSION = "cinematic-audio-2-adaptive-music-v1"
-ADAPTIVE_MUSIC_VERSION = "adaptive-music-intelligence-v1"
+ADAPTIVE_MUSIC_VERSION = adaptive_music.VERSION
 PLANNER_VERSION = "cinematic-planner-6d"
 SEMANTIC_VERSION = cinematic_stage6d.SEMANTIC_VERSION
 TIMELINE_VERSION = "cinematic-timeline-1"
@@ -4850,28 +4850,20 @@ def music_path(tid: str) -> Path:
     return _track_path(_library_track(tid))
 
 
-def _align_music_climax_offset(analysis: dict | None, options: dict, duration: float) -> dict:
-    """Align a measured track climax with the montage climax without retiming audio."""
+def _align_music_climax_offset(analysis: dict | None, options: dict, duration: float, *, plan=None) -> dict:
+    """Align the music window, never retime the source edit."""
     if options.get("product_profile") != STORY_PRODUCT_PROFILE:
         return {"status": "NOT_APPLIED", "reason": "legacy_non_story_plan"}
     if not analysis or str(options.get("music_sync_mode") or "auto") != "auto":
         return {"status": "NOT_APPLIED", "reason": "manual_music_sync"}
-    climax = ((analysis.get("structure") or {}).get("climax") or {}).get("peak_time")
-    try:
-        climax = float(climax)
-        track_duration = float(analysis.get("duration") or 0)
-        duration = float(duration)
-    except (TypeError, ValueError):
-        return {"status": "NOT_AVAILABLE", "reason": "climax_measurement_missing"}
-    if not math.isfinite(climax) or track_duration <= 0 or duration <= 0:
-        return {"status": "NOT_AVAILABLE", "reason": "climax_measurement_invalid"}
-    target_time = duration * 0.70
-    maximum_offset = max(0.0, track_duration - duration - DURATION_TOLERANCE)
-    offset = max(0.0, min(maximum_offset, climax - target_time))
-    options["music_start_offset"] = round(offset, 3)
-    return {"status": "MEASURED_HEURISTIC", "track_climax_time": round(climax, 3),
-            "target_montage_time": round(target_time, 3), "music_start_offset": round(offset, 3),
-            "method": "energy_structure_climax_to_montage_70_percent", "speed": 1.0, "pitch_shift": 0.0}
+    delay = ((plan or {}).get("retained_dialogue_timeline") or {}).get("music_start_after_intro") if (
+        options.get("audio_mode") == "dialogue_intro_music") else 0.
+    # Preserve the full-window duration contract used by the existing renderer.
+    result = adaptive_music.alignment(analysis, duration, plan=plan, delay=delay,
+                                      tolerance=DURATION_TOLERANCE, require_full_window=True)
+    if result.get("status") == "MEASURED_HEURISTIC":
+        options["music_start_offset"] = result["music_start_offset"]
+    return result
 
 
 def _music_selection_target(options: dict) -> tuple[set[str], float, str]:
@@ -10140,6 +10132,11 @@ def _make_plan_with_dialogue_boundaries(source: Path, source_info: dict, scenes:
                              search_limits=recovery_limits if recovery_phase else initial_limits, job=job)
             caption_result = prepare_captions(job, source, plan, options, existing_words=existing_words,
                                               cancel=planner_cancel)
+            # Story First owns the finished dialogue clock. Fit music to it
+            # after planning, never move the selected source or caption timing.
+            if (music_analysis and options.get("story_arc_mode") == "story_first"
+                    and options.get("product_profile") == STORY_PRODUCT_PROFILE):
+                plan = _rebind_music_plan(plan, options, music_analysis)
         except (cinematic_stage6d.SearchCancelled, Cancelled) as exc:
             if user_cancelled():
                 raise Cancelled()
@@ -14814,6 +14811,9 @@ def rerender(uid: str, jid: str, changes: dict | None = None) -> dict:
                 selected = _snapshot_music(Path(job["dir"]), new_music)
                 analysis = new_music.get("analysis") or analyze_audio(Path(new_music["path"]))
                 updated_plan = _rebind_music_plan(plan, updated, analysis)
+                updated_plan.update(track_id=selected.get("track_id",""),
+                                    track_title=selected.get("title","Selected music"),
+                                    music_source=updated["music_source"])
                 selected["segment"] = updated_plan.get("music_segment")
                 _json_write(_job_file(job, "music-analysis.json"), {"track_id": new_music.get("track_id"), **analysis})
                 license_meta = new_music.get("license") or {"status": "unknown"}
@@ -18200,8 +18200,10 @@ def _rebind_music_plan(plan: dict, options: dict, analysis: dict | None) -> dict
     total = float(updated.get("total_duration") or 0.0)
     source = str(options.get("music_source") or "none")
     if analysis and source not in {"none", "original_audio"}:
-        alignment = _align_music_climax_offset(analysis, options, total)
+        alignment = _align_music_climax_offset(analysis, options, total, plan=updated)
         offset = float(options.get("music_start_offset") or 0.0)
+        delay = (adaptive_music.finite((updated.get("retained_dialogue_timeline") or {}).get(
+            "music_start_after_intro")) or 0.) if options.get("audio_mode") == "dialogue_intro_music" else 0.
         updated["music_offset"] = round(offset, 3)
         updated["music_duration"] = round(float(analysis.get("duration") or 0.0), 3)
         updated["music_segment"] = {"start": round(offset, 3), "end": round(offset + total, 3)}
@@ -18211,13 +18213,16 @@ def _rebind_music_plan(plan: dict, options: dict, analysis: dict | None) -> dict
         updated["rhythm_confidence"] = sync_profile.get("confidence", 0.0)
         for segment in updated.get("segments") or []:
             timeline_in = float(segment.get("timeline_in") or 0.0)
-            marker = _nearest_music_marker(analysis, timeline_in, offset, bool(options.get("beat_sync")))
+            marker = _nearest_music_marker(analysis, timeline_in-delay, offset, bool(options.get("beat_sync")))
+            error = adaptive_music.marker_alignment(marker, timeline_in, offset, delay)
+            if marker is None or error is None or marker > offset + total-delay:
+                marker, error = None, None
             segment["music_beat_reference"] = round(marker, 6) if marker is not None else None
             segment["sync_point"] = round(timeline_in, 3) if marker is not None else None
             transition = float((segment.get("transition") or {}).get("duration") or 0.0)
             segment["sync_point_type"] = ("crossfade_start" if marker is not None and transition else
                                            "hard_cut" if marker is not None else "natural")
-            segment["sync_error_frames"] = 0.0 if marker is not None else None
+            segment["sync_error_frames"] = error
     else:
         updated["track_id"] = ""
         updated["track_title"] = "No Music" if source == "none" else "Original Audio"
@@ -18265,7 +18270,9 @@ def _write_music_manifest(job: dict, plan: dict, options: dict, music_path: Path
         "analysis": analysis or {},
         "sync": {"mode": str((options or {}).get("music_sync_mode") or "auto"),
                  "climax_alignment": plan.get("music_climax_alignment") or {},
-                 "music_segment": plan.get("music_segment")},
+                 "music_segment": plan.get("music_segment"),
+                 "marker_evidence": "ESTIMATED_NOT_DECODED_BEAT",
+                 "selection_components": selected.get("selection_components") or {}},
         "transform": {"speed": 1.0, "pitch_shift_semitones": 0.0,
                       "time_stretch": False,
                       "operations": ["trim", "fade", "gain", "dialogue_ducking", "mix"]},

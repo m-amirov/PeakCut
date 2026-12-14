@@ -11,11 +11,11 @@ import re
 from collections import Counter, defaultdict
 from copy import deepcopy
 
-from . import story_arc_intelligence as arc, story_arc_review, story_arc_retrieval, semantic_movie_understanding
+from . import story_arc_intelligence as arc, story_arc_review, story_arc_retrieval, semantic_movie_understanding, narrative_discovery
 
 VERSION = "movie-story-graph-v1"
 SEMANTIC_INDEX_VERSION = "movie-story-semantic-index-v2"
-HIERARCHICAL_VERSION = "movie-story-hierarchical-discovery-v1.2"
+HIERARCHICAL_VERSION = "movie-story-hierarchical-discovery-v1.3"
 INSTRUCTION = (
     "Find meaningful chronological connections between the supplied movie moments. "
     "Use only their evidence IDs. Connect setup/payoff, cause/effect, callback, contrast, "
@@ -270,7 +270,7 @@ def build_semantic_index(graph: dict, *, max_terms: int = 8, model_dir=None, enc
     return {**index, "index_digest": arc._digest(index)}
 
 
-def discover_concepts(index: dict, *, max_concepts: int = 12) -> dict:
+def discover_concepts(index: dict, *, max_concepts: int = 12, max_seed_events: int = 3) -> dict:
     """Find diverse retrieval seeds across the whole film.
 
     Shared terms and temporal distribution only choose what to investigate;
@@ -376,11 +376,19 @@ def discover_concepts(index: dict, *, max_concepts: int = 12) -> dict:
     selected, covered_events, buckets = [], set(), set()
     selected_pairs = set()
     targeted_pairs = {tuple(row["event_ids"]): row for row in candidates}
+    chains = narrative_discovery.build_chains(index, candidates, limit=min(3, max_concepts // 4)) if (
+        max_concepts >= 6 and max_seed_events >= 3) else []
+    # Preserve the pair/probe budget; complete chains compete for a bounded
+    # number of early slots instead of forcing three scenes per story.
+    for row in chains:
+        selected.append(row)
+        selected_pairs.add(tuple(row["event_ids"]))
+        covered_events.update(row["event_ids"])
     # Reserve a small nonlexical quota before the limited packet transport.
     # Otherwise identical generic terms can outrank every dense neighbor.
     nonlexical = [row for row in candidates if not row["retrieval_terms"]
                   and row.get("semantic_retrieval_score", 0.) >= .48]
-    for _ in range(min(2, max_concepts // 4)):
+    for _ in range(min(2, max_concepts // 4, max_concepts-len(selected))):
         available = [row for row in nonlexical if tuple(row["event_ids"]) not in selected_pairs]
         if not available:
             break
@@ -392,7 +400,7 @@ def discover_concepts(index: dict, *, max_concepts: int = 12) -> dict:
         covered_events.update(row["event_ids"])
     # Probes are exploration, not higher-priority semantic hypotheses.
     # Preserve the remaining concept budget for targeted retrieval.
-    for _ in range(max(1, max_concepts // 3) if max_concepts > 1 else 0):
+    for _ in range(min(max_concepts-len(selected), max(1, max_concepts // 3) if max_concepts > 1 else 0)):
         available = [row for row in probe_candidates if tuple(row["event_ids"]) not in selected_pairs]
         if not available:
             break
@@ -440,6 +448,8 @@ def discover_concepts(index: dict, *, max_concepts: int = 12) -> dict:
             "status": "CONCEPT_RETRIEVAL_AVAILABLE" if selected else "no_semantic_links",
             "covered_event_count": len(covered_events), "total_event_count": len(rows),
             "coverage_fraction": round(len(covered_events) / max(1, len(rows)), 6),
+            "narrative_discovery_version": narrative_discovery.VERSION,
+            "chain_count": sum(row.get("retrieval_origin") == "narrative_chain_v3" for row in selected),
             "semantic_proof": "NOT_PROVIDED"}
 
 
@@ -452,7 +462,7 @@ def hierarchical_discovery_packets(graph: dict, *, max_concepts: int = 12,
            (max_concepts, max_packets, max_moments, max_bytes, max_total_bytes)):
         raise ValueError("invalid_hierarchical_limits")
     index = build_semantic_index(graph, model_dir=model_dir, encode=encode)
-    concept_result = discover_concepts(index, max_concepts=max_concepts)
+    concept_result = discover_concepts(index, max_concepts=max_concepts, max_seed_events=max_moments)
     event_rows = {row["event_id"]: row for row in index["rows"]}
     neighbors = index["semantic_neighbors"]
     def semantic_for(left, right):
@@ -508,6 +518,7 @@ def hierarchical_discovery_packets(graph: dict, *, max_concepts: int = 12,
             "duration_capable": 30. <= witness_seconds <= 60.,
             "distinct_event_count": len({rows[mid]["event_id"] for mid in ids}),
             "retrieval_origin": concept.get("retrieval_origin"),
+            "narrative_lens": concept.get("narrative_lens"),
             "semantic_status": "UNCONFIRMED"}
         packets.append(packet)
         total_bytes += packet_bytes

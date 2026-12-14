@@ -51,7 +51,7 @@ def main() -> int:
             return 1
         runs = [("permissions", ["tests/test_permissions.py", BASE, str(ROOT), sys.executable]),
                 ("cinematic edit engine: media, music, plan and decode", ["tests/test_cinematic.py"]),
-                ("Adaptive Music Intelligence V1: discovery, render manifest and local replacement", ["tests/test_adaptive_music_intelligence.py"]),
+                ("Adaptive Music Intelligence V1.1: discovery, render manifest and local replacement", ["tests/test_adaptive_music_intelligence.py", "tests/test_adaptive_music_v11.py"]),
                 ("cinematic single Russian Story product profile", ["tests/test_cinematic_story_product.py"]),
                 ("audience discovery editorial ranking", ["tests/test_audience_discovery.py"]),
                 ("Editorial Intelligence V1: hook, pacing and payoff", ["tests/test_editorial_intelligence.py"]),
@@ -61,7 +61,7 @@ def main() -> int:
                 ("Signature V4 clustered chipped ink and native render", ["tests/test_chipped_ink.py", "tests/test_signature_captions_v4.py"]),
                 ("cinematic render resilience and audio-only rebalance", ["tests/test_cinematic_render_resilience.py"]),
                 ("source-bound story ranking and batch selection", ["tests/test_story_ranking.py", "tests/test_viral_scene_intelligence.py", "tests/test_whole_story_intelligence.py"]),
-                ("Semantic Movie Understanding V1: local semantic retrieval", ["tests/test_semantic_movie_understanding.py"]),
+                ("Semantic Movie Understanding V1 and Narrative Discovery V3", ["tests/test_semantic_movie_understanding.py", "tests/test_narrative_discovery.py"]),
                 ("Story Arc Intelligence V1: graph, source evidence, links, review and production adapter", ["tests/test_story_arc_intelligence.py", "tests/test_movie_story_graph.py", "tests/test_story_arc_review.py", "tests/test_story_arc_integration.py", "tests/test_story_arc_retrieval.py", "tests/test_story_first_discovery_transport.py", "tests/test_story_arc_expansion.py", "tests/test_story_arc_whole_selection.py"]),
                 ("cinematic strict vertical active-speaker contract", ["tests/test_cinematic_active_speaker.py"]),
                 ("cinematic Stage 6B: director modes, pacing and caption remap", ["tests/test_cinematic_stage6b.py"]),

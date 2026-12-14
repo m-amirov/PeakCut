@@ -79,6 +79,16 @@ class StoryArcRetrievalTests(unittest.TestCase):
         self.assertEqual(witness,["a1","b1","c1"])
         self.assertNotIn("d1",ids)
 
+    def test_three_event_witness_keeps_all_seeds_and_budget(self):
+        rows=[row("a1","a",10,21),row("b1","b",900,911),row("c1","c",1700,1711)]
+        by_event={r["event_id"]:[r] for r in rows}
+        concept={"event_ids":["a","b","c"]}
+        kwargs=dict(max_moments=3,terms_for=lambda r:set())
+        ids,witness=choose_detail_moments(by_event,concept,fits=lambda ids:True,**kwargs)
+        self.assertEqual(ids,["a1","b1","c1"])
+        self.assertEqual(witness,ids)
+        self.assertEqual(choose_detail_moments(by_event,concept,fits=lambda ids:len(ids)<3,**kwargs),([],[]))
+
     def test_impossible_pair_and_cap(self):
         rows = [row("a1", "a", 10, 30), row("b1", "b", 15, 40)]
         self.assertEqual(choose(rows), ([], []))

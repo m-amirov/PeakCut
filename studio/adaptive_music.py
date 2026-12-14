@@ -20,14 +20,14 @@ def target_for_plan(plan, duration):
         role=seg.get("visual_role")
         start=finite(seg.get("timeline_in"))
         if role in priority and start is not None and 0 <= start < duration:
-            candidates.append((priority[role],start,role))
+            candidates.append((-priority[role],start,role))
     if candidates:
-        _,start,role=max(candidates)
+        _,start,role=min(candidates)
         return start,role
     return duration*.70,"heuristic_70_percent"
 
 
-def alignment(analysis, duration, *, plan=None, delay=0., tolerance=.05):
+def alignment(analysis, duration, *, plan=None, delay=0., tolerance=.05, require_full_window=False):
     duration=finite(duration)
     track=finite((analysis or {}).get("duration"))
     peak=finite((((analysis or {}).get("structure") or {}).get("climax") or {}).get("peak_time"))
@@ -40,7 +40,10 @@ def alignment(analysis, duration, *, plan=None, delay=0., tolerance=.05):
     target,role=target_for_plan(plan,duration)
     if target<delay:
         target=delay
-    offset=max(0.,min(max(0.,track-content-tolerance),peak-(target-delay)))
+    window=duration if require_full_window else content
+    if track+tolerance<window:
+        return {"status":"NOT_AVAILABLE","reason":"insufficient_music_content"}
+    offset=max(0.,min(max(0.,track-window-tolerance),peak-(target-delay)))
     offset=round(offset,3)
     actual=peak-offset+delay
     error=actual-target

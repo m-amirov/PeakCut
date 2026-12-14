@@ -19,7 +19,7 @@ from pathlib import Path
 from . import movie_story_graph, story_arc_intelligence, story_arc_review, story_arc_expansion, story_arc_whole_selection
 
 VERSION = "story-arc-integration-v1.1.1"
-DEDICATED_DISCOVERY_VERSION = "story-arc-discovery-transport-v1.3.0"
+DEDICATED_DISCOVERY_VERSION = "story-arc-discovery-transport-v1.4.0"
 RELATION_MEANINGS = {
     "setup_payoff": "earlier setup has a later payoff or punchline",
     "cause_effect": "a specific action causes a later consequence",
@@ -184,7 +184,7 @@ def _encode_dedicated_contract(graph, base, *, max_links=24):
         "schema": story_first_response_schema(max_links=max_links),
         "semantic_understanding": (base.get("semantic_index") or {}).get("semantic_understanding"),
         "semantic_retrieval_index": (base.get("semantic_index") or {}),
-        "prompt_instruction": "dedicated_story_first_discovery_v1.3.0",
+        "prompt_instruction": "dedicated_story_first_discovery_v1.4.0",
     }
 
 
@@ -452,7 +452,10 @@ def dedicated_discovery_prompt(contract: dict | None, *, minimum: float = 30., m
         "Use ONLY these exact values for r: " + vocabulary + ". "
         "Do not invent relation types; dialogue_continuation is NOT an allowed relation. "
         "A nearby line of dialogue is not sufficient. Prefer connections between distinct "
-        "episodes of the film, with setup, development and payoff. If the evidence supports "
+        "episodes of the film, with setup, development and payoff. For a three-event hypothesis "
+        "verify both adjacent links independently; do not approve a chain solely because the endpoints "
+        "are similar. Consider comic reversals, revelation, emotional choices and action outcomes; "
+        "a narrative lens is only a question, not a fact. If the evidence supports "
         "only a short meaningful seed, return its valid links without adding filler. " +
         ("Expansion round: the exact original seed link is confirmed only for its original "
          "moment IDs and evidence. Re-review ALL links in the proposed chain including the "

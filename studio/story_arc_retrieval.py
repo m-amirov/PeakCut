@@ -1,13 +1,15 @@
 """Bounded editorial retrieval helpers; no semantic or render approval."""
 from __future__ import annotations
 
+from itertools import product
+
 
 def prioritize_concepts(concepts):
     """Spend roughly two targeted slots per exploratory slot when available."""
     targeted, probes = [], []
     for row in concepts:
         bucket = (targeted if (row.get("retrieval_origin") == "lexical_retrieval"
-                  and row.get("retrieval_terms")) or (row.get("retrieval_origin") == "hybrid_semantic_retrieval"
+                  and row.get("retrieval_terms")) or (row.get("retrieval_origin") in {"hybrid_semantic_retrieval", "narrative_chain_v3"}
                   and row.get("semantic_retrieval_score", 0) > 0) else probes)
         bucket.append(row)
     ordered = []
@@ -39,7 +41,7 @@ def choose_detail_moments(by_event, concept, *, max_moments, fits, terms_for, se
     No unrelated padding is added. A short packet remains useful as a seed.
     """
     seed_events = list(dict.fromkeys(concept.get("event_ids") or []))
-    if max_moments < 2 or len(seed_events) != 2:
+    if not 2 <= len(seed_events) <= min(3, max_moments):
         return [], []
 
     def alternatives(event_id):
@@ -48,13 +50,15 @@ def choose_detail_moments(by_event, concept, *, max_moments, fits, terms_for, se
         return list({r["id"]: r for r in rows[:4] + rows[-2:]}.values())
 
     pairs = []
-    for a in alternatives(seed_events[0]):
-        for b in alternatives(seed_events[1]):
-            total = _duration(a) + _duration(b)
-            if _overlaps(a, b) or total > 60.:
-                continue
-            pair = sorted((a, b), key=lambda r: (r["start"], r["id"]))
-            pairs.append((pair, total))
+    for combination in product(*(alternatives(event) for event in seed_events)):
+        total = sum(map(_duration, combination))
+        pair = sorted(combination, key=lambda r: (r["start"], r["id"]))
+        if total > 60. or any(_overlaps(a,b) for a,b in zip(pair,pair[1:])):
+            continue
+        if len(seed_events) == 3 and (total < 30. or not any(
+                _distance(a,b) > 3. for a,b in zip(pair,pair[1:]))):
+            continue
+        pairs.append((pair, total))
     pairs.sort(key=lambda item: (item[1] < 30.,
                                 not any(_distance(a, b) > 3.0 for a, b in zip(item[0], item[0][1:])),
                                 abs(item[1] - 30.) if item[1] >= 30. else -item[1],

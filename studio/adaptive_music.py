@@ -139,7 +139,9 @@ _MOODS = {
 _ALIASES = {"funny": "comedy", "meme": "comedy", "humor": "comedy",
             "drama": "emotional", "sad": "emotional", "phonk": "aura",
             "dark_aura": "aura", "action_edit": "action", "phonk_aura": "aura",
-            "emotional_edit": "emotional", "tension": "suspense", "thriller": "suspense"}
+            "emotional_edit": "emotional", "tension": "suspense", "thriller": "suspense",
+            "comedy_scene": "comedy", "funny_dialogue": "comedy", "meme_moment": "comedy",
+            "action_scene": "action", "emotional_scene": "emotional", "suspense_scene": "suspense"}
 
 
 def scene_context(plan, options):
@@ -154,22 +156,32 @@ def scene_context(plan, options):
         mood, source = _ALIASES.get(explicit, explicit), "explicit_music_mood"
     elif mode in _ALIASES:
         mood, source = _ALIASES[mode], "explicit_edit_mode"
+    elif options.get("visual_preset") in {"emotional", "phonk_aura"}:
+        mood, source = ("emotional" if options["visual_preset"] == "emotional" else "aura"), "user_visual_preset"
     elif label in {"emotional", "aura"} and origin != "insufficient_semantic_evidence":
         mood, source = label, "selected_editing_profile"
     else:
         # Structured source-bound labels only; free-text titles and isolated
         # reactions are not proof of comedy or other mood.
-        selected_ids = {str(x.get("event_id") or "") for x in plan.get("segments") or [] if isinstance(x, dict)}
+        selected_ids = {str(x) for x in plan.get("selected_event_ids") or []}
+        selected_ids.update(str(x.get("event_id") or "") for x in plan.get("segments") or [] if isinstance(x, dict))
+        selected_ids.discard("")
         counts = {}
-        for block in plan.get("semantic_blocks") or []:
-            if not isinstance(block, dict) or str(block.get("source_event_id") or "") not in selected_ids:
+        evidence = [(block, str(block.get("source_event_id") or "")) for block in plan.get("semantic_blocks") or []
+                    if isinstance(block, dict)]
+        evidence += [(event, str(event.get("id") or "")) for event in plan.get("music_event_evidence") or []
+                     if isinstance(event, dict)]
+        seen = set()
+        for block, event_id in evidence:
+            if event_id not in selected_ids:
                 continue
             for key in ("mood", "emotion", "scene_type", "genre"):
                 v = block.get(key)
                 if isinstance(v, str):
                     v = v.strip().lower().replace(" ", "_")
                     v = _ALIASES.get(v, v)
-                    if v in _MOODS and v != "neutral":
+                    if v in _MOODS and v != "neutral" and (event_id, v) not in seen:
+                        seen.add((event_id, v))
                         counts[v] = counts.get(v, 0) + 1
         if counts:
             mood, source = sorted(counts, key=lambda k: (-counts[k], k))[0], "selected_semantic_blocks"
@@ -204,8 +216,9 @@ def scene_context(plan, options):
     tags, energy = _MOODS[mood]
     if density is not None and density >= .6:
         energy = min(energy, .48)
+    delay = finite(dialogue.get("music_start_after_intro"), 0) if options.get("audio_mode") == "dialogue_intro_music" else 0
     return {"mood": mood, "origin": source, "tags": sorted(tags),
-            "energy": energy, "dialogue_density": density, "payoff": peak,
+            "energy": energy, "dialogue_density": density, "payoff": peak, "music_delay": max(0, min(total, delay)),
             "total_duration": total, "human_acceptance": "NOT_RUN"}
 
 

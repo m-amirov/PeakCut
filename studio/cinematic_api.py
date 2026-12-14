@@ -82,7 +82,7 @@ def cinematic_music_preview(body: dict = Body(...)):
         music, reason, warnings = cinematic.choose_music(options, options["duration"], record_usage=False)
         if not music:
             return {"status": ("original_audio" if options["music_source"] == "original_audio" else
-                                "no_music" if options["music_source"] == "none" else "music_required"),
+                                "no_music" if options["music_source"] in {"none", "auto"} else "music_required"),
                     "title": "", "reason": reason, "warnings": warnings}
         decoded = cinematic.verify_music_decode(Path(music["path"]))
         return {"status": "selected", "title": music.get("title") or Path(music["path"]).stem,

@@ -166,6 +166,20 @@ class MovieGraphTests(unittest.TestCase):
         self.assertEqual(result["concepts"][0]["retrieval_origin"], "hybrid_semantic_retrieval")
         self.assertEqual(result["concepts"][0]["semantic_status"], "UNCONFIRMED")
 
+    def test_nonlexical_quota_survives_generic_word_matches(self):
+        rows = [{"event_id": "generic"+str(i), "moment_ids": ["g"+str(i)],
+                 "source_start": float(i*100), "source_end": float(i*100+20),
+                 "retrieval_terms": ["common"]} for i in range(8)]
+        rows += [{"event_id": name, "moment_ids": [name], "source_start": start,
+                  "source_end": start+20., "retrieval_terms": [name]}
+                 for name, start in (("setup",850.),("payoff",950.))]
+        index = {"source_duration": 1000., "index_digest": "quota-fixture",
+                 "semantic_neighbors": {"setup": {"payoff": .7}}, "rows": rows}
+        concepts = g.discover_concepts(index, max_concepts=4)["concepts"]
+        self.assertEqual(len(concepts), 4)
+        self.assertTrue(any(row["event_ids"] == ["setup","payoff"] and
+                            row["semantic_status"] == "UNCONFIRMED" for row in concepts))
+
     def test_hybrid_packet_keeps_exact_units_and_budget(self):
         built = graph([block("a", [unit("u1", 10, 25, "The car was stolen")]),
                        block("b", [unit("u2", 2000, 2020, "Вернули машину владельцу")]),

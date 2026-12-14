@@ -228,7 +228,7 @@ def targeted_expansion_contract(graph, initial_contract, validation, *, max_pack
     rows = {m["id"]: {**m, **graph["evidence"][m["id"]]}
             for m in graph["catalog"]["moments"]}
     index = initial_contract.get("semantic_retrieval_index") or {}
-    if (index.get("graph_digest") != graph.get("graph_digest") or
+    if (not isinstance(index, dict) or index.get("graph_digest") != graph.get("graph_digest") or
             story_arc_intelligence._digest({k: v for k, v in index.items() if k != "index_digest"})
             != index.get("index_digest")):
         index = {}
@@ -601,9 +601,9 @@ def discovery_contract(graph: dict, *, max_packets: int = 6, max_moments: int = 
                        max_total_bytes: int | None = None, model_dir=None) -> dict:
     """Return hierarchical, bounded Story-Arc discovery for one AI exchange.
 
-    Level 1 is a whole-source lexical index, level 2 retains several diverse
-    retrieval concepts, and level 3 sends only exact complete-moment detail
-    packets for those concepts.  Lexical retrieval is explicitly unconfirmed;
+    Level 1 is a whole-source hybrid retrieval index, level 2 retains several
+    diverse retrieval concepts, and level 3 sends exact complete-moment detail
+    packets for those concepts. Every retrieval hypothesis is unconfirmed;
     the model must provide exact source-bound links before planning can use a
     moment.  The old ``packets`` shape remains as a compatibility envelope.
     """

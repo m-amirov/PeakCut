@@ -376,6 +376,20 @@ def discover_concepts(index: dict, *, max_concepts: int = 12) -> dict:
     selected, covered_events, buckets = [], set(), set()
     selected_pairs = set()
     targeted_pairs = {tuple(row["event_ids"]): row for row in candidates}
+    # Reserve a small nonlexical quota before the limited packet transport.
+    # Otherwise identical generic terms can outrank every dense neighbor.
+    nonlexical = [row for row in candidates if not row["retrieval_terms"]
+                  and row.get("semantic_retrieval_score", 0.) >= .48]
+    for _ in range(min(2, max_concepts // 4)):
+        available = [row for row in nonlexical if tuple(row["event_ids"]) not in selected_pairs]
+        if not available:
+            break
+        row = min(available, key=lambda value: (
+            -sum(event not in covered_events for event in value["event_ids"]),
+            -value["retrieval_score"], value["concept_id"]))
+        selected.append(row)
+        selected_pairs.add(tuple(row["event_ids"]))
+        covered_events.update(row["event_ids"])
     # Probes are exploration, not higher-priority semantic hypotheses.
     # Preserve the remaining concept budget for targeted retrieval.
     for _ in range(max(1, max_concepts // 3) if max_concepts > 1 else 0):

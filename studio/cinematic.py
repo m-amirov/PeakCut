@@ -26,6 +26,7 @@ import numpy as np
 import soundfile as sf
 
 from . import subject_framing_v2
+from . import editorial_quality_v1
 from . import editorial_direction_v21, editorial_direction_v22
 from . import ai_budget, audience_discovery, config, ctx, load, media, story_ranking, editing_profile, signature_captions, visual_editing, visual_finishing, music_payoff, adaptive_music
 from . import (narrative_pacing, signature_captions_v2, signature_captions_v21,
@@ -14489,6 +14490,8 @@ def public_job(job: dict) -> dict:
     error_data = _json_read(_job_file(job, "error.json"), {})
     if not gate and isinstance(error_data, dict):
         gate = error_data.get("quality_gate") or {}
+    if isinstance(gate.get("editorial_quality"), dict):
+        out["editorial_quality"] = gate["editorial_quality"]
     episode_diversity = ((gate.get("artistic_diagnostics") or {}).get("episode_diversity")
                          if isinstance(gate, dict) else None)
     if isinstance(episode_diversity, dict):
@@ -14557,6 +14560,8 @@ def public_job(job: dict) -> dict:
                               ("scene-analysis.json", "scenes"), ("event-analysis.json", "events"), ("ai-scene-selection.json", "ai_scene_selection"),
                               ("license.json", "license"), ("metrics.json", "metrics"), ("captions-timeline.json", "captions_timeline"),
                               ("captions.ass", "captions_ass"), ("captions.srt", "captions_srt"), ("quality-gate.json", "quality_gate"),
+                              ("editorial-quality-report.json", "editorial_quality_report"),
+                              ("editorial-correction-report.json", "editorial_correction_report"),
                               ("error.json", "error"), ("render-contract.json", "render_contract"),
                               ("director-report.json", "director_report"), ("ai-failure-report.json", "ai_failure_report"),
                               ("crop-diagnostics.json", "crop_diagnostics"),
@@ -18242,6 +18247,67 @@ def _rebind_music_plan(plan: dict, options: dict, analysis: dict | None) -> dict
     return updated
 
 
+def _apply_editorial_quality_correction(job: dict, source: Path, plan: dict, options: dict,
+                                        music_analysis: dict | None, cancel=None) -> tuple[dict, dict]:
+    """Run the bounded source-bound editorial pass before the candidate render."""
+    if str(plan.get("edit_mode") or options.get("edit_mode") or "") != "cinematic_story":
+        report = {"version": editorial_quality_v1.VERSION, "status": "NOT_APPLICABLE", "cycles": 0,
+                  "technical_gate_unchanged": True}
+        _json_write(_job_file(job, "editorial-correction-report.json"), report)
+        return plan, report
+    captions = _json_read(_job_file(job, "captions-timeline.json"), {})
+    editorial_options = dict(options)
+    # Saved-plan replays do not always carry the in-memory canonical index.
+    # Reconstruct source-time words from the immutable caption sidecar rather
+    # than starting ASR again or accepting a caption-only timestamp as source.
+    if not isinstance(editorial_options.get("_cinematic_story_canonical_words"), list):
+        source_words = []
+        for row in (captions.get("source_words") if isinstance(captions, dict) else []) or []:
+            if not isinstance(row, dict) or row.get("source_s") is None or row.get("source_e") is None:
+                continue
+            source_words.append({"w": row.get("w"), "s": row.get("source_s"), "e": row.get("source_e"),
+                                 "word_id": row.get("word_id"), "source_segment": row.get("source_segment")})
+        if source_words:
+            editorial_options["_cinematic_story_canonical_words"] = source_words
+    try:
+        _update(job, stage="Editorial Analysis", progress=0.62)
+        corrected, report = editorial_quality_v1.apply_bounded_corrections(
+            plan, captions=captions, cancel=cancel)
+        if report.get("status") == "CANCELLED":
+            _json_write(_job_file(job, "editorial-correction-report.json"), report)
+            raise Cancelled()
+        if report.get("cycles"):
+            _update(job, stage="Editorial Correction", progress=0.64,
+                    editorial_quality={"status": report.get("status"), "cycles": report.get("cycles")})
+            if music_analysis:
+                corrected = _rebind_music_plan(corrected, options, music_analysis)
+                report["music_rebind"] = {"status": "APPLIED", "duration": corrected.get("total_duration"),
+                                          "alignment": corrected.get("music_climax_alignment") or {}}
+            canonical = editorial_options.get("_cinematic_story_canonical_words")
+            dialogue_changed = corrected.get("retained_dialogue_timeline") != plan.get("retained_dialogue_timeline")
+            if dialogue_changed and isinstance(canonical, list) and canonical:
+                caption_result = prepare_captions(job, source, corrected, editorial_options,
+                                                  existing_words=canonical, cancel=cancel)
+                corrected["captions"] = caption_result
+                report["caption_rebind"] = {"status": "APPLIED", "word_count": caption_result.get("word_count")}
+            elif not dialogue_changed and _job_file(job, "captions.ass").is_file():
+                report["caption_rebind"] = {"status": "NOT_REQUIRED", "reason": "retained_dialogue_unchanged"}
+            else:
+                report["caption_rebind"] = {"status": "NOT_MEASURED", "reason": "canonical_source_words_unavailable"}
+            corrected.setdefault("editorial_correction", {})["recheck_status"] = "PENDING"
+            plan = corrected
+        _json_write(_job_file(job, "editorial-correction-report.json"), report)
+        return plan, report
+    except Cancelled:
+        raise
+    except Exception as exc:  # correction must fail closed, preserving the prior plan
+        report = {"version": editorial_quality_v1.VERSION, "status": "REVIEW_REQUIRED", "cycles": 0,
+                  "applied_corrections": [], "unresolved_findings": [{"code": "correction_failed",
+                  "reason": type(exc).__name__}], "technical_gate_unchanged": True}
+        _json_write(_job_file(job, "editorial-correction-report.json"), report)
+        return plan, report
+
+
 def _write_music_manifest(job: dict, plan: dict, options: dict, music_path: Path | None,
                           analysis: dict | None = None, replacement: bool = False) -> dict:
     """Persist the exact music provenance and render transform contract."""
@@ -19632,6 +19698,8 @@ def _run_job(job: dict):
             plan, caption_result = _make_plan_with_dialogue_boundaries(
                 source, source_info, scenes, options, music, music_analysis, reason, warnings,
                 ai_notes, events, job, dialogue, cancel=cancelled, progress=planning_progress)
+            plan, editorial_report = _apply_editorial_quality_correction(
+                job, source, plan, options, music_analysis, cancel=cancelled)
             if music:
                 selected_with_segment = dict(music)
                 selected_with_segment["segment"] = plan.get("music_segment")
@@ -19695,6 +19763,9 @@ def _run_job(job: dict):
                 verify_music_decode(music_path, cancel=cancelled)
             elif options["music_source"] not in {"original_audio", "none"}:
                 raise MusicRequired("Music is required for Auto, Library or Upload. The saved job has no selected music.")
+            plan, editorial_report = _apply_editorial_quality_correction(
+                job, source, plan, options, _json_read(_job_file(job, "music-analysis.json"), {}), cancel=cancelled)
+            _json_write(_job_file(job, "edit-plan.json"), plan)
             _persist_plan_only_reports(job, plan, source_info["duration"])
             _ensure_renderable_plan(plan, source_info["duration"], music_path)
             render_candidate = _job_file(job, f"result.candidate-{uuid.uuid4().hex}.mp4")
@@ -19993,6 +20064,8 @@ def _run_job(job: dict):
             plan, caption_result = _make_plan_with_dialogue_boundaries(
                 source, source_info, scenes, options, music, music_analysis, reason, warnings,
                 ai_notes, events, job, dialogue, cancel=cancelled, progress=planning_progress)
+            plan, editorial_report = _apply_editorial_quality_correction(
+                job, source, plan, options, music_analysis, cancel=cancelled)
             if music:
                 selected_with_segment = dict(music)
                 selected_with_segment["segment"] = plan.get("music_segment")
@@ -20028,6 +20101,8 @@ def _run_job(job: dict):
         _update(job, stage="Verifying decoded crop and foreground pixels", progress=0.84)
         gate = quality_gate(plan, render_candidate, _job_file(job, "captions-timeline.json"),
                             _job_file(job, "captions.ass"), options)
+        _json_write(_job_file(job, "editorial-quality-report.json"), gate.get("editorial_quality") or {
+            "version": editorial_quality_v1.VERSION, "status": "NOT_MEASURED"})
         _json_write(_job_file(job, "quality-gate.json"), gate)
         _json_write(_job_file(job, "metrics.json"), {**metrics, "ai_usage": _json_read(_job_file(job, "ai-scene-selection.json"), {"status": "not_requested"}),
                                                         "quality_gate": gate})
@@ -20050,6 +20125,8 @@ def _run_job(job: dict):
             _update(job, stage="Quality Gate", progress=0.92)
             gate = quality_gate(plan, render_candidate, _job_file(job, "captions-timeline.json"),
                                 _job_file(job, "captions.ass"), options)
+            _json_write(_job_file(job, "editorial-quality-report.json"), gate.get("editorial_quality") or {
+                "version": editorial_quality_v1.VERSION, "status": "NOT_MEASURED"})
             if gate.get("technical_status") != "PASS":
                 balance_retry["status"] = "FAILED_QUALITY_GATE"
             _json_write(_job_file(job, "speech-music-balance-retry.json"), balance_retry)

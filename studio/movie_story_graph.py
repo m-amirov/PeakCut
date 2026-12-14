@@ -325,6 +325,10 @@ def discover_concepts(index: dict, *, max_concepts: int = 12, max_seed_events: i
                 "candidate_arc_types": sorted(arc.ARC_TYPES),
                 "source_distance_seconds": round(distance, 6),
             })
+            if hint["score"] > 0.:
+                lens, instruction = narrative_discovery.lens_for([first, second])
+                candidates[-1]["narrative_lens"] = lens
+                candidates[-1]["hypothesis"] = instruction + " " + candidates[-1]["hypothesis"]
     # Reserve deterministic cross-region probes before lexical hits.  This
     # gives a compact index a chance to expose setup/payoff pairs whose wording
     # differs completely; the probes remain retrieval-only until the model
@@ -530,6 +534,11 @@ def hierarchical_discovery_packets(graph: dict, *, max_concepts: int = 12,
             "omitted_moment_ids": sorted(set(omitted)),
             "packet_limit_reached": len(packets) >= max_packets and len(covered) < len(rows),
             "detail_packet_bytes": total_bytes, "packet_capacity": packet_capacity, "provider_calls": 0,
+            "narrative_discovery": {"version": narrative_discovery.VERSION,
+                "chain_concepts": concept_result.get("chain_count", 0),
+                "chain_packets": sum(v["retrieval_origin"] == "narrative_chain_v3"
+                                     for v in packet_capacity.values()),
+                "semantic_proof": "NOT_PROVIDED"},
             "size_origin": "hierarchical_local_index_and_exact_detail_packets"}
 
 

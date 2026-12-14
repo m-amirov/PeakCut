@@ -197,6 +197,22 @@ class MovieGraphTests(unittest.TestCase):
             self.assertEqual(moment["units"], built["evidence"][moment["id"]]["units"])
         self.assertEqual(g.collect_links(built, detail, {})["links"], [])
 
+    def test_narrative_chain_enters_exact_bounded_production_packet(self):
+        built = graph([block("a", [unit("u1", 10, 25, "He concealed the secret")]),
+                       block("b", [unit("u2", 900, 915, "A clue appeared")]),
+                       block("c", [unit("u3", 1800, 1815, "The truth was revealed")])])
+        detail = g.hierarchical_discovery_packets(
+            built, max_concepts=8, max_packets=2, max_moments=3,
+            max_bytes=14000, max_total_bytes=28000,
+            encode=lambda chunks: [[1., 0.] for _ in chunks])
+        chains = [p for p in detail["packets"] if p["payload"]["concept"].get(
+            "retrieval_origin") == "narrative_chain_v3"]
+        self.assertTrue(chains)
+        self.assertEqual([m["event_id"] for m in chains[0]["payload"]["moments"]], ["a","b","c"])
+        self.assertEqual(detail["packet_capacity"][chains[0]["payload"]["request_id"]]["witness_duration_seconds"],45.)
+        self.assertEqual(g.collect_links(built, detail, {})["links"], [])
+        self.assertLessEqual(detail["detail_packet_bytes"],28000)
+
     def test_hierarchical_packets_keep_complete_dialogue_and_bound_coverage(self):
         result = g.hierarchical_discovery_packets(
             self.graph, max_concepts=4, max_packets=2, max_moments=2, max_bytes=14000)

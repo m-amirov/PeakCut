@@ -11,6 +11,12 @@ class AdaptiveMusicV11Tests(unittest.TestCase):
         self.assertEqual(a["music_start_offset"],36)
         self.assertEqual(a["alignment_error_seconds"],0)
         self.assertEqual(a["music_content_duration"],32)
+    def test_payoff_before_music_start_is_not_aligned(self):
+        a=m.alignment(self.analysis(),40,plan={"segments":[{"visual_role":"payoff","timeline_in":2}]},delay=8)
+        self.assertTrue(a["target_before_music_start"])
+        self.assertEqual(a["target_montage_time"],2)
+        self.assertGreater(a["alignment_error_seconds"],0)
+
     def test_clamped_peak_reports_error(self):
         a=m.alignment(self.analysis(5),40)
         self.assertEqual(a["music_start_offset"],0)

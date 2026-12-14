@@ -18204,6 +18204,7 @@ def _rebind_music_plan(plan: dict, options: dict, analysis: dict | None) -> dict
         offset = float(options.get("music_start_offset") or 0.0)
         delay = (adaptive_music.finite((updated.get("retained_dialogue_timeline") or {}).get(
             "music_start_after_intro")) or 0.) if options.get("audio_mode") == "dialogue_intro_music" else 0.
+        delay = max(0., min(total, delay))
         updated["music_offset"] = round(offset, 3)
         updated["music_duration"] = round(float(analysis.get("duration") or 0.0), 3)
         updated["music_segment"] = {"start": round(offset, 3), "end": round(offset + total, 3)}

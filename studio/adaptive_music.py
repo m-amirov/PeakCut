@@ -38,18 +38,18 @@ def alignment(analysis, duration, *, plan=None, delay=0., tolerance=.05, require
     if content<=0 or track+tolerance<content:
         return {"status":"NOT_AVAILABLE","reason":"insufficient_music_content"}
     target,role=target_for_plan(plan,duration)
-    if target<delay:
-        target=delay
+    audible_target=max(delay,target)
     window=duration if require_full_window else content
     if track+tolerance<window:
         return {"status":"NOT_AVAILABLE","reason":"insufficient_music_content"}
-    offset=max(0.,min(max(0.,track-window-tolerance),peak-(target-delay)))
+    offset=max(0.,min(max(0.,track-window-tolerance),peak-(audible_target-delay)))
     offset=round(offset,3)
     actual=peak-offset+delay
     error=actual-target
     return {"status":"MEASURED_HEURISTIC","track_climax_time":round(peak,3),
             "target_montage_time":round(target,3),"target_role":role,"music_start_offset":offset,
             "music_delay":round(delay,3),"music_content_duration":round(content,3),
+            "target_before_music_start":target<delay,
             "actual_peak_timeline":round(actual,3),"alignment_error_seconds":round(error,3),
             "peak_in_music_window":delay<=actual<=duration,
             "method":"energy_structure_climax_to_editorial_target","speed":1.0,"pitch_shift":0.0}

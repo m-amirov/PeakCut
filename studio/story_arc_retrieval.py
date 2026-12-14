@@ -55,7 +55,8 @@ def choose_detail_moments(by_event, concept, *, max_moments, fits, terms_for, se
         pair = sorted(combination, key=lambda r: (r["start"], r["id"]))
         if total > 60. or any(_overlaps(a,b) for a,b in zip(pair,pair[1:])):
             continue
-        if len(seed_events) == 3 and (total < 30. or not any(
+        if len(seed_events) == 3 and (total < 30. or
+                [row["event_id"] for row in pair] != seed_events or not any(
                 _distance(a,b) > 3. for a,b in zip(pair,pair[1:]))):
             continue
         pairs.append((pair, total))

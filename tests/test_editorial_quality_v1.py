@@ -60,7 +60,13 @@ class EditorialQualityTests(unittest.TestCase):
         r = eq.report(self.plan(segments=[]))
         self.assertEqual(r["evidence_coverage"]["decoded_tail"], "NOT_MEASURED")
         self.assertEqual(r["artistic_acceptance"], "NOT_RUN")
+        self.assertEqual(r["status"], "INSUFFICIENT_EVIDENCE")
         self.assertEqual(eq.report({})["status"], "NOT_APPLICABLE")
+
+    def test_missing_plan_does_not_invent_unplanned_cut_or_payoff(self):
+        r = eq.report(self.plan(segments=[]), tail={"status": "MEASURED", "cuts": [52.867]})
+        self.assertEqual(self.codes(r), {"short_decoded_tail_cut"})
+        self.assertIsNone(r["findings"][0]["evidence"]["matches_planned_cut"])
 
 
 if __name__ == "__main__":

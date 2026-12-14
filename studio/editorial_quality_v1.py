@@ -87,7 +87,8 @@ def report(plan, render_contract=None, captions=None, *, tail=None):
             t = _number(cut)
             if t is None or not 0 < duration-t <= SHORT_TAIL_SECONDS:
                 continue
-            matched = any(abs(t-b) <= CUT_MATCH_TOLERANCE for b in boundaries)
+            matched = (any(abs(t-b) <= CUT_MATCH_TOLERANCE for b in boundaries)
+                       if intervals and len(intervals) == len(segments) else None)
             add("short_decoded_tail_cut", "P0",
                 {"cut_time": t, "tail_seconds": round(duration-t, 3),
                  "matches_planned_cut": matched, "evidence_type": "decoded_scene_change_proxy"},
@@ -124,7 +125,7 @@ def report(plan, render_contract=None, captions=None, *, tail=None):
                 interval=(span[0], min(span[1], span[0]+3)),
                 recommendation="Review first three seconds for standalone hook; absence of a role is not proof of a weak opening.")
     payoff = [(row, span) for row, span in intervals if row.get("visual_role") in PAYOFF_ROLES]
-    if not payoff:
+    if intervals and not payoff:
         add("payoff_not_explicitly_identified", "P1", {},
             recommendation="Review source-bound setup, payoff and resolution; do not invent a climax.")
     for row, span in intervals:
@@ -152,7 +153,10 @@ def report(plan, render_contract=None, captions=None, *, tail=None):
         if error is not None and abs(error) > 0.25:
             add("music_peak_alignment_offset", "P2", {"error_seconds": error},
                 recommendation="Review audible fit; preserve track speed, pitch and source dialogue.")
-    return {"version": VERSION, "status": "REVIEW_REQUIRED" if findings else "NO_FLAGS_IN_AVAILABLE_EVIDENCE",
+    coverage_complete = bool(intervals) and len(intervals) == len(segments) and tail.get("status") == "MEASURED"
+    status = ("REVIEW_REQUIRED" if findings else "NO_FLAGS_IN_AVAILABLE_EVIDENCE" if coverage_complete
+              else "INSUFFICIENT_EVIDENCE")
+    return {"version": VERSION, "status": status,
             "findings": findings, "evidence_coverage": {"plan_segments": len(intervals),
                 "crop_rows": len(_rows(contract.get("crop_diagnostics"))), "caption_words": len(words),
                 "decoded_tail": tail.get("status", "NOT_MEASURED")},

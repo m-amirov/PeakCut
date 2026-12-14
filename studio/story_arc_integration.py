@@ -19,7 +19,7 @@ from pathlib import Path
 from . import movie_story_graph, story_arc_intelligence, story_arc_review, story_arc_expansion, story_arc_whole_selection
 
 VERSION = "story-arc-integration-v1.1.1"
-DEDICATED_DISCOVERY_VERSION = "story-arc-discovery-transport-v1.2.2"
+DEDICATED_DISCOVERY_VERSION = "story-arc-discovery-transport-v1.3.0"
 RELATION_MEANINGS = {
     "setup_payoff": "earlier setup has a later payoff or punchline",
     "cause_effect": "a specific action causes a later consequence",
@@ -73,7 +73,8 @@ def _dedicated_packet_scope_digest(packets: list[dict]) -> str:
 
 def dedicated_discovery_contract(graph: dict, *, max_packets: int = 6,
                                  max_moments: int = 5, max_bytes: int = 5500,
-                                 max_total_bytes: int = 30000, max_links: int = 24) -> dict:
+                                 max_total_bytes: int = 30000, max_links: int = 24,
+                                 model_dir=None) -> dict:
     """Build the bounded, alias-bound Story First request contract.
 
     The canonical packets remain untouched for ``plan_from_discovery``.  A
@@ -84,7 +85,7 @@ def dedicated_discovery_contract(graph: dict, *, max_packets: int = 6,
     """
     base = discovery_contract(graph, max_packets=max_packets, max_moments=max_moments,
                               max_bytes=max_bytes, max_links=max_links,
-                              max_total_bytes=max_total_bytes)
+                              max_total_bytes=max_total_bytes, model_dir=model_dir)
     return _encode_dedicated_contract(graph, base, max_links=max_links)
 
 
@@ -181,7 +182,8 @@ def _encode_dedicated_contract(graph, base, *, max_links=24):
         "detail_packet_bytes": base.get("packets", {}).get("detail_packet_bytes", 0),
         "packet_capacity": base.get("packets", {}).get("packet_capacity", {}),
         "schema": story_first_response_schema(max_links=max_links),
-        "prompt_instruction": "dedicated_story_first_discovery_v1.2.1",
+        "semantic_understanding": (base.get("semantic_index") or {}).get("semantic_understanding"),
+        "prompt_instruction": "dedicated_story_first_discovery_v1.3.0",
     }
 
 
@@ -421,7 +423,8 @@ def dedicated_discovery_prompt(contract: dict | None, *, minimum: float = 30., m
         "whole-story candidates, scores for isolated scenes, reviews, a sequence, or a render plan. "
         "Use only the supplied aliases. A link is admissible only when the supplied canonical dialogue "
         "and/or verified visual evidence supports the relation; shared words, a shared character, "
-        "chronology, or capacity alone are not proof. Preserve source chronology and do not invent context. "
+        "chronology, embedding similarity, cue tags, or capacity alone are not proof. "
+        "Plot hypotheses are unconfirmed retrieval hints. Preserve source chronology and do not invent context. "
         f"The exact selected source moments should provide a natural {minimum:g}-{maximum:g} second story when their "
         "durations are summed; source gaps are not duration. If no defensible chain exists, return {\"links\":[]}. "
         "A missing links field is invalid. The aliases are opaque and must not be replaced with original IDs. "
@@ -576,7 +579,7 @@ def story_first_link_responses(contract: dict | None, answer: dict | None) -> di
 
 def discovery_contract(graph: dict, *, max_packets: int = 6, max_moments: int = 6,
                        max_bytes: int = 9000, max_links: int = 24,
-                       max_total_bytes: int | None = None) -> dict:
+                       max_total_bytes: int | None = None, model_dir=None) -> dict:
     """Return hierarchical, bounded Story-Arc discovery for one AI exchange.
 
     Level 1 is a whole-source lexical index, level 2 retains several diverse
@@ -595,7 +598,7 @@ def discovery_contract(graph: dict, *, max_packets: int = 6, max_moments: int = 
         graph, max_concepts=max_concepts, max_packets=max_packets,
         max_moments=max_moments, max_bytes=max_bytes,
         max_total_bytes=(max_total_bytes if max_total_bytes is not None else
-                         max_bytes * max(1, max_packets)))
+                         max_bytes * max(1, max_packets)), model_dir=model_dir)
     packets = {key: detail[key] for key in (
         "version", "graph_digest", "packets", "covered_moment_count",
         "total_moment_count", "uncovered_moment_ids", "omitted_moment_ids",
@@ -636,7 +639,7 @@ def discovery_contract(graph: dict, *, max_packets: int = 6, max_moments: int = 
                                "required": ["moment_ids", *story_arc_review.DIMENSIONS,
                                             "hook_id", "payoff_id"],
                                "properties": review_properties}}
-    return {"version": VERSION, "strategy": "hierarchical_discovery_v1.1",
+    return {"version": VERSION, "strategy": "hierarchical_discovery_v1.2",
             "graph_digest": graph.get("graph_digest"),
             "semantic_index": detail["semantic_index"],
             "concepts": detail["concepts"], "discovery": detail,

@@ -119,6 +119,9 @@ def _data_folder():
 DATA_DIR, DATA_FROM = _data_folder()
 USERS_DIR = DATA_DIR / "users"          # users/<user id>/{creators,jobs,accounts}
 MODELS_DIR = Path(env("PEAKCUT_MODELS") or DATA_DIR / "models")
+# Optional local multilingual encoder; never downloaded by a render job.
+SEMANTIC_MOVIE_MODEL_DIR = Path(env("PEAKCUT_SEMANTIC_MOVIE_MODEL_DIR") or
+                                MODELS_DIR / "semantic-multilingual-minilm")
 TMP_DIR = DATA_DIR / "tmp"
 RUNTIME_DIR = DATA_DIR / "runtime"       # native helper copies, never a system TEMP/AppData cache
 FONTS_DIR = DATA_DIR / "fonts"          # caption fonts, copied from studio/fonts so every server renders the same

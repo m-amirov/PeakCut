@@ -6,8 +6,9 @@ def prioritize_concepts(concepts):
     """Spend roughly two targeted slots per exploratory slot when available."""
     targeted, probes = [], []
     for row in concepts:
-        bucket = (targeted if row.get("retrieval_origin") == "lexical_retrieval"
-                  and row.get("retrieval_terms") else probes)
+        bucket = (targeted if (row.get("retrieval_origin") == "lexical_retrieval"
+                  and row.get("retrieval_terms")) or (row.get("retrieval_origin") == "hybrid_semantic_retrieval"
+                  and row.get("semantic_retrieval_score", 0) > 0) else probes)
         bucket.append(row)
     ordered = []
     while targeted or probes:
@@ -30,7 +31,7 @@ def _distance(a, b):
     return max(0., a["start"] - b["end"], b["start"] - a["end"])
 
 
-def choose_detail_moments(by_event, concept, *, max_moments, fits, terms_for):
+def choose_detail_moments(by_event, concept, *, max_moments, fits, terms_for, semantic_for=None):
     """Keep a nonoverlapping distinct-event witness before optional alternatives.
 
     This is retrieval, not a proof of story coherence. The witness measures
@@ -74,8 +75,10 @@ def choose_detail_moments(by_event, concept, *, max_moments, fits, terms_for):
         for row in alternatives(event_id):
             shared = len(seed_terms.intersection(terms_for(row)))
             distance = min(_distance(row, seed) for seed in witness)
-            if shared or distance <= 12.:
-                candidates.append((-shared, distance, -_duration(row), row["id"], row))
+            semantic = max((semantic_for(seed["event_id"], event_id) for seed in witness),
+                           default=0.) if semantic_for else 0.
+            if shared or distance <= 12. or semantic >= .48:
+                candidates.append((-max(float(shared), semantic * 3.), distance, -_duration(row), row["id"], row))
     candidates.sort(key=lambda item: item[:4])
     # At most 48 ranked neighbours are examined for additional context.
     candidates = candidates[:48]

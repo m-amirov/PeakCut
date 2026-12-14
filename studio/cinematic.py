@@ -1228,6 +1228,9 @@ def _ai_cache_key(options: dict | None) -> str:
         payload["story_arc_require_candidate"] = True
     if value.get("story_arc_mode") == "story_first":
         payload["story_first_transport_version"] = story_arc_integration.DEDICATED_DISCOVERY_VERSION
+        payload["semantic_movie_model_signature"] = (
+            story_arc_integration.movie_story_graph.semantic_movie_understanding.model_signature(
+                config.SEMANTIC_MOVIE_MODEL_DIR))
         payload["story_montage_integrity_policy"] = "source-montage-integrity-v2"
         payload["story_first_whole_arc_version"] = story_arc_integration.story_arc_whole_selection.VERSION
         payload["story_arc_expansion_allowed"] = value.get("story_arc_expansion_allowed") is True
@@ -15939,7 +15942,8 @@ def _build_compact_ai_payloads(job: dict, events: list[dict], options: dict,
     if (str(options.get("story_arc_mode") or "scene_first").lower() == "story_first"
             and isinstance(story_arc_graph, dict) and story_arc_graph.get("status") == "PASS"
             and isinstance(story_arc_graph.get("graph"), dict)):
-        story_arc_contract = story_arc_integration.discovery_contract(story_arc_graph["graph"])
+        story_arc_contract = story_arc_integration.discovery_contract(
+            story_arc_graph["graph"], model_dir=config.SEMANTIC_MOVIE_MODEL_DIR)
     candidates = _event_candidates(events, candidate_limit)
     whole_arcs, whole_speed = [], 1.0
     if options.get("product_profile") == STORY_PRODUCT_PROFILE:
@@ -16455,7 +16459,7 @@ def _story_first_discovery_payload(graph_payload: dict, options: dict) -> dict:
         return {"status": "BLOCKED", "reason": "story_graph_unavailable", "transport": transport}
     contract = story_arc_integration.dedicated_discovery_contract(
         graph, max_packets=6, max_moments=6, max_bytes=7000,
-        max_total_bytes=30000, max_links=24)
+        max_total_bytes=30000, max_links=24, model_dir=config.SEMANTIC_MOVIE_MODEL_DIR)
     prompt = story_arc_integration.dedicated_discovery_prompt(
         contract, minimum=STORY_MIN_DURATION_SECONDS, maximum=STORY_MAX_DURATION_SECONDS)
     packets = contract.get("transport_packets") if isinstance(contract, dict) else None

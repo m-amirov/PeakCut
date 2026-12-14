@@ -155,6 +155,17 @@ class MovieGraphTests(unittest.TestCase):
         self.assertEqual(result["concepts"][0]["event_ids"], ["setup", "payoff"])
         self.assertEqual(result["concepts"][0]["semantic_status"], "UNCONFIRMED")
 
+    def test_dense_retrieval_reaches_nonlexical_related_event(self):
+        index = {"source_duration": 2000., "index_digest": "dense-fixture",
+                 "semantic_neighbors": {"a": {"b": .94}},
+                 "rows": [{"event_id": name, "moment_ids": [name], "source_start": start,
+                           "source_end": start+20., "retrieval_terms": [name]}
+                          for name, start in (("a",0.),("b",900.),("c",1800.))]}
+        result = g.discover_concepts(index, max_concepts=1)
+        self.assertEqual(result["concepts"][0]["event_ids"], ["a","b"])
+        self.assertEqual(result["concepts"][0]["retrieval_origin"], "hybrid_semantic_retrieval")
+        self.assertEqual(result["concepts"][0]["semantic_status"], "UNCONFIRMED")
+
     def test_hierarchical_packets_keep_complete_dialogue_and_bound_coverage(self):
         result = g.hierarchical_discovery_packets(
             self.graph, max_concepts=4, max_packets=2, max_moments=2, max_bytes=14000)

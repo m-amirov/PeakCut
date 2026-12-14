@@ -11,11 +11,11 @@ import re
 from collections import Counter, defaultdict
 from copy import deepcopy
 
-from . import story_arc_intelligence as arc, story_arc_review, story_arc_retrieval
+from . import story_arc_intelligence as arc, story_arc_review, story_arc_retrieval, semantic_movie_understanding
 
 VERSION = "movie-story-graph-v1"
-SEMANTIC_INDEX_VERSION = "movie-story-semantic-index-v1"
-HIERARCHICAL_VERSION = "movie-story-hierarchical-discovery-v1.1"
+SEMANTIC_INDEX_VERSION = "movie-story-semantic-index-v2"
+HIERARCHICAL_VERSION = "movie-story-hierarchical-discovery-v1.2"
 INSTRUCTION = (
     "Find meaningful chronological connections between the supplied movie moments. "
     "Use only their evidence IDs. Connect setup/payoff, cause/effect, callback, contrast, "
@@ -172,13 +172,11 @@ def _retrieval_terms(text, *, limit=8):
     return [word for word, _count in counts.most_common(limit)]
 
 
-def build_semantic_index(graph: dict, *, max_terms: int = 8) -> dict:
-    """Build a compact whole-source retrieval index without full transcripts.
+def build_semantic_index(graph: dict, *, max_terms: int = 8, model_dir=None, encode=None) -> dict:
+    """Build a whole-source hybrid retrieval index, never semantic approval.
 
-    The index deliberately contains terms and source-bound IDs only.  It is a
-    retrieval aid for the next discovery levels, not evidence that two events
-    form a story.  Full canonical units remain in the graph and in detail
-    packets so final interval confirmation never uses truncated dialogue.
+    Complete canonical units remain in exact detail packets. The optional
+    local encoder and structured cues are only used to shortlist events.
     """
     if type(max_terms) is not int or max_terms < 1:
         raise ValueError("invalid_semantic_index_limits")
@@ -245,6 +243,10 @@ def build_semantic_index(graph: dict, *, max_terms: int = 8) -> dict:
             },
         })
     rows.sort(key=lambda row: (row["source_start"], row["event_id"]))
+    profiles, neighbors, semantic_report = semantic_movie_understanding.build_features(
+        graph, rows, model_dir=model_dir, encode=encode)
+    for row in rows:
+        row["semantic"] = profiles[row["event_id"]]
     source_event_count = int(graph.get("source_event_count") or len(rows))
     covered_event_count = len(grouped)
     index = {"version": SEMANTIC_INDEX_VERSION,
@@ -256,7 +258,9 @@ def build_semantic_index(graph: dict, *, max_terms: int = 8) -> dict:
              "covered_event_count": covered_event_count,
              "coverage_fraction": round(covered_event_count / max(1, source_event_count), 6),
              "moment_count": len(catalog.get("moments") or []),
-             "text_scope": "lexical_retrieval_terms_only",
+             "text_scope": "source_bound_retrieval_hints_only",
+             "semantic_understanding": semantic_report,
+             "semantic_neighbors": neighbors,
              "semantic_proof": "NOT_PROVIDED",
              "coverage": ("FULL_SOURCE_EVENT_INDEX" if len(rows) >= source_event_count
                           else "GRAPH_EVENT_SUBSET"),
@@ -281,6 +285,7 @@ def discover_concepts(index: dict, *, max_concepts: int = 12) -> dict:
                 "status": "insufficient_discovery_coverage", "covered_event_count": 0,
                 "total_event_count": len(all_rows), "semantic_proof": "NOT_PROVIDED"}
     candidates = []
+    neighbors = index.get("semantic_neighbors") or {}
     frequency = Counter(term for row in rows for term in set(row.get("retrieval_terms") or []))
     weights = {term: math.log((len(rows) + 1) / (count + 1)) + 1.0
                for term, count in frequency.items()}
@@ -290,13 +295,17 @@ def discover_concepts(index: dict, *, max_concepts: int = 12) -> dict:
             second_terms = set(second.get("retrieval_terms") or [])
             shared = sorted(first_terms & second_terms)
             union = first_terms | second_terms
-            if not shared:
+            hint = semantic_movie_understanding.pair_hint(first, second, neighbors)
+            if not shared and hint["score"] <= 0.:
                 continue
             lexical = sum(weights[term] for term in shared) / max(
                 1.0, sum(weights[term] for term in union))
             distance = abs(float(second.get("source_start") or 0) - float(first.get("source_start") or 0))
             gap = max(0.0, float(second.get("source_start") or 0) - float(first.get("source_end") or 0))
-            score = lexical * 100.0 + min(20.0, distance / max(1.0, float(index.get("source_duration") or 1)) * 20.0)
+            # Dense similarity and cues can retrieve a pair without shared
+            # words. They are never a substitute for exact evidence review.
+            score = max(lexical, hint["score"]) * 100.0 + min(10.0, distance / max(
+                1.0, float(index.get("source_duration") or 1)) * 10.0)
             if gap <= 3.0:
                 score *= .65
             concept_id = "concept-" + arc._digest([index.get("index_digest"), first["event_id"], second["event_id"]])[:24]
@@ -306,8 +315,12 @@ def discover_concepts(index: dict, *, max_concepts: int = 12) -> dict:
                 "seed_moment_ids": [first["moment_ids"][0], second["moment_ids"][0]],
                 "retrieval_terms": shared,
                 "retrieval_score": round(score, 4),
-                "retrieval_origin": "lexical_retrieval",
+                "retrieval_origin": "hybrid_semantic_retrieval" if hint["score"] > 0 else "lexical_retrieval",
                 "semantic_status": "UNCONFIRMED",
+                **({"hypothesis": ("Investigate possible " + ", ".join(hint["relation_hints"]) +
+                    "; verify using exact source evidence.") if hint["relation_hints"] else
+                    "Investigate the related events; similarity is not a story link.",
+                    "semantic_retrieval_score": hint["score"]} if hint["score"] > 0 else {}),
                 "candidate_arc_types": sorted(arc.ARC_TYPES),
                 "source_distance_seconds": round(distance, 6),
             })
@@ -361,6 +374,7 @@ def discover_concepts(index: dict, *, max_concepts: int = 12) -> dict:
     candidates.sort(key=lambda row: (-row["retrieval_score"], row["concept_id"]))
     selected, covered_events, buckets = [], set(), set()
     selected_pairs = set()
+    targeted_pairs = {tuple(row["event_ids"]): row for row in candidates}
     # Probes are exploration, not higher-priority semantic hypotheses.
     # Preserve the remaining concept budget for targeted retrieval.
     for _ in range(max(1, max_concepts // 3) if max_concepts > 1 else 0):
@@ -371,7 +385,9 @@ def discover_concepts(index: dict, *, max_concepts: int = 12) -> dict:
             -sum(event not in covered_events for event in value["event_ids"]),
             -value["source_distance_seconds"], value["concept_id"]))
         pair = tuple(row["event_ids"])
-        selected.append(row)
+        # If a probe is already a supported retrieval hypothesis, retain
+        # its targeted ranking and unconfirmed semantic hints.
+        selected.append(targeted_pairs.get(pair, row))
         selected_pairs.add(pair)
         covered_events.update(row["event_ids"])
         if len(selected) >= max_concepts:
@@ -414,13 +430,23 @@ def discover_concepts(index: dict, *, max_concepts: int = 12) -> dict:
 
 def hierarchical_discovery_packets(graph: dict, *, max_concepts: int = 12,
                                    max_packets: int = 6, max_moments: int = 12,
-                                   max_bytes: int = 9000, max_total_bytes: int = 36000) -> dict:
+                                   max_bytes: int = 9000, max_total_bytes: int = 36000,
+                                   model_dir=None, encode=None) -> dict:
     """Construct concept-targeted detail packets with complete source rows."""
     if any(type(n) is not int or n < 1 for n in
            (max_concepts, max_packets, max_moments, max_bytes, max_total_bytes)):
         raise ValueError("invalid_hierarchical_limits")
-    index = build_semantic_index(graph)
+    index = build_semantic_index(graph, model_dir=model_dir, encode=encode)
     concept_result = discover_concepts(index, max_concepts=max_concepts)
+    event_rows = {row["event_id"]: row for row in index["rows"]}
+    neighbors = index["semantic_neighbors"]
+    def semantic_for(left, right):
+        a, b = event_rows.get(left), event_rows.get(right)
+        if not a or not b:
+            return 0.
+        if a["source_start"] > b["source_start"]:
+            a, b = b, a
+        return semantic_movie_understanding.pair_hint(a, b, neighbors)["score"]
     rows = {m["id"]: {**m, **graph["evidence"][m["id"]]}
             for m in graph["catalog"]["moments"]}
     by_event = defaultdict(list)
@@ -452,7 +478,7 @@ def hierarchical_discovery_packets(graph: dict, *, max_concepts: int = 12,
 
         ids, witness_ids = story_arc_retrieval.choose_detail_moments(
             by_event, concept, max_moments=max_moments, fits=fits,
-            terms_for=lambda row: terms[row["id"]])
+            terms_for=lambda row: terms[row["id"]], semantic_for=semantic_for)
         if not ids:
             omitted.extend(row["id"] for event_id in concept["event_ids"]
                            for row in by_event.get(event_id, []))

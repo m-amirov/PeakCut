@@ -69,6 +69,16 @@ class StoryArcRetrievalTests(unittest.TestCase):
               row("b_near","b",30,45),row("b_far","b",100,115)]
         self.assertIn("b_far",choose(rows,cap=2)[1])
 
+    def test_semantic_context_can_expand_short_seed_without_words(self):
+        rows=[row("a1","a",10,15),row("b1","b",900,905),
+              row("c1","c",1700,1721),row("d1","d",2000,2025)]
+        by_event={r["event_id"]:[r] for r in rows}
+        ids,witness=choose_detail_moments(
+            by_event, {"event_ids":["a","b"]}, max_moments=3, fits=lambda ids:True,
+            terms_for=lambda r:set(), semantic_for=lambda a,b:.8 if b=="c" else 0.)
+        self.assertEqual(witness,["a1","b1","c1"])
+        self.assertNotIn("d1",ids)
+
     def test_impossible_pair_and_cap(self):
         rows = [row("a1", "a", 10, 30), row("b1", "b", 15, 40)]
         self.assertEqual(choose(rows), ([], []))

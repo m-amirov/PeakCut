@@ -4009,7 +4009,7 @@ function ceJobHtml(j) {
   const renderHeartbeat = running && renderProgress.frame != null && renderProgress.total_frames
     ? `<br>${Number(renderProgress.frame).toLocaleString()} / ${Number(renderProgress.total_frames).toLocaleString()} ${tr("cinematic.frames", "frames")}` : "";
   const analysis = j.analysis_progress || {};
-  const analysisLine = analysis.phase ? `<br>${ceText("Анализ", "Analysis")}: ${esc(analysis.phase)} · ${Number(analysis.current || 0).toLocaleString()} / ${Number(analysis.total || 0).toLocaleString()}${analysis.speed_per_second ? ` · ${Number(analysis.speed_per_second).toFixed(2)}/s` : ""}${analysis.eta_seconds ? ` · ETA ${Math.ceil(Number(analysis.eta_seconds))} s` : ""}${analysis.checkpoint_status ? ` · checkpoint ${esc(analysis.checkpoint_status)}` : ""}` : "";
+  const analysisLine = !done && analysis.phase ? `<br>${ceText("Анализ", "Analysis")}: ${esc(analysis.phase)} · ${Number(analysis.current || 0).toLocaleString()} / ${Number(analysis.total || 0).toLocaleString()}${analysis.speed_per_second ? ` · ${Number(analysis.speed_per_second).toFixed(2)}/s` : ""}${analysis.eta_seconds ? ` · ETA ${Math.ceil(Number(analysis.eta_seconds))} s` : ""}${analysis.checkpoint_status ? ` · checkpoint ${esc(analysis.checkpoint_status)}` : ""}` : "";
   const selected = j.selected_music || {}, segment = selected.segment || {};
   const currentProfile = (j.effective_options || j.options || {}).product_profile === "cinematic-story-v3";
   const stage = j.status === "music_required" ? tr("cinematic.music_required", "Music required: choose a confirmed Library track or Upload music. Original Audio is available only when explicitly selected.")

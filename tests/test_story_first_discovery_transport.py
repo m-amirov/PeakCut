@@ -1,9 +1,10 @@
 import tempfile
+import json
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from studio import ai, ai_budget, cinematic, story_arc_integration, story_arc_intelligence, movie_story_graph
+from studio import ai, ai_budget, cinematic, cinematic_ai, story_arc_integration, story_arc_intelligence, movie_story_graph
 
 
 SOURCE = "d" * 64
@@ -48,6 +49,48 @@ class StoryFirstDiscoveryTransportTests(unittest.TestCase):
         self.assertEqual(result["status"], "BLOCKED")
         self.assertEqual(result["calls"], 0)
         self.assertEqual(result["failure_kind"], "STORY_FIRST_PRECONDITION_SPEECH_INDEX")
+
+    def test_restart_replays_saved_story_first_contract_from_recovery_snapshot(self):
+        with tempfile.TemporaryDirectory(prefix="peakcut-story-snapshot-replay-") as directory:
+            root = Path(directory)
+            model = "google/gemini-3.1-flash-lite"
+            response = {"links": []}
+            prompt = story_arc_integration.dedicated_discovery_prompt(self.contract)
+            provider_prompt = ai._json_object_prompt(prompt, self.contract["schema"])
+            digest = ai_budget.response_hash(response)
+            manifest = {
+                "status": "SUCCESS", "purpose": "Cinematic Story First Discovery",
+                "model": model, "paid_call_made": True, "source_sha256": SOURCE,
+                "response": response, "response_hash": digest,
+                "request_key": ai_budget.BudgetLedger.request_key(
+                    provider_prompt, model, "Cinematic Story First Discovery", multimodal=False),
+                "reservation_id": "settled-test-reservation",
+                "payload": cinematic_ai.payload_manifest(provider_prompt, [], None),
+                "generation_status": "COMPLETE",
+            }
+            (root / "ai-scene-selection.json").write_text(
+                json.dumps({"status": "BLOCKED", "failure_kind": "STORY_FIRST_PRECONDITION_SPEECH_INDEX"}),
+                encoding="utf-8")
+            (root / "ai-request-discovery.json").write_text(json.dumps(manifest), encoding="utf-8")
+            snapshot = root / "recovery-history" / "20261215-120000-test"
+            snapshot.mkdir(parents=True)
+            (snapshot / "snapshot.json").write_text(json.dumps({
+                "job_id": "cin-snapshot-replay", "source_sha256": SOURCE,
+            }), encoding="utf-8")
+            (snapshot / "ai-scene-selection.json").write_text(json.dumps({
+                "status": "BLOCKED", "story_first_contract": self.contract,
+                "story_arc_graph": self.graph,
+                "story_arc_provenance": {"source_sha256": SOURCE},
+                "local_recovery": {"status": "RECOVERED_LOCAL_PLAN_READY"},
+                "story_first_transport": {"status": "PASS"},
+            }), encoding="utf-8")
+            request, graph, gate = cinematic._saved_story_first_request(
+                {"id": "cin-snapshot-replay", "dir": str(root), "source_sha256": SOURCE},
+                {"discovery_model": model})
+            self.assertEqual(gate["status"], "PASS")
+            self.assertEqual(request["contract"]["graph_digest"], self.contract["graph_digest"])
+            self.assertEqual(graph["graph"]["graph_digest"], self.graph["graph"]["graph_digest"])
+            self.assertEqual(gate["response"], response)
 
     def test_story_first_preview_is_strict_and_dedicated(self):
         with tempfile.TemporaryDirectory() as directory:

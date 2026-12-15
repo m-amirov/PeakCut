@@ -7555,10 +7555,32 @@ def _make_semantic_plan(source: Path, source_info: dict, scenes: list[dict], eve
                 raise InsufficientSuitableFootage(
                     "Cinematic Story local conversation search found no source-bound scene partitions.",
                     diagnostics={"conversation_search": conversation_report})
-            semantic_blocks = _story_atomic_dialogue_blocks(source_bound_blocks, scenes)
-            semantic_blocks.extend(_story_safe_gap_blocks(
-                source, source_info, scenes, semantic_blocks, story_semantic_source_blocks, options,
-                allowed_source_ranges=story_arc_retrieval.selected_ranges(conversation_report)))
+            if (conversation_report.get("story_first") is True and
+                    str(options.get("story_arc_mode") or "scene_first").lower() == "story_first"):
+                # Story First already proved exact, non-contiguous source
+                # moments. Keep each selected event envelope as one
+                # source-backed planner block so the short pauses between its
+                # complete utterances remain in the original audio/video.
+                # Splitting those utterances into atomic blocks would discard
+                # every sub-0.65s pause (the VAD interlude minimum) and turn a
+                # valid 36.848s arc into an under-30s dialogue-only timeline.
+                semantic_blocks = []
+                for block in source_bound_blocks:
+                    span = dict(block)
+                    span["story_source_span_policy"] = "validated_story_first_event_envelope"
+                    span["story_source_span_provenance"] = {
+                        "status": "PASS",
+                        "source": "story_arc_selected_source_intervals",
+                        "complete_dialogue_units_atomic": True,
+                        "unselected_source_material_added": False,
+                        "short_pauses_preserved_as_source_audio": True,
+                    }
+                    semantic_blocks.append(span)
+            else:
+                semantic_blocks = _story_atomic_dialogue_blocks(source_bound_blocks, scenes)
+                semantic_blocks.extend(_story_safe_gap_blocks(
+                    source, source_info, scenes, semantic_blocks, story_semantic_source_blocks, options,
+                    allowed_source_ranges=story_arc_retrieval.selected_ranges(conversation_report)))
             if not semantic_blocks:
                 raise InsufficientSuitableFootage(
                     "Cinematic Story local conversation search found no complete source-bound dialogue units.",
@@ -15832,6 +15854,79 @@ def _compatible_source_speech_index(source_dir: Path, source_sha: str) -> Path |
     return None
 
 
+def _restore_source_speech_index_reference(job: dict, options: dict) -> dict | None:
+    """Restore a proven full-source index before any Story First preflight.
+
+    Recovery used to rely on the in-memory ``options`` value populated by the
+    original worker.  A restart (or a legacy batch child) can retain the
+    immutable index while losing that pointer.  Resolve the pointer from the
+    persisted source-bound artifacts and persist it back onto the job before
+    Discovery is entered; a bounded caption cache is never accepted here.
+    """
+    root = Path(str(job.get("dir") or ""))
+    source_sha = str(job.get("source_sha256") or "").lower()
+    if not root.is_dir() or not source_sha:
+        return None
+    coverage = _json_read(root / "dialogue-search.json", {})
+    metadata = coverage.get("metadata") if isinstance(coverage, dict) else None
+    candidates = []
+    own = _compatible_source_speech_index(root, source_sha)
+    if own:
+        candidates.append(own)
+    existing = options.get("_speech_index_reference") if isinstance(options, dict) else None
+    if not isinstance(existing, dict):
+        existing = job.get("_speech_index_reference") if isinstance(job.get("_speech_index_reference"), dict) else None
+    if isinstance(existing, dict) and existing.get("path"):
+        candidates.append(Path(str(existing["path"])))
+    # A sibling index is safe only after its own coverage/provenance proof and
+    # the exact source SHA match.  Prefer this batch before unrelated jobs.
+    options_batch = options.get("batch_id") if isinstance(options, dict) else None
+    for candidate_job in _all_jobs():
+        if (candidate_job.get("id") == job.get("id") or candidate_job.get("user") != job.get("user") or
+                str(candidate_job.get("source_sha256") or "").lower() != source_sha):
+            continue
+        candidate_options = candidate_job.get("effective_options") or candidate_job.get("options") or {}
+        if options_batch and str(candidate_options.get("batch_id") or "") != str(options_batch):
+            continue
+        candidate_path = _compatible_source_speech_index(Path(str(candidate_job.get("dir") or "")), source_sha)
+        if candidate_path:
+            candidates.append(candidate_path)
+    seen = set()
+    for path in candidates:
+        try:
+            path = path.resolve()
+        except OSError:
+            continue
+        if str(path).lower() in seen or not path.is_file():
+            continue
+        seen.add(str(path).lower())
+        data = _json_read(path, {})
+        expected = metadata if isinstance(metadata, dict) else (
+            data.get("metadata") if isinstance(data, dict) else None)
+        proof = speech_index.full_source_index_proof(
+            data, expected_metadata=expected, source_sha256=source_sha,
+            coverage_report=coverage if path.parent == root else _json_read(path.parent / "dialogue-search.json", {}))
+        if not proof:
+            continue
+        if path.parent != root:
+            destination = root / path.name
+            if destination.is_file():
+                destination_data = _json_read(destination, {})
+                destination_proof = speech_index.full_source_index_proof(
+                    destination_data, expected_metadata=expected, source_sha256=source_sha,
+                    coverage_report=coverage)
+                if not destination_proof:
+                    continue
+                path = destination
+            else:
+                _link_source_bound(path, destination)
+                path = destination
+            if not (root / "dialogue-search.json").is_file() and (path.parent / "dialogue-search.json").is_file():
+                _link_source_bound(path.parent / "dialogue-search.json", root / "dialogue-search.json")
+        return _speech_index_reference(path, data, data.get("search_scope") or "full_source")
+    return None
+
+
 def _source_analysis_cache_job(job: dict) -> dict | None:
     """Find the newest same-source job with reusable local analysis only."""
     source_sha = str(job.get("source_sha256") or "")
@@ -16104,6 +16199,7 @@ def _seed_batch_source_analysis_cache(job: dict, source_job: dict) -> dict | Non
     event_payload = _json_read(source_dir / "event-analysis.json", {})
     if not _cached_event_analysis_is_current(event_payload, source_job):
         return None
+    source_speech_index = _compatible_source_speech_index(source_dir, source_sha)
 
     stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime()) + "-" + uuid.uuid4().hex[:6]
     snapshot_dir = destination_dir / "recovery-history" / ("source-cache-" + stamp)
@@ -16112,7 +16208,8 @@ def _seed_batch_source_analysis_cache(job: dict, source_job: dict) -> dict | Non
     artifact_refs = []
     for name in ("scene-analysis.json", "scene-analysis-checkpoint.json",
                  "scene-analysis-recovery.json", "event-analysis.json",
-                 "analysis-provenance.json", FULL_SOURCE_SEMANTIC_CACHE_FILE):
+                 "analysis-provenance.json", FULL_SOURCE_SEMANTIC_CACHE_FILE,
+                 "dialogue-search.json"):
         source = source_dir / name
         if not source.is_file():
             continue
@@ -16123,6 +16220,28 @@ def _seed_batch_source_analysis_cache(job: dict, source_job: dict) -> dict | Non
         copied.append(name)
         replaced.append(name) if changed else None
         artifact_refs.append(_source_artifact_reference(source, source_job, name))
+
+    speech_index_copied = False
+    if source_speech_index:
+        source = source_speech_index
+        destination = destination_dir / source.name
+        existing = _json_read(destination, {}) if destination.is_file() else {}
+        existing_proof = speech_index.full_source_index_proof(
+            existing, expected_metadata=_json_read(source_dir / "dialogue-search.json", {}).get("metadata"),
+            source_sha256=source_sha,
+            coverage_report=_json_read(destination_dir / "dialogue-search.json", {})) if existing else None
+        changed = _replace_source_bound(source, destination, snapshot_dir) if not existing_proof else False
+        copied.append(source.name)
+        replaced.append(source.name) if changed else None
+        artifact_refs.append(_source_artifact_reference(source, source_job, source.name))
+        index_data = _json_read(destination, {})
+        if speech_index.full_source_index_proof(
+                index_data, expected_metadata=_json_read(source_dir / "dialogue-search.json", {}).get("metadata"),
+                source_sha256=source_sha,
+                coverage_report=_json_read(destination_dir / "dialogue-search.json", {})):
+            job["_speech_index_reference"] = _speech_index_reference(
+                destination, index_data, index_data.get("search_scope") or "full_source")
+            speech_index_copied = True
 
     source_frames = source_dir / "frames"
     frame_count = 0
@@ -16152,7 +16271,7 @@ def _seed_batch_source_analysis_cache(job: dict, source_job: dict) -> dict | Non
         snapshot_dir.rmdir()
     job["reuse_cached_scene_analysis"] = "scene-analysis.json" in copied
     job["reuse_cached_event_analysis"] = "event-analysis.json" in copied
-    job["reuse_cached_dialogue"] = bool(job.get("reuse_cached_dialogue"))
+    job["reuse_cached_dialogue"] = bool(job.get("reuse_cached_dialogue") or speech_index_copied)
     semantic_reused = FULL_SOURCE_SEMANTIC_CACHE_FILE in copied
     job["source_cache"] = {
         "status": "REUSED_ANALYSIS_BATCH_CANONICAL",
@@ -18135,6 +18254,35 @@ def _saved_story_first_request(job: dict, options: dict) -> tuple[dict | None, d
     job_dir = Path(str(job.get("dir") or ""))
     selection = _json_read(job_dir / "ai-scene-selection.json", {})
     manifest = _json_read(job_dir / "ai-request-discovery.json", {})
+
+    def usable(value: dict) -> bool:
+        return (isinstance(value, dict) and isinstance(value.get("story_first_contract"), dict) and
+                isinstance(value.get("story_arc_graph"), dict) and
+                str((value.get("story_arc_provenance") or {}).get("source_sha256") or "") ==
+                str(job.get("source_sha256") or ""))
+
+    # A failed UI rebuild may have overwritten the live selection artifact
+    # with a precondition error after the valid offline recovery.  The
+    # recovery snapshot is the immutable source-bound record for that earlier
+    # state; use it only when its job/source marker and contract are valid.
+    if not usable(selection):
+        snapshots = []
+        history = job_dir / "recovery-history"
+        if history.is_dir():
+            snapshots = sorted(history.glob("*/ai-scene-selection.json"),
+                               key=lambda path: path.parent.name, reverse=True)
+        for candidate_path in snapshots:
+            marker = _json_read(candidate_path.parent / "snapshot.json", {})
+            if (isinstance(marker, dict) and
+                    (marker.get("job_id") not in (None, job.get("id")) or
+                     marker.get("source_sha256") not in (None, job.get("source_sha256")))):
+                continue
+            candidate = _json_read(candidate_path, {})
+            if usable(candidate):
+                selection = candidate
+                if not (isinstance(manifest, dict) and manifest.get("response_hash")):
+                    manifest = _json_read(candidate_path.parent / "ai-request-discovery.json", {})
+                break
     contract = selection.get("story_first_contract") if isinstance(selection, dict) else None
     graph_payload = selection.get("story_arc_graph") if isinstance(selection, dict) else None
     if not isinstance(contract, dict) or not isinstance(graph_payload, dict):
@@ -20399,6 +20547,17 @@ def _run_job(job: dict):
     uid = job["user"]
     source = Path(job["source_path"])
     options = normalize_options(job.get("effective_options") or job.get("options"))
+    # The source-wide index is immutable evidence, but its runtime pointer is
+    # not.  Rehydrate it before Story First builds/validates a graph so a
+    # restarted UI rebuild cannot fail at the precondition merely because the
+    # original worker's in-memory options were lost.
+    if str(options.get("story_arc_mode") or "").lower() == "story_first":
+        speech_reference = _restore_source_speech_index_reference(job, options)
+        if speech_reference:
+            options["_speech_index_reference"] = speech_reference
+            job["_speech_index_reference"] = speech_reference
+            job["effective_options"] = dict(options)
+            _save_job(job)
     if int(options.get("batch_total") or 1) > 1:
         exclusions = list(options.get("batch_excluded_source_intervals") or [])
         exclusions.extend(_batch_completed_source_intervals(job))

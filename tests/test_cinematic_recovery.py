@@ -2,13 +2,14 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import tempfile
 import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from studio import ai_budget, cinematic, cinematic_recovery
+from studio import ai_budget, cinematic, cinematic_recovery, speech_index
 
 
 class CinematicRecoveryTests(unittest.TestCase):
@@ -433,6 +434,94 @@ class CinematicRecoveryTests(unittest.TestCase):
                 self.assertEqual(json.loads(snapshots[0].read_text(encoding="utf-8"))["error"], "old provider failure")
             finally:
                 cinematic._jobs.pop(job["id"], None)
+
+    def test_ui_rebuild_restart_rehydrates_full_source_speech_reference(self):
+        """Exercise rebuild persistence before the Story First planner entrypoint."""
+        with tempfile.TemporaryDirectory(prefix="peakcut-story-rebuild-index-") as tmp:
+            root = Path(tmp)
+            source = root / "source.mkv"
+            source.write_bytes(b"source")
+            source_sha = hashlib.sha256(b"source").hexdigest()
+            metadata = {
+                "source_sha256": source_sha,
+                "audio_track_id": "ordinal=0|stream=1|language=rus|title=Dub|codec=ac3|channels=2",
+                "language": "ru", "model": {"model_id": "test-model"},
+                "algorithm_version": speech_index.ALGORITHM_VERSION,
+                "word_normalisation_version": speech_index.WORD_NORMALISATION_VERSION,
+                "cache_key": "test-cache",
+            }
+            index = {
+                "version": speech_index.INDEX_VERSION, "status": "complete",
+                "metadata": metadata, "search_scope": "full_source",
+                "timestamp_space": "source", "timeline_mapping": "not_present",
+                "source": {"duration": 100.0},
+                "build": {"status": "complete", "completed_windows": 1, "total_windows": 1},
+                "hypotheses": [{"source_start": 0.0, "source_end": 100.0}],
+                "intervals": [], "words": [],
+                "stats": {"hypothesis_count": 1, "interval_count": 0, "word_count": 0},
+            }
+            (root / "dialogue-search.json").write_text(json.dumps({
+                "status": "complete", "search_scope": "full_source",
+                "metadata": metadata,
+            }), encoding="utf-8")
+            (root / "speech-index-stage6e1-test.json").write_text(json.dumps(index), encoding="utf-8")
+            for name, value in (
+                    ("scene-analysis.json", {"scenes": [{"id": "scene-1", "start": 0, "end": 10,
+                                                          "end": 10, "duration": 10, "excluded": False}]}),
+                    ("event-analysis.json", {"version": cinematic.SEMANTIC_VERSION, "events": []}),
+                    ("music-analysis.json", {"duration": 10}),
+                    ("ai-scene-selection.json", {"status": "blocked", "failure_kind": "RESPONSE_VALIDATION"}),
+                    ("error.json", {"error": "saved failure"})):
+                (root / name).write_text(json.dumps(value), encoding="utf-8")
+            options = cinematic.normalize_options(cinematic.story_product_options({
+                "ai_mode": "enabled", "director_budget_usd": 1.0,
+                "director_budget_permission": True, "music_source": "none",
+                "audio_mode": "original_audio", "caption_mode": "off",
+            }))
+            job = {"id": "cin-story-restart", "user": "u_local", "dir": str(root),
+                   "source_path": str(source), "source_sha256": source_sha,
+                   "source": {"name": source.name, "duration": 100.0},
+                   "status": "error", "options": options, "effective_options": options,
+                   "progress": 0.95, "audio_track": {"audio_ordinal": 0, "index": 1,
+                   "language": "rus", "title": "Dub", "codec": "ac3", "channels": 2}}
+            cinematic._jobs[job["id"]] = job
+            seen = {}
+
+            class StopBeforePlanner(Exception):
+                pass
+
+            def no_provider(_job, _events, recovered_options, **_kwargs):
+                seen["speech_reference"] = recovered_options.get("_speech_index_reference")
+                raise StopBeforePlanner("integration probe")
+
+            try:
+                with patch.object(cinematic._queue, "put"), \
+                     patch.object(cinematic, "validate_video", return_value={
+                         "duration": 100.0, "has_audio": True, "audio_streams": [job["audio_track"]],
+                     }), \
+                     patch.object(cinematic, "_selected_audio_stream", return_value=job["audio_track"]), \
+                     patch.object(cinematic, "_cached_scene_analysis_is_current", return_value=True), \
+                     patch.object(cinematic, "_cached_event_analysis_is_current", return_value=True), \
+                     patch.object(cinematic, "_read_existing_dialogue", return_value=[]), \
+                     patch.object(cinematic, "_preplan_dialogue_context", return_value=[]), \
+                     patch.object(cinematic, "analyze_events", return_value=[]), \
+                     patch.object(cinematic.cinematic_stage6d, "build_semantic_blocks", return_value=[]), \
+                     patch.object(cinematic, "_prepare_stage6e_narrative_candidates", return_value={"status": "NOT_APPLICABLE"}), \
+                     patch.object(cinematic, "_write_analysis_provenance"), \
+                     patch.object(cinematic, "_write_full_source_semantic_cache", return_value={"status": "PASS"}), \
+                     patch.object(cinematic, "_ai_scene_notes", side_effect=no_provider):
+                    cinematic.rebuild("u_local", job["id"])
+                    restarted = json.loads((root / "job.json").read_text(encoding="utf-8"))
+                    restarted["user"] = "u_local"
+                    cinematic._run_job(restarted)
+            except StopBeforePlanner:
+                self.fail("The worker swallowed the planner probe unexpectedly.")
+            finally:
+                cinematic._jobs.pop(job["id"], None)
+            if not isinstance(seen.get("speech_reference"), dict):
+                self.fail(f"planner was not reached: stage={restarted.get('stage')} error={restarted.get('error')}")
+            self.assertEqual(seen["speech_reference"]["metadata"]["source_sha256"], source_sha)
+            self.assertTrue(seen["speech_reference"]["full_source_search"])
 
     def test_action_rebuild_uses_saved_analysis_without_ai_resume(self):
         with tempfile.TemporaryDirectory(prefix="peakcut-action-rebuild-") as tmp:

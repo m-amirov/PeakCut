@@ -39,6 +39,31 @@ class CinematicJobRecoveryTests(unittest.TestCase):
             cinematic._json_write(path, payload)
         return folder, payload
 
+    def test_failure_stage_specific_kind_wins_over_generic_status(self):
+        for kind, prefix in (
+            ("WHOLE_ARC_RESPONSE_VALIDATION", "Whole Arc Review blocked"),
+            ("STORY_LINK_RESPONSE_VALIDATION", "Story First Discovery blocked"),
+            ("STORY_FIRST_PRECONDITION_SPEECH_INDEX", "Story First speech index blocked"),
+            ("STORY_FIRST_GRAPH_UNAVAILABLE", "Story First graph blocked"),
+            ("BATCH_DISCOVERY_PENDING", "Batch Discovery pending"),
+            ("FINAL_DIRECTOR_REQUIRED", "AI Director blocked"),
+        ):
+            with self.subTest(kind=kind):
+                self.assertTrue(cinematic._ai_failure_stage(kind, "RESPONSE_VALIDATION_FAILED").startswith(prefix))
+
+    def test_public_job_keeps_review_separate_from_done(self):
+        folder, payload = self._write_job("cin-review", "done")
+        cinematic._json_write(folder / "quality-gate.json", {
+            "technical_status": "PASS", "artistic_acceptance": "NOT_RUN",
+            "listening_acceptance": "NOT_RUN", "editorial_quality": {"status": "REVIEW_REQUIRED"},
+        })
+        result = cinematic.public_job(payload)
+        self.assertEqual(result["status"], "done")
+        self.assertEqual(result["quality_summary"]["technical_status"], "PASS")
+        self.assertEqual(result["quality_summary"]["artistic_acceptance"], "NOT_RUN")
+        self.assertEqual(result["quality_summary"]["rights_status"], "NOT_CONFIRMED")
+        self.assertEqual(result["editorial_quality"]["status"], "REVIEW_REQUIRED")
+
     def test_running_jobs_become_interrupted_and_queued_jobs_remain_visible(self):
         running_dir, _ = self._write_job("cin-running", "running")
         queued_dir, _ = self._write_job("cin-queued", "queued")

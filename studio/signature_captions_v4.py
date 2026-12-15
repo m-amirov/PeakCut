@@ -97,7 +97,7 @@ def layout_group(group, measure=_measure, *, available_width: float = MAX_WIDTH)
     # Keep the approved accent colouring, but form a compact cluster when the
     # actual raster bounds fit. This makes the V4 spacing contract observable
     # on short phrases without changing long-line compression behavior.
-    if (len(lines) > 1 and not base.get("accent_words") and
+    if (len(lines) > 1 and
             all(len(line.get("words") or []) == 1 for line in lines)):
         merged_width = sum(float(line.get("width") or 0) for line in lines) + (len(lines) - 1) * SPACING
         if merged_width <= available_width:

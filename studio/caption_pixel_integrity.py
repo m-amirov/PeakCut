@@ -106,6 +106,13 @@ def _word_rows(renderer, group_index):
     return []
 
 
+def _word_integrity(word_results):
+    """Treat an entrance word with no measurable ink as unmeasured, not missing."""
+    measured = [item for item in word_results if item.get("status") == "PASS"]
+    failed = [item for item in word_results if item.get("status") == "FAIL"]
+    return "FAIL" if failed else "PASS" if measured else "NOT_MEASURED"
+
+
 def measure_frame(base, final, overlay, *, outside_overlay=None, check_outside=True,
                   minimum_expected_pixels=8):
     """Compare expected native ink against its paired caption-free background."""
@@ -183,6 +190,9 @@ def compare(base_path, final_path, timeline_path, renderer, frame_count, fps):
                                      **word_result})
             placement = (renderer.group_position(row["group_index"])
                          if hasattr(renderer, "group_position") else dict(signature.DEFAULT_POSITION))
+            unmeasured_words = sum(item.get("status") == "NOT_MEASURED"
+                                   for item in word_results)
+            word_integrity = _word_integrity(word_results)
             row.update({**frame_result, "frame_index": n,
                         "decoded_timestamp": round(timestamp, 9),
                         "raw_words": words, "active_word_count": len(active),
@@ -190,9 +200,8 @@ def compare(base_path, final_path, timeline_path, renderer, frame_count, fps):
                                                  "word_count": len(active),
                                                  "native_alpha_values": "recorded_per_frame"},
                         "caption_placement": placement, "word_results": word_results,
-                        "word_integrity": "PASS" if (not words or word_results and
-                        all(item["status"] == "PASS" for item in word_results)) else
-                        "NOT_MEASURED" if not word_results else "FAIL"})
+                        "word_integrity": "PASS" if not words else word_integrity,
+                        "unmeasured_word_count": unmeasured_words})
             if row["status"] == "PASS" and row["word_integrity"] != "PASS":
                 row["status"] = "FAIL"
         passed = sum(row["status"] == "PASS" for row in rows)

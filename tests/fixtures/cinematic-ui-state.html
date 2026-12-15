@@ -1,0 +1,33 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Cinematic UI state regression</title>
+<div id="jobs"></div><pre id="result">RUNNING</pre>
+<script src="../../web/cinematic-ui.js"></script>
+<script>
+(async () => {
+  const checks = [];
+  const check = (name, value) => { if (!value) throw new Error(name); checks.push(name); };
+  const root = document.querySelector('#jobs');
+  const job = {id:'a', status:'done', finished_at:'one', files:{video:'clip.mp4'}, budget:1};
+  const other = {id:'b', status:'running', budget:1, files:{}};
+  const render = j => `<article data-job-id="${j.id}"><div>${j.status==='done'?`<video controls preload="none" src="${j.files.video}"></video>`:'Running'}</div><div><h3>${j.id}</h3><p>${j.budget}</p><select id="track-${j.id}"><option value="auto">Auto</option><option value="none">None</option></select><details><summary>Diagnostics</summary>Evidence</details></div></article>`;
+  const update = rows => CinematicUI.reconcileJobs(root, rows, render, '<p>Empty</p>');
+  update([job,other]);
+  const card = root.firstElementChild, video = card.querySelector('video'), select = card.querySelector('select'), details = card.querySelector('details');
+  select.value='none'; details.open=true;
+  for(let i=0;i<5;i++) update([job,other]);
+  check('unchanged card survives repeated polling', root.firstElementChild===card && card.querySelector('video')===video);
+  check('unchanged controls retain state', select.value==='none' && details.open);
+  update([{...job,budget:2},{...other,budget:2}]);
+  check('shared budget updates without replacing video', root.firstElementChild===card && card.querySelector('video')===video && card.querySelector('p').textContent==='2');
+  check('changed card preserves selection and disclosure', card.querySelector('select')===select && select.value==='none' && details.open);
+  update([other,{...job,budget:2}]);
+  check('reorder keeps keyed cards', root.lastElementChild===card);
+  update([{...job,budget:2,finished_at:'two'}]);
+  check('new render at same URL replaces old video', root.firstElementChild.querySelector('video')!==video);
+  check('deleted job is removed', root.children.length===1);
+  update([]);
+  check('empty state', root.textContent==='Empty');
+  document.querySelector('#result').textContent='PASS '+checks.length+'\n'+checks.join('\n');
+})().catch(error=>document.querySelector('#result').textContent='FAIL '+error.message);
+</script>

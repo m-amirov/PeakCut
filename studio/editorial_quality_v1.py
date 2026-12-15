@@ -429,6 +429,12 @@ def report(plan, render_contract=None, captions=None, *, tail=None):
             add("recovered_subject_region_unproven", "P0", {"source_id": row.get("source_id"),
                 "region_audit": region_audit, "identity_credit": "NONE"},
                 interval=span, recommendation="Review motion-supported regions against the actual crop; do not treat them as face detections.")
+        if region.get("recovered_points"):
+            decoded_region = _dict(region.get("decoded_region_verification"))
+            if decoded_region.get("status") != "SAMPLED_REGION_MATCH":
+                add("decoded_recovered_region_unconfirmed", "P0", {"source_id": row.get("source_id"),
+                    "decoded_region_verification": decoded_region, "identity_credit": "NONE"},
+                    interval=span, recommendation="Compare the recovered region with the decoded output; no identity or publication credit is inferred.")
         decoded_subject = _dict(row.get("decoded_subject_verification"))
         if decoded_subject.get("status") == "SAMPLED_NOT_CONFIRMED":
             add("decoded_subject_unconfirmed", "P0", {"source_id": row.get("source_id"),

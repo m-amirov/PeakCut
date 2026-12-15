@@ -100,6 +100,20 @@ check("V2.2 is opt-in and serialized in the Story payload",
 check("AI recovery UI promises the local no-call rebuild", "cinematic.reason_ai_director" in HTML and
       "cinematic.local_plan_note" in HTML)
 
+check("cinematic polling reconciles keyed jobs", 'CinematicUI.reconcileJobs($("#ce_jobs")' in HTML and
+      'data-job-id="${esc(j.id)}"' in HTML and 'ceJobsRefreshPending' in HTML)
+check("cinematic initial load shares the polling request gate",
+      'Promise.all([api("/api/music"),fetchCinematicJobs()])' in HTML and
+      'ceJobsRefreshPending = null' in HTML and 'fetchCinematicJobs();' in HTML)
+check("terminal jobs omit live analysis ETA", 'const analysisLine = running && analysis.phase' in HTML)
+check("cancelled budget confirmation does not patch the ledger", 'if (amount > 0 && !permission) return;' in HTML)
+check("library selection changes music mode", 'if (a === "select-track") { $("#ce_music_mode").value="library"' in HTML)
+check("rendered file is distinguished from publication approval", "MP4 ready for review" in HTML and
+      "Artistic / listening acceptance" in HTML and "not approved" in HTML)
+check("local recovery controls disclose local-only scope", "Rebuild edit (local only)" in HTML and "Resume batch (local only)" in HTML)
+check("paid Discovery retry is explicit and single-job scoped",
+      'retry-discovery' in HTML and 'paid-retry' in HTML and
+      'request_digest: preview.request_digest' in HTML and 'siblings will not run' in HTML)
 response = server._page("index.html")
 digest = hashlib.sha256((ROOT / "web" / "index.html").read_bytes()).hexdigest()
 check("runtime page points at the repository web directory", server.WEB.resolve() == (ROOT / "web").resolve())

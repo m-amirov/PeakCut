@@ -190,6 +190,47 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(len(decision["observed_points"]), 2)
         self.assertTrue(cinematic_contract.trajectory_crop_safe(path, 320, 240))
 
+    def test_body_recovery_is_used_without_promoting_face_evidence(self):
+        import cv2
+        rng = np.random.default_rng(42)
+        texture = rng.integers(30, 220, (132, 54), dtype=np.uint8)
+        frames, detections, bodies = [], [], []
+        for i in range(10):
+            gray = np.zeros((200, 320), np.uint8)
+            x, y = 30 + 2*i, 32
+            gray[y:y+132, x:x+54] = texture
+            frames.append(cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR))
+            detections.append([{"x": (x+17)/320, "y": (y+8)/200, "w":20/320, "h":24/200,
+                                "confidence":.95,"appearance":[1.,0.]}] if i == 0 else [])
+            bodies.append({"box":{"x":x/320,"y":y/200,"w":54/320,"h":132/200},"score":1.})
+        seg = {"source_id":"body-shot","source_in":0.,"source_out":1.667,
+               "visual_subject_role":"listener_reaction"}
+        def extract(cmd, **kwargs):
+            for i in range(10): Path(cmd[-1].replace("%03d", f"{i+1:03d}")).touch()
+        class Detector:
+            def __init__(self, path): self.index = 0
+            def __call__(self, gray, bgr=None):
+                out = [bodies[self.index]]; self.index += 1; return out
+            def report(self): return {"backend":"fixture","live_person_proof":"NOT_MEASURED"}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(cinematic.config, "TMP_DIR", Path(tmp)), \
+             patch.object(cinematic.media, "run", side_effect=extract), \
+             patch("cv2.imread", side_effect=frames), \
+             patch.object(cinematic, "_source_has_cinematic_bars", return_value=False), \
+             patch.object(cinematic, "_detect_face_boxes", side_effect=detections), \
+             patch.object(cinematic.visual_person_detector, "LocalPersonDetector", Detector):
+            center, reason, path, details = cinematic._sample_segment_crop(
+                Path("fixture.mp4"), seg, {"width":320,"height":200,"sample_aspect_ratio":"1:1"},
+                reference_box=detections[0][0], subject_aware=True,
+                scene_boundaries=[{"id":"body-shot","start":0.,"end":1.667}])
+        self.assertIsNotNone(center, reason)
+        region=details["visual_subject_v1"]
+        self.assertEqual(region["status"],"REGION_CONTINUITY_APPLIED",region)
+        self.assertEqual(len(region["recovered_points"]),9)
+        self.assertTrue(all(p["region_evidence"]=="body_detection_continuity" for p in region["recovered_points"]))
+        self.assertEqual(details["subject_framing_v2"]["status"],"SAMPLED_PATH_PROVEN_PARTIAL")
+        self.assertEqual(details["subject_framing_v2"]["identity_credit"],"NOT_CONFIRMED")
+        self.assertEqual(len(details["subject_framing_v2"]["observed_points"]),1)
+
     def test_caption_mapping_uses_applied_crop_and_mirror(self):
         plan={'segments':[{'source_in':0.,'source_out':2.,'timeline_in':0.,'timeline_out':2.,
                            'crop':{'center_x':.2,'center_y':.5}}]}

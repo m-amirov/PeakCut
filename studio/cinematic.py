@@ -26,7 +26,7 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 
-from . import subject_framing_v2, subject_framing_v3, visual_subject_v1, decoded_frame_evidence, caption_pixel_integrity
+from . import subject_framing_v2, subject_framing_v3, visual_subject_v1, visual_body_v1, visual_person_detector, decoded_frame_evidence, caption_pixel_integrity
 from . import editorial_quality_v1
 from . import editorial_direction_v21, editorial_direction_v22
 from . import ai_budget, audience_discovery, config, ctx, load, media, story_ranking, editing_profile, signature_captions, visual_editing, visual_finishing, music_payoff, adaptive_music
@@ -462,6 +462,7 @@ for _d in (MUSIC_DIR, MUSIC_FILES, MUSIC_ANALYSIS, NCS_MUSIC_DIR, TEMP_MUSIC):
 
 _lock = threading.RLock()
 _music_lock = threading.RLock()
+_paid_retry_lock = threading.Lock()
 _jobs: dict[str, dict] = {}
 _queue: queue.Queue[str] = queue.Queue()
 _started = False
@@ -12326,7 +12327,12 @@ def _sample_segment_crop(source: Path, segment: dict, info: dict, cancel=None, t
     observations = []
     sample_times = []
     region_frames = {}
+    region_color_frames = {}
     region_frame_bytes = 0
+    body_budget = {"remaining": visual_body_v1.MAX_DETECTIONS}
+    person_model_path = config.MODELS_DIR / visual_person_detector.MODEL_NAME
+    has_person_model = person_model_path.is_file()
+    person_detector = None
     source_bars = False
     previous_gray = None
     previous_sample_time = None
@@ -12405,6 +12411,9 @@ def _sample_segment_crop(source: Path, segment: dict, info: dict, cancel=None, t
                             if region_frame_bytes + region_gray.nbytes <= visual_subject_v1.MAX_GRAY_BYTES:
                                 region_frames[point_time] = region_gray
                                 region_frame_bytes += region_gray.nbytes
+                                if has_person_model and region_frame_bytes + image.nbytes <= visual_subject_v1.MAX_GRAY_BYTES:
+                                    region_color_frames[id(region_gray)] = image
+                                    region_frame_bytes += image.nbytes
                         except Exception:
                             pass  # Existing face tracking remains available.
                     shot_id = str(segment.get("source_id") or "")
@@ -12456,6 +12465,10 @@ def _sample_segment_crop(source: Path, segment: dict, info: dict, cancel=None, t
                                           "transition_evidence": transition_report})
     tracks = cinematic_stage6c.assign_subject_tracks(observations)
     if not tracks:
+        if subject_aware:
+            details["visual_subject_v1"] = {"version": visual_subject_v1.VERSION,
+                "status": "NO_BOUND_FACE_ANCHOR", "identity_credit": "NONE",
+                "live_person_proof": "NOT_MEASURED", "recovered_points": []}
         return None, "no YuNet subject track", [], details
     if subject_aware:
         evidence = segment.get("visual_subject_evidence") or {}
@@ -12545,32 +12558,62 @@ def _sample_segment_crop(source: Path, segment: dict, info: dict, cancel=None, t
                              and len(track_ids) <= 1 and not local_decision.get("switches")
                              and local_decision.get("reason") not in {"ambiguous_reference_match",
                                  "ambiguous_scene_visual_subject", "no_reference_bound_track"})
-                if not proven and bound and len(bound_points) >= 2 and region_frames and not source_bars:
+                if not proven and bound and bound_points and region_frames and not source_bars:
                     try:
                         region_report = visual_subject_v1.recover_regions(
                             region_frames, bound_points, local_times, scene_row["start"], scene_row["end"],
                             cancel=cancel)
                         if region_report["status"] == "CANCELLED":
                             raise Cancelled()
-                        recovered = region_report.get("recovered_points") or []
+                        recovered = [visual_body_v1.attach_patch(point, region_frames.get(point["time"]))
+                                     for point in region_report.get("recovered_points") or []]
                         region_report.update(scene_id=scene_row["id"], applied=False)
-                        if recovered:
-                            combined = sorted([*bound_points, *recovered], key=lambda point: point["time"])
+
+                        def region_candidate(extra):
+                            combined = sorted([*bound_points, *extra], key=lambda point: point["time"])
                             coverage = subject_framing_v3.track_coverage(
                                 {"observed_points": combined}, local_times, scene_row["start"], scene_row["end"])
-                            region_report["region_coverage"] = coverage
-                            region_path, _ = subject_framing_v2.camera_path(combined, info["width"], info["height"])
-                            if (coverage["status"] == "PASS" and region_path and
-                                    cinematic_contract.trajectory_crop_safe(region_path, info["width"], info["height"])):
-                                by_time = {point["time"]: point for point in recovered}
-                                local_path = [{**point, **({"region_evidence": "bidirectional_flow"}
-                                               if point["time"] in by_time else {})} for point in region_path]
-                                local_reason = "source_bound_region_continuity_identity_unconfirmed"
-                                region_applied = True
-                                region_report["applied"] = True
-                                recovered_region_points.extend(recovered)
-                            else:
-                                region_report["application_reason"] = "coverage_or_crop_containment_unproven"
+                            path, _ = subject_framing_v2.camera_path(combined, info["width"], info["height"])
+                            safe = bool(extra and coverage["status"] == "PASS" and path and
+                                        cinematic_contract.trajectory_crop_safe(path, info["width"], info["height"]))
+                            return path, coverage, safe
+
+                        region_path, coverage, safe = region_candidate(recovered)
+                        if not safe and body_budget["remaining"] > 0 and len(bound_points) < len(local_times):
+                            # Body detection is independent of YuNet but is only
+                            # allowed to follow a previously source-bound subject.
+                            if person_detector is None:
+                                person_detector = visual_person_detector.LocalPersonDetector(person_model_path)
+                            body_report = visual_body_v1.recover(
+                                region_frames, bound_points, local_times, scene_row["start"], scene_row["end"],
+                                detect=lambda gray: person_detector(gray, region_color_frames.get(id(gray))),
+                                budget=body_budget, cancel=cancel,
+                                face_observations={row["time"]: row["detections"] for row in local_observations})
+                            if body_report["status"] == "CANCELLED":
+                                raise Cancelled()
+                            body_report["detector"] = person_detector.report()
+                            region_report["body_recovery"] = body_report
+                            # Independent detected body regions take precedence
+                            # over motion-only regions at the same timestamp.
+                            merged = {point["time"]: point for point in recovered}
+                            merged.update({point["time"]: point for point in body_report.get("recovered_points") or []})
+                            candidate = [merged[t] for t in sorted(merged)]
+                            path, body_coverage, body_safe = region_candidate(candidate)
+                            body_report["applied"] = body_safe
+                            body_report["region_coverage"] = body_coverage
+                            if body_safe:
+                                recovered, region_path, coverage, safe = candidate, path, body_coverage, True
+                        region_report["region_coverage"] = coverage
+                        if safe:
+                            by_time = {point["time"]: point for point in recovered}
+                            local_path = [{**point, **({"region_evidence": by_time[point["time"]]["region_evidence"]}
+                                           if point["time"] in by_time else {})} for point in region_path]
+                            local_reason = "source_bound_region_continuity_identity_unconfirmed"
+                            region_applied = True
+                            region_report["applied"] = True
+                            recovered_region_points.extend(recovered)
+                        else:
+                            region_report["application_reason"] = "coverage_or_crop_containment_unproven"
                         region_reports.append(region_report)
                     except Cancelled:
                         raise
@@ -12612,6 +12655,8 @@ def _sample_segment_crop(source: Path, segment: dict, info: dict, cancel=None, t
             details["visual_subject_v1"] = {"version": visual_subject_v1.VERSION,
                 "status": "REGION_CONTINUITY_APPLIED" if recovered_region_points else "NO_REGION_CORRECTION",
                 "source_sample_bytes": region_frame_bytes, "scene_reports": region_reports,
+                "body_detector_calls": visual_body_v1.MAX_DETECTIONS - body_budget["remaining"],
+                "body_detector": person_detector.report() if person_detector is not None else {"model_status": "NOT_RUN"},
                 "recovered_points": recovered_region_points, "identity_credit": "NONE",
                 "speaker_credit": "NONE", "live_person_proof": "NOT_MEASURED"}
             if render_points and all_points:
@@ -14927,6 +14972,19 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
                 subject_report = {"version": subject_framing_v3.VERSION, "status": "NOT_MEASURED",
                                   "reason": type(exc).__name__}
             render_contract["decoded_subject_verification"] = subject_report
+            try:
+                region_report = visual_body_v1.verify_decoded(
+                    candidate, segments, crop_diagnostics, source_info["width"], source_info["height"],
+                    FPS, native_frame_count, mirror=bool(light_profile["mirror"]),
+                    interpolate=subject_framing_v2.interpolate, project=subject_framing_v3.expected_output_box,
+                    read_frames=decoded_frame_evidence.read_frames, cancel=cancel)
+                if region_report.get("status") == "CANCELLED":
+                    raise Cancelled()
+            except Cancelled:
+                raise
+            except Exception as exc:
+                region_report = {"status": "NOT_MEASURED", "reason": type(exc).__name__, "identity_credit": "NONE"}
+            render_contract["decoded_region_verification"] = region_report
         render_contract["crop_diagnostics"] = crop_diagnostics
         render_contract["signature_v4_render"] = signature_v4_metrics
         _json_write(output.parent / "render-contract.json", render_contract)
@@ -15173,6 +15231,119 @@ def _load_all():
                 _LAZY_JOB_IDS.add(jid)
 
 
+def _paid_discovery_retry_preview(job: dict) -> dict:
+    """Return a no-call, single-job Discovery retry authorization preview."""
+    options = job.get("effective_options") or job.get("options") or {}
+    mode = str(options.get("story_arc_mode") or "scene_first").lower()
+    if job.get("status") in {"queued", "running"}:
+        return {"status": "BLOCKED", "reason": "active_job"}
+    if job.get("status") not in {"error", "failed", "interrupted"}:
+        return {"status": "NOT_AVAILABLE", "reason": "terminal_retry_not_required"}
+    if options.get("product_profile") != STORY_PRODUCT_PROFILE or mode != "story_first":
+        return {"status": "NOT_AVAILABLE", "reason": "story_first_retry_required"}
+    if job.get("paid_retry_child_id"):
+        return {"status": "QUEUED", "reason": "retry_already_authorized",
+                "child_job_id": job.get("paid_retry_child_id")}
+    source = Path(str(job.get("source_store_path") or job.get("source_path") or ""))
+    source_sha = str(job.get("source_sha256") or "")
+    if not source.is_file() or not source_sha:
+        return {"status": "BLOCKED", "reason": "source_provenance_unavailable"}
+    batch_id = str(options.get("batch_id") or "")
+    for sibling in _all_jobs():
+        sibling_options = sibling.get("effective_options") or sibling.get("options") or {}
+        same_source = sibling.get("user") == job.get("user") and str(sibling.get("source_sha256") or "") == source_sha
+        same_batch = batch_id and str(sibling_options.get("batch_id") or "") == batch_id
+        if sibling.get("id") != job.get("id") and same_source and (same_batch or not batch_id) and sibling.get("status") in {"queued", "running"}:
+            return {"status": "BLOCKED", "reason": "related_active_job", "active_job_id": sibling.get("id")}
+    ledger_path = Path(str(job.get("ai_budget_ledger_path") or ""))
+    if not ledger_path.is_file():
+        return {"status": "BLOCKED", "reason": "ledger_unavailable"}
+    ledger = ai_budget.BudgetLedger(ledger_path, options.get("director_budget_usd") or 0.0,
+                                    int(options.get("ai_director_output_token_limit") or 4096))
+    snapshot = ledger.snapshot()
+    remaining = round(max(0.0, float(snapshot.get("budget_usd") or 0) -
+                           float(snapshot.get("spent_usd") or 0) - float(snapshot.get("reserved_usd") or 0)), 8)
+    model = str(options.get("discovery_model") or DEFAULT_OPTIONS["discovery_model"])
+    output_tokens = max(256, min(2048, int(options.get("ai_discovery_output_token_limit") or 1024)))
+    pricing = ai_budget.model_pricing(model)
+    if not pricing:
+        return {"status": "BLOCKED", "reason": "unknown_model_pricing", "model": model}
+    # Conservative text-only upper bound for one Discovery request. This does
+    # not reserve money or contact a provider; the worker's ledger remains
+    # authoritative when the explicitly confirmed job runs.
+    estimated = round(AI_DISCOVERY_MAX_TEXT_TOKENS * pricing["prompt"] +
+                      output_tokens * pricing["completion"], 8)
+    binding = {"version": "cinematic-paid-discovery-retry-1", "job_id": job.get("id"),
+               "source_sha256": source_sha, "source_bytes": source.stat().st_size,
+               "model": model, "output_tokens": output_tokens,
+               "scope": "single_job", "story_arc_mode": "story_first",
+               "ledger_path": str(ledger_path), "ledger_budget_usd": snapshot.get("budget_usd"),
+               "ledger_spent_usd": snapshot.get("spent_usd"),
+               "ledger_reserved_usd": snapshot.get("reserved_usd"),
+               "estimated_max_cost_usd": estimated}
+    return {"status": "AVAILABLE" if estimated <= remaining + 1e-9 else "BLOCKED",
+            "reason": "" if estimated <= remaining + 1e-9 else "insufficient_remaining_budget",
+            "job_id": job.get("id"), "source_sha256": source_sha, "model": model,
+            "scope": "single_job", "analysis_reuse": "same_source_local_cache",
+            "estimated_max_cost_usd": estimated, "remaining_usd": remaining,
+            "spent_usd": round(float(snapshot.get("spent_usd") or 0), 8),
+            "reserved_usd": round(float(snapshot.get("reserved_usd") or 0), 8),
+            "paid_calls": sum(1 for row in snapshot.get("attempts") or []
+                              if isinstance(row, dict) and row.get("status") in {"success", "rejected", "failed"}),
+            "output_tokens": output_tokens, "max_input_tokens": AI_DISCOVERY_MAX_TEXT_TOKENS,
+            "request_contract": {"source_sha256": source_sha, "story_arc_mode": "story_first",
+                                 "single_job_only": True, "reuse_local_analysis": True},
+            "request_digest": _checkpoint_digest(binding)}
+
+
+def authorize_paid_discovery_retry(uid: str, jid: str, body: dict | None = None) -> dict:
+    """Authorize exactly one new Discovery for exactly one saved job."""
+    body = body if isinstance(body, dict) else {}
+    with _paid_retry_lock:
+        job = get_job(uid, jid)
+        if not job:
+            raise FileNotFoundError("Cinematic edit not found.")
+        preview = _paid_discovery_retry_preview(job)
+        if body.get("confirm") is not True:
+            return preview
+        if preview.get("status") != "AVAILABLE":
+            raise ValueError(f"Paid Discovery is not available: {preview.get('reason') or 'blocked'}.")
+        if str(body.get("request_digest") or "") != str(preview.get("request_digest") or ""):
+            raise ValueError("The retry confirmation is stale; request a fresh cost preview.")
+        try:
+            submitted = round(float(body.get("estimated_max_cost_usd")), 8)
+        except (TypeError, ValueError):
+            raise ValueError("estimated_max_cost_usd is required.")
+        if submitted != preview.get("estimated_max_cost_usd"):
+            raise ValueError("The retry cost estimate changed; request a fresh cost preview.")
+        options = dict(job.get("effective_options") or job.get("options") or {})
+        ledger_path = str(job.get("ai_budget_ledger_path") or "")
+        options.update({"product_profile": STORY_PRODUCT_PROFILE, "edit_mode": "cinematic_story",
+                        "planning_mode": "stage6c5", "story_arc_mode": "story_first",
+                        "story_arc_require_candidate": True, "story_arc_expansion_allowed": False,
+                        "ai_mode": "enabled", "ai_scene_selector": True,
+                        "director_budget_permission": True, "director_retry_attempts": 1,
+                        "batch_count": 1, "batch_id": "", "batch_index": 0, "batch_total": 1,
+                        "batch_shared_ledger_path": ledger_path})
+        source = Path(str(job.get("source_store_path") or job.get("source_path") or ""))
+        child = create_job(uid, source, (job.get("source") or {}).get("name") or source.name,
+                           story_product_options(options))
+        child_job = get_job(uid, child["id"]) or {}
+        authorization = {"version": "cinematic-paid-discovery-retry-1", "status": "AUTHORIZED",
+                         "parent_job_id": jid, "retry_job_id": child["id"],
+                         "request_digest": preview["request_digest"], "estimated_max_cost_usd": preview["estimated_max_cost_usd"],
+                         "scope": "single_job", "source_sha256": preview["source_sha256"],
+                         "ledger_path": ledger_path, "new_paid_calls_authorized": 1,
+                         "sibling_jobs_authorized": 0, "confirmed_at": _now()}
+        child_job.update(paid_retry_parent_job_id=jid, paid_retry_authorization=authorization,
+                         recovery_local_only=False, new_paid_discovery_authorized=True)
+        _save_job(child_job)
+        job["paid_retry_child_id"] = child["id"]
+        job["paid_retry_authorization"] = authorization
+        _save_job(job)
+        return {"status": "QUEUED", "retry_job": public_job(child_job), "authorization": authorization}
+
+
 def public_job(job: dict) -> dict:
     out = {k: v for k, v in job.items() if k not in ("dir", "user", "source_path", "source_sha256", "source_store_path",
                                                       "ai_budget_ledger_path",
@@ -15229,6 +15400,7 @@ def public_job(job: dict) -> dict:
         out["batch"] = {"id": out["effective_options"].get("batch_id") or "",
                          "index": int(out["effective_options"].get("batch_index") or 0),
                          "count": batch_count}
+    out["paid_retry"] = _paid_discovery_retry_preview(job)
     if (out.get("status") in {"error", "interrupted", "cancelled"} and
             str(out["effective_options"].get("story_arc_mode") or "").lower() == "story_first" and
             _job_file(job, "ai-request-discovery.json").is_file() and
@@ -15368,9 +15540,19 @@ def public_job(job: dict) -> dict:
             continue
         if _job_file(job, name).is_file():
             out["files"][public_name] = f"/media/cinematic/{job['id']}/{name}"
+    if job.get("status") == "done":
+        out["quality_summary"] = {
+            "technical_status": gate.get("technical_status") or "NOT_MEASURED",
+            "artistic_acceptance": gate.get("artistic_acceptance") or "NOT_RUN",
+            "listening_acceptance": gate.get("listening_acceptance") or "NOT_RUN",
+            "rights_status": "NOT_CONFIRMED",
+        }
     if job.get("status") == "done" and out["files"].get("publication_metadata"):
         package = _json_read(_job_file(job, "publication-metadata.json"), {})
         if package.get("version") == publishing_intelligence.VERSION:
+            licensing = package.get("licensing") or {}
+            if isinstance(licensing, dict):
+                out["quality_summary"]["rights_status"] = licensing.get("status") or "NOT_CONFIRMED"
             out["publication_draft"] = {key: package.get(key) for key in
                                         ("title", "description", "hashtags", "pinned_comment", "title_candidates",
                                          "proposed_thumbnail", "editorial_review")}
@@ -17015,11 +17197,17 @@ def _ai_failure_stage(failure_kind: str, response_status: str) -> str:
     """Keep Discovery, whole-arc review and final Director failures distinct."""
     kind = str(failure_kind or "").upper()
     status = str(response_status or "").upper()
-    if kind in {"STORY_LINK_RESPONSE_VALIDATION", "LOCAL_RESPONSE_RECOVERY_BLOCKED"} or status in {
-            "RESPONSE_VALIDATION_FAILED", "LOCAL_RESPONSE_RECOVERY_BLOCKED"}:
-        return "Story First Discovery blocked: source-bound response validation failed"
+    # The stage-specific failure kind takes priority over a generic response status.
+    if kind == "STORY_FIRST_PRECONDITION_SPEECH_INDEX":
+        return "Story First speech index blocked: source provenance not proven"
+    if kind == "STORY_FIRST_GRAPH_UNAVAILABLE":
+        return "Story First graph blocked: source-bound graph unavailable"
+    if kind == "BATCH_DISCOVERY_PENDING" or status == "BATCH_DISCOVERY_PENDING":
+        return "Batch Discovery pending: waiting for shared source response"
     if kind == "WHOLE_ARC_RESPONSE_VALIDATION" or status == "WHOLE_ARC_RESPONSE_VALIDATION":
         return "Whole Arc Review blocked: source-bound response validation failed"
+    if kind in {"STORY_LINK_RESPONSE_VALIDATION", "LOCAL_RESPONSE_RECOVERY_BLOCKED"} or status == "LOCAL_RESPONSE_RECOVERY_BLOCKED":
+        return "Story First Discovery blocked: source-bound response validation failed"
     if kind == "LOCAL_STORY_ARC_UNAVAILABLE" or status == "LOCAL_STORY_ARC_UNAVAILABLE":
         return "Local Story Arc unavailable: no complete source-bound arc"
     if kind == "RESPONSE_TRUNCATED" or status == "RESPONSE_TRUNCATED":

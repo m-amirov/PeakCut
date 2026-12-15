@@ -141,7 +141,7 @@ def main() -> int:
                 ("video quality follows the style", ["tests/test_quality.py"]),
                 ("editorial quality evidence diagnostics", ["tests/test_editorial_quality_v1.py"]),
                 ("scene-aware Smart Reframe V3 and native caption pixel integrity", ["tests/test_smart_reframe_v3.py", "tests/test_caption_pixel_integrity.py"]),
-                ("Visual Subject Intelligence source-region continuity", ["tests/test_visual_subject_v1.py"]),
+                ("Visual Subject Intelligence source-region continuity", ["tests/test_visual_subject_v1.py", "tests/test_visual_body_v1.py", "tests/test_visual_person_detector.py"]),
                 ("the streamer's cam found by the AI on real frames, checked", ["tests/test_facecam_ai.py"]),
                 ("admin account list, any size", ["tests/test_admin_users.py"]),
                 ("feedback: seen on view, removable", ["tests/test_feedback.py"]),

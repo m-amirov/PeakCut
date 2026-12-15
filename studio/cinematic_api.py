@@ -229,6 +229,17 @@ def cinematic_rebuild(jid: str):
         raise HTTPException(409, str(e))
 
 
+@router.post("/api/cinematic/jobs/{jid}/retry-discovery")
+def cinematic_retry_discovery(jid: str, body: dict = Body(default={})):
+    """Preview or explicitly authorize one paid Story First Discovery."""
+    try:
+        return cinematic.authorize_paid_discovery_retry(ctx.uid(), jid, body)
+    except FileNotFoundError as e:
+        raise HTTPException(404, str(e))
+    except ValueError as e:
+        raise HTTPException(409, str(e))
+
+
 @router.post("/api/cinematic/jobs/{jid}/resume-batch")
 def cinematic_resume_batch(jid: str):
     try:

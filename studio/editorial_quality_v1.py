@@ -422,6 +422,13 @@ def report(plan, render_contract=None, captions=None, *, tail=None):
             add("subject_focus_unproven", "P0", {"source_id": row.get("source_id"),
                 "status": decision.get("status"), "reason": decision.get("reason")},
                 interval=span, recommendation="Inspect source faces and intended subject; do not substitute a random face.")
+        region = _dict(row.get("visual_subject_v1"))
+        region_audit = _dict(region.get("applied_region_audit"))
+        if region.get("recovered_points") and (region_audit.get("status") != "SAMPLED_FACE_CONTAINED" or
+                not region_audit.get("sample_count")):
+            add("recovered_subject_region_unproven", "P0", {"source_id": row.get("source_id"),
+                "region_audit": region_audit, "identity_credit": "NONE"},
+                interval=span, recommendation="Review motion-supported regions against the actual crop; do not treat them as face detections.")
         decoded_subject = _dict(row.get("decoded_subject_verification"))
         if decoded_subject.get("status") == "SAMPLED_NOT_CONFIRMED":
             add("decoded_subject_unconfirmed", "P0", {"source_id": row.get("source_id"),

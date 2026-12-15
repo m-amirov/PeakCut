@@ -26,7 +26,7 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 
-from . import subject_framing_v2, subject_framing_v3, decoded_frame_evidence, caption_pixel_integrity
+from . import subject_framing_v2, subject_framing_v3, visual_subject_v1, decoded_frame_evidence, caption_pixel_integrity
 from . import editorial_quality_v1
 from . import editorial_direction_v21, editorial_direction_v22
 from . import ai_budget, audience_discovery, config, ctx, load, media, story_ranking, editing_profile, signature_captions, visual_editing, visual_finishing, music_payoff, adaptive_music
@@ -12325,6 +12325,8 @@ def _sample_segment_crop(source: Path, segment: dict, info: dict, cancel=None, t
     a, b = float(segment["source_in"]), float(segment["source_out"])
     observations = []
     sample_times = []
+    region_frames = {}
+    region_frame_bytes = 0
     source_bars = False
     previous_gray = None
     previous_sample_time = None
@@ -12395,6 +12397,16 @@ def _sample_segment_crop(source: Path, segment: dict, info: dict, cancel=None, t
                     # stretch detected frames across a different duration.
                     point_time = round(min(b, a + index / sampling_fps), 3)
                     sample_times.append(point_time)
+                    # Reuse the current source decode, with a hard memory cap.
+                    # The optical-flow evidence is never a new face detection.
+                    if region_frame_bytes < visual_subject_v1.MAX_GRAY_BYTES:
+                        try:
+                            region_gray = visual_subject_v1.sample_gray(image)
+                            if region_frame_bytes + region_gray.nbytes <= visual_subject_v1.MAX_GRAY_BYTES:
+                                region_frames[point_time] = region_gray
+                                region_frame_bytes += region_gray.nbytes
+                        except Exception:
+                            pass  # Existing face tracking remains available.
                     shot_id = str(segment.get("source_id") or "")
                     for scene_index, scene_row in enumerate(scene_rows):
                         if scene_contains(scene_rows, scene_index, point_time):
@@ -12460,6 +12472,8 @@ def _sample_segment_crop(source: Path, segment: dict, info: dict, cancel=None, t
             render_points = []
             scene_paths = []
             all_candidates = []
+            region_reports = []
+            recovered_region_points = []
             planned_crop = segment.get("crop") or {}
             planned_center = (float(planned_crop.get("center_x") or .5),
                               float(planned_crop.get("center_y") or .5))
@@ -12519,7 +12533,52 @@ def _sample_segment_crop(source: Path, segment: dict, info: dict, cancel=None, t
                         local_decision.get("observed_points") or [], info["width"], info["height"])
                 proven = bool(local_path and cinematic_contract.trajectory_crop_safe(
                     local_path, info["width"], info["height"]))
-                if not proven:
+                region_applied = False
+                # Recover only a uniquely associated, single-shot track. Do
+                # not bridge an ASD switch or a known/unknown cut. The
+                # motion boxes protect composition, not identity or speech.
+                bound_points = subject_framing_v2.points(local_decision.get("observed_points"))
+                track_ids = {str(point.get("track_id")) for point in bound_points if point.get("track_id")}
+                bound = bool((local_reference or local_anchors or
+                              local_decision.get("selection_reason") == "spatial_asd_reacquisition")
+                             and local_decision.get("selected_track_id")
+                             and len(track_ids) <= 1 and not local_decision.get("switches")
+                             and local_decision.get("reason") not in {"ambiguous_reference_match",
+                                 "ambiguous_scene_visual_subject", "no_reference_bound_track"})
+                if not proven and bound and len(bound_points) >= 2 and region_frames and not source_bars:
+                    try:
+                        region_report = visual_subject_v1.recover_regions(
+                            region_frames, bound_points, local_times, scene_row["start"], scene_row["end"],
+                            cancel=cancel)
+                        if region_report["status"] == "CANCELLED":
+                            raise Cancelled()
+                        recovered = region_report.get("recovered_points") or []
+                        region_report.update(scene_id=scene_row["id"], applied=False)
+                        if recovered:
+                            combined = sorted([*bound_points, *recovered], key=lambda point: point["time"])
+                            coverage = subject_framing_v3.track_coverage(
+                                {"observed_points": combined}, local_times, scene_row["start"], scene_row["end"])
+                            region_report["region_coverage"] = coverage
+                            region_path, _ = subject_framing_v2.camera_path(combined, info["width"], info["height"])
+                            if (coverage["status"] == "PASS" and region_path and
+                                    cinematic_contract.trajectory_crop_safe(region_path, info["width"], info["height"])):
+                                by_time = {point["time"]: point for point in recovered}
+                                local_path = [{**point, **({"region_evidence": "bidirectional_flow"}
+                                               if point["time"] in by_time else {})} for point in region_path]
+                                local_reason = "source_bound_region_continuity_identity_unconfirmed"
+                                region_applied = True
+                                region_report["applied"] = True
+                                recovered_region_points.extend(recovered)
+                            else:
+                                region_report["application_reason"] = "coverage_or_crop_containment_unproven"
+                        region_reports.append(region_report)
+                    except Cancelled:
+                        raise
+                    except Exception as exc:
+                        region_reports.append({"version": visual_subject_v1.VERSION,
+                            "scene_id": scene_row["id"], "status": "NOT_MEASURED",
+                            "reason": type(exc).__name__, "applied": False, "identity_credit": "NONE"})
+                if not proven and not region_applied:
                     # A confirmed speaker may be recovered only from the
                     # current interval's evidence.  Never replace a lost
                     # speaker with whichever bystander happens to be larger
@@ -12532,22 +12591,29 @@ def _sample_segment_crop(source: Path, segment: dict, info: dict, cancel=None, t
                         # unrelated bystander and silently change the shot's
                         # subject.
                         "no_reference_bound_track"} else local_tracks
-                    if local_decision.get("status") == "TRACK_SELECTED" and local_decision.get("observed_points"):
-                        # Do not replace a known speaker just because a smaller
-                        # bystander fits the portrait crop more easily.
+                    if (not confirmed and bound and bound_points) or (
+                            local_decision.get("status") == "TRACK_SELECTED" and local_decision.get("observed_points")):
+                        # Keep a uniquely bound partial track instead of
+                        # selecting a different face purely on size/coverage.
                         fallback_tracks = [{"id": local_decision.get("selected_track_id"),
                                             "observations": local_decision["observed_points"]}]
                     local_path, local_reason = subject_framing_v2.visual_fallback_path(
                         fallback_tracks, info["width"], info["height"], local_reference)
                 local_path = [{**point, "scene_id": scene_row["id"]} for point in local_path]
-                all_points.extend(local_path)
+                all_points.extend(point for point in local_path if not point.get("region_evidence"))
                 render_points.extend(subject_framing_v2.scene_boundary_path(
                     local_path, scene_row["start"], planned_center, cut_before=bool(scene_index)))
                 scene_paths.append({"scene_id": scene_row["id"],
-                                    "status": "PROVEN" if proven else "VISUAL_FALLBACK_UNCONFIRMED"
+                                    "status": "PROVEN" if proven else "REGION_RECOVERED_UNCONFIRMED"
+                                              if region_applied else "VISUAL_FALLBACK_UNCONFIRMED"
                                               if local_path else "UNRESOLVED",
                                     "reason": local_reason, "selection_reason": local_decision.get("reason"),
                                     "temporal_coverage": temporal_coverage, "sample_count": len(local_path)})
+            details["visual_subject_v1"] = {"version": visual_subject_v1.VERSION,
+                "status": "REGION_CONTINUITY_APPLIED" if recovered_region_points else "NO_REGION_CORRECTION",
+                "source_sample_bytes": region_frame_bytes, "scene_reports": region_reports,
+                "recovered_points": recovered_region_points, "identity_credit": "NONE",
+                "speaker_credit": "NONE", "live_person_proof": "NOT_MEASURED"}
             if render_points and all_points:
                 render_points = sorted(render_points, key=lambda row: float(row.get("time") or 0))
                 all_points = sorted(all_points, key=lambda row: float(row.get("time") or 0))
@@ -14002,6 +14068,7 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
                                      {"version": subject_framing_v2.VERSION, "status": "UNRESOLVED",
                                       "reason": crop_reason}) if subject_aware else None,
                                  "subject_framing_v3": crop_details.get("subject_framing_v3"),
+                                 "visual_subject_v1": crop_details.get("visual_subject_v1"),
                                  "fallback_reason": crop_reason if safe_letterbox else "none",
                                  "foreground_geometry": foreground_geometry,
                                  "target_subject": crop_meta.get("target_subject") or {},
@@ -14342,6 +14409,13 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
         row["subject_framing_v2"]["applied_path_audit"] = subject_framing_v2.audit_applied_path(
             decision.get("observed_points") or [], row.get("rendered_trajectory") or [],
             (row["center_x"], row["center_y"]), source_info["width"], source_info["height"])
+        region = row.get("visual_subject_v1")
+        if isinstance(region, dict) and region.get("recovered_points"):
+            region_audit = subject_framing_v2.audit_applied_path(
+                region["recovered_points"], row.get("rendered_trajectory") or [],
+                (row["center_x"], row["center_y"]), source_info["width"], source_info["height"])
+            region["applied_region_audit"] = {**region_audit,
+                "evidence_scope": "motion_supported_source_regions_vs_applied_crop_not_face_or_identity"}
     if editorial_trace is not None:
         editorial_trace["status"] = ("GRAPH_PLANNED" if editorial_prepared else "NO_COMMAND_APPLIED")
         editorial_trace["filter_graph_sha256"] = hashlib.sha256(filter_graph.encode("utf-8")).hexdigest()

@@ -1,0 +1,15 @@
+# Visual Subject Intelligence V1 — bounded region recovery
+
+Baseline: 52c29c1280eeeae1d7765438a9ebc80c0e6996bf. Builds on the existing Smart Reframe V3 pipeline without new model downloads, paid AI, or changes to Story First, Signature V4.3 or music.
+
+## Implemented scope
+
+When a uniquely associated single-shot face track loses observations, the sampler retains bounded grayscale frames from the existing decode. Bidirectional Lucas-Kanade optical flow recovers regions between two source-bound anchors for gaps of at most one second. Feature support, forward/backward error, coherent translation, both endpoint matches, and intermediate overlap must pass. Upper-body support is an expanded seed region, not independent body detection. No extrapolation, crossing source cuts, ambiguous identities, or unsupported ASD switches. The existing camera-path/containment policy must accept the combined observed and motion-supported regions before applying correction. Partial bound reaction tracks take precedence over unrelated fallback faces. Motion boxes remain separate from observed faces, and the actual reduced crop is audited against both. Identity and speaker credit remain NONE; region recovery never turns an unresolved face interval into a full subject PASS. Editorial unresolved P0 findings continue to block publication.
+
+The generic helper supports explicit object anchors. The current production integration is limited to already-bound face/person anchors; automatic object detection, full body detection, tracking without any face anchors, classification of live people versus posters/screens, and decoded-region verification are not implemented. Existing meaningful context/object policy is preserved. These are separate remaining capabilities, not claimed as completed.
+
+## Validation
+
+Nine standalone tests passed on exact new Git blob copies in the Linux container (OpenCV 4.13, NumPy 2.3.5), including actual synthetic optical flow translation, missing samples, missing features, incorrect endpoints, occlusion, cancellation, bounded frame size and explicit object region helper. Isolated compileall passed. Added actual sampler integration regression; not run in this environment. Full repository checkout blocked by GitHub DNS. Original horizontal film, source crop diagnostics and Windows production job are unavailable; no real source recovery or production A/B is claimed.
+
+Before merge: full baseline/final tests/run.py per AGENTS.md; targeted Smart Reframe, caption, editorial and new integration tests; compileall, pip check, git diff --check; source-bound recovery on Rush Hour cin-9643c17315d145 and a distinct prior film. Use saved plans and source analysis; no paid AI and no reanalysis of complete source. Compare source frames, applied crop, decoded results, confirmed vs motion-only boxes and unresolved reasons for 0–6, 8–13, 16–20, 23–25 s. Preserve prior outputs. Measure overhead and memory. No publication approval unless separately validated. If gaps exceed one second or no anchored subject exists, preserve unresolved state rather than force PASS. Do not merge before mandatory gates.

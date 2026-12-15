@@ -4031,6 +4031,7 @@ function ceJobHtml(j) {
   const diagnosticLinks = Object.entries(files).some(([key, value]) => value && key !== "video") ? `<a class="btn sm" href="${esc(files.plan || "#")}" target="_blank" rel="noopener"${files.plan ? "" : " style=\"display:none\""}>${tr("cinematic.open_plan", "Open plan")}</a>${files.director_report ? `<a class="btn sm" href="${esc(files.director_report)}" target="_blank" rel="noopener">${tr("cinematic.director_report", "Director report")}</a>` : ""}${files.director_response ? `<a class="btn sm" href="${esc(files.director_response)}" target="_blank" rel="noopener">${tr("cinematic.director_response", "Director response")}</a>` : ""}${files.director_budget_report ? `<a class="btn sm" href="${esc(files.director_budget_report)}" target="_blank" rel="noopener">${tr("cinematic.director_budget_report", "Director budget")}</a>` : ""}${files.editorial_v22_report ? `<a class="btn sm" href="${esc(files.editorial_v22_report)}" target="_blank" rel="noopener">${tr("cinematic.editorial_v22_report", "V2.2 report")}</a>` : ""}${files.ai_request_editorial_v22 ? `<a class="btn sm" href="${esc(files.ai_request_editorial_v22)}" target="_blank" rel="noopener">${tr("cinematic.editorial_v22_request", "V2.2 request")}</a>` : ""}${files.recovery_plan ? `<a class="btn sm" href="${esc(files.recovery_plan)}" target="_blank" rel="noopener">${tr("cinematic.recovery_plan", "Recovery plan")}</a>` : ""}${files.story_first_recovery ? `<a class="btn sm" href="${esc(files.story_first_recovery)}" target="_blank" rel="noopener">${tr("cinematic.story_first_recovery", "Story First recovery")}</a>` : ""}${files.narrative_candidates ? `<a class="btn sm" href="${esc(files.narrative_candidates)}" target="_blank" rel="noopener">${tr("cinematic.narrative_candidates", "Narrative candidates")}</a>` : ""}${files.semantic_timeline_report ? `<a class="btn sm" href="${esc(files.semantic_timeline_report)}" target="_blank" rel="noopener">${tr("cinematic.semantic_timeline", "Semantic timeline")}</a>` : ""}${files.global_discovery ? `<a class="btn sm" href="${esc(files.global_discovery)}" target="_blank" rel="noopener">${tr("cinematic.global_discovery", "Global discovery")}</a>` : ""}${files.quality_gate ? `<a class="btn sm" href="${esc(files.quality_gate)}" target="_blank" rel="noopener">${tr("cinematic.quality_gate", "Quality gate")}</a>` : ""}${files.editorial_quality_report ? `<a class="btn sm" href="${esc(files.editorial_quality_report)}" target="_blank" rel="noopener">${ceText("Редакторское качество", "Editorial quality")}</a>` : ""}${files.editorial_correction_report ? `<a class="btn sm" href="${esc(files.editorial_correction_report)}" target="_blank" rel="noopener">${ceText("Коррекция", "Correction")}</a>` : ""}${files.metrics ? `<a class="btn sm" href="${esc(files.metrics)}" target="_blank" rel="noopener">${tr("cinematic.metrics", "Metrics")}</a>` : ""}${files.effects_report ? `<a class="btn sm" href="${esc(files.effects_report)}" target="_blank" rel="noopener">${tr("cinematic.effects_report", "Effects report")}</a>` : ""}${files.metadata_report ? `<a class="btn sm" href="${esc(files.metadata_report)}" target="_blank" rel="noopener">${tr("cinematic.metadata_report", "Metadata report")}</a>` : ""}${files.publication_metadata ? `<a class="btn sm" href="${esc(files.publication_metadata)}" target="_blank" rel="noopener">${tr("cinematic.publication_report", "Publication package")}</a>` : ""}${files.crop_diagnostics ? `<a class="btn sm" href="${esc(files.crop_diagnostics)}" target="_blank" rel="noopener">${tr("cinematic.crop_diagnostics", "Crop diagnostics")}</a>` : ""}${files.contact_sheet ? `<a class="btn sm" href="${esc(files.contact_sheet)}" target="_blank" rel="noopener">${tr("cinematic.contact_sheet", "Contact sheet")}</a>` : ""}${files.error ? `<a class="btn sm" href="${esc(files.error)}" target="_blank" rel="noopener">${tr("cinematic.diagnostics", "Diagnostics")}</a>` : ""}` : "";
   const audioPreview = files.final_mix || files.dialogue_component || files.music_component ? `<div class="cin-note">${tr("cinematic.audio_preview", "Mix preview and audio components")}${files.final_mix ? `<br>${tr("cinematic.mix_preview", "Final mix")}<br><audio controls preload="none" src="${esc(files.final_mix)}"></audio>` : ""}${files.dialogue_component ? `<br>${tr("cinematic.voice_volume", "Original audio")}<br><audio controls preload="none" src="${esc(files.dialogue_component)}"></audio>` : ""}${files.music_component ? `<br>${tr("cinematic.music_volume", "Background music")}<br><audio controls preload="none" src="${esc(files.music_component)}"></audio>` : ""}</div>` : "";
   const rebuild = currentProfile && ["error", "failed", "interrupted"].includes(j.status) ? `<button type="button" class="btn sm primary" data-ce="rebuild" data-id="${esc(j.id)}">${ceText("Перестроить монтаж (локально)", "Rebuild edit (local only)")}</button>` : "";
+  const paidRetry = currentProfile && j.paid_retry?.status === "AVAILABLE" ? `<p class="cin-note">${ceText("Новый Discovery: до", "New Discovery: up to")} $${Number(j.paid_retry.estimated_max_cost_usd || 0).toFixed(8)} · ${ceText("остаток", "remaining")} $${Number(j.paid_retry.remaining_usd || 0).toFixed(8)} · ${ceText("только эта нарезка, не siblings", "this edit only; siblings are not authorized")}</p><button type="button" class="btn sm danger" data-ce="paid-retry" data-id="${esc(j.id)}">${ceText("Новый платный Discovery", "New paid Discovery")}</button>` : "";
   const resumeBatch = currentProfile && j.status === "error" && j.recovery_ready && j.batch ? `<button type="button" class="btn sm primary" data-ce="resume-batch" data-id="${esc(j.id)}">${ceText("Продолжить batch (локально)", "Resume batch (local only)")}</button>` : "";
   const draftAvailable = !running && !done && files.draft;
   const draftNote = draftAvailable ? `<p class="bad">${tr("cinematic.draft_warning", "Playable draft — quality checks failed; not ready for publication.")}</p>` : "";
@@ -4050,7 +4051,7 @@ function ceJobHtml(j) {
   const ranking = done ? j.viral_batch_ranking : null;
   const viralRanking = ranking?.rows?.length > 1 ? `<details class="cin-note"><summary>${ceText("Рейтинг готовых клипов", "Completed clips ranking")} (${esc(ranking.completed_count)}/${esc(ranking.requested_count)})</summary>${ranking.rows.map(row => `<p>${esc(row.rank)}. ${ceText("Клип", "Clip")} ${Number(row.batch_index || 0) + 1} · ${Number.isFinite(row.score) ? Number(row.score).toFixed(1) + "/100" : ceText("нет оценки", "unscored")}</p>`).join("")}</details>` : "";
   const shownProgress = failed ? tr("cinematic.not_available", "not available") : `${pct}%`;
-  return `<article class="cin-job" data-job-id="${esc(j.id)}"><div>${done && files.video ? `<video controls preload="metadata" src="${esc(files.video)}"></video>` : draftAvailable ? `<video controls preload="metadata" src="${esc(files.draft)}"></video>` : `<div class="empty" style="min-height:220px;display:grid;place-items:center">${esc(stage)}</div>`}</div><div><h3>${esc(j.source?.name || tr("cinematic.edit_fallback", "Cinematic edit"))}</h3><p class="cin-note">${esc(stage)} · ${shownProgress}${renderHeartbeat}${analysisLine}${j.selection_reason ? `<br>${esc(ceMessage(j.selection_reason))}` : ""}</p>${batchLine}${viralLine}${viralCandidate}${viralRanking}${budgetLine}${concept}${montageLine}${qualityLine}${editorialLine}${musicLine}${replaceMusic}${ceDurationSummary(j)}${audioPreview}${publicationPanel}${localPlan}${failureDetails}${draftNote}${running ? `<div class="bar"><i style="width:${pct}%"></i></div><button type="button" class="btn sm danger" data-ce="cancel" data-id="${esc(j.id)}">${tr("common.cancel", "Cancel")}</button>` : ""}${failed ? `<p class="bad">${esc(j.error || stage || tr("status.stopped", "The edit stopped."))}</p>` : ""}${j.warnings?.length ? `<p class="cin-note">${j.warnings.map(x => esc(ceMessage(x))).join("<br>")}</p>` : ""}<div class="cin-actions">${done && files.video ? `<a class="btn sm primary" href="${esc(files.video)}?download=1">${tr("cinematic.download", "Download MP4")}</a>` : ""}${draftDownload}${diagnosticLinks}${rebuild}${resumeBatch}${renderAgain}${budgetEdit}${remove}</div></div></article>`;
+  return `<article class="cin-job" data-job-id="${esc(j.id)}"><div>${done && files.video ? `<video controls preload="metadata" src="${esc(files.video)}"></video>` : draftAvailable ? `<video controls preload="metadata" src="${esc(files.draft)}"></video>` : `<div class="empty" style="min-height:220px;display:grid;place-items:center">${esc(stage)}</div>`}</div><div><h3>${esc(j.source?.name || tr("cinematic.edit_fallback", "Cinematic edit"))}</h3><p class="cin-note">${esc(stage)} · ${shownProgress}${renderHeartbeat}${analysisLine}${j.selection_reason ? `<br>${esc(ceMessage(j.selection_reason))}` : ""}</p>${batchLine}${viralLine}${viralCandidate}${viralRanking}${budgetLine}${concept}${montageLine}${qualityLine}${editorialLine}${musicLine}${replaceMusic}${ceDurationSummary(j)}${audioPreview}${publicationPanel}${localPlan}${failureDetails}${draftNote}${paidRetry}${running ? `<div class="bar"><i style="width:${pct}%"></i></div><button type="button" class="btn sm danger" data-ce="cancel" data-id="${esc(j.id)}">${tr("common.cancel", "Cancel")}</button>` : ""}${failed ? `<p class="bad">${esc(j.error || stage || tr("status.stopped", "The edit stopped."))}</p>` : ""}${j.warnings?.length ? `<p class="cin-note">${j.warnings.map(x => esc(ceMessage(x))).join("<br>")}</p>` : ""}<div class="cin-actions">${done && files.video ? `<a class="btn sm primary" href="${esc(files.video)}?download=1">${tr("cinematic.download", "Download MP4")}</a>` : ""}${draftDownload}${diagnosticLinks}${rebuild}${resumeBatch}${renderAgain}${budgetEdit}${remove}</div></div></article>`;
 }
 function ceJobsConnectionError(message) {
   const node = $("#ce_jobs_error"); if (!node) return;
@@ -4058,8 +4059,10 @@ function ceJobsConnectionError(message) {
   node.textContent = message || "";
 }
 async function loadCinematic() {
+  const target = $("#ce_jobs");
   try {
-    const [tracks,jobs]=await Promise.all([api("/api/music"),api("/api/cinematic/jobs")]);
+    const [tracks,jobs]=await Promise.all([api("/api/music"),fetchCinematicJobs()]);
+    if (S.view !== "cinematic" || $("#ce_jobs") !== target) return;
     S.ce.tracks=tracks.tracks || []; S.ce.jobs=jobs || [];
     drawCinematic(Boolean($("#ce_video"))); ceJobsConnectionError("");
   } catch(e) { if(S.view==="cinematic"){ceJobsConnectionError(tr("cinematic.connection_error","Could not refresh cinematic edits. Showing the last valid state."));toast(e.message,"bad");} }
@@ -4212,20 +4215,26 @@ function ceRenderJobs() {
   CinematicUI.reconcileJobs($("#ce_jobs"), S.ce.jobs || [], ceJobHtml,
     `<p class="cin-note">${tr("cinematic.no_jobs", "No cinematic edits yet.")}</p>`);
 }
-let ceJobsRefreshPending = false;
+let ceJobsRefreshPending = null;
+function fetchCinematicJobs() {
+  if (ceJobsRefreshPending) return ceJobsRefreshPending;
+  ceJobsRefreshPending = api("/api/cinematic/jobs").then(jobs => {
+    if (!Array.isArray(jobs)) throw new Error("Invalid jobs response");
+    return jobs;
+  }).finally(() => { ceJobsRefreshPending = null; });
+  return ceJobsRefreshPending;
+}
 async function refreshCinematicJobs() {
   const target = $("#ce_jobs");
-  if (S.view !== "cinematic" || !target || ceJobsRefreshPending) return;
-  ceJobsRefreshPending = true;
+  if (S.view !== "cinematic" || !target) return;
   try {
-    const jobs = await api("/api/cinematic/jobs");
+    const jobs = await fetchCinematicJobs();
     if (S.view !== "cinematic" || $("#ce_jobs") !== target) return;
-    if (!Array.isArray(jobs)) throw new Error("Invalid jobs response");
     S.ce.jobs = jobs;
     ceRenderJobs(); ceJobsConnectionError("");
   } catch {
     if ($("#ce_jobs") === target) ceJobsConnectionError(tr("cinematic.connection_error", "Could not refresh cinematic edits. Showing the last valid state."));
-  } finally { ceJobsRefreshPending = false; }
+  }
 }
 const ROUTES = {overview: "", library: "videos", cinematic: "cinematic", settings: "settings", usage: "ai", styles: "styles", discover: "live", campaigns: "campaigns", schedule: "schedule", updates: "updates"};
 function pathFor(v, tab) {
@@ -7014,6 +7023,24 @@ document.addEventListener("click", async e => {
     if (a === "import") return ceImport();
     if (a === "refresh") return loadCinematic();
     if (a === "search") return loadCinematic();
+    if (a === "paid-retry") {
+      b.disabled = true;
+      try {
+        const preview = await send(`/api/cinematic/jobs/${encodeURIComponent(id)}/retry-discovery`, {confirm: false});
+        if (preview.status !== "AVAILABLE") throw new Error(ceText("Платный Discovery сейчас заблокирован.", "Paid Discovery is currently blocked."));
+        const amount = Number(preview.estimated_max_cost_usd || 0);
+        const approved = await ask(ceText("Разрешить новый Discovery?", "Allow a new Discovery?"),
+          ceText(`Только эта нарезка; siblings не запускаются. Максимальная оценка: $${amount.toFixed(8)}. Остаток: $${Number(preview.remaining_usd || 0).toFixed(8)}.`,
+                 `This edit only; siblings will not run. Maximum estimate: $${amount.toFixed(8)}. Remaining: $${Number(preview.remaining_usd || 0).toFixed(8)}.`),
+          ceText("Разрешить", "Authorize"));
+        if (!approved) return;
+        await send(`/api/cinematic/jobs/${encodeURIComponent(id)}/retry-discovery`, {
+          confirm: true, request_digest: preview.request_digest,
+          estimated_max_cost_usd: preview.estimated_max_cost_usd});
+        toast(ceText("Новый Discovery поставлен в очередь.", "New Discovery queued."), "ok");
+        return refreshCinematicJobs();
+      } finally { b.disabled = false; }
+    }
     if (a === "cancel") { await send(`/api/cinematic/jobs/${encodeURIComponent(id)}/cancel`, {}); toast("Cancellation requested.", "ok"); return refreshCinematicJobs(); }
     if (a === "delete") { if (!await ask("Remove this cinematic edit?", "Its source link and generated artifacts will be removed. Other edits sharing the source remain safe.", "Remove", true)) return; await send(`/api/cinematic/jobs/${encodeURIComponent(id)}`, {}, "DELETE"); toast("Cinematic edit removed.", "ok"); return refreshCinematicJobs(); }
     if (a === "rebuild") { await send(`/api/cinematic/jobs/${encodeURIComponent(id)}/rebuild`, {}); toast(tr("cinematic.rebuild_queued", "Rebuilding the edit…"), "ok"); return refreshCinematicJobs(); }

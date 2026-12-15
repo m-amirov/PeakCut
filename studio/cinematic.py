@@ -462,6 +462,7 @@ for _d in (MUSIC_DIR, MUSIC_FILES, MUSIC_ANALYSIS, NCS_MUSIC_DIR, TEMP_MUSIC):
 
 _lock = threading.RLock()
 _music_lock = threading.RLock()
+_paid_retry_lock = threading.Lock()
 _jobs: dict[str, dict] = {}
 _queue: queue.Queue[str] = queue.Queue()
 _started = False
@@ -15099,6 +15100,119 @@ def _load_all():
                 _LAZY_JOB_IDS.add(jid)
 
 
+def _paid_discovery_retry_preview(job: dict) -> dict:
+    """Return a no-call, single-job Discovery retry authorization preview."""
+    options = job.get("effective_options") or job.get("options") or {}
+    mode = str(options.get("story_arc_mode") or "scene_first").lower()
+    if job.get("status") in {"queued", "running"}:
+        return {"status": "BLOCKED", "reason": "active_job"}
+    if job.get("status") not in {"error", "failed", "interrupted"}:
+        return {"status": "NOT_AVAILABLE", "reason": "terminal_retry_not_required"}
+    if options.get("product_profile") != STORY_PRODUCT_PROFILE or mode != "story_first":
+        return {"status": "NOT_AVAILABLE", "reason": "story_first_retry_required"}
+    if job.get("paid_retry_child_id"):
+        return {"status": "QUEUED", "reason": "retry_already_authorized",
+                "child_job_id": job.get("paid_retry_child_id")}
+    source = Path(str(job.get("source_store_path") or job.get("source_path") or ""))
+    source_sha = str(job.get("source_sha256") or "")
+    if not source.is_file() or not source_sha:
+        return {"status": "BLOCKED", "reason": "source_provenance_unavailable"}
+    batch_id = str(options.get("batch_id") or "")
+    for sibling in _all_jobs():
+        sibling_options = sibling.get("effective_options") or sibling.get("options") or {}
+        same_source = sibling.get("user") == job.get("user") and str(sibling.get("source_sha256") or "") == source_sha
+        same_batch = batch_id and str(sibling_options.get("batch_id") or "") == batch_id
+        if sibling.get("id") != job.get("id") and same_source and (same_batch or not batch_id) and sibling.get("status") in {"queued", "running"}:
+            return {"status": "BLOCKED", "reason": "related_active_job", "active_job_id": sibling.get("id")}
+    ledger_path = Path(str(job.get("ai_budget_ledger_path") or ""))
+    if not ledger_path.is_file():
+        return {"status": "BLOCKED", "reason": "ledger_unavailable"}
+    ledger = ai_budget.BudgetLedger(ledger_path, options.get("director_budget_usd") or 0.0,
+                                    int(options.get("ai_director_output_token_limit") or 4096))
+    snapshot = ledger.snapshot()
+    remaining = round(max(0.0, float(snapshot.get("budget_usd") or 0) -
+                           float(snapshot.get("spent_usd") or 0) - float(snapshot.get("reserved_usd") or 0)), 8)
+    model = str(options.get("discovery_model") or DEFAULT_OPTIONS["discovery_model"])
+    output_tokens = max(256, min(2048, int(options.get("ai_discovery_output_token_limit") or 1024)))
+    pricing = ai_budget.model_pricing(model)
+    if not pricing:
+        return {"status": "BLOCKED", "reason": "unknown_model_pricing", "model": model}
+    # Conservative text-only upper bound for one Discovery request. This does
+    # not reserve money or contact a provider; the worker's ledger remains
+    # authoritative when the explicitly confirmed job runs.
+    estimated = round(AI_DISCOVERY_MAX_TEXT_TOKENS * pricing["prompt"] +
+                      output_tokens * pricing["completion"], 8)
+    binding = {"version": "cinematic-paid-discovery-retry-1", "job_id": job.get("id"),
+               "source_sha256": source_sha, "source_bytes": source.stat().st_size,
+               "model": model, "output_tokens": output_tokens,
+               "scope": "single_job", "story_arc_mode": "story_first",
+               "ledger_path": str(ledger_path), "ledger_budget_usd": snapshot.get("budget_usd"),
+               "ledger_spent_usd": snapshot.get("spent_usd"),
+               "ledger_reserved_usd": snapshot.get("reserved_usd"),
+               "estimated_max_cost_usd": estimated}
+    return {"status": "AVAILABLE" if estimated <= remaining + 1e-9 else "BLOCKED",
+            "reason": "" if estimated <= remaining + 1e-9 else "insufficient_remaining_budget",
+            "job_id": job.get("id"), "source_sha256": source_sha, "model": model,
+            "scope": "single_job", "analysis_reuse": "same_source_local_cache",
+            "estimated_max_cost_usd": estimated, "remaining_usd": remaining,
+            "spent_usd": round(float(snapshot.get("spent_usd") or 0), 8),
+            "reserved_usd": round(float(snapshot.get("reserved_usd") or 0), 8),
+            "paid_calls": sum(1 for row in snapshot.get("attempts") or []
+                              if isinstance(row, dict) and row.get("status") in {"success", "rejected", "failed"}),
+            "output_tokens": output_tokens, "max_input_tokens": AI_DISCOVERY_MAX_TEXT_TOKENS,
+            "request_contract": {"source_sha256": source_sha, "story_arc_mode": "story_first",
+                                 "single_job_only": True, "reuse_local_analysis": True},
+            "request_digest": _checkpoint_digest(binding)}
+
+
+def authorize_paid_discovery_retry(uid: str, jid: str, body: dict | None = None) -> dict:
+    """Authorize exactly one new Discovery for exactly one saved job."""
+    body = body if isinstance(body, dict) else {}
+    with _paid_retry_lock:
+        job = get_job(uid, jid)
+        if not job:
+            raise FileNotFoundError("Cinematic edit not found.")
+        preview = _paid_discovery_retry_preview(job)
+        if body.get("confirm") is not True:
+            return preview
+        if preview.get("status") != "AVAILABLE":
+            raise ValueError(f"Paid Discovery is not available: {preview.get('reason') or 'blocked'}.")
+        if str(body.get("request_digest") or "") != str(preview.get("request_digest") or ""):
+            raise ValueError("The retry confirmation is stale; request a fresh cost preview.")
+        try:
+            submitted = round(float(body.get("estimated_max_cost_usd")), 8)
+        except (TypeError, ValueError):
+            raise ValueError("estimated_max_cost_usd is required.")
+        if submitted != preview.get("estimated_max_cost_usd"):
+            raise ValueError("The retry cost estimate changed; request a fresh cost preview.")
+        options = dict(job.get("effective_options") or job.get("options") or {})
+        ledger_path = str(job.get("ai_budget_ledger_path") or "")
+        options.update({"product_profile": STORY_PRODUCT_PROFILE, "edit_mode": "cinematic_story",
+                        "planning_mode": "stage6c5", "story_arc_mode": "story_first",
+                        "story_arc_require_candidate": True, "story_arc_expansion_allowed": False,
+                        "ai_mode": "enabled", "ai_scene_selector": True,
+                        "director_budget_permission": True, "director_retry_attempts": 1,
+                        "batch_count": 1, "batch_id": "", "batch_index": 0, "batch_total": 1,
+                        "batch_shared_ledger_path": ledger_path})
+        source = Path(str(job.get("source_store_path") or job.get("source_path") or ""))
+        child = create_job(uid, source, (job.get("source") or {}).get("name") or source.name,
+                           story_product_options(options))
+        child_job = get_job(uid, child["id"]) or {}
+        authorization = {"version": "cinematic-paid-discovery-retry-1", "status": "AUTHORIZED",
+                         "parent_job_id": jid, "retry_job_id": child["id"],
+                         "request_digest": preview["request_digest"], "estimated_max_cost_usd": preview["estimated_max_cost_usd"],
+                         "scope": "single_job", "source_sha256": preview["source_sha256"],
+                         "ledger_path": ledger_path, "new_paid_calls_authorized": 1,
+                         "sibling_jobs_authorized": 0, "confirmed_at": _now()}
+        child_job.update(paid_retry_parent_job_id=jid, paid_retry_authorization=authorization,
+                         recovery_local_only=False, new_paid_discovery_authorized=True)
+        _save_job(child_job)
+        job["paid_retry_child_id"] = child["id"]
+        job["paid_retry_authorization"] = authorization
+        _save_job(job)
+        return {"status": "QUEUED", "retry_job": public_job(child_job), "authorization": authorization}
+
+
 def public_job(job: dict) -> dict:
     out = {k: v for k, v in job.items() if k not in ("dir", "user", "source_path", "source_sha256", "source_store_path",
                                                       "ai_budget_ledger_path",
@@ -15155,6 +15269,7 @@ def public_job(job: dict) -> dict:
         out["batch"] = {"id": out["effective_options"].get("batch_id") or "",
                          "index": int(out["effective_options"].get("batch_index") or 0),
                          "count": batch_count}
+    out["paid_retry"] = _paid_discovery_retry_preview(job)
     if (out.get("status") in {"error", "interrupted", "cancelled"} and
             str(out["effective_options"].get("story_arc_mode") or "").lower() == "story_first" and
             _job_file(job, "ai-request-discovery.json").is_file() and

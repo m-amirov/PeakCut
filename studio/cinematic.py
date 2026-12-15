@@ -10060,6 +10060,8 @@ def prepare_captions(job: dict, source: Path, plan: dict, options: dict, existin
     plan["retained_dialogue_timeline"] = dialogue
     raw_caption_words = _caption_words_for_mode(dialogue["words"], plan, options)
     remapped = _clean_caption_display_words(raw_caption_words, options)
+    caption_review = caption_display.review_suspect_words(remapped, language=options.get("caption_language", ""))
+    _json_write(_job_file(job, "caption-semantic-review.json"), caption_review)
     try:
         ass = _build_story_caption_ass(remapped, plan, options)
     except Exception as e:  # noqa: BLE001
@@ -10076,6 +10078,7 @@ def prepare_captions(job: dict, source: Path, plan: dict, options: dict, existin
                                                             "audio_windows": dialogue.get("audio_windows") or [],
                                                             "retained_dialogue": dialogue,
                                                             "source_bound_recheck": recheck_report,
+                                                            "semantic_review": caption_review,
                                                             "warnings": warnings})
     _json_write(_job_file(job, "captions-timeline-report.json"), {
         "version": "cinematic-captions-report-1",
@@ -19153,6 +19156,13 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                                                                    float(options.get("duration") or 30), options)
             local_story_ids = list(dict.fromkeys(str(row.get("id")) for row in local_arc
                                                  if row.get("id")))
+        if story_first_mode:
+            from . import agentic_editor
+            if agentic_editor.enabled():
+                return {**story_first_result, "status": "BLOCKED",
+                        "failure_kind": "AGENTIC_EDITOR_DIRECT_ADMISSION_FAILED",
+                        "director_response_status": "AGENTIC_EDITOR_DIRECT_ADMISSION_FAILED",
+                        "error": "Offline story did not pass direct native planner admission; no Director request was made."}
         director_limit = 8 if (_is_character_edit(options) or _is_active_speaker_vertical_story(options)) else 4
         candidate_priority = (retrieved_events + ranked_recommendations
                               if _is_character_edit(options) and retrieved_events

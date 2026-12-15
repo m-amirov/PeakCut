@@ -15880,6 +15880,17 @@ def resume_agentic_review(uid: str, jid: str, body: dict | None = None) -> dict:
     plan = _json_read(_job_file(job, "edit-plan.json"), {})
     if not isinstance(plan, dict) or not plan.get("segments"):
         raise ValueError("agentic_review_saved_plan_missing")
+    # Older/native persisted plans keep the source-bound dialogue payload in
+    # captions-timeline.json rather than duplicating it in edit-plan.json.
+    # Repair must restore that local context before calling render_plan; it
+    # must never trigger ASR, Discovery or a new provider request.
+    if not isinstance(plan.get("retained_dialogue_timeline"), dict):
+        persisted_timeline = _json_read(_job_file(job, "captions-timeline.json"), {})
+        retained_dialogue = (persisted_timeline.get("retained_dialogue")
+                             if isinstance(persisted_timeline, dict) else None)
+        if isinstance(retained_dialogue, dict) and retained_dialogue.get("words"):
+            plan = copy.deepcopy(plan)
+            plan["retained_dialogue_timeline"] = retained_dialogue
     review = body.get("review")
     if isinstance(review, dict):
         _json_write(_agentic_review_path(job, current), review)

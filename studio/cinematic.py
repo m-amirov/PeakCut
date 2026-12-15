@@ -52,7 +52,7 @@ AI_DISCOVERY_MAX_TEXT_TOKENS = 12_000
 STORY_FIRST_DISCOVERY_MAX_OUTPUT_TOKENS = 768
 AI_DIRECTOR_MAX_TEXT_TOKENS = 20_000
 FPS = 30
-SIGNATURE_PREVIEW_CACHE_VERSION = "signature-v43-native-preview-1"
+SIGNATURE_PREVIEW_CACHE_VERSION = "signature-v43-native-preview-2-reference-compact"
 SIGNATURE_PREVIEW_DURATION = 5.2
 SIGNATURE_PREVIEW_ROWS = (
     {"w": "НЕТ,", "s": 0.20, "e": 5.10},
@@ -9200,7 +9200,8 @@ def _caption_render_metadata(plan: dict, options: dict) -> dict:
                              "texture_style": signature_captions_v4.TEXTURE_STYLE,
                              "texture_coverage": signature_captions_v4.TEXTURE_COVERAGE,
                              "texture_update_rate": signature_captions_v4.TEXTURE_UPDATE_RATE,
-                             "word_entrance_ms": signature_captions_v4.ENTRANCE_MS})
+                             "word_entrance_ms": signature_captions_v4.ENTRANCE_MS,
+                             "layout_version": signature_captions_v4.LAYOUT_VERSION})
         return metadata
     return {"style": options.get("caption_style"), "position": options.get("caption_position") or "bottom",
             "render_policy": signature_captions.LEGACY}

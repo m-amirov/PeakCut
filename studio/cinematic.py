@@ -21582,7 +21582,7 @@ def _run_job(job: dict):
             review = _json_read(_job_file(job, review_name), {})
             report = agentic_editor.validate_output_review(render_candidate, duration, review)
             _json_write(_job_file(job, "agentic-output-review.json"), report)
-            if report.get("status") != "REVIEW_ACCEPTED":
+            if report.get("status") != "REVIEW_ACCEPTED" or report.get("listening_status") != "PASS":
                 draft = _retain_playable_draft(job, render_candidate, gate, editorial_pending=True)
                 if not draft:
                     raise RuntimeError("agentic_review_draft_not_preserved")

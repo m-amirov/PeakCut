@@ -33,8 +33,11 @@ TEXTURE_UPDATE_RATE = TEXTURE_FPS
 ENTRANCE_MS = 120
 OUTLINE_PX = 4
 SPACING = 12.0  # minimum visible gap in final 1080px output, after scaling
-MAX_WIDTH = v3.MAX_WIDTH
-MAX_HEIGHT = v3.MAX_HEIGHT
+LAYOUT_VERSION = "reference-compact-v1"
+# The square reference edits use short compact blocks, not full-width titles.
+# Map that visual hierarchy to the portrait canvas without changing timestamps.
+MAX_WIDTH = 660
+MAX_HEIGHT = 390
 _OUTLINE = (16, 16, 16)
 
 
@@ -52,15 +55,16 @@ def _rgb(value: str) -> tuple[int, int, int]:
 
 def _word_factor(text: str, accented: bool) -> float:
     if accented:
-        return 1.08
+        return 0.78
     token = "".join(char for char in str(text).upper() if char.isalnum())
-    return 0.95 if len(token) <= 3 else 1.0
+    return 0.56 if len(token) <= 3 else 0.62
 
 
 def layout_group(group, measure=_measure, *, available_width: float = MAX_WIDTH) -> dict:
     """Use V3.1's stable line choice and add bounded per-word sizing."""
     available_width = max(1.0, min(float(available_width), MAX_WIDTH - 24))
-    base = v3.layout_group(group, measure, available_width=available_width)
+    base = v3.layout_group(group, lambda text, size: measure(text, size * 0.68),
+                           available_width=available_width)
 
     def outline_width(text, size):
         box = ImageFont.truetype(str(FONT_PATH), int(size)).getbbox(text, stroke_width=OUTLINE_PX)
@@ -77,7 +81,7 @@ def layout_group(group, measure=_measure, *, available_width: float = MAX_WIDTH)
         gaps = max(0, len(words) - 1) * SPACING
         budget = max(1.0, available_width - gaps - 2 * len(words))
         width = sum(widths)
-        scale = min(float(source.get("scale") or 1.0), budget / max(width, 1.0))
+        scale = min(1.0, budget / max(width, 1.0))
         if scale < v3.MIN_SCALE:
             # Keep whole words and readable glyph proportions.  Reduce the
             # selected word sizes before allowing x compression below V3's
@@ -93,7 +97,8 @@ def layout_group(group, measure=_measure, *, available_width: float = MAX_WIDTH)
     # Keep the approved accent colouring, but form a compact cluster when the
     # actual raster bounds fit. This makes the V4 spacing contract observable
     # on short phrases without changing long-line compression behavior.
-    if (len(lines) > 1 and all(len(line.get("words") or []) == 1 for line in lines)):
+    if (len(lines) > 1 and not base.get("accent_words") and
+            all(len(line.get("words") or []) == 1 for line in lines)):
         merged_width = sum(float(line.get("width") or 0) for line in lines) + (len(lines) - 1) * SPACING
         if merged_width <= available_width:
             words = [line["words"][0] for line in lines]
@@ -114,10 +119,10 @@ def layout_group(group, measure=_measure, *, available_width: float = MAX_WIDTH)
             word[0], stroke_width=OUTLINE_PX)[1] + outline_pad * 2
         for word, size in zip(line["words"], line["word_sizes"])), default=max_size)
                     for line in lines]
-    line_step = max(94.0, max(line_heights, default=max_size) + 2.0)
+    line_step = max(64.0, max(line_heights, default=max_size) + 2.0)
     block_width = max((line["output_width"] for line in lines), default=0.0) + 24
     block_height = max(line_heights, default=max_size) + line_step * max(0, len(lines) - 1) + 34
-    return {**base, "lines": lines, "block_width": block_width,
+    return {**base, "layout_version": LAYOUT_VERSION, "lines": lines, "block_width": block_width,
             "max_width": block_width - 24,
             "block_height": block_height, "line_step": line_step,
             "min_scale": min(line["scale"] for line in lines) if lines else 1.0}
@@ -161,7 +166,8 @@ def build_ass(rows, duration: float, measure, *, positions=None) -> str:
     """Write a diagnostic-compatible ASS; V4 rendering never burns this file."""
     from . import signature_captions_v3
     ass = signature_captions_v3.build_ass(rows, duration, measure, positions=positions)
-    return "; PeakCut Signature V4 diagnostic ASS; native output uses RGBA stream\n" + ass
+    return ("; PeakCut Signature V4 diagnostic ASS; native output uses RGBA stream\n"
+            f"; Native layout: {LAYOUT_VERSION}\n" + ass)
 
 
 @dataclass(frozen=True)
@@ -359,6 +365,6 @@ __all__ = [
     "VERSION", "FONT", "FONT_FILE", "FONT_LICENSE", "FONT_LICENSE_FILE", "COLORS",
     "TEXTURE_SEED", "TEXTURE_INTENSITY", "TEXTURE_COVERAGE", "TEXTURE_STYLE",
     "TEXTURE_UPDATE_RATE", "ENTRANCE_MS",
-    "DEFAULT_POSITION", "group_windows", "group_layouts", "layout_group",
+    "DEFAULT_POSITION", "LAYOUT_VERSION", "group_windows", "group_layouts", "layout_group",
     "default_placement_rows", "choose_position", "build_ass", "SignatureV4Renderer",
 ]

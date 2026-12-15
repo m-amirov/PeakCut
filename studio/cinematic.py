@@ -17932,6 +17932,10 @@ def _story_arc_frame_refs(job_dir: Path, events: list[dict]) -> list[dict]:
 
 def _story_first_transport_capability() -> dict:
     """Describe the active adapter for the small Story First object contract."""
+    from . import agentic_editor
+    if agentic_editor.enabled():
+        return {"status": "PASS", "provider": "offline-agent", "adapter": "file",
+                "response_format": {"type": "json_object"}}
     from . import ai as ai_layer
     provider_name = str(ai_layer.provider() or "").strip().lower()
     provider_spec = ai_layer.PROVIDERS.get(provider_name) or ()

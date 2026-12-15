@@ -133,3 +133,35 @@ def apply_confirmed_corrections(words: list[dict], corrections=None) -> list[dic
         }
         corrected.append(item)
     return corrected
+
+
+def review_suspect_words(words: list[dict], *, language: str = "") -> dict:
+    """Conservative display-text triage; suspicion is not a correction.
+
+    Single-letter Russian function words are valid. Other isolated Cyrillic
+    letters may be a name/initial or a damaged ASR fragment and require audio
+    verification. Never delete or replace them based on spelling alone.
+    """
+    russian = str(language or "").lower().split("-")[0] in {"ru", "rus"}
+    findings = []
+    allowed = set("авикосуябж")
+    for row in words or []:
+        if not isinstance(row, dict):
+            continue
+        raw = str(row.get("w") or "").strip()
+        token = raw.strip(" .,!?:;…—-«»\"()")
+        reason = None
+        if _MARKERS.search(raw):
+            reason = "asr_marker_visible"
+        elif russian and len(token) == 1 and _TOKEN.fullmatch(token) and token.lower() not in allowed:
+            reason = "isolated_cyrillic_letter"
+        elif "\ufffd" in raw:
+            reason = "unicode_replacement_character"
+        if reason:
+            findings.append({"kind": reason, "text": raw, "word_id": row.get("word_id"),
+                             "start": row.get("s"), "end": row.get("e"),
+                             "required_action": "verify_against_source_audio"})
+    return {"version": "caption-semantic-triage-v1",
+            "status": "REVIEW_REQUIRED" if findings else "NO_MECHANICAL_FLAGS",
+            "findings": findings, "semantic_acceptance": "NOT_RUN",
+            "listening_acceptance": "NOT_RUN", "automatic_rewrites": 0}

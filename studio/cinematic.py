@@ -20466,16 +20466,18 @@ def quality_gate(plan: dict, output: Path, captions_timeline: Path | None = None
             "music_acceptance": "BLOCKED_NO_CONFIRMED_MUSIC" if not plan.get("track_id") else "LICENSE_AND_MIX_MEASURED_HUMAN_LISTENING_REQUIRED"}
 
 
-def _retain_playable_draft(job: dict, candidate: Path, gate: dict) -> dict | None:
+def _retain_playable_draft(job: dict, candidate: Path, gate: dict, *, editorial_pending=False) -> dict | None:
     """Preserve only independently decoded candidates, never as result.mp4."""
     checks = gate.get("checks") or {}
     required = ("mp4_bytes", "vertical_geometry", "audio_presence", "full_decode")
-    if (gate.get("technical_status") != "FAIL" or not all(checks.get(key) is True for key in required)
+    expected_status = "PASS" if editorial_pending else "FAIL"
+    if (gate.get("technical_status") != expected_status or not all(checks.get(key) is True for key in required)
             or not candidate.is_file() or candidate.stat().st_size <= 0):
         return None
     destination = _job_file(job, "result.draft.mp4")
     report = {"version": "cinematic-draft-1", "status": "PLAYABLE_DRAFT",
               "publication_ready": False, "technical_status": gate.get("technical_status"),
+              "editorial_pending": editorial_pending,
               "technical_errors": gate.get("technical_errors") or gate.get("errors") or [],
               "actual_duration": gate.get("actual_duration"), "file": destination.name,
               "bytes": candidate.stat().st_size, "created_at": _now()}
@@ -21569,6 +21571,38 @@ def _run_job(job: dict):
             render_candidate = None
             _storage_cleanup(job, "error")
             return
+        from . import agentic_editor
+        if (agentic_editor.enabled() and
+                str(options.get("story_arc_mode") or "").lower() == "story_first"):
+            # A native technical PASS does not make an offline-agent edit
+            # publication-ready. Preserve the decoded candidate for review.
+            output_digest = agentic_editor.file_sha256(render_candidate)
+            duration = float(gate.get("actual_duration") or plan.get("total_duration") or 0)
+            review_name = f"agentic-output-{output_digest[:24]}-review.json"
+            review = _json_read(_job_file(job, review_name), {})
+            report = agentic_editor.validate_output_review(render_candidate, duration, review)
+            _json_write(_job_file(job, "agentic-output-review.json"), report)
+            if report.get("status") != "REVIEW_ACCEPTED":
+                draft = _retain_playable_draft(job, render_candidate, gate, editorial_pending=True)
+                if not draft:
+                    raise RuntimeError("agentic_review_draft_not_preserved")
+                render_candidate = None
+                _json_write(_job_file(job, "agentic-output-review-request.json"), {
+                    "version": agentic_editor.VERSION, "output_sha256": output_digest,
+                    "duration": duration, "video": draft["file"], "answer_file": review_name,
+                    "technical_status": gate["technical_status"],
+                    "dimensions": list(agentic_editor.REVIEW_DIMENSIONS),
+                    "caption_semantic_review": "caption-semantic-review.json",
+                    "publication_status": "NOT_RUN",
+                })
+                message = "Offline output review required; decoded draft preserved."
+                _json_write(_job_file(job, "error.json"), {"kind": "agentic_output_review_required",
+                            "error": message, "draft": draft, "review": report})
+                _update(job, status="error", stage="Agentic output review required",
+                        progress=0.95, error=message, repeat=False, finished_at=_now())
+                render_terminal("failed", "Agentic output review", message)
+                # Retain exact draft and review request; no full-film restart here.
+                return
         previous_render = cinematic_recovery.publish_render(render_candidate, _job_file(job, "result.mp4"))
         if previous_render is not None:
             job["previous_render_path"] = previous_render.relative_to(Path(job["dir"])).as_posix()

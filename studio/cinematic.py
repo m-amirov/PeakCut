@@ -15294,9 +15294,19 @@ def public_job(job: dict) -> dict:
             continue
         if _job_file(job, name).is_file():
             out["files"][public_name] = f"/media/cinematic/{job['id']}/{name}"
+    if job.get("status") == "done":
+        out["quality_summary"] = {
+            "technical_status": gate.get("technical_status") or "NOT_MEASURED",
+            "artistic_acceptance": gate.get("artistic_acceptance") or "NOT_RUN",
+            "listening_acceptance": gate.get("listening_acceptance") or "NOT_RUN",
+            "rights_status": "NOT_CONFIRMED",
+        }
     if job.get("status") == "done" and out["files"].get("publication_metadata"):
         package = _json_read(_job_file(job, "publication-metadata.json"), {})
         if package.get("version") == publishing_intelligence.VERSION:
+            licensing = package.get("licensing") or {}
+            if isinstance(licensing, dict):
+                out["quality_summary"]["rights_status"] = licensing.get("status") or "NOT_CONFIRMED"
             out["publication_draft"] = {key: package.get(key) for key in
                                         ("title", "description", "hashtags", "pinned_comment", "title_candidates",
                                          "proposed_thumbnail", "editorial_review")}
@@ -16941,11 +16951,17 @@ def _ai_failure_stage(failure_kind: str, response_status: str) -> str:
     """Keep Discovery, whole-arc review and final Director failures distinct."""
     kind = str(failure_kind or "").upper()
     status = str(response_status or "").upper()
-    if kind in {"STORY_LINK_RESPONSE_VALIDATION", "LOCAL_RESPONSE_RECOVERY_BLOCKED"} or status in {
-            "RESPONSE_VALIDATION_FAILED", "LOCAL_RESPONSE_RECOVERY_BLOCKED"}:
-        return "Story First Discovery blocked: source-bound response validation failed"
+    # The stage-specific failure kind takes priority over a generic response status.
+    if kind == "STORY_FIRST_PRECONDITION_SPEECH_INDEX":
+        return "Story First speech index blocked: source provenance not proven"
+    if kind == "STORY_FIRST_GRAPH_UNAVAILABLE":
+        return "Story First graph blocked: source-bound graph unavailable"
+    if kind == "BATCH_DISCOVERY_PENDING" or status == "BATCH_DISCOVERY_PENDING":
+        return "Batch Discovery pending: waiting for shared source response"
     if kind == "WHOLE_ARC_RESPONSE_VALIDATION" or status == "WHOLE_ARC_RESPONSE_VALIDATION":
         return "Whole Arc Review blocked: source-bound response validation failed"
+    if kind in {"STORY_LINK_RESPONSE_VALIDATION", "LOCAL_RESPONSE_RECOVERY_BLOCKED"} or status == "LOCAL_RESPONSE_RECOVERY_BLOCKED":
+        return "Story First Discovery blocked: source-bound response validation failed"
     if kind == "LOCAL_STORY_ARC_UNAVAILABLE" or status == "LOCAL_STORY_ARC_UNAVAILABLE":
         return "Local Story Arc unavailable: no complete source-bound arc"
     if kind == "RESPONSE_TRUNCATED" or status == "RESPONSE_TRUNCATED":

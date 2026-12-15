@@ -19,7 +19,7 @@ from pathlib import Path
 from . import movie_story_graph, story_arc_intelligence, story_arc_review, story_arc_expansion, story_arc_whole_selection
 
 VERSION = "story-arc-integration-v1.1.1"
-DEDICATED_DISCOVERY_VERSION = "story-arc-discovery-transport-v1.4.0"
+DEDICATED_DISCOVERY_VERSION = "story-arc-discovery-transport-v1.4.1"
 RELATION_MEANINGS = {
     "setup_payoff": "earlier setup has a later payoff or punchline",
     "cause_effect": "a specific action causes a later consequence",
@@ -163,7 +163,7 @@ def _encode_dedicated_contract(graph, base, *, max_links=24):
         "evidence": evidence_aliases,
     }
     alias_table_digest = story_arc_intelligence._digest(alias_table)
-    return {
+    contract = {
         "version": DEDICATED_DISCOVERY_VERSION, "transport": "json_object",
         "response_key": "links", "graph_digest": graph_digest,
         "packet_scope_digest": packet_scope_digest, "alias_table": alias_table,
@@ -185,8 +185,10 @@ def _encode_dedicated_contract(graph, base, *, max_links=24):
         "semantic_understanding": (base.get("semantic_index") or {}).get("semantic_understanding"),
         "narrative_discovery": (base.get("discovery") or {}).get("narrative_discovery"),
         "semantic_retrieval_index": (base.get("semantic_index") or {}),
-        "prompt_instruction": "dedicated_story_first_discovery_v1.4.0",
+        "prompt_instruction": "dedicated_story_first_discovery_v1.4.1",
     }
+    contract["request_digest"] = story_arc_intelligence._digest(contract)
+    return contract
 
 
 def targeted_expansion_contract(graph, initial_contract, validation, *, max_packets=2,
@@ -352,6 +354,8 @@ def targeted_expansion_contract(graph, initial_contract, validation, *, max_pack
         packet["confirmed_seed_links"] = [dict(edge) for edge in validation.get("confirmed_seed_links", [])
                                            if edge.get("from") in info["seed_moment_ids"] or
                                            edge.get("to") in info["seed_moment_ids"]]
+    contract["request_digest"] = story_arc_intelligence._digest(
+        {key: value for key, value in contract.items() if key != "request_digest"})
     return contract
 
 
@@ -447,7 +451,10 @@ def dedicated_discovery_prompt(contract: dict | None, *, minimum: float = 30., m
         "Plot hypotheses are unconfirmed retrieval hints. Preserve source chronology and do not invent context. "
         f"The exact selected source moments should provide a natural {minimum:g}-{maximum:g} second story when their "
         "durations are summed; source gaps are not duration. If no defensible chain exists, return {\"links\":[]}. "
-        "A missing links field is invalid. The aliases are opaque and must not be replaced with original IDs. "
+        "A missing links field is invalid. The aliases are opaque and must not be replaced with original IDs. " +
+        ("Never link two moments that belong to the same canonical source event, even when their aliases differ. "
+         "Every link must keep both endpoints inside one exact detail packet; never link across packets. "
+         if str(contract.get("prompt_instruction") or "") != "dedicated_story_first_discovery_v1.4.0" else "") +
         "For each link use compact keys a,b,ea,eb,r,s: from alias, to alias, exact from-evidence alias, "
         "exact to-evidence alias, relation type, and score 0-100. Do not output any other keys. "
         "Use ONLY these exact values for r: " + vocabulary + ". "
@@ -496,6 +503,10 @@ def validate_story_first_response(contract: dict | None, answer: dict | None) ->
             aliases.get("packet_scope_digest") != contract.get("packet_scope_digest") or
             story_arc_intelligence._digest(aliases) != contract.get("alias_table_digest")):
         return {"status": "FAIL", "errors": ["alias_table_binding_mismatch"], "responses": {}}
+    request_digest = contract.get("request_digest")
+    if (request_digest and story_arc_intelligence._digest(
+            {key: value for key, value in contract.items() if key != "request_digest"}) != request_digest):
+        return {"status": "FAIL", "errors": ["request_digest_mismatch"], "responses": {}}
     moments = aliases.get("moments") if isinstance(aliases.get("moments"), dict) else {}
     evidence = aliases.get("evidence") if isinstance(aliases.get("evidence"), dict) else {}
     if set(answer) != {"links"}:
@@ -593,6 +604,63 @@ def validate_story_first_response(contract: dict | None, answer: dict | None) ->
             "response_present": True, "link_count": len(raw_links),
             "valid_link_count": len(normalized), "accepted_link_count": len(normalized),
             "retrieval_hypotheses": hypotheses, "empty_links": not raw_links}
+
+
+def recover_story_first_response(contract: dict | None, answer: dict | None,
+                                 *, generation_status: str = "COMPLETE") -> dict:
+    """Replay a saved response while preserving the strict validator contract.
+
+    A provider response is never repaired by guessing identifiers.  Only
+    independently rejected link rows may be removed, and the resulting object
+    must pass the normal validator again.  Contract, transport and truncation
+    failures remain hard blockers.
+    """
+    strict = validate_story_first_response(contract, answer)
+    if strict.get("status") == "PASS":
+        return {"status": "PASS", "mode": "STRICT", "validation": strict,
+                "answer": answer, "excluded_links": []}
+    if str(generation_status or "").upper() in {"TRUNCATED", "LENGTH", "MAX_TOKENS", "INCOMPLETE"}:
+        return {"status": "BLOCKED", "reason": "response_truncated",
+                "validation": strict, "excluded_links": []}
+    errors = list(strict.get("errors") or [])
+    if any(not str(error).startswith("link_") for error in errors):
+        return {"status": "BLOCKED", "reason": "global_response_contract_failure",
+                "validation": strict, "excluded_links": []}
+    if not isinstance(answer, dict) or not isinstance(answer.get("links"), list):
+        return {"status": "BLOCKED", "reason": "response_shape_failure",
+                "validation": strict, "excluded_links": []}
+    by_index = defaultdict(list)
+    for error in errors:
+        match = re.match(r"^link_(\d+):(.+)$", str(error))
+        if match:
+            by_index[int(match.group(1))].append(match.group(2))
+    if not by_index:
+        return {"status": "BLOCKED", "reason": "unclassified_response_failure",
+                "validation": strict, "excluded_links": []}
+    # Exact duplicate rows are normalized deterministically: retain the first
+    # identical occurrence, while conflicting duplicates are all excluded.
+    duplicate_groups = defaultdict(list)
+    for index, row in enumerate(answer["links"]):
+        if isinstance(row, dict):
+            duplicate_groups[json.dumps(row, ensure_ascii=False, sort_keys=True,
+                                        separators=(",", ":"))].append(index)
+    excluded = set(index for index in by_index)
+    for indexes in duplicate_groups.values():
+        if len(indexes) > 1 and all("duplicate_link" in by_index.get(index, []) for index in indexes):
+            excluded -= {indexes[0]}
+    kept = [row for index, row in enumerate(answer["links"]) if index not in excluded]
+    normalized_answer = {"links": kept}
+    replay = validate_story_first_response(contract, normalized_answer)
+    excluded_links = [{"index": index, "reasons": by_index.get(index, []),
+                       "link": answer["links"][index]}
+                      for index in sorted(excluded) if index < len(answer["links"])]
+    if replay.get("status") != "PASS":
+        return {"status": "BLOCKED", "reason": "partial_response_still_invalid",
+                "validation": strict, "replay_validation": replay,
+                "excluded_links": excluded_links}
+    return {"status": "RECOVERED", "mode": "DROP_INDEPENDENT_INVALID_LINKS",
+            "validation": strict, "replay_validation": replay,
+            "answer": normalized_answer, "excluded_links": excluded_links}
 
 
 def story_first_link_responses(contract: dict | None, answer: dict | None) -> dict:

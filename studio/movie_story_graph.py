@@ -508,6 +508,20 @@ def hierarchical_discovery_packets(graph: dict, *, max_concepts: int = 12,
         ids, witness_ids = story_arc_retrieval.choose_detail_moments(
             by_event, concept, max_moments=max_moments, fits=fits,
             terms_for=lambda row: terms[row["id"]], semantic_for=semantic_for)
+        # A dedicated Story First packet can only expose one exact moment per
+        # source event.  Alternatives from the same event are useful local
+        # retrieval hypotheses, but presenting them together makes a model
+        # able to produce an apparently valid alias link that the source
+        # validator must (correctly) reject as same_source_event.
+        unique_ids, seen_event_ids = [], set()
+        for moment_id in ids:
+            event_id = rows[moment_id]["event_id"]
+            if event_id in seen_event_ids:
+                continue
+            seen_event_ids.add(event_id)
+            unique_ids.append(moment_id)
+        ids = unique_ids
+        witness_ids = [moment_id for moment_id in witness_ids if moment_id in ids]
         if not ids:
             omitted.extend(row["id"] for event_id in concept["event_ids"]
                            for row in by_event.get(event_id, []))

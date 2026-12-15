@@ -3868,6 +3868,54 @@ def _batch_discovery_shared_path(job: dict, options: dict) -> Path | None:
     return Path(raw).with_name("ai-discovery-shared.json") if raw else None
 
 
+def _batch_story_first_shared_path(job: dict, options: dict) -> Path | None:
+    """Return the immutable source-wide Story First checkpoint for a batch."""
+    if int(options.get("batch_total") or 1) <= 1:
+        return None
+    raw = str(options.get("batch_shared_ledger_path") or "").strip()
+    return Path(raw).with_name("ai-story-first-shared.json") if raw else None
+
+
+def _load_batch_story_first_shared(job: dict, options: dict) -> dict | None:
+    path = _batch_story_first_shared_path(job, options)
+    if not path or int(options.get("batch_index") or 0) <= 0 or not path.is_file():
+        return None
+    cached = _json_read(path, {})
+    if (not isinstance(cached, dict) or cached.get("source_sha256") != job.get("source_sha256") or
+            cached.get("model") != options.get("discovery_model") or
+            not isinstance(cached.get("graph"), dict) or not isinstance(cached.get("request"), dict) or
+            not isinstance(cached.get("result"), dict)):
+        return None
+    if cached["result"].get("status") not in {"available", "BLOCKED", "blocked"}:
+        return None
+    return cached
+
+
+def _write_batch_story_first_shared(job: dict, options: dict, graph_payload: dict,
+                                    request: dict, result: dict):
+    """Persist one source-bound Story First response for all sibling jobs."""
+    path = _batch_story_first_shared_path(job, options)
+    if not path or int(options.get("batch_index") or 0) != 0:
+        return
+    manifest = _json_read(_job_file(job, "ai-request-discovery.json"), {})
+    if not isinstance(manifest, dict) or manifest.get("paid_call_made") is not True:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    previous = _json_read(path, {})
+    if isinstance(previous, dict) and previous.get("paid_call_made") is True:
+        return
+    _json_write(path, {
+        "version": "cinematic-batch-story-first-1",
+        "source_sha256": job.get("source_sha256"), "model": manifest.get("model"),
+        "paid_call_made": True, "response_hash": manifest.get("response_hash"),
+        "generation_status": manifest.get("generation_status", "COMPLETE"),
+        "graph": graph_payload, "request": request,
+        "result": result, "provider_usage": manifest.get("audit") or {},
+        "new_paid_ai_calls": int(result.get("new_paid_ai_calls") or 0),
+        "new_paid_ai_calls_usd": float(result.get("new_paid_ai_calls_usd") or 0.0),
+    })
+
+
 def _batch_discovery_scope_options(options: dict) -> dict:
     """Build the one source-wide Discovery scope shared by all batch children."""
     scoped = dict(options)
@@ -15085,6 +15133,12 @@ def public_job(job: dict) -> dict:
         out["batch"] = {"id": out["effective_options"].get("batch_id") or "",
                          "index": int(out["effective_options"].get("batch_index") or 0),
                          "count": batch_count}
+    if (out.get("status") in {"error", "interrupted", "cancelled"} and
+            str(out["effective_options"].get("story_arc_mode") or "").lower() == "story_first" and
+            _job_file(job, "ai-request-discovery.json").is_file() and
+            _job_file(job, "ai-scene-selection.json").is_file()):
+        out["recovery_ready"] = True
+        out["recovery_mode"] = "LOCAL_ONLY_CACHED_RESPONSE"
     plan = {} if job.get("status") in {"queued", "running"} else _json_read(_job_file(job, "edit-plan.json"), {})
     gate = _json_read(_job_file(job, "quality-gate.json"), {})
     error_data = _json_read(_job_file(job, "error.json"), {})
@@ -15181,6 +15235,7 @@ def public_job(job: dict) -> dict:
                               ("ai-request-editorial-v22.json", "ai_request_editorial_v22"),
                               ("ai-request-discovery.json", "ai_request_discovery"), ("ai-request-director.json", "ai_request_director"),
                                ("director-input-package.json", "director_input_package"), ("cache-reuse.json", "cache_reuse"),
+                               ("story-first-response-recovery.json", "story_first_recovery"),
                                ("planning-recovery.json", "planning_recovery"),
                               ("analysis-profile.json", "analysis_profile"),
                               (SCENE_ANALYSIS_CHECKPOINT_FILE, "scene_analysis_checkpoint"),
@@ -15575,9 +15630,9 @@ def rebuild(uid: str, jid: str) -> dict:
 def resume_batch(uid: str, jid: str) -> dict:
     """Resume a failed Story batch with its existing ledger and source caches.
 
-    This is deliberately separate from the ordinary local-only Rebuild action:
-    the caller has explicitly chosen batch recovery, so child 0 may make the
-    one bounded Discovery request and later children reuse its checkpoint.
+    Batch recovery is local-only.  A saved provider response may be replayed,
+    but this UI action never authorizes a new Discovery, expansion or Director
+    request; a new paid request requires a separate explicit budget action.
     """
     job = get_job(uid, jid)
     if not job:
@@ -15602,20 +15657,33 @@ def resume_batch(uid: str, jid: str) -> dict:
     if float(snapshot.get("reserved_usd") or 0) > 1e-9:
         raise ValueError("The shared batch ledger still has a reservation; reconcile it before recovery.")
     recovery_snapshot = _preserve_recovery_snapshot(job)
+    batch_id = str(options.get("batch_id") or "")
+    source_sha = str(job.get("source_sha256") or "")
+    for sibling in _all_jobs():
+        sibling_options = sibling.get("effective_options") or sibling.get("options") or {}
+        if (sibling.get("user") != job.get("user") or sibling.get("source_sha256") != source_sha or
+                str(sibling_options.get("batch_id") or "") != batch_id):
+            continue
+        sibling.update(recovery_local_only=True, batch_recovery=True,
+                       resume_from_ai_stage=True, reuse_cached_scene_analysis=True,
+                       reuse_cached_event_analysis=True, reuse_cached_dialogue=True,
+                       reuse_cached_director_notes=False, director_retry_only=False)
+        _save_job(sibling)
     _enqueue_saved_edit(
         job, "Waiting to resume source-wide Discovery", repeat=False,
         rebuild_plan=False, resume_from_ai_stage=True,
         reuse_cached_scene_analysis=True, reuse_cached_event_analysis=True,
         reuse_cached_dialogue=True, reuse_cached_director_notes=False,
         director_retry_only=False, recovery_snapshot=recovery_snapshot,
-        recovery_local_only=False, batch_recovery=True)
+        recovery_local_only=True, batch_recovery=True)
     _json_write(_job_file(job, "recovery-plan.json"), {
         "version": "cinematic-batch-recovery-1", "status": "QUEUED",
         "batch_id": options.get("batch_id"), "batch_index": options.get("batch_index"),
         "shared_ledger_path": str(ledger_path), "ledger_spent_usd": snapshot.get("spent_usd", 0.0),
         "ledger_reserved_usd": snapshot.get("reserved_usd", 0.0),
-        "new_paid_calls_allowed": True, "source_reanalysis": "REUSE_CACHED_ANALYSIS",
-        "discovery_policy": "child_0_only_then_source_bound_shared_checkpoint",
+        "new_paid_calls_allowed": False, "source_reanalysis": "REUSE_CACHED_ANALYSIS",
+        "discovery_policy": "replay_settled_response_or_block_local_only",
+        "recovery_local_only": True,
     })
     return public_job(job)
 
@@ -15793,6 +15861,41 @@ def _source_analysis_cache_job(job: dict) -> dict | None:
     return max(found, key=lambda row: (row[0], row[1]))[2] if found else None
 
 
+def _batch_source_analysis_cache_job(job: dict) -> dict | None:
+    """Find the completed canonical source analysis inside this exact batch.
+
+    A same-source job outside the batch may have different scene configuration,
+    visual evidence, or speech provenance.  Batch reuse is therefore narrower
+    than ordinary same-source cache discovery and prefers the batch child that
+    owns the source-wide analysis (normally child 0).
+    """
+    options = job.get("effective_options") or job.get("options") or {}
+    batch_id = str(options.get("batch_id") or "")
+    source_sha = str(job.get("source_sha256") or "")
+    if not batch_id or not source_sha:
+        return None
+    found = []
+    for candidate in _all_jobs():
+        if (str(candidate.get("id") or "") == str(job.get("id") or "") or
+                candidate.get("user") != job.get("user")):
+            continue
+        candidate_options = candidate.get("effective_options") or candidate.get("options") or {}
+        if (str(candidate_options.get("batch_id") or "") != batch_id or
+                str(candidate.get("source_sha256") or "") != source_sha or
+                str(candidate.get("status") or "").lower() in {"queued", "running", "live"}):
+            continue
+        candidate_dir = Path(str(candidate.get("dir") or ""))
+        scene_payload = _json_read(candidate_dir / "scene-analysis.json", {})
+        if not _cached_scene_analysis_is_current(scene_payload, candidate, candidate_dir):
+            continue
+        event_payload = _json_read(candidate_dir / "event-analysis.json", {})
+        if not _cached_event_analysis_is_current(event_payload, candidate):
+            continue
+        found.append((int(candidate_options.get("batch_index") or 0),
+                      float(candidate.get("created") or 0), candidate))
+    return min(found, key=lambda row: (row[0], row[1]))[2] if found else None
+
+
 def _hardlink_or_copy(source: Path, destination: Path):
     destination.parent.mkdir(parents=True, exist_ok=True)
     if destination.exists():
@@ -15817,6 +15920,25 @@ def _link_source_bound(source: Path, destination: Path):
         os.link(source, destination)
     except OSError:
         shutil.copy2(source, destination)
+
+
+def _replace_source_bound(source: Path, destination: Path, snapshot_dir: Path | None = None) -> bool:
+    """Atomically replace a stale source-bound file while preserving its prior bytes."""
+    if not source.is_file():
+        return False
+    if destination.is_file() and _sha256(source) == _sha256(destination):
+        return False
+    if destination.exists() and snapshot_dir is not None:
+        snapshot_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(destination, snapshot_dir / destination.name)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    temporary = destination.with_name(f".{destination.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        shutil.copy2(source, temporary)
+        os.replace(temporary, destination)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return True
 
 
 def _source_artifact_reference(source: Path, source_job: dict, name: str) -> dict:
@@ -15956,6 +16078,98 @@ def _seed_source_analysis_cache(job: dict) -> dict | None:
     _json_write(_job_file(job, "cache-reuse.json"), job["source_cache"])
     _json_write(_job_file(job, "source-artifact-references.json"), {"version": 1, "source_sha256": source_hash,
                                                                        "artifacts": artifact_refs})
+    return source_job
+
+
+def _seed_batch_source_analysis_cache(job: dict, source_job: dict) -> dict | None:
+    """Rebind one batch child to the canonical completed source analysis.
+
+    Existing legacy sibling artifacts are not trusted merely because they
+    have the same source hash.  They are preserved under recovery-history and
+    replaced atomically by the canonical V2 scene/event/semantic artifacts.
+    This path never decodes media and never contacts an AI provider.
+    """
+    if not isinstance(source_job, dict) or source_job.get("id") == job.get("id"):
+        return None
+    source_dir = Path(str(source_job.get("dir") or ""))
+    destination_dir = Path(str(job.get("dir") or ""))
+    if not source_dir.is_dir() or not destination_dir.is_dir():
+        return None
+    source_sha = str(source_job.get("source_sha256") or "")
+    if not source_sha or source_sha != str(job.get("source_sha256") or ""):
+        return None
+    scene_payload = _json_read(source_dir / "scene-analysis.json", {})
+    if not _cached_scene_analysis_is_current(scene_payload, source_job, source_dir):
+        return None
+    event_payload = _json_read(source_dir / "event-analysis.json", {})
+    if not _cached_event_analysis_is_current(event_payload, source_job):
+        return None
+
+    stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime()) + "-" + uuid.uuid4().hex[:6]
+    snapshot_dir = destination_dir / "recovery-history" / ("source-cache-" + stamp)
+    copied = []
+    replaced = []
+    artifact_refs = []
+    for name in ("scene-analysis.json", "scene-analysis-checkpoint.json",
+                 "scene-analysis-recovery.json", "event-analysis.json",
+                 "analysis-provenance.json", FULL_SOURCE_SEMANTIC_CACHE_FILE):
+        source = source_dir / name
+        if not source.is_file():
+            continue
+        if name == FULL_SOURCE_SEMANTIC_CACHE_FILE and not _full_source_semantic_cache_is_valid(
+                _json_read(source, {}), source_sha, source_dir=source_dir):
+            continue
+        changed = _replace_source_bound(source, destination_dir / name, snapshot_dir)
+        copied.append(name)
+        replaced.append(name) if changed else None
+        artifact_refs.append(_source_artifact_reference(source, source_job, name))
+
+    source_frames = source_dir / "frames"
+    frame_count = 0
+    if source_frames.is_dir():
+        for source in source_frames.rglob("*"):
+            if not source.is_file():
+                continue
+            destination = destination_dir / source.relative_to(source_dir)
+            changed = False
+            if not destination.is_file() or _sha256(source) != _sha256(destination):
+                frame_snapshot = snapshot_dir / source.relative_to(source_dir) if destination.exists() else None
+                if frame_snapshot is not None:
+                    frame_snapshot.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(destination, frame_snapshot)
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                temporary = destination.with_name(f".{destination.name}.{uuid.uuid4().hex}.tmp")
+                try:
+                    shutil.copy2(source, temporary)
+                    os.replace(temporary, destination)
+                finally:
+                    temporary.unlink(missing_ok=True)
+                changed = True
+            frame_count += 1
+            if changed:
+                replaced.append(str(source.relative_to(source_dir)).replace("\\", "/"))
+    if snapshot_dir.exists() and not any(snapshot_dir.iterdir()):
+        snapshot_dir.rmdir()
+    job["reuse_cached_scene_analysis"] = "scene-analysis.json" in copied
+    job["reuse_cached_event_analysis"] = "event-analysis.json" in copied
+    job["reuse_cached_dialogue"] = bool(job.get("reuse_cached_dialogue"))
+    semantic_reused = FULL_SOURCE_SEMANTIC_CACHE_FILE in copied
+    job["source_cache"] = {
+        "status": "REUSED_ANALYSIS_BATCH_CANONICAL",
+        "source_job_id": source_job.get("id"), "source_sha256": source_sha,
+        "files": copied, "frame_files_checked": frame_count,
+        "replaced_files": replaced, "new_paid_ai_calls": 0,
+        "response_reused": False, "semantic_coverage":
+            "REUSED_FULL_SOURCE" if semantic_reused else "NOT_REUSED_PARTIAL_OR_UNAVAILABLE",
+        "recovery_snapshot": str(snapshot_dir.relative_to(destination_dir)).replace("\\", "/")
+            if snapshot_dir.exists() else None,
+        "artifact_references": artifact_refs,
+    }
+    _json_write(_job_file(job, "cache-reuse.json"), job["source_cache"])
+    _json_write(_job_file(job, "source-artifact-references.json"), {
+        "version": 1, "source_sha256": source_sha, "artifacts": artifact_refs,
+        "batch_shared": True, "source_job_id": source_job.get("id"),
+    })
     return source_job
 
 
@@ -16602,6 +16816,28 @@ def _local_recovery_budget_report(job: dict, options: dict, ai_notes: dict | Non
         "note": "Local recovery reused saved source-bound evidence; no provider request was made.",
     })
     return report
+
+
+def _ai_failure_stage(failure_kind: str, response_status: str) -> str:
+    """Keep Discovery, whole-arc review and final Director failures distinct."""
+    kind = str(failure_kind or "").upper()
+    status = str(response_status or "").upper()
+    if kind in {"STORY_LINK_RESPONSE_VALIDATION", "LOCAL_RESPONSE_RECOVERY_BLOCKED"} or status in {
+            "RESPONSE_VALIDATION_FAILED", "LOCAL_RESPONSE_RECOVERY_BLOCKED"}:
+        return "Story First Discovery blocked: source-bound response validation failed"
+    if kind == "WHOLE_ARC_RESPONSE_VALIDATION" or status == "WHOLE_ARC_RESPONSE_VALIDATION":
+        return "Whole Arc Review blocked: source-bound response validation failed"
+    if kind == "LOCAL_STORY_ARC_UNAVAILABLE" or status == "LOCAL_STORY_ARC_UNAVAILABLE":
+        return "Local Story Arc unavailable: no complete source-bound arc"
+    if kind == "RESPONSE_TRUNCATED" or status == "RESPONSE_TRUNCATED":
+        return "Provider response truncated"
+    if "BUDGET" in kind or "BUDGET" in status or kind == "BUDGET_INSUFFICIENT":
+        return "Budget insufficient"
+    if kind == "LOCAL_RECOVERY_PROVENANCE" or status == "LOCAL_RECOVERY_PROVENANCE_BLOCKED":
+        return "Story First recovery blocked: saved response provenance is invalid"
+    if kind == "STORY_ARC_CANDIDATE_UNAVAILABLE":
+        return "Story First Discovery blocked: no complete source-bound arc"
+    return "AI Director blocked"
 
 
 def _director_budget_preflight(job: dict, options: dict, plan: dict) -> tuple[bool, str, float | None]:
@@ -17595,6 +17831,15 @@ def _story_first_discovery_request(job: dict, options: dict, graph_payload: dict
             excluded_intervals=options.get("batch_excluded_source_intervals") or [])
     else:
         validation = story_arc_integration.validate_story_first_response(request["contract"], answer)
+    replayed = bool(audit.get("replayed"))
+    recovery = None
+    if (not is_whole_arc and validation.get("status") != "PASS"):
+        recovery = story_arc_integration.recover_story_first_response(
+            request["contract"], answer,
+            generation_status="COMPLETE")
+        if recovery.get("status") == "RECOVERED":
+            answer = recovery["answer"]
+            validation = recovery["replay_validation"]
     if _generation_status(audit.get("finish_reason")) == "TRUNCATED":
         validation = {**validation, "status": "FAIL", "errors": ["response_truncated"],
                       "responses": {}, "selected": [], "accepted_link_count": 0,
@@ -17605,11 +17850,15 @@ def _story_first_discovery_request(job: dict, options: dict, graph_payload: dict
         "raw_response_sha256", "raw_response_text", "error_kind", "error_message", "http_status")
         if audit.get(key) is not None}
     if validation.get("status") != "PASS":
-        return {"status": "BLOCKED", "model": model, "calls": 1, "tokens": spent,
-                "new_paid_ai_calls": 1, "new_paid_ai_calls_usd": provider_usage.get("provider_cost_usd"),
+        return {"status": "BLOCKED", "model": model, "calls": 0 if replayed else 1,
+                "tokens": 0 if replayed else spent,
+                "new_paid_ai_calls": 0 if replayed else 1,
+                "new_paid_ai_calls_usd": 0.0 if replayed else provider_usage.get("provider_cost_usd"),
                 "failure_kind": "WHOLE_ARC_RESPONSE_VALIDATION" if is_whole_arc else "STORY_LINK_RESPONSE_VALIDATION",
-                "director_response_status": "RESPONSE_VALIDATION_FAILED",
-                "response_summary": validation, "answer": answer, "audit": audit,
+                "director_response_status": ("LOCAL_RESPONSE_RECOVERY_BLOCKED" if replayed else
+                                              "RESPONSE_VALIDATION_FAILED"),
+                "response_summary": {**validation, "recovery": recovery} if recovery else validation,
+                "answer": answer, "audit": audit,
                 "provider_usage": provider_usage, "budget_preflight": budget_preflight,
                 "story_first_transport": request["transport"],
                 "story_first_contract": request["contract"],
@@ -17622,20 +17871,27 @@ def _story_first_discovery_request(job: dict, options: dict, graph_payload: dict
             excluded_intervals=options.get("batch_excluded_source_intervals") or [])
         story_arc = story_arc_integration.filter_targeted_expansion_candidates(request["contract"], story_arc)
     if story_arc.get("status") != "PASS" or not story_arc.get("selected"):
-        return {"status": "BLOCKED", "model": model, "calls": 1, "tokens": spent,
-                "new_paid_ai_calls": 1, "new_paid_ai_calls_usd": provider_usage.get("provider_cost_usd"),
+        return {"status": "BLOCKED", "model": model, "calls": 0 if replayed else 1,
+                "tokens": 0 if replayed else spent,
+                "new_paid_ai_calls": 0 if replayed else 1,
+                "new_paid_ai_calls_usd": 0.0 if replayed else provider_usage.get("provider_cost_usd"),
                 "failure_kind": (story_arc["whole_arc_review_status"] if is_whole_arc else "STORY_ARC_CANDIDATE_UNAVAILABLE"),
-                "director_response_status": "STORY_ARC_CANDIDATE_UNAVAILABLE",
-                "answer": answer, "response_summary": validation, "story_arc": story_arc,
+                "director_response_status": ("LOCAL_STORY_ARC_UNAVAILABLE" if replayed else
+                                              "STORY_ARC_CANDIDATE_UNAVAILABLE"),
+                "answer": answer, "response_summary": {**validation, "recovery": recovery} if recovery else validation,
+                "story_arc": story_arc,
                 "audit": audit, "provider_usage": provider_usage,
                 "budget_preflight": budget_preflight,
                 "story_first_transport": request["transport"],
                 "story_first_contract": request["contract"],
                 "error": "No source-bound Story First candidate was produced; Director was not called."}
-    return {"status": "available", "model": model, "calls": 1, "tokens": spent,
-            "spent": spent, "new_paid_ai_calls": 1,
-            "new_paid_ai_calls_usd": provider_usage.get("provider_cost_usd"),
+    return {"status": "available", "model": model, "calls": 0 if replayed else 1,
+            "tokens": 0 if replayed else spent,
+            "spent": 0 if replayed else spent,
+            "new_paid_ai_calls": 0 if replayed else 1,
+            "new_paid_ai_calls_usd": 0.0 if replayed else provider_usage.get("provider_cost_usd"),
             "answer": answer, "response": answer, "validation": validation, "story_arc": story_arc,
+            "cached_response_recovery": recovery,
             "audit": audit, "provider_usage": provider_usage,
             "budget_preflight": budget_preflight, "story_first_transport": request["transport"],
             "story_first_contract": request["contract"],
@@ -17867,6 +18123,69 @@ def _story_first_direct_local_plan(*, story_first_result, story_arc_result, stor
     }
 
 
+def _saved_story_first_request(job: dict, options: dict) -> tuple[dict | None, dict | None, dict | None]:
+    """Load the exact settled Story First request for a local-only replay.
+
+    Rebuilding a prompt from the current source graph is not sufficient: a
+    new graph may have a different packet digest even when it represents the
+    same source.  Recovery therefore binds to the persisted contract and
+    graph, while the normal replay transport verifies the settled ledger row,
+    request key, response hash and source fingerprint.
+    """
+    job_dir = Path(str(job.get("dir") or ""))
+    selection = _json_read(job_dir / "ai-scene-selection.json", {})
+    manifest = _json_read(job_dir / "ai-request-discovery.json", {})
+    contract = selection.get("story_first_contract") if isinstance(selection, dict) else None
+    graph_payload = selection.get("story_arc_graph") if isinstance(selection, dict) else None
+    if not isinstance(contract, dict) or not isinstance(graph_payload, dict):
+        return None, None, {"status": "BLOCKED", "reason": "saved_story_first_contract_missing"}
+    graph = graph_payload.get("graph")
+    if not isinstance(graph, dict):
+        return None, None, {"status": "BLOCKED", "reason": "saved_story_first_graph_missing"}
+    source_sha = str(job.get("source_sha256") or "")
+    if (str((manifest or {}).get("source_sha256") or "") != source_sha or
+            str((graph.get("catalog") or {}).get("source_sha256") or "") != source_sha or
+            str((selection.get("story_arc_provenance") or {}).get("source_sha256") or "") != source_sha):
+        return None, None, {"status": "BLOCKED", "reason": "saved_story_first_source_mismatch"}
+    if (str(manifest.get("status") or "").upper() not in {"SUCCESS", "RESPONSE_RECEIVED"} or
+            manifest.get("paid_call_made") is not True or not manifest.get("response_hash") or
+            str(manifest.get("generation_status") or "COMPLETE").upper() == "TRUNCATED"):
+        return None, None, {"status": "BLOCKED", "reason": "saved_story_first_response_unreplayable",
+                            "generation_status": manifest.get("generation_status")}
+    model = str(manifest.get("model") or "")
+    configured_model = str(options.get("discovery_model") or DEFAULT_OPTIONS["discovery_model"])
+    if model != configured_model:
+        return None, None, {"status": "BLOCKED", "reason": "saved_story_first_model_mismatch",
+                            "saved_model": model, "configured_model": configured_model}
+    response = manifest.get("response")
+    if not isinstance(response, dict):
+        response = selection.get("answer") if isinstance(selection.get("answer"), dict) else None
+    if not isinstance(response, dict) or ai_budget.response_hash(response) != manifest.get("response_hash"):
+        return None, None, {"status": "BLOCKED", "reason": "saved_story_first_response_hash_mismatch"}
+    from . import ai as ai_layer
+    prompt = story_arc_integration.dedicated_discovery_prompt(
+        contract, minimum=STORY_MIN_DURATION_SECONDS, maximum=STORY_MAX_DURATION_SECONDS)
+    provider_prompt = ai_layer._json_object_prompt(prompt, contract.get("schema") or {})
+    payload = cinematic_ai.payload_manifest(provider_prompt, [], None)
+    saved_payload = manifest.get("payload") if isinstance(manifest.get("payload"), dict) else {}
+    if payload != saved_payload:
+        return None, None, {"status": "BLOCKED", "reason": "saved_story_first_request_binding_mismatch",
+                            "prompt_sha256": payload.get("prompt_sha256"),
+                            "saved_prompt_sha256": saved_payload.get("prompt_sha256")}
+    request = {"status": "PASS", "contract": contract, "prompt": prompt,
+               "schema": contract.get("schema") or {}, "images": [],
+               "transport": (selection.get("story_first_transport") if isinstance(
+                   selection.get("story_first_transport"), dict) else manifest.get("transport") or {}),
+               "candidate_event_ids": [str(row.get("event_id")) for row in
+                                       (contract.get("alias_table") or {}).get("moments", {}).values()
+                                       if isinstance(row, dict) and row.get("event_id")],
+               "local_replay": True}
+    return request, graph_payload, {"status": "PASS", "response": response,
+                                   "manifest_generation_status": manifest.get("generation_status", "COMPLETE"),
+                                   "request_key": manifest.get("request_key"),
+                                   "response_hash": manifest.get("response_hash")}
+
+
 def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis: dict | None = None,
                     music: dict | None = None, dialogue: list[dict] | None = None, cancel=None) -> dict:
     primary_model = options.get("discovery_model") or options.get("ai_model") or "google/gemini-3.1-flash-lite"
@@ -17912,6 +18231,21 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                 visual_intervals=visual_inputs.get("visual_intervals") or [],
                 visual_observations=visual_inputs.get("visual_observations") or [],
                 frame_refs=_story_arc_frame_refs(job_dir, events), event_evidence=events)
+            if (int(options.get("batch_total") or 1) > 1 and
+                    int(options.get("batch_index") or 0) > 0 and not job.get("recovery_local_only")):
+                shared_story = _load_batch_story_first_shared(job, options)
+                if shared_story:
+                    story_arc_graph = shared_story["graph"]
+                else:
+                    return {"status": "BLOCKED", "model": director_model,
+                            "discovery_model": primary_model, "director_model": director_model,
+                            "calls": 0, "tokens": 0, "estimated_cost_usd": None,
+                            "semantic": True, "failure_kind": "BATCH_DISCOVERY_PENDING",
+                            "director_response_status": "BATCH_DISCOVERY_PENDING",
+                            "story_arc_provenance": story_arc_provenance,
+                            "story_arc_graph": story_arc_graph,
+                            "new_paid_ai_calls": 0, "new_paid_ai_calls_usd": 0.0,
+                            "error": "Batch child is waiting for the source-wide Story First response from child 0."}
         if not isinstance(story_arc_graph, dict) or story_arc_graph.get("status") != "PASS" or not isinstance(
                 story_arc_graph.get("graph"), dict):
             return {"status": "BLOCKED", "model": director_model, "discovery_model": primary_model,
@@ -17924,7 +18258,7 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                     "new_paid_ai_calls": 0, "new_paid_ai_calls_usd": 0.0,
                     "error": "Story First requires an available source-bound story graph before Discovery."}
     target_character = str(options.get("target_character") or options.get("edit_focus_text") or "target character")[:160]
-    if job.get("recovery_local_only"):
+    if job.get("recovery_local_only") and not story_first_mode:
         # A local recovery may re-enter this function when the saved job was
         # interrupted before its planner checkpoint.  Reuse the persisted
         # Director outcome and let the caller decide between it and LOCAL_PLAN;
@@ -18041,22 +18375,57 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
     story_first_request = None
     story_first_result = None
     if story_first_mode:
-        # Internal local pilot input: reuse an authentic, current-graph
-        # expansion preview instead of paying for Discovery again. The
-        # whole-arc request is freshly prepared and independently reviewed.
-        prepared_expansion = options.get("_story_first_prepared_expansion")
-        if isinstance(prepared_expansion, dict):
-            story_first_request = _prepare_story_first_whole_arc_request(
-                story_arc_graph, prepared_expansion, options, events=events, semantic_blocks=semantic_blocks)
+        if job.get("recovery_local_only"):
+            # Local recovery must use the exact persisted contract.  Rebuilding
+            # a fresh packet set here would make the saved response unbound and
+            # could accidentally route the job back to a provider request.
+            saved_request, saved_graph_payload, replay_gate = _saved_story_first_request(job, options)
+            if replay_gate.get("status") != "PASS":
+                return {"status": "BLOCKED", "model": director_model,
+                        "discovery_model": primary_model, "director_model": director_model,
+                        "calls": 0, "tokens": 0, "estimated_cost_usd": 0.0,
+                        "semantic": True, "failure_kind": "LOCAL_RECOVERY_PROVENANCE",
+                        "director_response_status": "LOCAL_RECOVERY_PROVENANCE_BLOCKED",
+                        "story_arc_provenance": story_arc_provenance,
+                        "story_arc_graph": story_arc_graph or {},
+                        "recovery": replay_gate, "new_paid_ai_calls": 0,
+                        "new_paid_ai_calls_usd": 0.0,
+                        "error": "Saved Story First response cannot be replayed safely; no provider request was made."}
+            story_arc_graph = saved_graph_payload
+            story_first_request = saved_request
             story_first_result = _story_first_discovery_request(
                 job, options, story_arc_graph, story_first_request, cancel=cancel)
         else:
-            story_first_request = _story_first_discovery_payload(story_arc_graph, options)
-            story_first_result = _story_first_discovery_request(
-                job, options, story_arc_graph, story_first_request, cancel=cancel)
-            story_first_request, story_first_result = _story_first_targeted_expansion(
-                job, options, story_arc_graph, story_first_request, story_first_result, cancel=cancel,
-                events=events, semantic_blocks=semantic_blocks)
+            shared_story = (_load_batch_story_first_shared(job, options)
+                            if int(options.get("batch_total") or 1) > 1 else None)
+            if shared_story:
+                story_first_request = shared_story["request"]
+                story_first_result = dict(shared_story["result"])
+                story_first_result.update({"calls": 0, "tokens": 0, "spent": 0,
+                                           "new_paid_ai_calls": 0,
+                                           "new_paid_ai_calls_usd": 0.0,
+                                           "local_replay": True,
+                                           "shared_batch_reuse": True})
+            else:
+                # Internal local pilot input: reuse an authentic, current-graph
+                # expansion preview instead of paying for Discovery again. The
+                # whole-arc request is freshly prepared and independently reviewed.
+                prepared_expansion = options.get("_story_first_prepared_expansion")
+                if isinstance(prepared_expansion, dict):
+                    story_first_request = _prepare_story_first_whole_arc_request(
+                        story_arc_graph, prepared_expansion, options, events=events, semantic_blocks=semantic_blocks)
+                    story_first_result = _story_first_discovery_request(
+                        job, options, story_arc_graph, story_first_request, cancel=cancel)
+                else:
+                    story_first_request = _story_first_discovery_payload(story_arc_graph, options)
+                    story_first_result = _story_first_discovery_request(
+                        job, options, story_arc_graph, story_first_request, cancel=cancel)
+                    story_first_request, story_first_result = _story_first_targeted_expansion(
+                        job, options, story_arc_graph, story_first_request, story_first_result, cancel=cancel,
+                        events=events, semantic_blocks=semantic_blocks)
+                    if int(options.get("batch_total") or 1) > 1 and int(options.get("batch_index") or 0) == 0:
+                        _write_batch_story_first_shared(job, options, story_arc_graph,
+                                                        story_first_request, story_first_result)
         if story_first_result.get("status") != "available":
             return {**story_first_result, "model": story_first_result.get("model") or primary_model,
                     "director_model": director_model, "semantic": True,
@@ -20040,9 +20409,16 @@ def _run_job(job: dict):
     # happen before child 0 has finished.  At worker time the queue is serial;
     # reuse the completed sibling's source analysis now instead of rescanning
     # ASR/VAD/scene/event indexes for every story.
-    if (int(options.get("batch_index") or 0) > 0 and
-            options.get("batch_id") and not job.get("reuse_cached_event_analysis")):
-        _seed_source_analysis_cache(job)
+    if int(options.get("batch_index") or 0) > 0 and options.get("batch_id"):
+        # A batch child may already contain a legacy same-source cache.  Bind
+        # it to the completed canonical child-0 analysis before any local
+        # planner reads it; otherwise a stale visual/event index can produce
+        # a different Story First graph and duplicate source work.
+        batch_source_job = _batch_source_analysis_cache_job(job)
+        if batch_source_job:
+            _seed_batch_source_analysis_cache(job, batch_source_job)
+        elif not job.get("reuse_cached_event_analysis"):
+            _seed_source_analysis_cache(job)
     job.setdefault("stage_profile", [])
     job["_stage_started_at"] = time.time()
     ai_mode = str(options.get("ai_mode") or "disabled").lower()
@@ -20694,12 +21070,13 @@ def _run_job(job: dict):
                 report["response_validation"] = ai_notes.get("response_summary") or {}
                 _json_write(_job_file(job, "director-budget-report.json"), report)
                 _json_write(_job_file(job, "director-report.json"), {"version": "cinematic-director-6d", **ai_notes})
-                message = f"AI Director blocked: {error_text}"
+                failure_stage = _ai_failure_stage(failure_kind, response_status)
+                message = f"{failure_stage}: {error_text}"
                 _json_write(_job_file(job, "error.json"), {"kind": "ai_director_blocked", "error": message,
                                                              "failure_kind": report["failure_kind"],
                                                              "http_status": report["http_status"],
                                                              "ai_failure": ai_notes, "director_budget": report})
-                _update(job, status="error", stage="AI Director blocked", resource_status=(failure_kind or block_status), progress=None,
+                _update(job, status="error", stage=failure_stage, resource_status=(failure_kind or block_status), progress=None,
                         error=message, repeat=False, finished_at=_now())
                 return
             if isinstance(ai_notes, dict) and ai_notes.get("status") == "available":

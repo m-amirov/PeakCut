@@ -204,6 +204,126 @@ class StoryFirstDiscoveryTransportTests(unittest.TestCase):
         self.assertEqual(payload["contract"]["graph_digest"], self.graph["graph"]["graph_digest"])
         self.assertTrue(payload["contract"]["alias_table_digest"])
 
+    def test_dedicated_packets_never_expose_two_moments_from_one_source_event(self):
+        for packet in self.contract["transport_packets"]:
+            event_ids = [
+                self.contract["alias_table"]["moments"][moment["id"]]["event_id"]
+                for moment in packet["moments"]]
+            self.assertEqual(len(event_ids), len(set(event_ids)))
+
+    def test_safe_recovery_drops_only_independent_invalid_links(self):
+        packet = next(row for row in self.contract["transport_packets"] if len(row["moments"]) >= 3)
+        left, middle, right = packet["moments"][:3]
+        answer = {"links": [
+            {"a": left["id"], "b": middle["id"], "ea": left["evidence_ids"][0],
+             "eb": middle["evidence_ids"][0], "r": "callback", "s": 90},
+            {"a": "m999", "b": right["id"], "ea": "e999",
+             "eb": right["evidence_ids"][0], "r": "callback", "s": 90},
+        ]}
+        result = story_arc_integration.recover_story_first_response(self.contract, answer)
+        self.assertEqual(result["status"], "RECOVERED")
+        self.assertEqual(len(result["excluded_links"]), 1)
+        self.assertEqual(result["replay_validation"]["status"], "PASS")
+        self.assertEqual(result["replay_validation"]["accepted_link_count"], 1)
+
+    def test_safe_recovery_fails_closed_on_global_contract_binding(self):
+        broken = {**self.contract, "alias_table_digest": "wrong"}
+        result = story_arc_integration.recover_story_first_response(
+            broken, {"links": []})
+        self.assertEqual(result["status"], "BLOCKED")
+        self.assertEqual(result["reason"], "global_response_contract_failure")
+
+    def test_safe_recovery_keeps_one_exact_duplicate(self):
+        packet = next(row for row in self.contract["transport_packets"] if len(row["moments"]) >= 2)
+        left, right = packet["moments"][:2]
+        link = {"a": left["id"], "b": right["id"], "ea": left["evidence_ids"][0],
+                "eb": right["evidence_ids"][0], "r": "callback", "s": 90}
+        result = story_arc_integration.recover_story_first_response(
+            self.contract, {"links": [link, link]})
+        self.assertEqual(result["status"], "RECOVERED")
+        self.assertEqual(result["answer"], {"links": [link]})
+
+    def test_story_first_batch_checkpoint_is_reused_without_provider(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ledger = Path(directory) / "batch" / "ai-budget-ledger.json"
+            job = {"dir": directory, "source_sha256": SOURCE}
+            options0 = {"batch_total": 4, "batch_index": 0,
+                        "batch_shared_ledger_path": str(ledger),
+                        "discovery_model": "google/gemini-3.1-flash-lite"}
+            request = {"status": "PASS", "contract": self.contract, "prompt": "p",
+                       "schema": self.contract["schema"], "transport": {}}
+            result = {"status": "available", "model": options0["discovery_model"],
+                      "story_arc": {"status": "PASS", "selected": []},
+                      "new_paid_ai_calls": 1, "new_paid_ai_calls_usd": 0.001}
+            (Path(directory) / "ai-request-discovery.json").write_text(
+                '{"paid_call_made":true,"model":"google/gemini-3.1-flash-lite",'
+                '"response_hash":"saved","audit":{}}', encoding="utf-8")
+            with patch.object(cinematic, "_json_read", wraps=cinematic._json_read):
+                # The helper only needs the settled-manifest marker here; the
+                # response itself is already captured in the immutable shared
+                # checkpoint used by sibling workers.
+                cinematic._write_batch_story_first_shared(
+                    job, options0, {"status": "PASS"}, request, result)
+            options1 = {**options0, "batch_index": 1}
+            cached = cinematic._load_batch_story_first_shared(job, options1)
+            self.assertIsNotNone(cached)
+            self.assertEqual(cached["result"]["status"], "available")
+            self.assertEqual(cached["result"]["new_paid_ai_calls"], 1)
+
+    def test_batch_source_cache_rebinds_legacy_sibling_atomically(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+                cinematic, "_all_jobs") as all_jobs:
+            root = Path(directory)
+            source_root = root / "source"
+            sibling_root = root / "sibling"
+            frame = "frames/scene-v2-0001.jpg"
+            (source_root / "frames").mkdir(parents=True)
+            (sibling_root / "frames").mkdir(parents=True)
+            (source_root / frame).write_bytes(b"canonical-frame")
+            (sibling_root / frame).write_bytes(b"stale-frame")
+            source_job = {
+                "id": "cin-source", "user": "u", "dir": str(source_root),
+                "source_sha256": SOURCE, "status": "error", "created": 1,
+                "options": {"batch_id": "batch", "batch_index": 0},
+            }
+            sibling_job = {
+                "id": "cin-sibling", "user": "u", "dir": str(sibling_root),
+                "source_sha256": SOURCE, "status": "error", "created": 2,
+                "options": {"batch_id": "batch", "batch_index": 1},
+            }
+            scene = {
+                "version": cinematic.SCENE_ANALYSIS_VERSION,
+                "source_sha256": SOURCE,
+                "configuration_fingerprint": cinematic._scene_analysis_config_fingerprint(),
+                "completed_stages": ["scene_features", "scene_boundaries",
+                                     "scene_representatives", "visual_groups"],
+                "scenes": [{"id": "scene-0001", "start": 0, "end": 30,
+                            "representative_frame": frame}],
+            }
+            legacy_scene = {"version": "cinematic-scenes-6c",
+                            "scenes": [{"id": "scene-0001",
+                                        "representative_frame": frame}]}
+            event = {"version": cinematic.SEMANTIC_VERSION,
+                     "events": [{"id": "event-0001"}]}
+            provenance = {"source_sha256": SOURCE}
+            for root_dir, scene_payload in ((source_root, scene),
+                                            (sibling_root, legacy_scene)):
+                cinematic._json_write(root_dir / "scene-analysis.json", scene_payload)
+                cinematic._json_write(root_dir / "event-analysis.json", event)
+                cinematic._json_write(root_dir / "analysis-provenance.json", provenance)
+            all_jobs.return_value = [source_job, sibling_job]
+            canonical = cinematic._batch_source_analysis_cache_job(sibling_job)
+            self.assertEqual(canonical["id"], "cin-source")
+            result = cinematic._seed_batch_source_analysis_cache(sibling_job, canonical)
+            self.assertEqual(result["id"], "cin-source")
+            self.assertTrue(sibling_job["reuse_cached_scene_analysis"])
+            self.assertEqual(cinematic._json_read(
+                sibling_root / "scene-analysis.json", {}).get("version"),
+                cinematic.SCENE_ANALYSIS_VERSION)
+            self.assertEqual((sibling_root / frame).read_bytes(), b"canonical-frame")
+            self.assertTrue(list((sibling_root / "recovery-history").glob("source-cache-*/scene-analysis.json")))
+            self.assertEqual(sibling_job["source_cache"]["new_paid_ai_calls"], 0)
+
     def test_json_object_estimator_and_transport_identity_match(self):
         schema = self.contract["schema"]
         prompt = story_arc_integration.dedicated_discovery_prompt(self.contract)

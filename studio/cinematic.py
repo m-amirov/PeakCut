@@ -17976,6 +17976,58 @@ def _story_first_discovery_payload(graph_payload: dict, options: dict) -> dict:
             "candidate_event_ids": packet_event_ids}
 
 
+def _agentic_story_first_exchange(job, options, graph_payload, request, *, is_whole_arc):
+    """Exchange an exact Story First contract with an explicitly opted-in offline agent."""
+    from . import agentic_editor
+    contract = request["contract"]
+    request_digest = hashlib.sha256(json.dumps(
+        contract, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+    prefix = f"agentic-editor-{request_digest[:24]}"
+    packet_path = _job_file(job, prefix + "-request.json")
+    answer_path = _job_file(job, prefix + "-answer.json")
+    _json_write(packet_path, {"version": agentic_editor.VERSION,
+                              "request_digest": request_digest, "contract": contract,
+                              "prompt": request["prompt"] +
+                              "\nChoose the shortest naturally complete story; never pad to the maximum.",
+                              "schema": request["schema"], "answer_file": answer_path.name})
+    response = _json_read(answer_path, {})
+    common = {"model": "offline-agent", "calls": 0, "tokens": 0, "spent": 0,
+              "new_paid_ai_calls": 0, "new_paid_ai_calls_usd": 0.0,
+              "story_first_transport": request["transport"], "story_first_contract": contract,
+              "agentic_editor": {"version": agentic_editor.VERSION, "request": packet_path.name,
+                                 "answer": answer_path.name, "request_digest": request_digest}}
+    if not isinstance(response, dict) or response.get("request_digest") != request_digest:
+        return {**common, "status": "BLOCKED", "failure_kind": "AGENTIC_EDITOR_RESPONSE_REQUIRED",
+                "director_response_status": "AGENTIC_EDITOR_RESPONSE_REQUIRED",
+                "error": "Offline agent response missing or stale. No provider request was made."}
+    answer = response.get("answer")
+    excluded = options.get("batch_excluded_source_intervals") or []
+    if is_whole_arc:
+        validation = story_arc_integration.story_arc_whole_selection.validate(
+            graph_payload.get("graph"), contract, answer, excluded_intervals=excluded)
+    else:
+        validation = story_arc_integration.validate_story_first_response(contract, answer)
+    if validation.get("status") != "PASS":
+        return {**common, "status": "BLOCKED", "failure_kind": "STORY_LINK_RESPONSE_VALIDATION" if not is_whole_arc else "WHOLE_ARC_RESPONSE_VALIDATION",
+                "director_response_status": "AGENTIC_EDITOR_INVALID_RESPONSE",
+                "answer": answer, "response_summary": validation,
+                "error": "Offline agent answer failed source-bound validation."}
+    story_arc = validation if is_whole_arc else story_arc_integration.plan_from_discovery(
+        graph_payload, contract, validation["responses"], excluded_intervals=excluded)
+    if not is_whole_arc:
+        story_arc = story_arc_integration.filter_targeted_expansion_candidates(contract, story_arc)
+    if story_arc.get("status") != "PASS" or not story_arc.get("selected"):
+        return {**common, "status": "BLOCKED", "failure_kind": "STORY_ARC_CANDIDATE_UNAVAILABLE",
+                "director_response_status": "AGENTIC_EDITOR_NO_VALID_ARC", "answer": answer,
+                "response_summary": validation, "story_arc": story_arc,
+                "error": "Offline review did not produce an admissible source-bound arc."}
+    return {**common, "status": "available", "answer": answer, "response": answer,
+            "validation": validation, "story_arc": story_arc, "audit": {},
+            "provider_usage": {}, "budget_preflight": {},
+            "discovery_generation_status": "COMPLETE",
+            "candidate_event_ids": request.get("candidate_event_ids") or []}
+
+
 def _story_first_discovery_request(job: dict, options: dict, graph_payload: dict,
                                    request: dict, cancel=None) -> dict:
     """Run only the dedicated Story First Discovery call after all gates pass."""
@@ -18005,6 +18057,11 @@ def _story_first_discovery_request(job: dict, options: dict, graph_payload: dict
                     "new_paid_ai_calls_usd": 0.0, "failure_kind": "WHOLE_ARC_CONTRACT_INVALID",
                     "director_response_status": "STORY_FIRST_PRECONDITION_FAILED",
                     "response_summary": scope, "error": "Whole-arc request scope is invalid."}
+    from . import agentic_editor
+    if agentic_editor.enabled():
+        if cancel and cancel():
+            raise Cancelled()
+        return _agentic_story_first_exchange(job, options, graph_payload, request, is_whole_arc=is_whole_arc)
     if is_expansion and (job.get("recovery_local_only") or
             options.get("story_arc_expansion_allowed") is not True or
             options.get("director_budget_permission") is not True or
@@ -18212,7 +18269,8 @@ def _story_first_targeted_expansion(job, options, graph_payload, initial_request
                 {"contract": contract, "prompt": request["prompt"],
                  "schema": request["schema"], "transport": request["transport"],
                  "semantic_status": "UNCONFIRMED"})
-    if (job.get("recovery_local_only") or options.get("story_arc_expansion_allowed") is not True or
+    from . import agentic_editor
+    if not agentic_editor.enabled() and (job.get("recovery_local_only") or options.get("story_arc_expansion_allowed") is not True or
             options.get("director_budget_permission") is not True or not options.get("ai_budget_usd")):
         return initial_request, {**initial_result, "targeted_expansion_status": "READY_NOT_AUTHORIZED"}
     result = _story_first_discovery_request(job, options, graph_payload, request, cancel=cancel)

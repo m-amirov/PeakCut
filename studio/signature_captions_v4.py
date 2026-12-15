@@ -36,7 +36,7 @@ SPACING = 12.0  # minimum visible gap in final 1080px output, after scaling
 LAYOUT_VERSION = "reference-compact-v1"
 # The square reference edits use short compact blocks, not full-width titles.
 # Map that visual hierarchy to the portrait canvas without changing timestamps.
-MAX_WIDTH = 660
+MAX_WIDTH = 560
 MAX_HEIGHT = 390
 _OUTLINE = (16, 16, 16)
 
@@ -119,12 +119,21 @@ def layout_group(group, measure=_measure, *, available_width: float = MAX_WIDTH)
             word[0], stroke_width=OUTLINE_PX)[1] + outline_pad * 2
         for word, size in zip(line["words"], line["word_sizes"])), default=max_size)
                     for line in lines]
-    line_step = max(64.0, max(line_heights, default=max_size) + 2.0)
+    # Reference phrases are stacked tightly, with the largest line defining
+    # a shared left edge. Use measured heights so descenders never collide.
+    line_gap = 4.0
+    content_height = sum(line_heights) + line_gap * max(0, len(lines) - 1)
+    cursor = -content_height / 2.0
+    centers = []
+    for height in line_heights:
+        centers.append(cursor + height / 2.0)
+        cursor += height + line_gap
+    line_step = max(64.0, max(line_heights, default=max_size) + line_gap)
     block_width = max((line["output_width"] for line in lines), default=0.0) + 24
-    block_height = max(line_heights, default=max_size) + line_step * max(0, len(lines) - 1) + 34
+    block_height = content_height + 34
     return {**base, "layout_version": LAYOUT_VERSION, "lines": lines, "block_width": block_width,
             "max_width": block_width - 24,
-            "block_height": block_height, "line_step": line_step,
+            "block_height": block_height, "line_step": line_step, "line_centers": centers,
             "min_scale": min(line["scale"] for line in lines) if lines else 1.0}
 
 
@@ -265,8 +274,11 @@ class SignatureV4Renderer:
                      for glyph in glyphs]
             widths = [box[2] - box[0] for box in boxes]
             total = sum(widths) + max(0, len(glyphs) - 1) * SPACING
-            x = int(round(float(position["x"]) - total / 2.0))
-            line_y = float(position["y"]) + (line_index - (len(layout["lines"]) - 1) / 2) * float(layout["line_step"])
+            # Anchor the whole phrase, not each individual line. Already revealed
+            # words must never move when later lines become visible.
+            block_ink_width = max(total, float(layout["block_width"]) - 24)
+            x = int(round(float(position["x"]) - block_ink_width / 2.0))
+            line_y = float(position["y"]) + float(layout["line_centers"][line_index])
             accent_words = line.get("accent_words") or {}
             for local_index, (word, glyph, box, width) in enumerate(zip(words, glyphs, boxes, widths)):
                 original_index = int(line.get("start_index") or 0) + local_index

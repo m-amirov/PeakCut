@@ -4090,6 +4090,7 @@ function ceMusicModeChanged() {
   }
 }
 let ceSignaturePreviewRequest = 0;
+let ceSignaturePreviewContract = null;
 async function cePreviewCaption() {
   const line = $("#ce_caption_preview_text"), layer = $("#ce_signature_layer"), status = $("#ce_signature_status");
   const replay = document.querySelector('[data-ce="signature-preview"]');
@@ -4111,6 +4112,9 @@ async function cePreviewCaption() {
         const preview = await api("/api/cinematic/signature-preview", {method:"POST", cache:"no-store", headers:{"Cache-Control":"no-cache"}});
         if (request !== ceSignaturePreviewRequest || !layer.isConnected) return;
         if (!preview?.url || preview.contract?.renderer !== "peakcut-signature-v4") throw new Error("Native Signature preview unavailable");
+        ceSignaturePreviewContract = preview.contract;
+        layer.dataset.textureCoverage = String(preview.contract.texture_coverage ?? "");
+        layer.dataset.textureUpdateRate = String(preview.contract.texture_update_rate ?? "");
         layer.dataset.previewUrl = preview.url;
         layer.src = preview.url;
         layer.load();
@@ -4127,8 +4131,18 @@ async function cePreviewCaption() {
       layer.currentTime = 0;
       await layer.play();
       if (request !== ceSignaturePreviewRequest || !layer.isConnected) return;
-      status.textContent = ceText("Рекомендуемый стиль · Chipped Ink Clustered C · native RGBA · покрытие 9% · 15 FPS",
-        "Recommended style · Chipped Ink Clustered C · native RGBA · 9% coverage · 15 FPS");
+      const contract = ceSignaturePreviewContract || {
+        texture_coverage: Number(layer.dataset.textureCoverage),
+        texture_update_rate: Number(layer.dataset.textureUpdateRate),
+      };
+      const coverage = Number(contract.texture_coverage);
+      const textureFps = Number(contract.texture_update_rate);
+      if (!Number.isFinite(coverage) || !Number.isFinite(textureFps)) throw new Error("Native Signature preview contract unavailable");
+      const profile = contract.texture_profile === "light_slow" ? "Light Slow" : String(contract.texture_profile || "Signature");
+      const coverageText = `${Math.round(coverage * 100)}%`;
+      const fpsText = `${textureFps % 1 ? textureFps.toFixed(2) : textureFps} FPS`;
+      status.textContent = ceText(`Рекомендуемый стиль · Chipped Ink Clustered C · ${profile} · native RGBA · покрытие ${coverageText} · ${fpsText}`,
+        `Recommended style · Chipped Ink Clustered C · ${profile} · native RGBA · ${coverageText} coverage · ${fpsText}`);
       replay.disabled = false;
     } catch (_) {
       if (!layer.isConnected) return;

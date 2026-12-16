@@ -7,6 +7,7 @@ exposures rather than a smooth brightness gradient.
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -31,9 +32,9 @@ TEXTURE_STYLE = STYLE
 TEXTURE_INTENSITY = TEXTURE_COVERAGE  # legacy metadata key
 TEXTURE_UPDATE_RATE = TEXTURE_FPS
 ENTRANCE_MS = 120
-OUTLINE_PX = 4
+OUTLINE_PX = 3
 SPACING = 12.0  # minimum visible gap in final 1080px output, after scaling
-LAYOUT_VERSION = "reference-compact-v1"
+LAYOUT_VERSION = "reference-typography-v44"
 # The square reference edits use short compact blocks, not full-width titles.
 # Map that visual hierarchy to the portrait canvas without changing timestamps.
 MAX_WIDTH = 560
@@ -55,9 +56,9 @@ def _rgb(value: str) -> tuple[int, int, int]:
 
 def _word_factor(text: str, accented: bool) -> float:
     if accented:
-        return 0.78
+        return 0.84
     token = "".join(char for char in str(text).upper() if char.isalnum())
-    return 0.56 if len(token) <= 3 else 0.62
+    return 0.52 if len(token) <= 3 else 0.59
 
 
 def layout_group(group, measure=_measure, *, available_width: float = MAX_WIDTH) -> dict:
@@ -121,7 +122,7 @@ def layout_group(group, measure=_measure, *, available_width: float = MAX_WIDTH)
                     for line in lines]
     # Reference phrases are stacked tightly, with the largest line defining
     # a shared left edge. Use measured heights so descenders never collide.
-    line_gap = 4.0
+    line_gap = 2.0
     content_height = sum(line_heights) + line_gap * max(0, len(lines) - 1)
     cursor = -content_height / 2.0
     centers = []
@@ -165,10 +166,78 @@ def default_placement_rows(rows, duration: float, positions: dict | None = None,
     return result
 
 
+def placement_evidence(samples, previous=None, block_width=None, block_height=None, *, layout=None):
+    """Find a fixed group anchor outside measured face regions.
+
+    A single valid observation is useful but never proves the whole group.
+    Worst-case intersection takes precedence over average overlap/movement.
+    A positive intersection or no observations remains explicitly unresolved.
+    Coordinates and measured layout bounds are in 1080x1920 output space.
+    """
+    if isinstance(layout, dict):
+        block_width = layout.get("block_width", block_width)
+        block_height = layout.get("block_height", block_height)
+    width = max(1.0, float(block_width or MAX_WIDTH))
+    height = max(1.0, float(block_height or MAX_HEIGHT))
+    prior = v3._position(previous or DEFAULT_POSITION)
+    xlo, xhi = math.ceil(44 + width / 2), math.floor(1036 - width / 2)
+    ylo, yhi = math.ceil(240 + height / 2), math.floor(1680 - height / 2)
+    if xlo > xhi or ylo > yhi:
+        return {"position": prior, "status": "BLOCK_TOO_LARGE", "face_count": 0,
+                "max_overlap_px2": None}
+    def clamp(x, y):
+        return (max(xlo, min(xhi, int(round(x)))),
+                max(ylo, min(yhi, int(round(y)))))
+    faces = []
+    for sample in samples or []:
+        for box in sample or []:
+            try:
+                x, y, w, h = (float(box[key]) for key in ("x", "y", "w", "h"))
+            except (KeyError, TypeError, ValueError):
+                continue
+            if (all(math.isfinite(v) for v in (x, y, w, h)) and
+                    0 <= x < 1 and 0 <= y < 1 and w > 0 and h > 0 and
+                    x + w <= 1.1 and y + h <= 1.1):
+                faces.append((x * 1080 - 30, y * 1920 - 54,
+                              (x + w) * 1080 + 30, (y + h) * 1920 + 78))
+    anchor = clamp(prior["x"], prior["y"])
+    if not faces:
+        return {"position": {"x": anchor[0], "y": anchor[1]},
+                "status": "NOT_MEASURED", "face_count": 0, "max_overlap_px2": None}
+    xs = {xlo, xhi, anchor[0], 540}
+    ys = {ylo, yhi, anchor[1], 700, 1094, 1450}
+    for left, top, right, bottom in faces:
+        xs.update((math.floor(left - width / 2), math.ceil(right + width / 2)))
+        ys.update((math.floor(top - height / 2), math.ceil(bottom + height / 2)))
+    # Bound work for long tracks while retaining extrema and regular coverage.
+    def bounded(values, lo, hi):
+        values = sorted({max(lo, min(hi, v)) for v in values})
+        if len(values) <= 32:
+            return values
+        return [values[round(i * (len(values)-1) / 31)] for i in range(32)]
+    candidates = {clamp(x, y) for x in bounded(xs, xlo, xhi)
+                  for y in bounded(ys, ylo, yhi)}
+    candidates.add(anchor)
+    candidates.update(clamp(p["x"], p["y"]) for p in v3.POSITION_CANDIDATES)
+    def score(candidate):
+        x, y = candidate
+        left, right = x - width / 2, x + width / 2
+        top, bottom = y - height / 2, y + height / 2
+        overlaps = [max(0.0, min(right, fx1) - max(left, fx0)) *
+                    max(0.0, min(bottom, fy1) - max(top, fy0))
+                    for fx0, fy0, fx1, fy1 in faces]
+        return (max(overlaps), sum(overlaps),
+                math.hypot(x - anchor[0], y - anchor[1]), x, y)
+    best = min(candidates, key=score)
+    overlap = score(best)[0]
+    return {"position": {"x": best[0], "y": best[1]},
+            "status": "SAMPLED_CLEAR" if overlap == 0 else "OVERLAP_UNRESOLVED",
+            "face_count": len(faces), "max_overlap_px2": round(overlap, 3)}
+
+
 def choose_position(samples, previous=None, block_width=None, block_height=None, *, layout=None):
-    """Reuse V3's conservative position candidates and hysteresis behavior."""
-    return v3.choose_position(samples, previous or DEFAULT_POSITION,
-                              block_width, block_height, layout=layout)
+    return placement_evidence(samples, previous, block_width, block_height,
+                              layout=layout)["position"]}
 
 
 def build_ass(rows, duration: float, measure, *, positions=None) -> str:

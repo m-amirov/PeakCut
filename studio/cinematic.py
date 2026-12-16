@@ -9240,8 +9240,8 @@ def _normalise_words(rows: list[dict] | None) -> list[dict]:
                     "word_id": str(row.get("word_id") or row.get("id") or ""),
                     "context_end_proven": bool(row.get("context_end_proven")),
                     "context_end": row.get("context_end")}
-            for key in ("hypothesis_ids", "conflicting_alternatives"):
-                if row.get(key):
+            for key in ("hypothesis_ids", "conflicting_alternatives", "confidence"):
+                if row.get(key) is not None:
                     item[key] = row[key]
             out.append(item)
     return sorted(out, key=lambda x: (x["s"], x["e"]))
@@ -12805,8 +12805,12 @@ def _stage_current_render_captions(plan: dict, options: dict, captions_ass: Path
         placement = {"version": whole_story_intelligence.VERSION, "status": "DEFAULT",
                      "groups": renderer.default_placement_rows(display_words, duration,
                                                                   measure=font.hook_width)}
+    semantic_review = caption_display.review_suspect_words(
+        display_words, language=options.get("caption_language", ""))
+    _json_write(output.parent / "caption-semantic-review.json", semantic_review)
     _json_write(target_timeline, {
         **previous,
+        "semantic_review": semantic_review,
         "version": "cinematic-captions-3", "mode": options.get("caption_mode"),
         **metadata, "language": options.get("caption_language"), "audio_mode": options.get("audio_mode"),
         "source": "render-time-source-bound-signature",
@@ -12944,8 +12948,6 @@ def _smart_story_caption_placement_v4(plan: dict, options: dict, data: dict,
         samples_by_group = _signature_v4_existing_samples(
             plan, windows, source_info, applied_crops=applied_crops, mirror=mirror)
     except (OSError, KeyError, TypeError, ValueError, OverflowError):
-        return None
-    if not samples_by_group:
         return None
     current = (data.get("caption_placement") or {}).get("groups") or []
     positions = {int(row["index"]): row["position"] for row in current
@@ -13676,6 +13678,7 @@ def signature_preview() -> dict:
 
 def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict, output: Path,
                 captions_ass: Path | None = None, cancel=None, progress=None) -> dict:
+    from . import agentic_editor
     errors = validate_plan(plan, float(plan.get("source_duration") or 0))
     if errors:
         raise ValueError("Invalid edit plan: " + " ".join(errors))

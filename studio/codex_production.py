@@ -216,9 +216,23 @@ def validate_review(output_sha, duration, technical, review):
         require(isinstance(d,dict) and d.get("kind") in DEFECT_KINDS and
                 d.get("severity") in ("P0","P1") and number(d.get("start")) and number(d.get("end"))
                 and 0<=d["start"]<d["end"]<=duration and text(d.get("evidence")),"invalid_defect")
+    declared = dict(statuses)
+    # A declared caption PASS covers more than raster presence. Without
+    # listening evidence the text-to-speech fidelity remains unverified.
+    if statuses["caption"] == "PASS" and statuses["listening"] != "PASS":
+        statuses["caption"] = "NOT_RUN"
+    # Explicit defects take precedence over contradictory PASS attestations.
+    defect_dimensions = {"framing": "visual", "caption": "caption", "audio": "listening",
+                         "edit_boundary": "editorial", "story": "editorial"}
+    for defect in defects:
+        statuses[defect_dimensions[defect["kind"]]] = "FAIL"
+    if statuses["caption"] == "PASS" and statuses["listening"] != "PASS":
+        statuses["caption"] = "NOT_RUN"
     # Local review cannot itself declare copyright clearance or upload.
     accepted=(technical=="PASS" and review.get("full_timeline_reviewed") is True and
               all(s=="PASS" for s in statuses.values()) and not defects)
     return {"status":"REVIEW_ACCEPTED" if accepted else "BLOCKED","output_sha256":output_sha,
-            "dimensions":statuses,"defects":defects,"technical_status":technical,
+            "dimensions":statuses,"declared_dimensions":declared,
+            "caption_semantic_review":"NOT_RUN" if statuses["listening"]!="PASS" else statuses["caption"],
+            "defects":defects,"technical_status":technical,
             "rights_status":"NOT_RUN","publication_status":"NOT_RUN","published":False}

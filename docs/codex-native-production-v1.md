@@ -94,3 +94,13 @@ FAIL defects have kind framing/caption/audio/edit_boundary/story, severity P0/P1
     python -m tools.codex_production framing-preview --workspace $w --edl "$w\edl.json" --clip clip-01
 
 Open every generated page. Each row has wide source, exact planned crop at preview resolution, and native RGBA caption overlay. Samples cover shot edges, midpoint, every two seconds, nearby detected scene boundaries and caption-group terminal frames (180 sample limit; BLOCKED rather than dropping evidence). The preview uses the same crop filter as base render. It is not a proof of all decoded frames or speech accuracy. Changing crop, EDL or caption layout invalidates the key. Render requires generated pages with matching hashes, not an assertion of artistic approval. For existing r0 outputs submit corrected review with concrete defects, preview the revised EDL, then render r1 one clip at a time; preserve other clips' latest EDL and all existing artifacts. Music catalog now reports exclusions, counts and index presence, without changing license policy.
+
+## Signature V4.4 isolated proof
+
+The shared compact `reference-typography-v44` renderer and its associated pixel-integrity correction are imported from PR #15; other Agentic changes are not merged. V4.4 requires native and visual validation before release. Preview cache and new native integrity contracts identify the layout version.
+
+    python -m tools.codex_production caption-proof --workspace $w --clip clip-01 --revision 2 --name compact-c01 --times 6.5 9 12 33 36 51 54 57.5
+
+The command checks existing base/output/timeline hashes, decodes the exact CFR frame indices at preview resolution, and emits three columns: saved final MP4, saved caption-free base, candidate native RGBA overlay. Use optional --positions with a JSON mapping of group indices to integer x/y coordinates; do not modify saved timelines. These are still images, not newly encoded MP4, pixel-integrity acceptance, or listening proof. Review representative normal and failure intervals, including entry/exit of caption groups. No new revision or full rerender is authorized merely by this preview.
+
+A declared caption PASS with listening other than PASS is downgraded to NOT_RUN for the effective review. Explicit defects override conflicting PASS dimensions. Declared values remain available for audit. Existing historical review artifacts are not rewritten.

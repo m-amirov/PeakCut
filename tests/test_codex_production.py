@@ -67,13 +67,30 @@ class CodexProductionContractTests(unittest.TestCase):
                 "dimensions":{k:{"status":"PASS","evidence":"fixture"} for k in c.DIMENSIONS},
                 "defects":[]}
         review["dimensions"].pop("listening")
-        self.assertEqual(c.validate_review("h",32,"PASS",review)["status"],"BLOCKED")
+        missing=c.validate_review("h",32,"PASS",review)
+        self.assertEqual(missing["status"],"BLOCKED")
+        self.assertEqual(missing["dimensions"]["caption"],"NOT_RUN")
+        self.assertEqual(missing["declared_dimensions"]["caption"],"PASS")
+        self.assertEqual(missing["caption_semantic_review"],"NOT_RUN")
         review["dimensions"]["listening"]={"status":"PASS","evidence":"fixture"}
         r=c.validate_review("h",32,"PASS",review)
         self.assertEqual(r["status"],"REVIEW_ACCEPTED")
         self.assertFalse(r["published"]);self.assertEqual(r["rights_status"],"NOT_RUN")
         self.assertEqual(c.validate_review("h",32,"BLOCKED",review)["status"],"BLOCKED")
         with self.assertRaisesRegex(ValueError,"stale_output_review"):c.validate_review("stale",32,"PASS",review)
+
+
+    def test_explicit_defects_override_contradictory_pass(self):
+        review={"output_sha256":"h","full_timeline_reviewed":True,
+                "dimensions":{k:{"status":"PASS","evidence":"fixture"} for k in c.DIMENSIONS},
+                "defects":[{"kind":"framing","severity":"P1","start":1.0,"end":2.0,"evidence":"face clipped"},
+                           {"kind":"audio","severity":"P1","start":2.0,"end":3.0,"evidence":"unintelligible"}]}
+        result=c.validate_review("h",32,"PASS",review)
+        self.assertEqual(result["status"],"BLOCKED")
+        self.assertEqual(result["dimensions"]["visual"],"FAIL")
+        self.assertEqual(result["dimensions"]["listening"],"FAIL")
+        self.assertEqual(result["dimensions"]["caption"],"NOT_RUN")
+        self.assertEqual(result["declared_dimensions"]["visual"],"PASS")
 
 
 if __name__=="__main__":

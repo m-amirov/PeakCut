@@ -13,12 +13,16 @@ Codex makes decisions; a local Python CLI owns source-bound validation, media ev
     python -m tools.codex_production scenes --workspace $w
     python -m tools.codex_production catalog --workspace $w --start 0 --end 300
     python -m tools.codex_production inspect --workspace $w --name candidate-01 --start 120 --end 145 --frames 16
+    python -m tools.codex_production status --workspace $w
+    python -m tools.codex_production music-catalog --workspace $w
+    python -m tools.codex_production recheck --workspace $w --name phrase-01 --start 123 --end 129
     python -m tools.codex_production validate --workspace $w --edl "$w\edl.json"
+    python -m tools.codex_production caption-plan --workspace $w --edl "$w\edl.json" --clip clip-01
     python -m tools.codex_production render --workspace $w --edl "$w\edl.json" --clip clip-01
     python -m tools.codex_production inspect --workspace $w --clip clip-01 --name review-01-a --start 0 --end 20
     python -m tools.codex_production review --workspace $w --clip clip-01 --review "$w\review-01.json"
 
-Select the actual audio ordinal (zero-based among audio streams), not global stream index. Inspect metadata and audio, don't assume track 0 is Russian. Continue catalog through the entire duration in <=600s pages, recording coverage. Inspect is at most 30 seconds/24 frames per request; returns separate WAV and timestamped contact sheet. A WAV file alone is not listening evidence. A failed render directory is retained; start a fresh workspace for a repeated engineering smoke rather than overwriting evidence. ASR uses the installed local model and overlapping checkpointed windows; matching full-source indices can be imported with coverage proof. No source-file writes. Do not put workspace inside tracked source locations; never commit media, transcripts or temporary output.
+Select the actual audio ordinal (zero-based among audio streams), not global stream index. Inspect metadata and audio, don't assume track 0 is Russian. Continue catalog through the entire duration in <=600s pages. Pages are saved to catalog/ and complete page coverage is an admission gate; this proves generation, not agent reading or story understanding. Read every page. The status command reports progress without restarting analysis. Inspect is at most 30 seconds/24 frames per request; returns separate WAV and timestamped contact sheet. A WAV file alone is not listening evidence. A failed render directory is retained; start a fresh workspace for a repeated engineering smoke rather than overwriting evidence. ASR uses the installed local model and overlapping checkpointed windows; matching full-source indices can be imported with coverage proof. No source-file writes. Do not put workspace inside tracked source locations; never commit media, transcripts or temporary output.
 
 ## Direct EDL JSON
 
@@ -55,16 +59,18 @@ Illustrative shape only; numbers and IDs must be obtained from actual catalog an
 
 Catalog supplies manifest/speech digests. A visual beat without word IDs needs visual_evidence. Adjacent camera cuts preserve continuous words; removed intervals may not split words. Distinct clips cannot overlap source intervals. Maximum 24 shots per clip, 6 clips per batch, 30–60s exact frame budget. Each shot has a static crop center, no identity claim. If a safe fullscreen crop is geometrically impossible, reject or mark unresolved; no implicit blur/background fallback. Source with unsupported SAR/rotation is blocked.
 
-Caption correction rows: word_id, source_text, action (replace/remove), display_text for replace, source_audio_verified=true, evidence citing actual source audio. Native renderer consumes only mapped display words; canonical source index remains unchanged. Optional caption_positions keys are native group indices (stringified) with integer x/y in 1080x1920 output coordinates; full measured block must fit safe area for explicit position. Use native caption-timeline group data and source/output contact sheets; no automatic face detection in this CLI. Default renderer is main's Signature V4 (not unmerged V4.4). No promise of reference parity. Music: null or {track_id, offset, gain_db} referencing existing local library. Require confirmed Pixabay provenance, eligible license and explicit non-unknown Content ID policy; choose null if not proved. Final audio includes original speech and sidechain ducked music when admitted; compare listening. No rights determination.
+Use recheck on an original-source interval of at most 20 seconds to save a second local ASR hypothesis and original WAV. This is REVIEW_REQUIRED, not a confirmed rewrite. Use caption-plan before render to inspect exact native group indices, bounds and mapped words. Caption correction rows: word_id, source_text, action (replace/remove), display_text for replace, source_audio_verified=true, evidence citing actual source audio. Native renderer consumes only mapped display words; canonical source index remains unchanged. Optional caption_positions keys are native group indices (stringified) with integer x/y in 1080x1920 output coordinates; full measured block must fit safe area for explicit position. Use native caption-timeline group data and source/output contact sheets; no automatic face detection in this CLI. Default renderer is main's Signature V4 (not unmerged V4.4). No promise of reference parity. Music: null or {track_id, offset, gain_db} referencing existing local library. music-catalog reads existing imported library metadata without syncing or modifying the index. The music file hash must match existing metadata when present. Require confirmed Pixabay provenance, eligible license and explicit non-unknown Content ID policy; choose null if not proved. Final audio includes original speech and sidechain ducked music when admitted; compare listening. No rights determination.
 
 ## Evidence and repair
 
-Each clip/revision has immutable clip.json, edl.json, admission.json, filter.txt, base.mp4, result.mp4, captions-timeline.json, native layer/pixel evidence and technical.json. FFprobe counts decoded frames and full decode is mandatory. Pixel checks compare actual native overlay against retained caption-free base. Final native caption layer uses existing libx264 path; optional NVENC applies to base only. For a repaired clip use --revision 1 or 2 with --clip and a revised full batch EDL; previous revision must have an exact-hash BLOCKED review with defects. Preserve all artifacts, do not restart the film analysis.
+Each clip/revision has immutable clip.json, edl.json, admission.json, filter.txt, base.mp4, result.mp4, captions-timeline.json, native layer/pixel evidence, publication-draft.json and technical.json. Optionally add publication: {description, tags} to each clip. If missing, metadata remains INCOMPLETE. FFprobe counts decoded frames and full decode is mandatory. Pixel checks compare actual native overlay against retained caption-free base. Final native caption layer uses existing libx264 path; optional NVENC applies to base only. For a repaired clip use --revision 1 or 2 with --clip and a revised full batch EDL; previous revision must have an exact-hash BLOCKED review with defects. Preserve all artifacts, do not restart the film analysis.
 
 Review JSON:
     {
       "output_sha256": "actual SHA256 from technical.json",
       "full_timeline_reviewed": false,
+      "reviewer_mode": "self_review",
+      "inspection_ids": ["review-01-a", "review-01-b"],
       "dimensions": {
         "visual": {"status": "NOT_RUN", "evidence": "what was actually inspected"},
         "editorial": {"status": "NOT_RUN", "evidence": ""},
@@ -74,11 +80,11 @@ Review JSON:
       "defects": []
     }
 
-FAIL defects have kind framing/caption/audio/edit_boundary/story, severity P0/P1, start/end in output seconds and evidence. Review only accepts PASS/FAIL with evidence, otherwise NOT_RUN. A separate reviewer is preferable; the tool validates attestations, not their truth. No publication action; REVIEW_ACCEPTED does not establish rights or publication approval.
+FAIL defects have kind framing/caption/audio/edit_boundary/story, severity P0/P1, start/end in output seconds and evidence. Review only accepts PASS/FAIL with evidence, otherwise NOT_RUN. Acceptance additionally requires full interval coverage by output inspection records bound to the exact MP4, WAV and contact-sheet hashes. This does not prove a person watched/listened. Review history is append-only; submit a new review after listening without re-rendering. A separate reviewer is preferable (reviewer_mode independent_agent or human); the tool validates attestations, not their truth. No publication action; REVIEW_ACCEPTED does not establish rights or publication approval.
 
 ## Evaluation and release
 
-- Run tests.test_codex_production, existing native caption tests and tests/run.py. Use synthetic source integration before the actual film. Validate no network/ASR downloads, no source changes, no repeated clip intervals, revision limit, FFmpeg frame/audio accounting, real pixel evidence.
+- Run tests.test_codex_production, tests.test_codex_production_media, existing native caption tests and tests/run.py. Use synthetic source integration before the actual film. Validate no network/ASR downloads, no source changes, no repeated clip intervals, revision limit, FFmpeg frame/audio accounting, real pixel evidence.
 - Produce five clips from a NEW authorized film, comparable to normal PeakCut and PR15 using same audio/renderer style when practical. Keep actual baseline and new files separate, record version differences. Compare story quality, text accuracy, face containment, caption layout, sound and elapsed time/CPU/RAM/VRAM, agent usage where available, and unresolved defects. Compare overall process, not merely render time. No synthetic or sparse review evidence as artistic PASS.
 - Existing seven PeakCut specialist skills remain; four new orchestration/EDL/audio/review skills complement them. Third-party skill repositories were not installed; audit license, commands and data exposure first if later needed.
 - V1 is manually orchestrated in Codex session, no automatic Codex CLI/SDK subprocess or web integration. Full end-to-end production acceptance is mandatory before merging; keep PR draft. No claims of independent review or publication unless actually performed.

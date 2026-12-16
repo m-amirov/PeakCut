@@ -10,6 +10,31 @@ from tools import codex_production as tool
 
 
 class CodexNativeArtifactTests(unittest.TestCase):
+    def test_framing_preview_samples_both_sides_of_internal_cut_and_caption_end(self):
+        clip={"shots":[{"start_frame":300,"end_frame":480},
+                       {"start_frame":600,"end_frame":720}]}
+        first,second=tool.framing_samples(clip,[12.0,21.0],[{"end":1.5},{"end":7.5}])
+        self.assertTrue({0,44,57,60,63,90,120,179}.issubset(first))
+        self.assertTrue({0,27,30,33,44,60,119}.issubset(second))
+        self.assertEqual(len(first),len(set(first)))
+
+    def test_framing_preview_rejects_missing_or_changed_page(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            key="a"*64
+            with self.assertRaisesRegex(ValueError,"framing_preview_required"):
+                tool.verify_framing_preview(root,key)
+            target=root/"framing-previews"/key
+            target.mkdir(parents=True)
+            page=target/"page-000.jpg"
+            page.write_bytes(b"fixture")
+            tool.write(target/"preview.json",{"key":key,"status":"GENERATED",
+                       "pages":[{"file":page.name,"sha256":tool.sha(page)}]})
+            self.assertEqual(tool.verify_framing_preview(root,key)["status"],"GENERATED")
+            page.write_bytes(b"changed")
+            with self.assertRaisesRegex(ValueError,"framing_preview_hash_mismatch"):
+                tool.verify_framing_preview(root,key)
+
     def test_catalog_coverage_requires_source_bound_complete_pages(self):
         from studio import codex_production as c
         with tempfile.TemporaryDirectory() as directory:

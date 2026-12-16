@@ -407,6 +407,118 @@ def measure_video(path,frames):
             "width":1080,"height":1920,"fps":30,"full_decode":"PASS"}
 
 
+def crop_chain(shot):
+    from studio import cinematic_contract
+    return ("scale=1080:1920:force_original_aspect_ratio=increase:force_divisible_by=2:flags=lanczos,"
+            +cinematic_contract.crop_filter(shot["center_x"],shot["center_y"])+",setsar=1,format=yuv420p")
+
+
+def framing_samples(clip,scene_starts,caption_windows):
+    """Output frame clock, including both sides of detected source cuts."""
+    rows=[];cursor=0
+    for shot in clip["shots"]:
+        a,b=shot["start_frame"],shot["end_frame"]; n=b-a
+        frames={0,n//2,n-1,*range(0,n,60)}
+        for start in scene_starts:
+            if a/30<=start<b/30:
+                i=round(start*30)-a
+                frames.update(j for j in (i-3,i,i+3) if 0<=j<n)
+        for window in caption_windows:
+            i=math.ceil(float(window["end"])*30-1e-8)-1-cursor
+            if 0<=i<n:
+                frames.add(i)
+        rows.append(sorted(frames))
+        cursor+=n
+    contract.require(sum(map(len,rows))<=180,"framing_preview_sample_budget")
+    return rows
+
+
+def preview_key(m,clip,captions,scenes):
+    from studio import signature_captions_v4 as sig
+    return contract.digest({"source":m["source_sha256"],"clip":clip,"captions":captions,
+        "scenes":scenes,"crop_chains":[crop_chain(s) for s in clip["shots"]],
+        "renderer":getattr(sig,"LAYOUT_VERSION",sig.VERSION),"preview_version":1})
+
+
+def preview_inputs(root,m,clip,words,rep):
+    captions=caption_plan(clip,words,rep,m)
+    scenes=read(root/"scenes.json")
+    contract.require(scenes.get("source_sha256")==m["source_sha256"],"scene_source_binding")
+    return captions,scenes,preview_key(m,clip,captions,scenes)
+
+
+def framing_preview(args):
+    from PIL import Image,ImageDraw
+    from studio import signature_captions_v4 as sig
+    root,m=load_workspace(args)
+    words=words_for(root,m);edl=read(args.edl);admission=admit(root,m,edl,words)
+    selected=next(((c,r) for c,r in zip(edl["clips"],admission["clips"]) if c["id"]==args.clip),None)
+    contract.require(selected is not None,"clip_not_in_edl")
+    clip,rep=selected
+    captions,scenes,key=preview_inputs(root,m,clip,words,rep)
+    target=root/"framing-previews"/key
+    contract.require(root in target.resolve().parents,"workspace_path_escape")
+    if (target/"preview.json").is_file():
+        return verify_framing_preview(root,key)
+    target.mkdir(parents=True,exist_ok=False)
+    positions={row["index"]:row["position"] for row in captions["caption_placement"]["groups"]}
+    renderer=sig.SignatureV4Renderer(captions["words"],rep["duration"],positions=positions)
+    samples=framing_samples(clip,[s["start"] for s in scenes["scenes"]],renderer.windows)
+    cursor=0;rows=[]
+    for i,(shot,frames) in enumerate(zip(clip["shots"],samples)):
+        a,b=shot["start_frame"],shot["end_frame"];n=b-a
+        folder=target/f"shot-{i:02d}";folder.mkdir()
+        select="+".join(f"eq(n,{frame})" for frame in frames)
+        graph=(f"[0:v:0]setpts=PTS-STARTPTS,fps=30,trim=end_frame={n},setpts=N/30/TB,"
+               f"select='{select}',split=2[w][c];"
+               "[w]scale=640:384:force_original_aspect_ratio=decrease,"
+               "pad=640:384:(ow-iw)/2:(oh-ih)/2,setsar=1[w2];"
+               f"[c]{crop_chain(shot)},scale=216:384[c2];[w2][c2]hstack=inputs=2[out]")
+        run(["ffmpeg","-v","error","-nostdin","-threads","2","-ss",f"{a/30:.9f}",
+             "-t",f"{n/30+.15:.9f}","-i",m["source"],"-filter_complex_threads","2",
+             "-filter_complex",graph,"-map","[out]","-an","-fps_mode","passthrough",
+             "-frames:v",str(len(frames)),"-q:v","3",folder/"%03d.jpg"],timeout=180)
+        paths=sorted(folder.glob("*.jpg"))
+        contract.require(len(paths)==len(frames),"framing_preview_frame_count")
+        for frame,path in zip(frames,paths):
+            with Image.open(path) as im:
+                pair=im.convert("RGB")
+            crop=pair.crop((640,0,856,384)).convert("RGBA")
+            overlay=renderer.frame_image((cursor+frame)/30).resize(crop.size,Image.Resampling.LANCZOS)
+            crop.alpha_composite(overlay)
+            row=Image.new("RGB",(1072,410),"#151515")
+            row.paste(pair,(0,0));row.paste(crop.convert("RGB"),(856,0))
+            ImageDraw.Draw(row).text((8,389),
+                 f"shot {i} | source {(a+frame)/30:.3f}s | output {(cursor+frame)/30:.3f}s | full / crop / caption preview",fill="white")
+            rows.append((row,{"shot":i,"source_frame":a+frame,"output_frame":cursor+frame}))
+        cursor+=n
+    pages=[]
+    for start in range(0,len(rows),3):
+        part=rows[start:start+3];sheet=Image.new("RGB",(1072,410*len(part)),"#151515")
+        for j,(im,_) in enumerate(part):sheet.paste(im,(0,j*410))
+        path=target/f"page-{start//3:03d}.jpg";sheet.save(path,quality=92)
+        pages.append({"file":path.name,"sha256":sha(path),"samples":[r for _,r in part]})
+    contract.require(sha(m["source"])==m["source_sha256"],"source_changed_during_preview")
+    result={"key":key,"status":"GENERATED","source_sha256":m["source_sha256"],
+            "clip_id":clip["id"],"sample_count":len(rows),"pages":pages,
+            "review_status":"NOT_RUN","directory":str(target)}
+    write(target/"preview.json",result)
+    return result
+
+
+def verify_framing_preview(root,key):
+    target=root/"framing-previews"/key
+    contract.require((target/"preview.json").is_file(),"framing_preview_required")
+    result=read(target/"preview.json")
+    contract.require(result.get("key")==key and result.get("status")=="GENERATED" and
+                     bool(result.get("pages")),"framing_preview_invalid")
+    for page in result["pages"]:
+        path=target/page["file"]
+        contract.require(path.parent==target and path.is_file() and sha(path)==page["sha256"],
+                         "framing_preview_hash_mismatch")
+    return result
+
+
 def make_base(root,m,clip,report,music_path,encoder):
     from studio import cinematic_contract,cinematic
     args=["ffmpeg","-v","error","-nostdin","-filter_complex_threads","2"]
@@ -417,10 +529,8 @@ def make_base(root,m,clip,report,music_path,encoder):
         # Give the CFR filter a small decoding tail; exact video and audio
         # trims below own the output clock. Bound threads per input decoder.
         args+=["-threads","2","-ss",f"{a/30:.9f}","-t",f"{duration+.15:.9f}","-i",m["source"]]
-        crop=cinematic_contract.crop_filter(shot["center_x"],shot["center_y"])
         graphs.append(f"[{i}:v:0]setpts=PTS-STARTPTS,fps=30,trim=end_frame={b-a},setpts=N/30/TB,"
-                      f"scale=1080:1920:force_original_aspect_ratio=increase:force_divisible_by=2:flags=lanczos,"
-                      f"{crop},setsar=1,format=yuv420p[v{i}]")
+                      f"{crop_chain(shot)}[v{i}]")
         graphs.append(f"[{i}:a:{m['audio_ordinal']}]aresample=48000,aformat=channel_layouts=stereo,"
                       f"atrim=end_sample={(b-a)*1600},asetpts=N/SR/TB[a{i}]")
         labels.append(f"[v{i}][a{i}]")
@@ -547,6 +657,8 @@ def render(args):
         started=time.monotonic()
         folder=revision_path(root,clip["id"],args.revision)
         check_other_renders(root,edl,clip["id"])
+        captions,_,key=preview_inputs(root,m,clip,words,rep)
+        preview=verify_framing_preview(root,key)
         if args.revision:
             prior=revision_path(root,clip["id"],args.revision-1)
             previous=read(prior/"review-result.json")
@@ -562,7 +674,7 @@ def render(args):
               "description":metadata.get("description",""),"tags":metadata.get("tags",[]),
               "metadata_status":"DRAFT" if metadata else "INCOMPLETE",
               "rights_status":"NOT_RUN","publication_status":"NOT_RUN"})
-        captions=caption_plan(clip,words,rep,m)
+        write(folder/"framing-preview-reference.json",preview)
         display=captions["words"]
         timeline=folder/"captions-timeline.json"
         write(timeline,captions)
@@ -668,6 +780,7 @@ def main(argv=None):
     q=command("recheck",recheck);q.add_argument("--name",required=True);q.add_argument("--start",type=float,required=True)
     q.add_argument("--end",type=float,required=True)
     q=command("caption-plan",plan_captions);q.add_argument("--edl",required=True);q.add_argument("--clip",required=True)
+    q=command("framing-preview",framing_preview);q.add_argument("--edl",required=True);q.add_argument("--clip",required=True)
     q=command("catalog",catalog);q.add_argument("--start",type=float,required=True);q.add_argument("--end",type=float,required=True)
     q=command("inspect",inspect_media);q.add_argument("--name",required=True);q.add_argument("--start",type=float,required=True)
     q.add_argument("--end",type=float,required=True);q.add_argument("--frames",type=int,default=12)

@@ -10,6 +10,22 @@ from tools import codex_production as tool
 
 
 class CodexNativeArtifactTests(unittest.TestCase):
+    def test_caption_proof_rejects_stale_base_before_decode(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            folder=tool.revision_path(root,"clip-01",2)
+            folder.mkdir(parents=True)
+            base=folder/"base.mp4";base.write_bytes(b"base")
+            result=folder/"result.mp4";result.write_bytes(b"result")
+            tool.write(folder/"technical.json",{"source_sha256":"source","base_sha256":"stale",
+                       "output_sha256":tool.sha(result)})
+            args=SimpleNamespace(clip="clip-01",revision=2)
+            with patch.object(tool,"load_workspace",return_value=(root,{"source_sha256":"source"})):
+                with self.assertRaisesRegex(ValueError,"caption_proof_media_binding"):
+                    tool.caption_proof(args)
+
     def test_framing_preview_samples_both_sides_of_internal_cut_and_caption_end(self):
         clip={"shots":[{"start_frame":300,"end_frame":480},
                        {"start_frame":600,"end_frame":720}]}

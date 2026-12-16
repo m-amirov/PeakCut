@@ -732,6 +732,76 @@ def recheck(args):
     return result
 
 
+def speech_audit(args):
+    """Re-decode only retained source audio using distinct context/mix passes."""
+    from studio import speech_quality as quality, fetch_model, transcribe
+    import numpy as np
+    import wave
+    root,m=load_workspace(args)
+    words=words_for(root,m);edl=read(args.edl);admit(root,m,edl,words)
+    clip=next((c for c in edl["clips"] if c["id"]==args.clip),None)
+    contract.require(clip is not None,"clip_not_in_edl")
+    contract.require(fetch_model.known(m["language"]) and transcribe.model_ready(m["language"]),
+                     "local_asr_model_missing_no_download")
+    transcribe.REMOTE=""
+    tracks=[s for s in probe(m["source"])["streams"] if s["codec_type"]=="audio"]
+    layout=str(tracks[m["audio_ordinal"]].get("channel_layout") or "")
+    # Use FC only for layouts known to carry it. Stereo/unknown layouts get
+    # a bandwidth-limited downmix, never an assumed channel index.
+    center_layouts={"3.0","3.0(back)","4.0","5.0","5.0(side)","5.1","5.1(side)",
+                    "6.1","7.0","7.1","7.1(wide)","7.1(wide-side)"}
+    second_filter=("pan=mono|c0=FC,highpass=f=90,lowpass=f=6500"
+                   if layout in center_layouts else "highpass=f=90,lowpass=f=6500")
+    passes=[("downmix_context",None),
+            ("center_context" if layout in center_layouts else "speech_band_context",second_filter)]
+    windows=quality.plan_windows(clip,words,m["duration"])
+    dest=root/"speech-audits"/args.name
+    contract.require(contract.ID.fullmatch(args.name) and root in dest.resolve().parents,"speech_audit_id")
+    dest.mkdir(parents=True,exist_ok=False)
+    source_digest=contract.digest(words)
+    results=[]
+    for i,window in enumerate(windows):
+        a,b=window["start"],window["end"]
+        hypotheses=[];evidence=[]
+        for j,((mode,af),context) in enumerate(zip(passes,window["contexts"])):
+            left,right=context["start"],context["end"]
+            wav=dest/f"window-{i:02d}-pass-{j+1}.wav"
+            cmd=["ffmpeg","-v","error","-nostdin","-ss",f"{left:.6f}","-i",m["source"],
+                 "-t",f"{right-left:.6f}","-map",f"0:a:{m['audio_ordinal']}","-vn"]
+            if af:
+                cmd+=["-af",af]
+            run(cmd+["-ac","1","-ar","16000","-c:a","pcm_s16le",wav],timeout=120)
+            with wave.open(str(wav),"rb") as stream:
+                contract.require(stream.getnchannels()==1 and stream.getframerate()==16000 and
+                                 stream.getsampwidth()==2,"speech_audit_audio_format")
+                samples=np.frombuffer(stream.readframes(stream.getnframes()),dtype="<i2")
+            actual_seconds=len(samples)/16000
+            contract.require(actual_seconds>0 and abs(actual_seconds-(right-left))<=.1,
+                             "speech_audit_audio_duration")
+            raw=transcribe.transcribe(samples,lang=m["language"])
+            alternative=[{**w,"s":round(left+w["s"],3),"e":round(min(right,left+w["e"]),3)}
+                         for w in raw if 0<=w["s"]<w["e"] and left+w["s"]<right]
+            hypotheses.append(quality.select_core(alternative,a,b))
+            evidence.append({"mode":mode,"filter":af,"context_start":left,"context_end":right,
+                             "audio":wav.name,"audio_sha256":sha(wav),"decoded_seconds":actual_seconds})
+        row=quality.compare_window(quality.select_core(words,a,b),*hypotheses)
+        row.update(window=window,passes=evidence)
+        write(dest/f"window-{i:02d}.json",row)
+        results.append(row)
+        print(f"Speech audit {i+1}/{len(windows)}: {row['status']}",file=sys.stderr,flush=True)
+    contract.require(sha(m["source"])==m["source_sha256"] and contract.digest(words_for(root,m))==source_digest,
+                     "speech_audit_source_or_index_changed")
+    result={"version":quality.VERSION,"status":"REVIEW_REQUIRED","source_sha256":m["source_sha256"],
+            "speech_digest":source_digest,"edl_digest":contract.digest(edl),"clip_id":clip["id"],
+            "audio_ordinal":m["audio_ordinal"],"channel_layout":layout,
+            "model":transcribe.model_provenance(m["language"]),"windows":results,
+            "windows_review_required":sum(r["status"]!="AGREEMENT_NOT_VERIFIED" for r in results),
+            "decoded_seconds":round(sum(p["decoded_seconds"] for r in results for p in r["passes"]),3),
+            "listening_status":"NOT_RUN","automatic_rewrites":0,"new_paid_provider_calls":0}
+    write(dest/"speech-audit.json",result)
+    return result
+
+
 def check_other_renders(root,edl,target_id):
     # Prevent a new revision from overlapping the actual latest accepted or
     # blocked draft of another clip through an inconsistent revised batch EDL.
@@ -885,6 +955,8 @@ def main(argv=None):
     command("music-catalog",music_catalog)
     q=command("recheck",recheck);q.add_argument("--name",required=True);q.add_argument("--start",type=float,required=True)
     q.add_argument("--end",type=float,required=True)
+    q=command("speech-audit",speech_audit);q.add_argument("--edl",required=True)
+    q.add_argument("--clip",required=True);q.add_argument("--name",required=True)
     q=command("caption-plan",plan_captions);q.add_argument("--edl",required=True);q.add_argument("--clip",required=True)
     q=command("framing-preview",framing_preview);q.add_argument("--edl",required=True);q.add_argument("--clip",required=True)
     q=command("caption-proof",caption_proof);q.add_argument("--clip",required=True)

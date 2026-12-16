@@ -108,3 +108,11 @@ A declared caption PASS with listening other than PASS is downgraded to NOT_RUN 
 ## Texture calibration
 
 Candidate profiles: control 9%, moderate 6%, light 3%. Default stays control; all share the same seeded field, 15 FPS exposures, typography, positions and alpha. Coverage is a field quantile, not a guaranteed fraction of visible dark glyph pixels. Use caption-proof --texture-profile moderate (or light), separate names and identical times/positions. Native comparison demos may set texture_profile in a separate copied demo timeline; the native renderer and paired pixel verifier use that profile and record it in evidence. Never edit production timelines or exceed revision limits. No profile is approved solely by these tests.
+
+## Selected texture and retained-speech audit
+
+The production default on this branch is now light_slow (3%, 10 Hz); the prior light, moderate and control calibration profiles retain their 15 Hz behavior. Video stays 30 FPS and the 120 ms word entrance is unchanged. Record the actual texture profile, coverage and cadence. Existing media and historical evidence are not rewritten.
+
+    python -m tools.codex_production speech-audit --workspace $w --edl "$w\edl.json" --clip clip-01 --name speech-c01
+
+The audit covers retained source runs only, using short core windows, real source context (1.0 and 2.5s), original audio ordinal, and two local hypotheses. The second pass uses center-channel speech-band audio for known layouts with FC or filtered downmix otherwise. It saves WAV hashes, word-level differences, canonical IDs, source and EDL digests, and model metadata. Maximum 32 windows / 300 decoded seconds per clip; no automatic corrections or independent-model confidence claims. The same model can repeat the same error. Listening and semantic approval remain separate. Evaluate WER/CER on human-transcribed excerpts before claiming a recognition improvement. No downloads or full-film reanalysis.

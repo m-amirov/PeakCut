@@ -11,6 +11,24 @@ def select(tracks,ref=None,anchors=None,confirmed=False,role='listener_reaction'
     return v.choose_track(tracks,role=role,confirmed=confirmed,reference_box=ref,anchor_points=anchors,sample_times=T,start=0,end=2)
 
 class FramingTests(unittest.TestCase):
+    def test_composition_safety_corrects_measured_off_center_subject(self):
+        observations = [p(0.1, .72), p(.5, .75), p(.9, .74)]
+        result = v.composition_safety(observations, [], (.5, .5), 1920, 1080)
+        self.assertEqual(result["action"], "STATIC_CORRECTION")
+        self.assertEqual(result["before"]["status"], "SAMPLED_FACE_CLIPPED")
+        self.assertEqual(result["after"]["status"], "SAMPLED_FACE_CONTAINED")
+        self.assertGreater(result["center"][0], .65)
+        kept = v.composition_safety(observations, [], result["center"], 1920, 1080)
+        self.assertEqual(kept["action"], "KEEP")
+
+    def test_composition_safety_does_not_invent_fullscreen_proof(self):
+        missing = v.composition_safety([], [], (.5, .5), 1920, 1080)
+        self.assertEqual(missing["action"], "UNRESOLVED")
+        wide = v.composition_safety([p(.1, .2, .5)], [], (.5, .5), 1920, 1080)
+        self.assertEqual(wide["action"], "UNRESOLVED")
+        self.assertEqual(wide["reason"], "no_proven_fullscreen_static_crop")
+        self.assertNotIn("center", wide)
+
     def test_motion_outside_static_seed(self):
         ps=[p(t,.1+i*.06) for i,t in enumerate(T)]
         r=select([tr('left',ps),tr('other',[p(t,.82) for t in T])],ps[0]['box'])

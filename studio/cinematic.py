@@ -13996,6 +13996,22 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
         else:
             render_trajectory = (_story_render_trajectory(trajectory, source_info["width"], source_info["height"])
                                  if story_visual_contract else _trajectory_for_render(trajectory))
+            if (subject_aware and agentic_editor.enabled() and
+                    str(options.get("story_arc_mode") or "").lower() == "story_first"):
+                decision = crop_details.get("subject_framing_v2") or {}
+                safety = subject_framing_v2.composition_safety(
+                    decision.get("observed_points") or [], render_trajectory,
+                    (center_x, center_y), source_info["width"], source_info["height"])
+                crop_details["composition_safety"] = safety
+                if safety["action"] == "STATIC_CORRECTION" and not crop_details.get("source_letterbox_detected"):
+                    center_x, center_y = safety["center"]
+                    trajectory = []
+                    render_trajectory = []
+                    crop_reason = "composition safety: static crop contains measured subject"
+                    crop_details["composition_status"] = "STATIC_CONFIRMED_FOR_SAMPLES"
+                elif safety["action"] == "UNRESOLVED" or (
+                        safety["action"] == "STATIC_CORRECTION" and crop_details.get("source_letterbox_detected")):
+                    crop_details["composition_status"] = "UNRESOLVED_REVIEW_REQUIRED"
             static_crop = cinematic_contract.crop_filter(center_x, center_y)
             crop = (cinematic_contract.crop_filter_trajectory(
                 render_trajectory, source_in=float(seg.get("source_in") or 0), playback_speed=speed)
@@ -14041,6 +14057,7 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
                                  "target_subject": crop_meta.get("target_subject") or {},
                                  "anchor_class": anchor_class or "target_character",
                                  "composition_status": crop_details.get("composition_status", "NOT_MEASURED"),
+                                 "composition_safety": crop_details.get("composition_safety"),
                                  "identity_status": ("NOT_CONFIRMED" if reviewed_crop else
                                                      (seg.get("visual_subject_evidence") or {}).get("status")
                                                      if cinematic_story_plan else

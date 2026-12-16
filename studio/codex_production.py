@@ -72,6 +72,7 @@ def validate_edl(manifest, edl, words, *, expected_count=None):
         require(w["word_id"] not in by_id, "duplicate_source_word_id")
         by_id[w["word_id"]] = w
     seen_ids, all_intervals, reports = set(), [], []
+    used_word_ids = set()
     for clip in clips:
         require(isinstance(clip, dict), "clip_object")
         cid = clip.get("id")
@@ -115,7 +116,10 @@ def validate_edl(manifest, edl, words, *, expected_count=None):
                 left,right = a/FPS,b/FPS
                 if max(left,w["s"]) < min(right,w["e"]):
                     require(w["s"] >= left-.035 and w["e"] <= right+.035, "cut_splits_source_word:"+wid)
+                    require(wid not in retained and wid not in used_word_ids,
+                            "repeated_retained_word:"+wid)
                     retained.add(wid)
+        used_word_ids.update(retained)
         beats = clip.get("beats")
         require(isinstance(beats, dict), "story_beats_missing")
         prev = -1
@@ -156,6 +160,11 @@ def validate_edl(manifest, edl, words, *, expected_count=None):
             require(isinstance(key,str) and key.isdigit() and isinstance(p,dict) and
                     integer(p.get("x")) and integer(p.get("y")) and
                     44 <= p["x"] <= 1036 and 240 <= p["y"] <= 1680, "caption_position_invalid")
+        publication = clip.get("publication")
+        if publication is not None:
+            require(isinstance(publication,dict) and text(publication.get("description")) and
+                    isinstance(publication.get("tags"),list) and
+                    all(text(tag) for tag in publication["tags"]),"publication_metadata_invalid")
         music = clip.get("music")
         if music is not None:
             require(isinstance(music,dict) and text(music.get("track_id")) and

@@ -1,0 +1,6 @@
+---
+name: film-caption-audio
+description: Verify dialogue against original audio, preserve canonical word IDs, design native Signature captions and select licensed local Pixabay music in Codex Native Production.
+---
+
+Read the EDL contract and current studio/signature_captions_v4.py. Use inspect with the exact source audio ordinal. Confirm corrections by listening to the original audio, cite source interval and word ID, do not correct by grammar guessing. If audio cannot be heard mark listening NOT_RUN. Preserve natural pauses and original voice; never change ASR caches. For captions retain Oswald Bold, white/yellow, progressive word reveal and chipped_ink_clustered_c 9%/15fps; use the branch's existing native renderer, record layout version, never invent reference conformity. Review actual rendered frames for letter clipping, mouth/eye occlusion, stable anchors and text readability. Caption positions are group-indexed output-space centers; inspect group sizes before setting them. Use only locally licensed Pixabay tracks from PeakCut's library with explicit license and Content ID evidence; choose no music when uncertain. Do not add a new music provider or bypass the gate. Save track hash/license and listening status.

@@ -1,0 +1,84 @@
+# Codex Native Production V1 (experimental)
+
+Codex makes decisions; a local Python CLI owns source-bound validation, media evidence and native rendering. This branch is based on main, not PR #15. No existing runtime, web UI, planner or Agentic Editor changes. No provider calls; Codex subscription quota is separate and not measured by the tool. Existing PeakCut local model/library and installed FFmpeg are required. No model or media added to Git.
+
+## Quick start (PowerShell, repository root)
+
+    python -m tools.codex_production --help
+    ffprobe -v error -show_streams -of json "D:\Films\film.mkv"
+    $w = "tmp\codex-native-001"
+    python -m tools.codex_production init --workspace $w --source "D:\Films\film.mkv" --audio-ordinal 0 --language ru --count 5
+    python -m tools.codex_production index --workspace $w
+    # Or index --workspace $w --reuse path-to-canonical-index.json [--coverage path-to-vad-coverage.json]
+    python -m tools.codex_production scenes --workspace $w
+    python -m tools.codex_production catalog --workspace $w --start 0 --end 300
+    python -m tools.codex_production inspect --workspace $w --name candidate-01 --start 120 --end 145 --frames 16
+    python -m tools.codex_production validate --workspace $w --edl "$w\edl.json"
+    python -m tools.codex_production render --workspace $w --edl "$w\edl.json" --clip clip-01
+    python -m tools.codex_production inspect --workspace $w --clip clip-01 --name review-01-a --start 0 --end 20
+    python -m tools.codex_production review --workspace $w --clip clip-01 --review "$w\review-01.json"
+
+Select the actual audio ordinal (zero-based among audio streams), not global stream index. Inspect metadata and audio, don't assume track 0 is Russian. Continue catalog through the entire duration in <=600s pages, recording coverage. Inspect is at most 30 seconds/24 frames per request; returns separate WAV and timestamped contact sheet. A WAV file alone is not listening evidence. A failed render directory is retained; start a fresh workspace for a repeated engineering smoke rather than overwriting evidence. ASR uses the installed local model and overlapping checkpointed windows; matching full-source indices can be imported with coverage proof. No source-file writes. Do not put workspace inside tracked source locations; never commit media, transcripts or temporary output.
+
+## Direct EDL JSON
+
+Illustrative shape only; numbers and IDs must be obtained from actual catalog and source evidence. All frame numbers refer to source seconds * 30, not encoded source frame indices. Clip timeline is hard-cut concat, no playback speed changes or fabricated frames. An actual EDL must contain exactly the requested number of clips.
+
+    {
+      "version": "codex-native-production-v1",
+      "source_sha256": "...",
+      "manifest_digest": "...",
+      "speech_digest": "...",
+      "audio_ordinal": 0,
+      "clips": [{
+        "id": "clip-01",
+        "title": "Short title",
+        "story": "Self-contained conflict and resolution",
+        "story_type": "dialogue",
+        "duration_reason": "Complete payoff, no padding",
+        "beats": {
+          "hook": {"source_frame": 3000, "reason": "actual hook", "word_ids": ["actual-id"]},
+          "setup": {"source_frame": 3120, "reason": "actual context", "word_ids": ["actual-id"]},
+          "escalation": {"source_frame": 3400, "reason": "actual escalation", "word_ids": ["actual-id"]},
+          "payoff": {"source_frame": 3900, "reason": "actual payoff", "word_ids": ["actual-id"]}
+        },
+        "shots": [{
+          "start_frame": 3000, "end_frame": 3960, "center_x": 0.5, "center_y": 0.5,
+          "intent": "source-bound subject/reaction",
+          "framing_evidence": "inspect artifact and frame times"
+        }],
+        "caption_corrections": [],
+        "caption_positions": {},
+        "music": null
+      }]
+    }
+
+Catalog supplies manifest/speech digests. A visual beat without word IDs needs visual_evidence. Adjacent camera cuts preserve continuous words; removed intervals may not split words. Distinct clips cannot overlap source intervals. Maximum 24 shots per clip, 6 clips per batch, 30–60s exact frame budget. Each shot has a static crop center, no identity claim. If a safe fullscreen crop is geometrically impossible, reject or mark unresolved; no implicit blur/background fallback. Source with unsupported SAR/rotation is blocked.
+
+Caption correction rows: word_id, source_text, action (replace/remove), display_text for replace, source_audio_verified=true, evidence citing actual source audio. Native renderer consumes only mapped display words; canonical source index remains unchanged. Optional caption_positions keys are native group indices (stringified) with integer x/y in 1080x1920 output coordinates; full measured block must fit safe area for explicit position. Use native caption-timeline group data and source/output contact sheets; no automatic face detection in this CLI. Default renderer is main's Signature V4 (not unmerged V4.4). No promise of reference parity. Music: null or {track_id, offset, gain_db} referencing existing local library. Require confirmed Pixabay provenance, eligible license and explicit non-unknown Content ID policy; choose null if not proved. Final audio includes original speech and sidechain ducked music when admitted; compare listening. No rights determination.
+
+## Evidence and repair
+
+Each clip/revision has immutable clip.json, edl.json, admission.json, filter.txt, base.mp4, result.mp4, captions-timeline.json, native layer/pixel evidence and technical.json. FFprobe counts decoded frames and full decode is mandatory. Pixel checks compare actual native overlay against retained caption-free base. Final native caption layer uses existing libx264 path; optional NVENC applies to base only. For a repaired clip use --revision 1 or 2 with --clip and a revised full batch EDL; previous revision must have an exact-hash BLOCKED review with defects. Preserve all artifacts, do not restart the film analysis.
+
+Review JSON:
+    {
+      "output_sha256": "actual SHA256 from technical.json",
+      "full_timeline_reviewed": false,
+      "dimensions": {
+        "visual": {"status": "NOT_RUN", "evidence": "what was actually inspected"},
+        "editorial": {"status": "NOT_RUN", "evidence": ""},
+        "caption": {"status": "NOT_RUN", "evidence": ""},
+        "listening": {"status": "NOT_RUN", "evidence": ""}
+      },
+      "defects": []
+    }
+
+FAIL defects have kind framing/caption/audio/edit_boundary/story, severity P0/P1, start/end in output seconds and evidence. Review only accepts PASS/FAIL with evidence, otherwise NOT_RUN. A separate reviewer is preferable; the tool validates attestations, not their truth. No publication action; REVIEW_ACCEPTED does not establish rights or publication approval.
+
+## Evaluation and release
+
+- Run tests.test_codex_production, existing native caption tests and tests/run.py. Use synthetic source integration before the actual film. Validate no network/ASR downloads, no source changes, no repeated clip intervals, revision limit, FFmpeg frame/audio accounting, real pixel evidence.
+- Produce five clips from a NEW authorized film, comparable to normal PeakCut and PR15 using same audio/renderer style when practical. Keep actual baseline and new files separate, record version differences. Compare story quality, text accuracy, face containment, caption layout, sound and elapsed time/CPU/RAM/VRAM, agent usage where available, and unresolved defects. Compare overall process, not merely render time. No synthetic or sparse review evidence as artistic PASS.
+- Existing seven PeakCut specialist skills remain; four new orchestration/EDL/audio/review skills complement them. Third-party skill repositories were not installed; audit license, commands and data exposure first if later needed.
+- V1 is manually orchestrated in Codex session, no automatic Codex CLI/SDK subprocess or web integration. Full end-to-end production acceptance is mandatory before merging; keep PR draft. No claims of independent review or publication unless actually performed.

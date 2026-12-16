@@ -1,0 +1,452 @@
+"""Local direct-EDL production tools for a Codex editing session.
+
+Run from repository root: python -m tools.codex_production --help.
+No Codex API, remote ASR, Discovery, AI Director, uploads or model downloads.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+from studio import codex_production as contract
+
+
+def read(path):
+    return json.loads(Path(path).read_text(encoding="utf-8-sig"))
+
+
+def write(path, value):
+    path=Path(path)
+    with path.open("x",encoding="utf-8") as f:
+        json.dump(value,f,ensure_ascii=False,indent=2,allow_nan=False)
+        f.write("\n")
+
+
+def sha(path):
+    h=hashlib.sha256()
+    with Path(path).open("rb") as f:
+        for chunk in iter(lambda:f.read(1024*1024),b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def run(args, *, timeout=3600):
+    p=subprocess.run([str(x) for x in args],capture_output=True,timeout=timeout,check=False)
+    if p.returncode:
+        raise RuntimeError("command failed (%d): %s" % (p.returncode,p.stderr.decode("utf-8","replace")[-2000:]))
+    return p
+
+
+def probe(path, count=False):
+    args=["ffprobe","-v","error","-show_streams","-show_format","-of","json"]
+    if count:
+        args+=["-count_frames"]
+    return json.loads(run(args+[path],timeout=600).stdout)
+
+
+def source_info(path):
+    data=probe(path)
+    video=next((x for x in data["streams"] if x.get("codec_type")=="video"
+                and not (x.get("disposition") or {}).get("attached_pic")),None)
+    contract.require(video is not None and video.get("width") and video.get("height"),"no_video")
+    contract.require(data["streams"][0] is not None,"no_streams")
+    # V1 refuses anamorphic, rotated and attached-picture-first sources rather
+    # than silently applying wrong source-space crop geometry.
+    contract.require(video.get("sample_aspect_ratio") in (None,"N/A","0:1","1:1"),"unsupported_sar")
+    contract.require(not any(x.get("rotation") for x in video.get("side_data_list",[])) and
+                     not (video.get("tags") or {}).get("rotate"),"unsupported_rotation")
+    contract.require(next(x for x in data["streams"] if x["codec_type"]=="video")==video,
+                     "attached_picture_first")
+    duration=float(data["format"]["duration"])
+    if video.get("duration") not in (None,"N/A"):
+        duration=min(duration,float(video["duration"]))
+    contract.require(math.isfinite(duration) and duration>=30,"invalid_source_duration")
+    tracks=[]
+    for i,x in enumerate(x for x in data["streams"] if x["codec_type"]=="audio"):
+        tags=x.get("tags") or {}
+        tracks.append({"audio_ordinal":i,"index":x["index"],"language":str(tags.get("language") or "").lower(),
+                       "title":str(tags.get("title") or tags.get("handler_name") or "")[:160],
+                       "codec":x.get("codec_name",""),"channels":x.get("channels","")})
+    return duration,video,tracks
+
+
+def initialize(args):
+    source=Path(args.source).resolve(strict=True)
+    root=Path(args.workspace).resolve()
+    contract.require(source.is_file() and root not in source.parents,"workspace_must_not_contain_source")
+    duration,video,tracks=source_info(source)
+    contract.require(0<=args.audio_ordinal<len(tracks),"select_existing_audio_ordinal")
+    manifest={"version":contract.VERSION,"source":str(source),"source_sha256":sha(source),
+              "duration":duration,"width":video["width"],"height":video["height"],
+              "audio_ordinal":args.audio_ordinal,"audio_track":tracks[args.audio_ordinal],
+              "audio_tracks":tracks,"language":args.language,"requested_count":args.count}
+    root.mkdir(parents=True,exist_ok=False)
+    write(root/"manifest.json",manifest)
+    return manifest
+
+
+def load_workspace(args, verify=True):
+    root=Path(args.workspace).resolve(strict=True)
+    m=read(root/"manifest.json")
+    contract.require(m.get("version")==contract.VERSION,"workspace_version")
+    if verify:
+        contract.require(sha(m["source"])==m["source_sha256"],"source_changed")
+    return root,m
+
+
+def speech_proof(m,index,coverage=None):
+    from studio import speech_index
+    proof=speech_index.full_source_index_proof(index,source_sha256=m["source_sha256"],coverage_report=coverage)
+    meta=index.get("metadata") or {}
+    contract.require(bool(proof) and not (index.get("build") or {}).get("failures"),"incomplete_speech_index")
+    contract.require(meta.get("audio_track_id")==speech_index.audio_track_id(m["audio_track"]) and
+                     meta.get("language")==m["language"],"speech_track_or_language_mismatch")
+    contract.require(abs(proof["source_duration_seconds"]-m["duration"])<=.1,"speech_duration_mismatch")
+    return proof
+
+
+def index_source(args):
+    root,m=load_workspace(args)
+    from studio import speech_index
+    target=root/"speech.json"
+    if target.exists():
+        return speech_proof(m,read(target),read(root/"speech-coverage.json") if (root/"speech-coverage.json").exists() else None)
+    if args.reuse:
+        index=read(args.reuse)
+        coverage=read(args.coverage) if args.coverage else None
+        proof=speech_proof(m,index,coverage)
+        if coverage is not None:
+            write(root/"speech-coverage.json",coverage)
+    else:
+        import numpy as np
+        from studio import transcribe,fetch_model
+        contract.require(fetch_model.known(m["language"]) and transcribe.model_ready(m["language"]),
+                         "local_asr_model_missing_no_download")
+        # This process is dedicated to local production, never use remote ASR.
+        transcribe.REMOTE=""
+        meta=speech_index.cache_metadata(m["source_sha256"],m["audio_track"],m["language"],
+                                         transcribe.model_provenance(m["language"]))
+        checkpoint=root/"speech-checkpoint.json"
+        existing=read(checkpoint) if checkpoint.exists() else None
+        contract.require(existing is None or existing.get("metadata")==meta,"asr_checkpoint_provenance")
+        def audio(a,b):
+            p=run(["ffmpeg","-v","error","-ss",f"{a:.6f}","-i",m["source"],
+                   "-t",f"{b-a:.6f}","-map",f"0:a:{m['audio_ordinal']}","-vn",
+                   "-ac","1","-ar","16000","-f","s16le","-"],timeout=120)
+            return np.frombuffer(p.stdout,dtype="<i2")
+        def recognize(samples,lang):
+            contract.require(transcribe.model_ready(lang),"local_model_disappeared")
+            return transcribe.transcribe(samples,lang=lang)
+        def progress(done,total,a,b,state):
+            print(f"ASR {done}/{total} {a:.2f}-{b:.2f} {state}",file=sys.stderr,flush=True)
+        index=speech_index.build_from_audio(meta,Path(m["source"]).name,m["duration"],None,
+                                            audio,recognize,m["language"],existing_index=existing,
+                                            output_path=checkpoint,progress=progress)
+        index["search_scope"]="full_source"
+        proof=speech_proof(m,index)
+    write(target,index)
+    return proof
+
+
+def words_for(root,m):
+    index=read(root/"speech.json")
+    coverage=read(root/"speech-coverage.json") if (root/"speech-coverage.json").exists() else None
+    speech_proof(m,index,coverage)
+    return index["words"]
+
+
+def scenes(args):
+    root,m=load_workspace(args)
+    output=root/"scenes.json"
+    if output.exists():
+        return read(output)
+    # Proxy resolution limits compute; these are proposals, not proven cuts.
+    p=run(["ffmpeg","-hide_banner","-nostats","-i",m["source"],"-an","-sn",
+           "-vf","scale=320:-2,setpts=PTS-STARTPTS,select='gt(scene,0.32)',showinfo",
+           "-f","null","-"],timeout=7200)
+    cuts=sorted({float(t) for t in re.findall(r"pts_time:([0-9.]+)",p.stderr.decode("utf-8","replace"))
+                 if 0<float(t)<m["duration"]})
+    bounds=[0.,*cuts,m["duration"]]
+    result={"source_sha256":m["source_sha256"],"method":"ffmpeg_scene_proxy_0.32",
+            "status":"PROPOSALS","scenes":[{"id":f"s{i:05d}","start":a,"end":b}
+                                             for i,(a,b) in enumerate(zip(bounds,bounds[1:]),1)]}
+    write(output,result)
+    return {"status":"PROPOSALS","count":len(result["scenes"]),"file":str(output)}
+
+
+def catalog(args):
+    root,m=load_workspace(args)
+    words=words_for(root,m)
+    a,b=args.start,min(args.end,m["duration"])
+    contract.require(0<=a<b and b-a<=600,"catalog_page_max_600_seconds")
+    cuts=read(root/"scenes.json") if (root/"scenes.json").exists() else {"scenes":[]}
+    if cuts["scenes"]:
+        contract.require(cuts.get("source_sha256")==m["source_sha256"],"scene_source_binding")
+    # Source-time 20s blocks keep context and output volume manageable.
+    rows=[]
+    for i in range(math.ceil((b-a)/20)):
+        l,r=a+i*20,min(b,a+(i+1)*20)
+        block=[w for w in words if l<=(w["s"]+w["e"])/2<r]
+        rows.append({"start":l,"end":r,"text":" ".join(w["w"] for w in block),
+                     "words":[{k:w.get(k) for k in ("word_id","w","s","e")} for w in block],
+                     "scenes":[s for s in cuts["scenes"] if s["end"]>l and s["start"]<r]})
+    return {"source_sha256":m["source_sha256"],"manifest_digest":contract.digest(m),
+            "speech_digest":contract.digest(words),"start":a,"end":b,"blocks":rows}
+
+
+def revision_path(root,cid,revision):
+    contract.require(isinstance(cid,str) and contract.ID.fullmatch(cid),"clip_id")
+    contract.require(type(revision) is int and 0<=revision<=contract.MAX_REPAIRS,"repair_limit")
+    path=root/"renders"/cid/f"r{revision}"
+    contract.require(root in path.resolve().parents,"workspace_path_escape")
+    return path
+
+
+def inspect_media(args):
+    from PIL import Image,ImageDraw
+    root,m=load_workspace(args)
+    path=Path(m["source"])
+    duration=m["duration"]
+    audio_map=f"0:a:{m['audio_ordinal']}"
+    if args.clip:
+        folder=revision_path(root,args.clip,args.revision)
+        path=folder/"result.mp4"
+        report=read(folder/"technical.json")
+        contract.require(sha(path)==report["output_sha256"],"output_changed")
+        duration=report["duration"]
+        audio_map="0:a:0"
+    a,b=args.start,args.end
+    contract.require(0<=a<b<=duration+.001 and b-a<=30 and 2<=args.frames<=24,"inspection_budget")
+    dest=root/"inspection"/args.name
+    contract.require(contract.ID.fullmatch(args.name) and root in dest.resolve().parents,"inspection_id")
+    dest.mkdir(parents=True,exist_ok=False)
+    cols=4; tilew=320; tileh=340
+    sheet=Image.new("RGB",(cols*tilew,math.ceil(args.frames/cols)*tileh),"#151515")
+    draw=ImageDraw.Draw(sheet)
+    times=[]
+    for i in range(args.frames):
+        t=a+(b-a)*i/args.frames
+        frame=dest/f"{i:02d}.jpg"
+        run(["ffmpeg","-v","error","-ss",f"{t:.6f}","-i",path,"-map","0:v:0",
+             "-frames:v","1","-vf","scale=320:310:force_original_aspect_ratio=decrease",
+             "-q:v","3",frame],timeout=60)
+        with Image.open(frame) as im:
+            x=(i%cols)*tilew;y=(i//cols)*tileh
+            sheet.paste(im,(x+(tilew-im.width)//2,y))
+            draw.text((x+5,y+314),f"{t:.3f}s",fill="white")
+        times.append(t)
+    sheet.save(dest/"contact.jpg",quality=90)
+    run(["ffmpeg","-v","error","-ss",f"{a:.6f}","-i",path,"-t",f"{b-a:.6f}",
+         "-map",audio_map,"-vn","-ac","1","-ar","16000",dest/"audio.wav"],timeout=120)
+    report={"media_sha256":sha(path),"time_space":"output" if args.clip else "source",
+            "start":a,"end":b,"frame_times":times,"contact":str(dest/"contact.jpg"),
+            "audio":str(dest/"audio.wav"),"acceptance":"NOT_RUN"}
+    write(dest/"inspection.json",report)
+    return report
+
+
+def local_music(clip,duration):
+    if clip.get("music") is None:
+        return None,None
+    from studio import cinematic
+    spec=clip["music"]
+    track=cinematic._library_track(spec["track_id"])
+    license=track.get("license") or {}
+    contract.require(cinematic._music_automatic_allowed(track) and license.get("status")=="confirmed"
+                     and license.get("confirmed_by_user") is True and
+                     str(license.get("content_id") or "unknown").lower() in ("known","not_registered","unregistered","none","clear")
+                     and "pixabay.com" in str(license.get("source_url") or track.get("source_url") or "").lower(),
+                     "music_license_or_content_id_unconfirmed")
+    path=cinematic._track_path(track)
+    data=probe(path)
+    contract.require(float(data["format"]["duration"])>=spec["offset"]+duration-.01,"music_window_unavailable")
+    return path,{"track_id":spec["track_id"],"sha256":sha(path),"license":license,
+                 "offset":spec["offset"],"gain_db":spec["gain_db"]}
+
+
+def measure_video(path,frames):
+    data=probe(path,count=True)
+    videos=[s for s in data["streams"] if s["codec_type"]=="video"]
+    audio=[s for s in data["streams"] if s["codec_type"]=="audio"]
+    contract.require(len(videos)==1 and len(audio)==1,"output_stream_count")
+    v,a=videos[0],audio[0]
+    contract.require(v["width"]==1080 and v["height"]==1920 and v["codec_name"]=="h264"
+                     and v["avg_frame_rate"]=="30/1" and int(v["nb_read_frames"])==frames
+                     and a["codec_name"]=="aac","output_geometry_codec_or_frames")
+    duration=frames/contract.FPS
+    contract.require(abs(float(data["format"]["duration"])-duration)<=.067,"output_duration")
+    contract.require(a.get("duration") not in (None,"N/A") and
+                     abs(float(a["duration"])-duration)<=.067,"audio_duration")
+    run(["ffmpeg","-v","error","-xerror","-i",path,"-map","0:v:0","-map","0:a:0","-f","null","-"])
+    return {"frames":frames,"duration":duration,"video_codec":"h264","audio_codec":"aac",
+            "width":1080,"height":1920,"fps":30,"full_decode":"PASS"}
+
+
+def make_base(root,m,clip,report,music_path,encoder):
+    from studio import cinematic_contract,cinematic
+    args=["ffmpeg","-v","error","-nostdin","-filter_complex_threads","2"]
+    graphs=[]; labels=[]
+    for i,shot in enumerate(clip["shots"]):
+        a,b=shot["start_frame"],shot["end_frame"]
+        duration=(b-a)/30
+        args+=["-ss",f"{a/30:.9f}","-t",f"{duration:.9f}","-i",m["source"]]
+        crop=cinematic_contract.crop_filter(shot["center_x"],shot["center_y"])
+        graphs.append(f"[{i}:v:0]setpts=PTS-STARTPTS,fps=30,trim=end_frame={b-a},setpts=N/30/TB,"
+                      f"scale=1080:1920:force_original_aspect_ratio=increase:force_divisible_by=2:flags=lanczos,"
+                      f"{crop},setsar=1,format=yuv420p[v{i}]")
+        graphs.append(f"[{i}:a:{m['audio_ordinal']}]aresample=48000,aformat=channel_layouts=stereo,"
+                      f"atrim=end_sample={(b-a)*1600},asetpts=N/SR/TB[a{i}]")
+        labels.append(f"[v{i}][a{i}]")
+    duration=report["duration"]
+    graphs.append("".join(labels)+f"concat=n={len(labels)}:v=1:a=1[v][voice]")
+    audio="[voice]"
+    if music_path:
+        i=len(labels); music=clip["music"]
+        args+=["-ss",f"{music['offset']:.6f}","-t",f"{duration:.9f}","-i",music_path]
+        graphs+=["[voice]asplit=2[original][side]",
+                 f"[{i}:a:0]aresample=48000,aformat=channel_layouts=stereo,asetpts=N/SR/TB,"
+                 f"volume={music['gain_db']:.3f}dB[bed]",
+                 "[bed][side]sidechaincompress=threshold=0.03:ratio=6:attack=15:release=300[ducked]",
+                 "[original][ducked]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95[aout]"]
+        audio="[aout]"
+    graph=";".join(graphs)
+    graph_path=root/"filter.txt"
+    graph_path.write_text(graph,encoding="utf-8")
+    if cinematic._ffmpeg_supports_filter_complex_script():
+        args+=["-/filter_complex",graph_path]
+    else:
+        args+=["-filter_complex",graph]
+    args+=["-map","[v]","-map",audio,"-t",f"{duration:.9f}","-c:v",encoder]
+    args+=(["-preset","p4","-cq","19"] if encoder=="h264_nvenc" else ["-preset","fast","-crf","19"])
+    args+=["-pix_fmt","yuv420p","-r","30","-c:a","aac","-b:a","192k","-movflags","+faststart",root/"base.mp4"]
+    contract.require(os.name!="nt" or len(subprocess.list2cmdline([str(x) for x in args]))<30000,
+                     "windows_command_length_reduce_shots")
+    run(args)
+
+
+def render(args):
+    root,m=load_workspace(args)
+    words=words_for(root,m)
+    edl=read(args.edl)
+    admission=contract.validate_edl(m,edl,words,expected_count=m["requested_count"])
+    selected=[(clip,rep) for clip,rep in zip(edl["clips"],admission["clips"])
+              if not args.clip or clip["id"]==args.clip]
+    contract.require(bool(selected),"clip_not_in_edl")
+    contract.require(args.revision==0 or bool(args.clip),"repair_one_clip_at_a_time")
+    from studio import cinematic,caption_display,signature_captions_v4 as sig
+    results=[]
+    for clip,rep in selected:
+        started=time.monotonic()
+        folder=revision_path(root,clip["id"],args.revision)
+        if args.revision:
+            prior=revision_path(root,clip["id"],args.revision-1)
+            previous=read(prior/"review-result.json")
+            contract.require(previous["status"]=="BLOCKED" and previous.get("defects") and
+                             previous["output_sha256"]==sha(prior/"result.mp4"),"repair_requires_current_defects")
+            contract.require(contract.digest(clip)!=contract.digest(read(prior/"clip.json")),
+                             "repair_edl_unchanged")
+        # Keep each revision, including failed attempts. Never overwrite MP4.
+        folder.mkdir(parents=True,exist_ok=False)
+        write(folder/"clip.json",clip);write(folder/"edl.json",edl);write(folder/"admission.json",rep)
+        mapped=contract.map_words(clip,words)
+        display=caption_display.apply_confirmed_corrections(mapped,clip.get("caption_corrections",[]))
+        display=caption_display.clean_words(display,language=m["language"],preserve_profanity=True)
+        contract.require(clip["story_type"]!="dialogue" or bool(display),"dialogue_caption_empty")
+        positions={int(k):v for k,v in clip.get("caption_positions",{}).items()}
+        layouts=sig.group_layouts(display,rep["duration"])
+        for i,p in positions.items():
+            contract.require(0<=i<len(layouts),"unknown_caption_group")
+            w,h=layouts[i]["block_width"],layouts[i]["block_height"]
+            contract.require(44<=p["x"]-w/2 and p["x"]+w/2<=1036 and
+                             240<=p["y"]-h/2 and p["y"]+h/2<=1680,"caption_block_outside_safe_area")
+        placement=sig.default_placement_rows(display,rep["duration"],positions=positions)
+        timeline=folder/"captions-timeline.json"
+        write(timeline,{"words":display,"source_words":mapped,"render_policy":sig.VERSION,
+                        "texture_seed":sig.TEXTURE_SEED,"caption_placement":{"groups":placement},
+                        "language":m["language"],"semantic_acceptance":"NOT_RUN"})
+        music_path,music=local_music(clip,rep["duration"])
+        make_base(folder,m,clip,rep,music_path,args.encoder)
+        base=folder/"base.mp4"
+        base_measure=measure_video(base,rep["frames"])
+        result=folder/"result.mp4"
+        if display:
+            layer=cinematic._render_signature_v4_layer(base,result,{"total_duration":rep["duration"],
+                    "semantic_timeline":{"total_frames":rep["frames"]}},timeline)
+            pixels=cinematic._compare_caption_frames(result,base,timeline,position="signature",
+                    native_duration=rep["duration"],native_frame_count=rep["frames"],native_fps=30)
+        else:
+            shutil.copyfile(base,result);layer=None;pixels={"status":"NOT_APPLICABLE"}
+        write(folder/"caption-pixel-comparison.json",pixels)
+        measured=measure_video(result,rep["frames"])
+        technical={"technical_status":"PASS" if pixels["status"] in
+                   (("PASS",) if display else ("NOT_APPLICABLE",)) else "BLOCKED",
+                   **measured,"output_sha256":sha(result),"base_sha256":sha(base),
+                   "edl_digest":admission["edl_digest"],"source_sha256":m["source_sha256"],
+                   "caption_pixel_status":pixels["status"],"base_measurement":base_measure,
+                   "caption_layer":layer,"music":music,"base_encoder":args.encoder,
+                   "final_encoder":"libx264" if display else args.encoder,
+                   "elapsed_seconds":round(time.monotonic()-started,3),
+                   "visual_status":"NOT_RUN","editorial_status":"NOT_RUN","listening_status":"NOT_RUN",
+                   "rights_status":"NOT_RUN","publication_status":"NOT_RUN","new_paid_provider_calls":0}
+        write(folder/"technical.json",technical)
+        results.append({"clip":clip["id"],"revision":args.revision,"output":str(result),**technical})
+    return {"status":"DRAFTS_RENDERED" if all(x["technical_status"]=="PASS" for x in results) else "BLOCKED",
+            "clips":results}
+
+
+def review(args):
+    root,m=load_workspace(args,verify=False)
+    folder=revision_path(root,args.clip,args.revision)
+    t=read(folder/"technical.json")
+    actual=sha(folder/"result.mp4")
+    contract.require(t["output_sha256"]==actual and t["source_sha256"]==m["source_sha256"],"technical_report_binding")
+    answer=read(args.review)
+    result=contract.validate_review(actual,t["duration"],t["technical_status"],answer)
+    write(folder/"review-answer.json",answer)
+    write(folder/"review-result.json",result)
+    return result
+
+
+def main(argv=None):
+    p=argparse.ArgumentParser(description=__doc__)
+    sub=p.add_subparsers(dest="command",required=True)
+    def command(name,fn):
+        q=sub.add_parser(name);q.add_argument("--workspace",required=True);q.set_defaults(fn=fn);return q
+    q=command("init",initialize)
+    q.add_argument("--source",required=True);q.add_argument("--audio-ordinal",type=int,required=True)
+    q.add_argument("--language",required=True);q.add_argument("--count",type=int,choices=range(1,7),default=5)
+    q=command("index",index_source);q.add_argument("--reuse");q.add_argument("--coverage")
+    command("scenes",scenes)
+    q=command("catalog",catalog);q.add_argument("--start",type=float,required=True);q.add_argument("--end",type=float,required=True)
+    q=command("inspect",inspect_media);q.add_argument("--name",required=True);q.add_argument("--start",type=float,required=True)
+    q.add_argument("--end",type=float,required=True);q.add_argument("--frames",type=int,default=12)
+    q.add_argument("--clip");q.add_argument("--revision",type=int,default=0)
+    def validate(args):
+        root,m=load_workspace(args)
+        return contract.validate_edl(m,read(args.edl),words_for(root,m),expected_count=m["requested_count"])
+    q=command("validate",validate);q.add_argument("--edl",required=True)
+    q=command("render",render);q.add_argument("--edl",required=True);q.add_argument("--clip")
+    q.add_argument("--revision",type=int,default=0);q.add_argument("--encoder",choices=("libx264","h264_nvenc"),default="libx264")
+    q=command("review",review);q.add_argument("--clip",required=True);q.add_argument("--revision",type=int,default=0)
+    q.add_argument("--review",required=True)
+    args=p.parse_args(argv)
+    try:
+        result=args.fn(args)
+        print(json.dumps(result,ensure_ascii=False,indent=2,allow_nan=False))
+        return 2 if result.get("status")=="BLOCKED" else 0
+    except (ValueError,RuntimeError,OSError,KeyError,TypeError,subprocess.SubprocessError) as exc:
+        print(json.dumps({"status":"BLOCKED","reason":str(exc)},ensure_ascii=False),file=sys.stderr)
+        return 2
+
+
+if __name__=="__main__":
+    raise SystemExit(main())

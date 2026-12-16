@@ -254,6 +254,17 @@ def cinematic_resume_batch(jid: str):
         raise HTTPException(409, str(e))
 
 
+@router.post("/api/cinematic/jobs/{jid}/agentic-review")
+def cinematic_agentic_review(jid: str, body: dict = Body(default={})):
+    """Submit output-bound offline review and, when valid, bounded repairs."""
+    try:
+        return cinematic.resume_agentic_review(ctx.uid(), jid, body)
+    except FileNotFoundError as e:
+        raise HTTPException(404, str(e))
+    except ValueError as e:
+        raise HTTPException(409, str(e))
+
+
 @router.patch("/api/cinematic/jobs/{jid}/budget")
 def cinematic_budget_update(jid: str, body: dict = Body(default={} )):
     try:

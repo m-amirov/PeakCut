@@ -52,7 +52,7 @@ AI_DISCOVERY_MAX_TEXT_TOKENS = 12_000
 STORY_FIRST_DISCOVERY_MAX_OUTPUT_TOKENS = 768
 AI_DIRECTOR_MAX_TEXT_TOKENS = 20_000
 FPS = 30
-SIGNATURE_PREVIEW_CACHE_VERSION = "signature-v43-native-preview-1"
+SIGNATURE_PREVIEW_CACHE_VERSION = "signature-v43-native-preview-2-reference-compact"
 SIGNATURE_PREVIEW_DURATION = 5.2
 SIGNATURE_PREVIEW_ROWS = (
     {"w": "НЕТ,", "s": 0.20, "e": 5.10},
@@ -3898,8 +3898,10 @@ def _write_batch_story_first_shared(job: dict, options: dict, graph_payload: dic
     path = _batch_story_first_shared_path(job, options)
     if not path or int(options.get("batch_index") or 0) != 0:
         return
+    from . import agentic_editor
     manifest = _json_read(_job_file(job, "ai-request-discovery.json"), {})
-    if not isinstance(manifest, dict) or manifest.get("paid_call_made") is not True:
+    offline_agentic = agentic_editor.enabled() and str(options.get("story_arc_mode") or "").lower() == "story_first"
+    if not offline_agentic and (not isinstance(manifest, dict) or manifest.get("paid_call_made") is not True):
         return
     path.parent.mkdir(parents=True, exist_ok=True)
     previous = _json_read(path, {})
@@ -3908,11 +3910,13 @@ def _write_batch_story_first_shared(job: dict, options: dict, graph_payload: dic
     _json_write(path, {
         "version": "cinematic-batch-story-first-1",
         "source_sha256": job.get("source_sha256"), "model": manifest.get("model"),
-        "paid_call_made": True, "response_hash": manifest.get("response_hash"),
+        "paid_call_made": False if offline_agentic else True,
+        "offline_agentic": offline_agentic,
+        "response_hash": manifest.get("response_hash"),
         "generation_status": manifest.get("generation_status", "COMPLETE"),
         "graph": graph_payload, "request": request,
         "result": result, "provider_usage": manifest.get("audit") or {},
-        "new_paid_ai_calls": int(result.get("new_paid_ai_calls") or 0),
+        "new_paid_ai_calls": 0 if offline_agentic else int(result.get("new_paid_ai_calls") or 0),
         "new_paid_ai_calls_usd": float(result.get("new_paid_ai_calls_usd") or 0.0),
     })
 
@@ -9200,7 +9204,8 @@ def _caption_render_metadata(plan: dict, options: dict) -> dict:
                              "texture_style": signature_captions_v4.TEXTURE_STYLE,
                              "texture_coverage": signature_captions_v4.TEXTURE_COVERAGE,
                              "texture_update_rate": signature_captions_v4.TEXTURE_UPDATE_RATE,
-                             "word_entrance_ms": signature_captions_v4.ENTRANCE_MS})
+                             "word_entrance_ms": signature_captions_v4.ENTRANCE_MS,
+                             "layout_version": signature_captions_v4.LAYOUT_VERSION})
         return metadata
     return {"style": options.get("caption_style"), "position": options.get("caption_position") or "bottom",
             "render_policy": signature_captions.LEGACY}
@@ -9235,8 +9240,8 @@ def _normalise_words(rows: list[dict] | None) -> list[dict]:
                     "word_id": str(row.get("word_id") or row.get("id") or ""),
                     "context_end_proven": bool(row.get("context_end_proven")),
                     "context_end": row.get("context_end")}
-            for key in ("hypothesis_ids", "conflicting_alternatives"):
-                if row.get(key):
+            for key in ("hypothesis_ids", "conflicting_alternatives", "confidence"):
+                if row.get(key) is not None:
                     item[key] = row[key]
             out.append(item)
     return sorted(out, key=lambda x: (x["s"], x["e"]))
@@ -10059,6 +10064,8 @@ def prepare_captions(job: dict, source: Path, plan: dict, options: dict, existin
     plan["retained_dialogue_timeline"] = dialogue
     raw_caption_words = _caption_words_for_mode(dialogue["words"], plan, options)
     remapped = _clean_caption_display_words(raw_caption_words, options)
+    caption_review = caption_display.review_suspect_words(remapped, language=options.get("caption_language", ""))
+    _json_write(_job_file(job, "caption-semantic-review.json"), caption_review)
     try:
         ass = _build_story_caption_ass(remapped, plan, options)
     except Exception as e:  # noqa: BLE001
@@ -10075,6 +10082,7 @@ def prepare_captions(job: dict, source: Path, plan: dict, options: dict, existin
                                                             "audio_windows": dialogue.get("audio_windows") or [],
                                                             "retained_dialogue": dialogue,
                                                             "source_bound_recheck": recheck_report,
+                                                            "semantic_review": caption_review,
                                                             "warnings": warnings})
     _json_write(_job_file(job, "captions-timeline-report.json"), {
         "version": "cinematic-captions-report-1",
@@ -12797,8 +12805,12 @@ def _stage_current_render_captions(plan: dict, options: dict, captions_ass: Path
         placement = {"version": whole_story_intelligence.VERSION, "status": "DEFAULT",
                      "groups": renderer.default_placement_rows(display_words, duration,
                                                                   measure=font.hook_width)}
+    semantic_review = caption_display.review_suspect_words(
+        display_words, language=options.get("caption_language", ""))
+    _json_write(output.parent / "caption-semantic-review.json", semantic_review)
     _json_write(target_timeline, {
         **previous,
+        "semantic_review": semantic_review,
         "version": "cinematic-captions-3", "mode": options.get("caption_mode"),
         **metadata, "language": options.get("caption_language"), "audio_mode": options.get("audio_mode"),
         "source": "render-time-source-bound-signature",
@@ -12937,8 +12949,6 @@ def _smart_story_caption_placement_v4(plan: dict, options: dict, data: dict,
             plan, windows, source_info, applied_crops=applied_crops, mirror=mirror)
     except (OSError, KeyError, TypeError, ValueError, OverflowError):
         return None
-    if not samples_by_group:
-        return None
     current = (data.get("caption_placement") or {}).get("groups") or []
     positions = {int(row["index"]): row["position"] for row in current
                  if isinstance(row, dict) and isinstance(row.get("index"), int)
@@ -12953,8 +12963,9 @@ def _smart_story_caption_placement_v4(plan: dict, options: dict, data: dict,
     for index, window in enumerate(windows):
         layout = layouts[index] if index < len(layouts) else {}
         prior = positions.get(index, stable)
-        selected = signature_captions_v4.choose_position(samples_by_group.get(index) or [], prior,
-                                                         layout=layout)
+        placement_evidence = signature_captions_v4.placement_evidence(
+            samples_by_group.get(index) or [], prior, layout=layout)
+        selected = placement_evidence["position"]
         changed = selected != prior
         positions[index] = selected
         stable = selected
@@ -12964,7 +12975,9 @@ def _smart_story_caption_placement_v4(plan: dict, options: dict, data: dict,
                "line_sizes": [max(line.get("word_sizes") or [line.get("size")])
                               for line in layout.get("lines") or []],
                "min_scale": layout.get("min_scale"), "changed": changed,
-               "sample_face_count": len(samples_by_group.get(index) or []),
+               "sample_face_count": placement_evidence["face_count"],
+               "face_overlap_status": placement_evidence["status"],
+               "max_face_overlap_px2": placement_evidence["max_overlap_px2"],
                "evidence": "existing_smart_reframe_source_space_to_output_space"}
         placement_rows.append(row)
         if changed:
@@ -12978,6 +12991,8 @@ def _smart_story_caption_placement_v4(plan: dict, options: dict, data: dict,
                                      "status": "EXISTING_SMART_REFRAME_EVIDENCE",
                                      "group_count": len(windows),
                                      "sampled_group_count": len(samples_by_group),
+                                     "unresolved_groups": [row["index"] for row in placement_rows
+                                                           if row["face_overlap_status"] != "SAMPLED_CLEAR"],
                                      "groups": placement_rows, "moved_groups": moved,
                                      "artistic_acceptance": "NOT_RUN"}}
     try:
@@ -13541,6 +13556,7 @@ def signature_preview_spec() -> dict:
     """Return the complete contract that identifies the browser preview bytes."""
     return {
         "cache_version": SIGNATURE_PREVIEW_CACHE_VERSION,
+        "layout_version": signature_captions_v4.LAYOUT_VERSION,
         "renderer": signature_captions_v4.VERSION,
         "texture_style": signature_captions_v4.TEXTURE_STYLE,
         "texture_seed": signature_captions_v4.TEXTURE_SEED,
@@ -13662,6 +13678,7 @@ def signature_preview() -> dict:
 
 def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict, output: Path,
                 captions_ass: Path | None = None, cancel=None, progress=None) -> dict:
+    from . import agentic_editor
     errors = validate_plan(plan, float(plan.get("source_duration") or 0))
     if errors:
         raise ValueError("Invalid edit plan: " + " ".join(errors))
@@ -13812,8 +13829,15 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
         saved_anchor = (external_anchor or crop_meta.get("crop_anchor") or {})
         anchor_class = str(saved_anchor.get("anchor_class") or crop_meta.get("anchor_class") or "")
         context_anchor = anchor_class == "context_face"
-        crop_verified = bool(saved_anchor and saved_anchor.get("actual_safe_vertical"))
-        subject_aware = bool(cinematic_story_plan and story_visual_contract and options.get("smart_reframe")
+        # Explicit, shot-local offline review repairs must not be overwritten
+        # by a stale saved anchor or a second automatic crop decision.
+        reviewed_crop = bool(agentic_editor.enabled() and cinematic_story_plan and
+                             str(options.get("story_arc_mode") or "").lower() == "story_first" and
+                             not active_speaker_plan and not external_anchor and not require_target and
+                             isinstance(crop_meta.get("editorial_correction"), dict) and
+                             crop_meta["editorial_correction"].get("basis") == "source_frame_review")
+        crop_verified = bool(not reviewed_crop and saved_anchor and saved_anchor.get("actual_safe_vertical"))
+        subject_aware = bool(not reviewed_crop and cinematic_story_plan and story_visual_contract and options.get("smart_reframe")
                              and not external_anchor and not require_target and
                              seg.get("visual_subject_role") in subject_framing_v2.FACE_ROLES)
         zoom = float(crop_meta.get("zoom") or 1.0) if not external_anchor else 1.0
@@ -13851,7 +13875,16 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
         preserve_story_context = bool(cinematic_story_plan and story_visual_contract and not external_anchor
                                       and not require_target and seg.get("visual_subject_role") in
                                       subject_framing_v3.CONTEXT_ROLES)
-        if saved_anchor and (external_anchor or crop_verified) and not subject_aware:
+        if reviewed_crop:
+            center_x = float(crop_meta["center_x"])
+            center_y = float(crop_meta["center_y"])
+            trajectory = []
+            crop_reason = "offline source-frame review: explicit static crop"
+            crop_details["composition_status"] = "REVIEWED_CROP_NOT_DECODED_VERIFIED"
+            crop_details["subject_framing_v3"] = {
+                "version": subject_framing_v3.VERSION,
+                "context_policy": "explicit_offline_review_no_identity_credit"}
+        elif saved_anchor and (external_anchor or crop_verified) and not subject_aware:
             saved_center = saved_anchor.get("crop_anchor_center") or [center_x, center_y]
             center_x, center_y = float(saved_center[0]), float(saved_center[1])
             trajectory = saved_anchor.get("trajectory") or []
@@ -13963,6 +13996,22 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
         else:
             render_trajectory = (_story_render_trajectory(trajectory, source_info["width"], source_info["height"])
                                  if story_visual_contract else _trajectory_for_render(trajectory))
+            if (subject_aware and agentic_editor.enabled() and
+                    str(options.get("story_arc_mode") or "").lower() == "story_first"):
+                decision = crop_details.get("subject_framing_v2") or {}
+                safety = subject_framing_v2.composition_safety(
+                    decision.get("observed_points") or [], render_trajectory,
+                    (center_x, center_y), source_info["width"], source_info["height"])
+                crop_details["composition_safety"] = safety
+                if safety["action"] == "STATIC_CORRECTION" and not crop_details.get("source_letterbox_detected"):
+                    center_x, center_y = safety["center"]
+                    trajectory = []
+                    render_trajectory = []
+                    crop_reason = "composition safety: static crop contains measured subject"
+                    crop_details["composition_status"] = "STATIC_CONFIRMED_FOR_SAMPLES"
+                elif safety["action"] == "UNRESOLVED" or (
+                        safety["action"] == "STATIC_CORRECTION" and crop_details.get("source_letterbox_detected")):
+                    crop_details["composition_status"] = "UNRESOLVED_REVIEW_REQUIRED"
             static_crop = cinematic_contract.crop_filter(center_x, center_y)
             crop = (cinematic_contract.crop_filter_trajectory(
                 render_trajectory, source_in=float(seg.get("source_in") or 0), playback_speed=speed)
@@ -14007,10 +14056,13 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
                                  "foreground_geometry": foreground_geometry,
                                  "target_subject": crop_meta.get("target_subject") or {},
                                  "anchor_class": anchor_class or "target_character",
-                                 "identity_status": ((seg.get("visual_subject_evidence") or {}).get("status")
+                                 "composition_status": crop_details.get("composition_status", "NOT_MEASURED"),
+                                 "composition_safety": crop_details.get("composition_safety"),
+                                 "identity_status": ("NOT_CONFIRMED" if reviewed_crop else
+                                                     (seg.get("visual_subject_evidence") or {}).get("status")
                                                      if cinematic_story_plan else
                                                      (external_anchor or {}).get("identity_status", "NOT_MEASURED")),
-                                 "identity_credited": ((seg.get("visual_subject_role") == "speaking_subject" and
+                                 "identity_credited": (False if reviewed_crop else (seg.get("visual_subject_role") == "speaking_subject" and
                                                         (seg.get("visual_subject_evidence") or {}).get("status") == "CONFIRMED" and
                                                         (not subject_aware or (crop_details.get("subject_framing_v2") or {}).get(
                                                             "status") == "SAMPLED_PATH_PROVEN"))
@@ -14026,7 +14078,7 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
                                  "source_bars": crop_meta.get("source_bars") or saved_anchor.get("source_bars")})
         eq = f"eq=contrast={grading[0]:.3f}:saturation={grading[1]:.3f}:brightness={grading[2]:.3f}" if options["color_grading"] and options.get("effect_color_grading", True) else "null"
         effect_options = dict(options)
-        effect_options["effect_micro_zoom"] = bool(not subject_aware and options.get("effect_micro_zoom") and
+        effect_options["effect_micro_zoom"] = bool(not reviewed_crop and not subject_aware and options.get("effect_micro_zoom") and
                                                    (crop_verified or crop_mode in STRICT_VERTICAL_MODES) and
                                                    crop_meta.get("zoom_safe", True))
         effect_graph, effect_row = cinematic_finishing.effect_filter(effect_options,
@@ -14048,7 +14100,7 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
             new_graph, visual_row = visual_editing.segment_effects(
                 visual_profile, plan, seg, segment_options, trajectory=trajectory,
                 render_trajectory=reserve_trajectory, width=source_info["width"], height=source_info["height"],
-                fps=FPS, base_crop_safe=bool(not subject_aware and render_trajectory and crop_meta.get("zoom_safe", True)
+                fps=FPS, base_crop_safe=bool(not reviewed_crop and not subject_aware and render_trajectory and crop_meta.get("zoom_safe", True)
                     and not safe_letterbox and not adaptive_foreground
                     and not crop_details.get("source_letterbox_detected")
                     and cinematic_contract.trajectory_crop_safe(trajectory, source_info["width"], source_info["height"])),
@@ -15272,10 +15324,17 @@ def public_job(job: dict) -> dict:
     out["paid_retry"] = _paid_discovery_retry_preview(job)
     if (out.get("status") in {"error", "interrupted", "cancelled"} and
             str(out["effective_options"].get("story_arc_mode") or "").lower() == "story_first" and
-            _job_file(job, "ai-request-discovery.json").is_file() and
-            _job_file(job, "ai-scene-selection.json").is_file()):
+            ((_job_file(job, "ai-request-discovery.json").is_file() and
+              _job_file(job, "ai-scene-selection.json").is_file()) or
+             any(_job_file(job, name).is_file() for name in (
+                 "agentic-output-review-request.json", "agentic-repair-state.json")) or
+             any(path.is_file() and path.name.startswith("agentic-editor-") and
+                 path.name.endswith("-request.json") for path in Path(str(job["dir"])).iterdir()))):
         out["recovery_ready"] = True
-        out["recovery_mode"] = "LOCAL_ONLY_CACHED_RESPONSE"
+        out["recovery_mode"] = ("OFFLINE_AGENTIC_RESPONSE" if any(
+            path.is_file() and path.name.startswith("agentic-editor-") and
+            path.name.endswith("-request.json") for path in Path(str(job["dir"])).iterdir())
+            else "LOCAL_ONLY_CACHED_RESPONSE")
     plan = {} if job.get("status") in {"queued", "running"} else _json_read(_job_file(job, "edit-plan.json"), {})
     gate = _json_read(_job_file(job, "quality-gate.json"), {})
     error_data = _json_read(_job_file(job, "error.json"), {})
@@ -15390,9 +15449,13 @@ def public_job(job: dict) -> dict:
                               ("character-coverage.json", "character_coverage"), ("crop-trajectory.json", "crop_trajectory"),
                               ("foreground-pixel-verification.json", "foreground_pixel_verification"),
                               ("speech-music-balance.json", "speech_music_balance"), ("captions-timeline-report.json", "captions_timeline_report"),
-                              ("speech-preservation-report.json", "speech_preservation_report"), ("caption-coverage-report.json", "caption_coverage_report"),
-                              ("ducking-envelope-report.json", "ducking_envelope_report"),
-                              ("render-metrics.json", "render_metrics"), ("artifact-hash.json", "artifact_hash"),
+                               ("speech-preservation-report.json", "speech_preservation_report"), ("caption-coverage-report.json", "caption_coverage_report"),
+                               ("ducking-envelope-report.json", "ducking_envelope_report"),
+                               ("caption-semantic-review.json", "caption_semantic_review"),
+                               ("agentic-output-review.json", "agentic_output_review"),
+                               ("agentic-output-review-request.json", "agentic_output_review_request"),
+                               ("agentic-repair-state.json", "agentic_repair_state"),
+                               ("render-metrics.json", "render_metrics"), ("artifact-hash.json", "artifact_hash"),
                               ("final-decode.json", "final_decode"), ("stage6c-comparison.json", "stage6c_comparison"),
                               ("stage6c3-comparison.json", "stage6c3_comparison"), ("stage6c3-regression.json", "stage6c3_regression"),
                               ("pixel-verification-report.json", "pixel_verification_report"),
@@ -15404,7 +15467,7 @@ def public_job(job: dict) -> dict:
                               ("audio-rebalance.json", "audio_rebalance"),
                               ("render-progress.json", "render_progress"),
                               ("render-filter-graph.txt", "render_filter_graph"),
-                              ("source-dialogue-excerpts.json", "source_dialogue_excerpts")):
+                               ("source-dialogue-excerpts.json", "source_dialogue_excerpts")):
         if public_name in {"publication_metadata", "publication_text", "publication_cover"} and job.get("status") != "done":
             continue
         if _job_file(job, name).is_file():
@@ -15710,6 +15773,283 @@ def rerender(uid: str, jid: str, changes: dict | None = None) -> dict:
     return public_job(job)
 
 
+def _agentic_review_path(job: dict, output: Path) -> Path:
+    from . import agentic_editor
+    return _job_file(job, f"agentic-output-{agentic_editor.file_sha256(output)[:24]}-review.json")
+
+
+def _agentic_current_output(job: dict) -> Path | None:
+    root = Path(str(job.get("dir") or "")).resolve()
+    state = _json_read(_job_file(job, "agentic-repair-state.json"), {})
+    candidates = []
+    if isinstance(state, dict) and state.get("current_output"):
+        candidates.append(Path(str(state["current_output"])))
+    candidates.append(_job_file(job, "result.draft.mp4"))
+    for candidate in candidates:
+        try:
+            resolved = candidate.resolve()
+            if resolved.is_relative_to(root) and resolved.is_file() and resolved.stat().st_size > 0:
+                return resolved
+        except (OSError, RuntimeError):
+            continue
+    return None
+
+
+def _agentic_repair_plan(job: dict, plan: dict, options: dict, defects: list[dict], repairs: list[dict],
+                         attempt: int) -> tuple[dict, dict, dict]:
+    """Apply only explicit source-bound native corrections to a saved plan.
+
+    This is deliberately an editor callback, not a new analysis stage.  A
+    crop correction is shot-local and never grants identity/active-speaker
+    credit; a caption correction is display-only and keyed to the canonical
+    word id; unsupported boundary repairs fail closed.
+    """
+    if not isinstance(repairs, list) or len(repairs) != len(defects):
+        raise ValueError("agentic_repair_defect_binding_required")
+    updated_plan = copy.deepcopy(plan)
+    updated_options = dict(options)
+    timeline = _json_read(_job_file(job, "captions-timeline.json"), {})
+    if not isinstance(timeline, dict):
+        timeline = {}
+    changed = {"caption": 0, "framing": 0, "audio": 0}
+    segments = updated_plan.get("segments") if isinstance(updated_plan.get("segments"), list) else []
+    for defect, repair in zip(defects, repairs):
+        if not isinstance(repair, dict) or repair.get("kind") != defect.get("kind"):
+            raise ValueError("agentic_repair_kind_mismatch")
+        try:
+            repair_start, repair_end = float(repair.get("start")), float(repair.get("end"))
+            if not all(math.isfinite(value) for value in (repair_start, repair_end)) or \
+                    abs(repair_start - float(defect.get("start"))) > 0.001 or \
+                    abs(repair_end - float(defect.get("end"))) > 0.001:
+                raise ValueError("agentic_repair_interval_mismatch")
+        except (TypeError, ValueError):
+            raise ValueError("agentic_repair_interval_mismatch")
+        kind = str(repair.get("kind") or "")
+        if kind == "caption":
+            if repair.get("source_audio_verified") is not True:
+                raise ValueError("caption_repair_requires_source_audio_verification")
+            corrections = repair.get("corrections")
+            if not isinstance(corrections, list) or not corrections:
+                raise ValueError("caption_repair_corrections_required")
+            words = timeline.get("words") if isinstance(timeline.get("words"), list) else []
+            by_id = {str(row.get("word_id")): row for row in words if isinstance(row, dict) and row.get("word_id")}
+            for correction in corrections:
+                if not isinstance(correction, dict) or not correction.get("word_id"):
+                    raise ValueError("caption_repair_word_id_required")
+                current = by_id.get(str(correction["word_id"]))
+                if current is None or str(current.get("w") or "") != str(correction.get("source_text") or ""):
+                    raise ValueError("caption_repair_source_word_mismatch")
+                word_start, word_end = float(current["s"]), float(current["e"])
+                if (not all(math.isfinite(value) for value in (word_start, word_end)) or
+                        not word_start < word_end or word_end <= repair_start or word_start >= repair_end):
+                    raise ValueError("caption_repair_word_outside_interval")
+            corrected = caption_display.apply_confirmed_corrections(words, corrections)
+            if corrected == words:
+                raise ValueError("caption_repair_made_no_change")
+            timeline["words"] = corrected
+            timeline["display_correction_provenance"] = {
+                "version": caption_display.CORRECTION_VERSION,
+                "attempt": attempt, "source_audio_verified": True,
+                "raw_asr_mutated": False,
+            }
+            updated_options["caption_display_corrections"] = list(
+                updated_options.get("caption_display_corrections") or []) + [dict(row) for row in corrections]
+            changed["caption"] += len(corrections)
+        elif kind == "framing":
+            source_id = str(repair.get("source_id") or "")
+            try:
+                center_x, center_y = float(repair["center_x"]), float(repair["center_y"])
+                zoom = float(repair.get("zoom", 1.0))
+            except (KeyError, TypeError, ValueError):
+                raise ValueError("framing_repair_geometry_required")
+            if not all(math.isfinite(value) for value in (center_x, center_y, zoom)) or not (0 <= center_x <= 1 and 0 <= center_y <= 1 and 0.5 <= zoom <= 4):
+                raise ValueError("framing_repair_geometry_invalid")
+            matches = [row for row in segments if str(row.get("source_id") or "") == source_id]
+            if len(matches) != 1:
+                raise ValueError("framing_repair_source_shot_required")
+            segment = matches[0]
+            if float(segment.get("timeline_out") or 0) <= float(defect.get("start") or 0) or \
+                    float(segment.get("timeline_in") or 0) >= float(defect.get("end") or 0):
+                raise ValueError("framing_repair_interval_outside_shot")
+            crop = dict(segment.get("crop") or {})
+            crop.update({"center_x": center_x, "center_y": center_y, "zoom": zoom,
+                         "editorial_correction": {"attempt": attempt, "basis": "source_frame_review",
+                                                   "identity_status": "NOT_CONFIRMED",
+                                                   "active_speaker_status": "NOT_CONFIRMED"}})
+            segment["crop"] = crop
+            changed["framing"] += 1
+        elif kind == "audio":
+            values = repair.get("option_changes")
+            allowed = {"speech_volume_db": (-24.0, 12.0), "music_volume_db": (-36.0, 12.0),
+                       "ducking_depth_db": (0.0, 24.0), "ducking_attack_ms": (1.0, 2000.0),
+                       "ducking_release_ms": (1.0, 4000.0)}
+            if not isinstance(values, dict) or not values:
+                raise ValueError("audio_repair_options_required")
+            for key, value in values.items():
+                if key not in allowed:
+                    raise ValueError("audio_repair_option_not_supported")
+                try:
+                    number = float(value)
+                except (TypeError, ValueError):
+                    raise ValueError("audio_repair_option_invalid")
+                if not math.isfinite(number) or not allowed[key][0] <= number <= allowed[key][1]:
+                    raise ValueError("audio_repair_option_invalid")
+                updated_options[key] = number
+                changed["audio"] += 1
+        else:
+            raise ValueError("edit_boundary_repair_requires_new_source_bound_plan")
+    if changed["caption"]:
+        timeline_words = timeline.get("words") if isinstance(timeline.get("words"), list) else []
+        timeline["display_filter_version"] = _caption_display_version(updated_options)
+        _json_write(_job_file(job, "captions-timeline.json"), timeline)
+        _write_captions_srt(_job_file(job, "captions.srt"), timeline_words)
+        _job_file(job, "captions.ass").write_text(
+            _build_story_caption_ass(timeline_words, updated_plan, updated_options), encoding="utf-8")
+    return updated_plan, updated_options, {"changed": changed, "attempt": attempt}
+
+
+def resume_agentic_review(uid: str, jid: str, body: dict | None = None) -> dict:
+    """Resume a saved offline draft from an output-bound review artifact.
+
+    The route never re-enters Discovery, ASR or scene analysis.  Optional
+    repairs call the existing native renderer on the persisted plan and are
+    globally bounded to two attempts per job; missing or unchanged review
+    evidence remains BLOCKED and the playable draft is retained.
+    """
+    from . import agentic_editor
+    body = body if isinstance(body, dict) else {}
+    job = get_job(uid, jid)
+    if not job:
+        raise FileNotFoundError("Cinematic edit not found.")
+    options = job.get("effective_options") or job.get("options") or {}
+    if not agentic_editor.enabled() or str(options.get("story_arc_mode") or "").lower() != "story_first":
+        raise ValueError("offline_agentic_review_requires_story_first")
+    current = _agentic_current_output(job)
+    if current is None:
+        raise ValueError("agentic_review_draft_missing")
+    plan = _json_read(_job_file(job, "edit-plan.json"), {})
+    if not isinstance(plan, dict) or not plan.get("segments"):
+        raise ValueError("agentic_review_saved_plan_missing")
+    # Older/native persisted plans keep the source-bound dialogue payload in
+    # captions-timeline.json rather than duplicating it in edit-plan.json.
+    # Repair must restore that local context before calling render_plan; it
+    # must never trigger ASR, Discovery or a new provider request.
+    if not isinstance(plan.get("retained_dialogue_timeline"), dict):
+        persisted_timeline = _json_read(_job_file(job, "captions-timeline.json"), {})
+        retained_dialogue = (persisted_timeline.get("retained_dialogue")
+                             if isinstance(persisted_timeline, dict) else None)
+        if isinstance(retained_dialogue, dict) and retained_dialogue.get("words"):
+            plan = copy.deepcopy(plan)
+            plan["retained_dialogue_timeline"] = retained_dialogue
+    review = body.get("review")
+    if isinstance(review, dict):
+        _json_write(_agentic_review_path(job, current), review)
+    state = _json_read(_job_file(job, "agentic-repair-state.json"), {})
+    if not isinstance(state, dict):
+        state = {}
+    attempts_used = int(state.get("attempts") or 0)
+    if attempts_used > agentic_editor.MAX_REPAIRS:
+        return {"status": "BLOCKED", "reason": "repair_limit_exceeded", "output": current.name}
+    existing_hashes = {str(value) for value in state.get("output_sha256") or []}
+    existing_hashes.add(agentic_editor.file_sha256(current))
+    requested_repairs = body.get("repairs")
+    repair_context = {}
+
+    def review_output(path: Path):
+        return _json_read(_agentic_review_path(job, path), {})
+
+    def repair_intervals(path: Path, defects: list[dict]):
+        if not isinstance(requested_repairs, list):
+            return None
+        if attempts_used >= agentic_editor.MAX_REPAIRS:
+            return None
+        attempt = attempts_used + 1
+        repair_root = _job_file(job, "agentic-repairs")
+        repair_root.mkdir(parents=True, exist_ok=True)
+        before = repair_root / f"attempt-{attempt:02d}-before.mp4"
+        shutil.copy2(path, before)
+        try:
+            updated_plan, updated_options, repair_report = _agentic_repair_plan(
+                job, plan, options, defects, requested_repairs, attempt)
+            source = Path(str(job.get("source_store_path") or job.get("source_path") or ""))
+            if not source.is_file():
+                raise ValueError("agentic_repair_source_missing")
+            selected = job.get("selected_music") or {}
+            music_path = Path(str(selected.get("path") or "")) if selected.get("path") else None
+            if music_path and not music_path.is_file() and selected.get("track_id") not in ("", "upload"):
+                music_path = _track_path(_library_track(selected["track_id"]))
+            candidate = repair_root / f"attempt-{attempt:02d}-after.mp4"
+            render_plan(source, music_path, updated_plan, updated_options, candidate,
+                        captions_ass=_job_file(job, "captions.ass"))
+            gate = quality_gate(updated_plan, candidate, _job_file(job, "captions-timeline.json"),
+                                _job_file(job, "captions.ass"), updated_options)
+            if gate.get("technical_status") != "PASS":
+                candidate.unlink(missing_ok=True)
+                raise ValueError("agentic_repair_quality_gate_failed")
+            digest = agentic_editor.file_sha256(candidate)
+            if digest in existing_hashes:
+                candidate.unlink(missing_ok=True)
+                raise ValueError("agentic_repair_no_content_change")
+            repair_report.update({"output_sha256": digest, "quality_gate": gate,
+                                  "source_sha256": job.get("source_sha256")})
+            _json_write(repair_root / f"attempt-{attempt:02d}.json", repair_report)
+            repair_context.update({"candidate": candidate, "plan": updated_plan,
+                                   "options": updated_options, "gate": gate,
+                                   "repair_report": repair_report})
+            return candidate
+        except Exception:
+            # Keep the original output and evidence; a failed native repair is
+            # a BLOCKED result, never permission to fall back to a new plan.
+            raise
+
+    duration = float((_json_read(_job_file(job, "quality-gate.json"), {}) or {}).get("actual_duration") or
+                     plan.get("total_duration") or 0)
+    try:
+        result = agentic_editor.review_and_repair(
+            current, duration, review_output=review_output,
+            repair_intervals=repair_intervals,
+            max_repairs=max(0, min(agentic_editor.MAX_REPAIRS - attempts_used,
+                                   int(body.get("max_repairs", agentic_editor.MAX_REPAIRS - attempts_used)))) )
+    except (TypeError, ValueError) as exc:
+        return {"status": "BLOCKED", "reason": str(exc), "output": current.name}
+    candidate = repair_context.get("candidate")
+    if candidate is not None and candidate.is_file():
+        attempts_used += 1
+        current = candidate
+        existing_hashes.add(agentic_editor.file_sha256(candidate))
+        shutil.copy2(candidate, _job_file(job, "result.draft.mp4"))
+        if repair_context.get("plan"):
+            plan = repair_context["plan"]
+            _json_write(_job_file(job, "edit-plan.json"), plan)
+        state.update({"version": "agentic-editor-repair-state-1", "attempts": attempts_used,
+                      "output_sha256": sorted(existing_hashes), "current_output": str(candidate),
+                      "last_review": result.get("review"), "last_repair": repair_context.get("repair_report")})
+        _json_write(_job_file(job, "agentic-repair-state.json"), state)
+        _json_write(_job_file(job, "agentic-output-review-request.json"), {
+            "version": agentic_editor.VERSION, "output_sha256": agentic_editor.file_sha256(candidate),
+            "duration": duration, "video": "result.draft.mp4", "answer_file": _agentic_review_path(job, candidate).name,
+            "technical_status": "PASS", "dimensions": list(agentic_editor.REVIEW_DIMENSIONS),
+            "repair_attempt": attempts_used, "publication_status": "NOT_RUN"})
+    _json_write(_job_file(job, "agentic-output-review.json"), result)
+    if result.get("status") == "REVIEW_ACCEPTED" and result.get("listening_status") == "PASS":
+        final_output = Path(str(result.get("output") or current))
+        archive = _job_file(job, "agentic-repairs")
+        archive.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(final_output, archive / "accepted-review-output.mp4")
+        cinematic_recovery.publish_render(final_output, _job_file(job, "result.mp4"))
+        _job_file(job, "error.json").unlink(missing_ok=True)
+        _update(job, status="done", stage="Ready", progress=1.0, error="", repeat=False,
+                finished_at=_now(), agentic_review_status="REVIEW_ACCEPTED")
+        return {**result, "status": "REVIEW_ACCEPTED", "published": True,
+                "output": str(_job_file(job, "result.mp4"))}
+    message = "Offline output review remains incomplete; playable draft retained."
+    _json_write(_job_file(job, "error.json"), {"kind": "agentic_output_review_required",
+                                                "error": message, "review": result})
+    _update(job, status="error", stage="Agentic output review required", progress=0.95,
+            error=message, repeat=False, finished_at=_now(), agentic_review_status=result.get("status"))
+    return {**result, "published": False, "output": str(current), "repair_attempts": attempts_used}
+
+
 def _preserve_recovery_snapshot(job: dict) -> str:
     return cinematic_recovery.preserve_snapshot(job, _json_write, _now)
 
@@ -15791,6 +16131,42 @@ def resume_batch(uid: str, jid: str) -> dict:
         raise ValueError("This cinematic edit is still running.")
     if not Path(str(job.get("source_path") or "")).is_file():
         raise ValueError("The saved source video is no longer available; upload it again to recover the batch.")
+    from . import agentic_editor
+    offline_agentic = (agentic_editor.enabled() and
+                       str(options.get("story_arc_mode") or "").lower() == "story_first")
+    if offline_agentic:
+        # Offline Agentic Editor batches deliberately have no ledger and no
+        # provider permission.  Requeue the saved source-analysis checkpoints
+        # so each child rebinds the shared answer file without Discovery/ASR.
+        recovery_snapshot = _preserve_recovery_snapshot(job)
+        batch_id = str(options.get("batch_id") or "")
+        source_sha = str(job.get("source_sha256") or "")
+        for sibling in _all_jobs():
+            sibling_options = sibling.get("effective_options") or sibling.get("options") or {}
+            if (sibling.get("user") != job.get("user") or sibling.get("source_sha256") != source_sha or
+                    str(sibling_options.get("batch_id") or "") != batch_id):
+                continue
+            sibling.update(recovery_local_only=False, batch_recovery=True,
+                           resume_from_ai_stage=True, reuse_cached_scene_analysis=True,
+                           reuse_cached_event_analysis=True, reuse_cached_dialogue=True,
+                           reuse_cached_director_notes=False, director_retry_only=False)
+            _save_job(sibling)
+        _enqueue_saved_edit(
+            job, "Waiting to resume offline Story First response", repeat=False,
+            rebuild_plan=False, resume_from_ai_stage=True,
+            reuse_cached_scene_analysis=True, reuse_cached_event_analysis=True,
+            reuse_cached_dialogue=True, reuse_cached_director_notes=False,
+            director_retry_only=False, recovery_snapshot=recovery_snapshot,
+            recovery_local_only=False, batch_recovery=True)
+        _json_write(_job_file(job, "recovery-plan.json"), {
+            "version": "cinematic-agentic-editor-batch-recovery-1", "status": "QUEUED",
+            "batch_id": options.get("batch_id"), "batch_index": options.get("batch_index"),
+            "source_sha256": source_sha, "new_paid_calls_allowed": False,
+            "source_reanalysis": "REUSE_CACHED_ANALYSIS",
+            "response_policy": "replay_offline_agentic_answer_or_block",
+            "offline_agentic": True, "recovery_local_only": False,
+        })
+        return public_job(job)
     if str(options.get("ai_mode") or "disabled").lower() != "enabled":
         raise ValueError("Batch recovery requires the existing enabled AI mode.")
     if options.get("director_budget_permission") is not True:
@@ -17928,6 +18304,10 @@ def _story_arc_frame_refs(job_dir: Path, events: list[dict]) -> list[dict]:
 
 def _story_first_transport_capability() -> dict:
     """Describe the active adapter for the small Story First object contract."""
+    from . import agentic_editor
+    if agentic_editor.enabled():
+        return {"status": "PASS", "provider": "offline-agent", "adapter": "file",
+                "response_format": {"type": "json_object"}}
     from . import ai as ai_layer
     provider_name = str(ai_layer.provider() or "").strip().lower()
     provider_spec = ai_layer.PROVIDERS.get(provider_name) or ()
@@ -17975,6 +18355,58 @@ def _story_first_discovery_payload(graph_payload: dict, options: dict) -> dict:
             "candidate_event_ids": packet_event_ids}
 
 
+def _agentic_story_first_exchange(job, options, graph_payload, request, *, is_whole_arc):
+    """Exchange an exact Story First contract with an explicitly opted-in offline agent."""
+    from . import agentic_editor
+    contract = request["contract"]
+    request_digest = hashlib.sha256(json.dumps(
+        contract, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+    prefix = f"agentic-editor-{request_digest[:24]}"
+    packet_path = _job_file(job, prefix + "-request.json")
+    answer_path = _job_file(job, prefix + "-answer.json")
+    _json_write(packet_path, {"version": agentic_editor.VERSION,
+                              "request_digest": request_digest, "contract": contract,
+                              "prompt": request["prompt"] +
+                              "\nChoose the shortest naturally complete story; never pad to the maximum.",
+                              "schema": request["schema"], "answer_file": answer_path.name})
+    response = _json_read(answer_path, {})
+    common = {"model": "offline-agent", "calls": 0, "tokens": 0, "spent": 0,
+              "new_paid_ai_calls": 0, "new_paid_ai_calls_usd": 0.0,
+              "story_first_transport": request["transport"], "story_first_contract": contract,
+              "agentic_editor": {"version": agentic_editor.VERSION, "request": packet_path.name,
+                                 "answer": answer_path.name, "request_digest": request_digest}}
+    if not isinstance(response, dict) or response.get("request_digest") != request_digest:
+        return {**common, "status": "BLOCKED", "failure_kind": "AGENTIC_EDITOR_RESPONSE_REQUIRED",
+                "director_response_status": "AGENTIC_EDITOR_RESPONSE_REQUIRED",
+                "error": "Offline agent response missing or stale. No provider request was made."}
+    answer = response.get("answer")
+    excluded = options.get("batch_excluded_source_intervals") or []
+    if is_whole_arc:
+        validation = story_arc_integration.story_arc_whole_selection.validate(
+            graph_payload.get("graph"), contract, answer, excluded_intervals=excluded)
+    else:
+        validation = story_arc_integration.validate_story_first_response(contract, answer)
+    if validation.get("status") != "PASS":
+        return {**common, "status": "BLOCKED", "failure_kind": "STORY_LINK_RESPONSE_VALIDATION" if not is_whole_arc else "WHOLE_ARC_RESPONSE_VALIDATION",
+                "director_response_status": "AGENTIC_EDITOR_INVALID_RESPONSE",
+                "answer": answer, "response_summary": validation,
+                "error": "Offline agent answer failed source-bound validation."}
+    story_arc = validation if is_whole_arc else story_arc_integration.plan_from_discovery(
+        graph_payload, contract, validation["responses"], excluded_intervals=excluded)
+    if not is_whole_arc:
+        story_arc = story_arc_integration.filter_targeted_expansion_candidates(contract, story_arc)
+    if story_arc.get("status") != "PASS" or not story_arc.get("selected"):
+        return {**common, "status": "BLOCKED", "failure_kind": "STORY_ARC_CANDIDATE_UNAVAILABLE",
+                "director_response_status": "AGENTIC_EDITOR_NO_VALID_ARC", "answer": answer,
+                "response_summary": validation, "story_arc": story_arc,
+                "error": "Offline review did not produce an admissible source-bound arc."}
+    return {**common, "status": "available", "answer": answer, "response": answer,
+            "validation": validation, "story_arc": story_arc, "audit": {},
+            "provider_usage": {}, "budget_preflight": {},
+            "discovery_generation_status": "COMPLETE",
+            "candidate_event_ids": request.get("candidate_event_ids") or []}
+
+
 def _story_first_discovery_request(job: dict, options: dict, graph_payload: dict,
                                    request: dict, cancel=None) -> dict:
     """Run only the dedicated Story First Discovery call after all gates pass."""
@@ -18004,6 +18436,11 @@ def _story_first_discovery_request(job: dict, options: dict, graph_payload: dict
                     "new_paid_ai_calls_usd": 0.0, "failure_kind": "WHOLE_ARC_CONTRACT_INVALID",
                     "director_response_status": "STORY_FIRST_PRECONDITION_FAILED",
                     "response_summary": scope, "error": "Whole-arc request scope is invalid."}
+    from . import agentic_editor
+    if agentic_editor.enabled():
+        if cancel and cancel():
+            raise Cancelled()
+        return _agentic_story_first_exchange(job, options, graph_payload, request, is_whole_arc=is_whole_arc)
     if is_expansion and (job.get("recovery_local_only") or
             options.get("story_arc_expansion_allowed") is not True or
             options.get("director_budget_permission") is not True or
@@ -18211,7 +18648,8 @@ def _story_first_targeted_expansion(job, options, graph_payload, initial_request
                 {"contract": contract, "prompt": request["prompt"],
                  "schema": request["schema"], "transport": request["transport"],
                  "semantic_status": "UNCONFIRMED"})
-    if (job.get("recovery_local_only") or options.get("story_arc_expansion_allowed") is not True or
+    from . import agentic_editor
+    if not agentic_editor.enabled() and (job.get("recovery_local_only") or options.get("story_arc_expansion_allowed") is not True or
             options.get("director_budget_permission") is not True or not options.get("ai_budget_usd")):
         return initial_request, {**initial_result, "targeted_expansion_status": "READY_NOT_AUTHORIZED"}
     result = _story_first_discovery_request(job, options, graph_payload, request, cancel=cancel)
@@ -19094,6 +19532,13 @@ def _ai_scene_notes(job: dict, events: list[dict], options: dict, music_analysis
                                                                    float(options.get("duration") or 30), options)
             local_story_ids = list(dict.fromkeys(str(row.get("id")) for row in local_arc
                                                  if row.get("id")))
+        if story_first_mode:
+            from . import agentic_editor
+            if agentic_editor.enabled():
+                return {**story_first_result, "status": "BLOCKED",
+                        "failure_kind": "AGENTIC_EDITOR_DIRECT_ADMISSION_FAILED",
+                        "director_response_status": "AGENTIC_EDITOR_DIRECT_ADMISSION_FAILED",
+                        "error": "Offline story did not pass direct native planner admission; no Director request was made."}
         director_limit = 8 if (_is_character_edit(options) or _is_active_speaker_vertical_story(options)) else 4
         candidate_priority = (retrieved_events + ranked_recommendations
                               if _is_character_edit(options) and retrieved_events
@@ -20393,16 +20838,18 @@ def quality_gate(plan: dict, output: Path, captions_timeline: Path | None = None
             "music_acceptance": "BLOCKED_NO_CONFIRMED_MUSIC" if not plan.get("track_id") else "LICENSE_AND_MIX_MEASURED_HUMAN_LISTENING_REQUIRED"}
 
 
-def _retain_playable_draft(job: dict, candidate: Path, gate: dict) -> dict | None:
+def _retain_playable_draft(job: dict, candidate: Path, gate: dict, *, editorial_pending=False) -> dict | None:
     """Preserve only independently decoded candidates, never as result.mp4."""
     checks = gate.get("checks") or {}
     required = ("mp4_bytes", "vertical_geometry", "audio_presence", "full_decode")
-    if (gate.get("technical_status") != "FAIL" or not all(checks.get(key) is True for key in required)
+    expected_status = "PASS" if editorial_pending else "FAIL"
+    if (gate.get("technical_status") != expected_status or not all(checks.get(key) is True for key in required)
             or not candidate.is_file() or candidate.stat().st_size <= 0):
         return None
     destination = _job_file(job, "result.draft.mp4")
     report = {"version": "cinematic-draft-1", "status": "PLAYABLE_DRAFT",
               "publication_ready": False, "technical_status": gate.get("technical_status"),
+              "editorial_pending": editorial_pending,
               "technical_errors": gate.get("technical_errors") or gate.get("errors") or [],
               "actual_duration": gate.get("actual_duration"), "file": destination.name,
               "bytes": candidate.stat().st_size, "created_at": _now()}
@@ -21285,6 +21732,27 @@ def _run_job(job: dict):
                 ai_notes = _ai_scene_notes(job, events, options, music_analysis=music_analysis, music=music,
                                            dialogue=dialogue, cancel=cancelled)
             local_plan_selected = False
+            from . import agentic_editor
+            if (agentic_editor.enabled() and
+                    str(options.get("story_arc_mode") or "").lower() == "story_first" and
+                    str((ai_notes or {}).get("status") or "").lower() != "available"):
+                # The offline handoff is an explicit source-bound admission
+                # gate.  Do not let ai_mode=disabled fall through to a local
+                # Scene First/fallback plan while the answer is missing or
+                # invalid; resume must consume the exact saved packet.
+                error_text = str((ai_notes or {}).get("error") or
+                                 "Offline Agentic Editor response is required.")[:500]
+                _json_write(_job_file(job, "ai-scene-selection.json"), ai_notes or {})
+                _json_write(_job_file(job, "error.json"), {
+                    "kind": "agentic_editor_blocked", "error": error_text,
+                    "failure_kind": (ai_notes or {}).get("failure_kind") or "AGENTIC_EDITOR_RESPONSE_REQUIRED",
+                    "new_paid_ai_calls": 0, "new_paid_ai_calls_usd": 0.0,
+                    "agentic_editor": (ai_notes or {}).get("agentic_editor") or {},
+                })
+                _update(job, status="error", stage="Offline Agentic Editor response required",
+                        resource_status="AGENTIC_EDITOR_RESPONSE_REQUIRED", progress=None,
+                        error=error_text, repeat=False, finished_at=_now())
+                return
             direct_story_plan = (isinstance(ai_notes, dict) and
                                  str(ai_notes.get("director_response_status") or "").upper() ==
                                  "DIRECTOR_SKIPPED_SOURCE_BOUND_STORY_ARC" and
@@ -21496,6 +21964,38 @@ def _run_job(job: dict):
             render_candidate = None
             _storage_cleanup(job, "error")
             return
+        from . import agentic_editor
+        if (agentic_editor.enabled() and
+                str(options.get("story_arc_mode") or "").lower() == "story_first"):
+            # A native technical PASS does not make an offline-agent edit
+            # publication-ready. Preserve the decoded candidate for review.
+            output_digest = agentic_editor.file_sha256(render_candidate)
+            duration = float(gate.get("actual_duration") or plan.get("total_duration") or 0)
+            review_name = f"agentic-output-{output_digest[:24]}-review.json"
+            review = _json_read(_job_file(job, review_name), {})
+            report = agentic_editor.validate_output_review(render_candidate, duration, review)
+            _json_write(_job_file(job, "agentic-output-review.json"), report)
+            if report.get("status") != "REVIEW_ACCEPTED" or report.get("listening_status") != "PASS":
+                draft = _retain_playable_draft(job, render_candidate, gate, editorial_pending=True)
+                if not draft:
+                    raise RuntimeError("agentic_review_draft_not_preserved")
+                render_candidate = None
+                _json_write(_job_file(job, "agentic-output-review-request.json"), {
+                    "version": agentic_editor.VERSION, "output_sha256": output_digest,
+                    "duration": duration, "video": draft["file"], "answer_file": review_name,
+                    "technical_status": gate["technical_status"],
+                    "dimensions": list(agentic_editor.REVIEW_DIMENSIONS),
+                    "caption_semantic_review": "caption-semantic-review.json",
+                    "publication_status": "NOT_RUN",
+                })
+                message = "Offline output review required; decoded draft preserved."
+                _json_write(_job_file(job, "error.json"), {"kind": "agentic_output_review_required",
+                            "error": message, "draft": draft, "review": report})
+                _update(job, status="error", stage="Agentic output review required",
+                        progress=0.95, error=message, repeat=False, finished_at=_now())
+                render_terminal("failed", "Agentic output review", message)
+                # Retain exact draft and review request; no full-film restart here.
+                return
         previous_render = cinematic_recovery.publish_render(render_candidate, _job_file(job, "result.mp4"))
         if previous_render is not None:
             job["previous_render_path"] = previous_render.relative_to(Path(job["dir"])).as_posix()

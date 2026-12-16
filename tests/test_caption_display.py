@@ -60,6 +60,30 @@ class CaptionDisplayTests(unittest.TestCase):
         self.assertEqual((result[0]["s"], result[0]["e"]), (1.5, 2.0))
         self.assertIn("display_correction", result[0])
 
+    def test_v2_speech_review_windows_cover_fluent_unverified_text(self):
+        words = [
+            {"w": "Это", "s": .1, "e": .4, "word_id": "w1", "source_segment": "a",
+             "source_s": 10.1, "source_e": 10.4},
+            {"w": "присыпка", "s": .4, "e": .9, "word_id": "w2", "source_segment": "a",
+             "confidence": .2},
+            {"w": "с", "s": .9, "e": 1.1, "word_id": "w3", "source_segment": "a"},
+            {"w": "дизайнерскими.", "s": 1.1, "e": 2.0, "word_id": "w4", "source_segment": "a"},
+            {"w": "Привет!", "s": 2.1, "e": 2.5, "word_id": "w5", "source_segment": "b"},
+        ]
+        before = [dict(row) for row in words]
+        result = captions.review_suspect_words(words, language="ru")
+        self.assertEqual(result["status"], "NO_MECHANICAL_FLAGS")
+        self.assertEqual(result["semantic_acceptance"], "NOT_RUN")
+        self.assertEqual(result["listening_acceptance"], "NOT_RUN")
+        windows = result["audio_review_windows"]
+        self.assertEqual([word for window in windows for word in window["word_ids"]],
+                         ["w1", "w2", "w3", "w4", "w5"])
+        self.assertEqual(windows[0]["priority"], "HIGH")
+        self.assertIn("low_reported_confidence", windows[0]["reasons"])
+        self.assertEqual(windows[0]["source_words"][0]["source_s"], 10.1)
+        self.assertEqual(windows[1]["status"], "NOT_RUN")
+        self.assertEqual(words, before)
+
     def test_story_options_preserve_display_correction_manifest(self):
         marker = [{"word_id": "w1", "source_text": "Мы", "action": "remove"}]
         options = cinematic.normalize_options({

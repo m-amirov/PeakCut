@@ -425,3 +425,27 @@ def audit_applied_path(observations, render_points, fallback, width, height):
             'clipped_samples':sum(r['visible_fraction']<.999 for r in samples),
             'min_visible_fraction':min((r['visible_fraction'] for r in samples),default=None),
             'max_normalized_pan_per_second':round(max(velocities,default=0.),5),'samples':samples}
+
+def composition_safety(observations, render_points, fallback, width, height):
+    """Repair a measured clipped base crop only if one safe static crop exists.
+
+    Do not substitute an unrelated face, invent samples, or claim identity.
+    Fullscreen Story policy remains intact; infeasible geometry needs review.
+    """
+    from . import cinematic_contract
+    audit = audit_applied_path(observations, render_points, fallback, width, height)
+    if audit["status"] == "SAMPLED_FACE_CONTAINED":
+        return {"action": "KEEP", "before": audit, "after": audit}
+    if audit["status"] != "SAMPLED_FACE_CLIPPED":
+        return {"action": "UNRESOLVED", "reason": "missing_or_invalid_observations",
+                "before": audit}
+    measured = points(observations)
+    safe = cinematic_contract.safe_face_center([row["box"] for row in measured], width, height)
+    if safe is not None and cinematic_contract.static_crop_safe(
+            measured, safe[0], safe[1], width, height):
+        after = audit_applied_path(measured, [], safe, width, height)
+        if after["status"] == "SAMPLED_FACE_CONTAINED":
+            return {"action": "STATIC_CORRECTION", "center": list(safe),
+                    "before": audit, "after": after}
+    return {"action": "UNRESOLVED", "reason": "no_proven_fullscreen_static_crop",
+            "before": audit}

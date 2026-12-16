@@ -802,6 +802,95 @@ def speech_audit(args):
     return result
 
 
+def independent_speech(args):
+    """Verify selected existing speech-audit WAVs with an optional local model."""
+    from studio import independent_asr as verifier, speech_quality as quality
+    import wave
+    root,m=load_workspace(args)
+    words=words_for(root,m)
+    audit_dir=root/"speech-audits"/args.audit
+    contract.require(contract.ID.fullmatch(args.audit) and root in audit_dir.resolve().parents,
+                     "independent_audit_id")
+    audit_path=audit_dir/"speech-audit.json"
+    audit=read(audit_path)
+    audit_sha=sha(audit_path)
+    contract.require(audit.get("version")==quality.VERSION and
+                     audit["source_sha256"]==m["source_sha256"] and
+                     audit["speech_digest"]==contract.digest(words) and
+                     audit["audio_ordinal"]==m["audio_ordinal"],"independent_audit_binding")
+    rows=audit["windows"]
+    indices=args.windows if args.windows is not None else [
+        i for i,r in enumerate(rows) if r["status"]!="AGREEMENT_NOT_VERIFIED"]
+    contract.require(bool(indices) and len(indices)==len(set(indices)) and
+                     len(indices)<=verifier.MAX_WINDOWS and all(0<=i<len(rows) for i in indices),
+                     "independent_window_selection")
+    selected=[];seconds=0.
+    for i in indices:
+        row=rows[i]; w=row["window"]; a,b=w["start"],w["end"]
+        contract.require(0<=a<b<=m["duration"] and b-a<=12.001,"independent_core_interval")
+        contract.require(row["canonical_words"]==quality.select_core(words,a,b),
+                         "independent_canonical_binding")
+        # Use the original downmix as primary independent view; filtered
+        # channel hypotheses from Parakeet remain available for comparison.
+        p=row["passes"][0]; l,r=p["context_start"],p["context_end"]
+        wav=audit_dir/p["audio"]
+        contract.require(wav.resolve().parent==audit_dir.resolve() and
+                         p["mode"]=="downmix_context" and 0<=l<=a<b<=r<=m["duration"] and
+                         r-l<=18 and sha(wav)==p["audio_sha256"],"independent_audio_binding")
+        with wave.open(str(wav),"rb") as stream:
+            duration=stream.getnframes()/stream.getframerate()
+            contract.require(stream.getnchannels()==1 and stream.getframerate()==16000 and
+                             stream.getsampwidth()==2 and abs(duration-(r-l))<=.1,
+                             "independent_audio_format")
+        seconds+=duration
+        selected.append((i,row,wav,l,r))
+    contract.require(seconds<=verifier.MAX_SECONDS,"independent_decode_budget")
+    refs={}
+    if args.reference:
+        reference=read(args.reference)
+        contract.require(reference["audit_sha256"]==audit_sha,"independent_reference_binding")
+        for item in reference["windows"]:
+            i=item["index"]
+            contract.require(type(i) is int and i in indices and i not in refs and
+                             item.get("human_listened") is True and isinstance(item.get("text"),str) and
+                             bool(item.get("evidence")),"independent_reference_unverified")
+            refs[i]=item["text"]
+    dest=root/"independent-speech"/args.name
+    contract.require(contract.ID.fullmatch(args.name) and root in dest.resolve().parents and
+                     not dest.exists(),"independent_output_id")
+    language={"rus":"ru","eng":"en"}.get(m["language"],m["language"])
+    model,metadata=verifier.load_model(args.model_dir,args.device)
+    dest.mkdir(parents=True,exist_ok=False)
+    results=[];metrics={k:[] for k in ("canonical","pass_1","pass_2","whisper")}
+    for i,row,wav,l,r in selected:
+        a,b=row["window"]["start"],row["window"]["end"]
+        alternative=quality.select_core(verifier.recognize(model,wav,language,l,r),a,b)
+        hypotheses={"canonical":row["canonical_words"],"pass_1":row["pass_1_words"],
+                    "pass_2":row["pass_2_words"],"whisper":alternative}
+        result={"index":i,"start":a,"end":b,"audio_sha256":sha(wav),"hypotheses":hypotheses,
+                "differences":quality.differences(hypotheses["canonical"],alternative),
+                "status":"REVIEW_REQUIRED","automatic_rewrites":0}
+        if i in refs:
+            result["reference_scores"]={k:verifier.score(refs[i]," ".join(w["w"] for w in v))
+                                         for k,v in hypotheses.items()}
+            for k,v in result["reference_scores"].items():
+                metrics[k].append(v)
+        write(dest/f"window-{i:02d}.json",result)
+        results.append(result)
+    contract.require(sha(audit_path)==audit_sha and sha(m["source"])==m["source_sha256"] and
+                     contract.digest(words_for(root,m))==audit["speech_digest"],
+                     "independent_source_or_audit_changed")
+    report={"version":verifier.VERSION,"status":"REVIEW_REQUIRED","audit_sha256":audit_sha,
+            "source_sha256":m["source_sha256"],"speech_digest":audit["speech_digest"],
+            "edl_digest":audit["edl_digest"],"clip_id":audit["clip_id"],"model":metadata,
+            "decoded_seconds":round(seconds,3),"windows":results,
+            "reference_window_count":len(refs),"reference_status":"USER_ATTESTED" if refs else "NOT_RUN",
+            "metrics":{k:verifier.aggregate(v) for k,v in metrics.items()} if refs else None,
+            "listening_status":"NOT_RUN","semantic_acceptance":"NOT_RUN","automatic_rewrites":0}
+    write(dest/"report.json",report)
+    return report
+
+
 def check_other_renders(root,edl,target_id):
     # Prevent a new revision from overlapping the actual latest accepted or
     # blocked draft of another clip through an inconsistent revised batch EDL.
@@ -957,6 +1046,10 @@ def main(argv=None):
     q.add_argument("--end",type=float,required=True)
     q=command("speech-audit",speech_audit);q.add_argument("--edl",required=True)
     q.add_argument("--clip",required=True);q.add_argument("--name",required=True)
+    q=command("independent-speech",independent_speech)
+    q.add_argument("--audit",required=True);q.add_argument("--name",required=True)
+    q.add_argument("--model-dir",required=True);q.add_argument("--device",choices=("cpu","cuda"),default="cpu")
+    q.add_argument("--windows",nargs="+",type=int);q.add_argument("--reference")
     q=command("caption-plan",plan_captions);q.add_argument("--edl",required=True);q.add_argument("--clip",required=True)
     q=command("framing-preview",framing_preview);q.add_argument("--edl",required=True);q.add_argument("--clip",required=True)
     q=command("caption-proof",caption_proof);q.add_argument("--clip",required=True)

@@ -116,3 +116,11 @@ The production default on this branch is now light_slow (3%, 10 Hz); the prior l
     python -m tools.codex_production speech-audit --workspace $w --edl "$w\edl.json" --clip clip-01 --name speech-c01
 
 The audit covers retained source runs only, using short core windows, real source context (1.0 and 2.5s), original audio ordinal, and two local hypotheses. The second pass uses center-channel speech-band audio for known layouts with FC or filtered downmix otherwise. It saves WAV hashes, word-level differences, canonical IDs, source and EDL digests, and model metadata. Maximum 32 windows / 300 decoded seconds per clip; no automatic corrections or independent-model confidence claims. The same model can repeat the same error. Listening and semantic approval remain separate. Evaluate WER/CER on human-transcribed excerpts before claiming a recognition improvement. No downloads or full-film reanalysis.
+
+## Optional independent speech verifier
+
+No dependencies or weights are installed by this feature. Provision a local CTranslate2 multilingual Whisper model and compatible faster-whisper/CTranslate2 packages only with explicit approval. CPU int8 is the initial compatibility path; CUDA int8_float16 is opt-in and must pass actual driver/DLL and memory checks. No implicit CPU fallback, model ID download or cloud call.
+
+    python -m tools.codex_production independent-speech --workspace $w --audit speech-c05-v1 --name independent-c05 --model-dir <local-ct2-model-directory> --device cpu
+
+Reuses the original downmix WAVs from existing speech-audit artifacts, verifies hashes and source/index bindings, and defaults to disputed windows (maximum 12 / 240 seconds). Specify --windows with zero-based indices for a fixed benchmark. Reports Whisper words with source timestamps and differences, never applies corrections. Optional --reference JSON: {"audit_sha256":"...", "windows":[{"index":0,"human_listened":true,"text":"human transcript of exact core only","evidence":"reviewer and interval"}]}. Aggregate WER/CER use identical reference windows and summed errors/denominators; references are user attestations, not verified by software. No acceptance or improvement claim without real reference evidence. Do not feed existing ASR as a prompt to the independent recognizer.

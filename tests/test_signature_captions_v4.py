@@ -50,6 +50,32 @@ class SignatureV4Tests(unittest.TestCase):
         self.assertGreater(renderer.ink_mask(.8).getbbox()[2], 0)
         self.assertGreater(renderer.glyph_cache_size, 0)
 
+    def test_v44_single_face_is_not_ignored_and_position_stays_in_safe_area(self):
+        prior = {"x": 540, "y": 1094}
+        face = {"x": .34, "y": .43, "w": .32, "h": .24}
+        result = sig.placement_evidence([[face]], prior, 420, 200)
+        self.assertEqual(result["status"], "SAMPLED_CLEAR")
+        self.assertEqual(result["max_overlap_px2"], 0)
+        self.assertEqual(result["face_count"], 1)
+        self.assertNotEqual(result["position"], prior)
+        self.assertGreaterEqual(result["position"]["x"] - 210, 44)
+        self.assertLessEqual(result["position"]["x"] + 210, 1036)
+        self.assertGreaterEqual(result["position"]["y"] - 100, 240)
+        self.assertLessEqual(result["position"]["y"] + 100, 1680)
+        self.assertEqual(result, sig.placement_evidence([[face]], prior, 420, 200))
+
+    def test_v44_no_face_evidence_or_no_safe_anchor_is_not_pass(self):
+        missing = sig.placement_evidence([], {"x": 540, "y": 1094}, 420, 200)
+        self.assertEqual(missing["status"], "NOT_MEASURED")
+        self.assertIsNone(missing["max_overlap_px2"])
+        blocked = sig.placement_evidence([[{"x": 0, "y": 0, "w": 1, "h": 1}]],
+                                         block_width=420, block_height=200)
+        self.assertEqual(blocked["status"], "OVERLAP_UNRESOLVED")
+        self.assertGreater(blocked["max_overlap_px2"], 0)
+        self.assertEqual(sig.placement_evidence([], block_width=1200)["status"],
+                         "BLOCK_TOO_LARGE")
+        self.assertEqual(sig.LAYOUT_VERSION, "reference-typography-v44")
+
     def test_texture_is_deterministic_moves_and_stays_inside_glyph_alpha(self):
         rows = [{"w": "ПОТЁРТОСТЬ", "s": .10, "e": .80}]
         a = sig.SignatureV4Renderer(rows, 1.5, seed=19).frame_image(.35)

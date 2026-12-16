@@ -598,7 +598,9 @@ def caption_plan(clip,words,rep,m):
                          240<=p["y"]-h/2 and p["y"]+h/2<=1680,"caption_block_outside_safe_area")
     return {"words":display,"source_words":mapped,"render_policy":sig.VERSION,
             "layout_version":getattr(sig,"LAYOUT_VERSION",sig.VERSION),
-            "texture_seed":sig.TEXTURE_SEED,"caption_placement":{"groups":placement},
+            "texture_seed":sig.TEXTURE_SEED,"texture_profile":sig.DEFAULT_TEXTURE_PROFILE,
+            "texture_coverage":sig.TEXTURE_COVERAGE,"texture_update_rate":sig.TEXTURE_UPDATE_RATE,
+            "caption_placement":{"groups":placement},
             "language":m["language"],"semantic_acceptance":"NOT_RUN"}
 
 
@@ -680,7 +682,7 @@ def caption_proof(args):
             "layout_version":getattr(sig,"LAYOUT_VERSION",sig.VERSION),
             "positions":{str(k):v for k,v in sorted(positions.items())},
             "texture_profile":renderer.texture_profile,"texture_coverage":renderer.texture_coverage,
-            "texture_fps":sig.TEXTURE_UPDATE_RATE,
+            "texture_fps":renderer.texture_fps,
             "sample_count":len(pages),"pages":pages,"directory":str(dest),
             "visual_status":"NOT_RUN","caption_semantic_status":"NOT_RUN",
             "listening_status":"NOT_RUN","production_rendered":False}
@@ -888,7 +890,7 @@ def main(argv=None):
     q=command("caption-proof",caption_proof);q.add_argument("--clip",required=True)
     q.add_argument("--revision",type=int,default=2);q.add_argument("--name",required=True)
     q.add_argument("--times",nargs="+",type=float,required=True);q.add_argument("--positions")
-    q.add_argument("--texture-profile",choices=("control","moderate","light"),default="control")
+    q.add_argument("--texture-profile",choices=("control","moderate","light","light_slow"),default="light_slow")
     q=command("catalog",catalog);q.add_argument("--start",type=float,required=True);q.add_argument("--end",type=float,required=True)
     q=command("inspect",inspect_media);q.add_argument("--name",required=True);q.add_argument("--start",type=float,required=True)
     q.add_argument("--end",type=float,required=True);q.add_argument("--frames",type=int,default=12)

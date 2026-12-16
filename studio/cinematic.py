@@ -9196,6 +9196,7 @@ def _caption_render_metadata(plan: dict, options: dict) -> dict:
                              "font_license_file": renderer.FONT_LICENSE_FILE})
         if renderer is signature_captions_v4:
             metadata.update({"render_engine": "rgba_stream", "texture_seed": signature_captions_v4.TEXTURE_SEED,
+                             "texture_profile": signature_captions_v4.DEFAULT_TEXTURE_PROFILE,
                              "texture_intensity": signature_captions_v4.TEXTURE_INTENSITY,
                              "texture_style": signature_captions_v4.TEXTURE_STYLE,
                              "texture_coverage": signature_captions_v4.TEXTURE_COVERAGE,
@@ -11964,7 +11965,7 @@ def _compare_caption_frames(with_captions: Path, without_captions: Path | None,
                          and isinstance(row.get("position"), dict)}
             renderer = signature_captions_v4.SignatureV4Renderer(
                 words, native_duration, seed=int(data.get("texture_seed") or signature_captions_v4.TEXTURE_SEED),
-                texture_profile=data.get("texture_profile", "control"),
+                texture_profile=data.get("texture_profile", signature_captions_v4.DEFAULT_TEXTURE_PROFILE),
                 positions=positions)
             return caption_pixel_integrity.compare(without_captions, with_captions, captions_timeline,
                                                    renderer, native_frame_count, native_fps)
@@ -13332,7 +13333,7 @@ def _render_signature_v4_layer(base: Path, output: Path, plan: dict, timeline: P
                  and isinstance(row.get("position"), dict)}
     renderer = signature_captions_v4.SignatureV4Renderer(
         words, duration, seed=int(data.get("texture_seed") or signature_captions_v4.TEXTURE_SEED),
-                texture_profile=data.get("texture_profile", "control"),
+                texture_profile=data.get("texture_profile", signature_captions_v4.DEFAULT_TEXTURE_PROFILE),
         positions=positions)
     frame_count = int((plan.get("semantic_timeline") or {}).get("total_frames") or
                       round(duration * FPS))
@@ -13519,7 +13520,7 @@ def _render_signature_v4_layer(base: Path, output: Path, plan: dict, timeline: P
         "texture_style": signature_captions_v4.TEXTURE_STYLE,
         "texture_profile": renderer.texture_profile,
         "texture_coverage": renderer.texture_coverage,
-        "texture_update_rate": signature_captions_v4.TEXTURE_UPDATE_RATE,
+        "texture_update_rate": renderer.texture_fps,
         "word_entrance_ms": signature_captions_v4.ENTRANCE_MS,
         "frames_rendered": frame_count, "frame_accounting": "exact_output_frame_count",
         "duration": round(duration, 6), "glyph_cache_size": renderer.glyph_cache_size,
@@ -13546,6 +13547,7 @@ def signature_preview_spec() -> dict:
     return {
         "cache_version": SIGNATURE_PREVIEW_CACHE_VERSION,
         "layout_version": signature_captions_v4.LAYOUT_VERSION,
+        "texture_profile": signature_captions_v4.DEFAULT_TEXTURE_PROFILE,
         "renderer": signature_captions_v4.VERSION,
         "texture_style": signature_captions_v4.TEXTURE_STYLE,
         "texture_seed": signature_captions_v4.TEXTURE_SEED,

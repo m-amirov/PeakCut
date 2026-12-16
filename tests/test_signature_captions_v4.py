@@ -27,9 +27,10 @@ class SignatureV4Tests(unittest.TestCase):
         self.assertEqual(sig.FONT_LICENSE_FILE, "OFL-oswald.txt")
         self.assertEqual(sig.COLORS, {"white": "#F5F5F5", "signature_yellow": "#FFD84D"})
         self.assertEqual(sig.TEXTURE_STYLE, "chipped_ink_clustered_c")
-        self.assertEqual(sig.TEXTURE_COVERAGE, .09)
+        self.assertEqual(sig.TEXTURE_COVERAGE, .03)
         self.assertEqual(sig.TEXTURE_INTENSITY, sig.TEXTURE_COVERAGE)
-        self.assertEqual(sig.TEXTURE_UPDATE_RATE, 15.0)
+        self.assertEqual(sig.TEXTURE_UPDATE_RATE, 10.0)
+        self.assertEqual(sig.DEFAULT_TEXTURE_PROFILE, "light_slow")
         self.assertTrue((ROOT / "studio" / "fonts" / sig.FONT_FILE).is_file())
         self.assertTrue((ROOT / "studio" / "fonts" / sig.FONT_LICENSE_FILE).is_file())
 
@@ -88,9 +89,22 @@ class SignatureV4Tests(unittest.TestCase):
         self.assertFalse(np.array_equal(frames[0], frames[1]))
         self.assertFalse(np.array_equal(frames[1], frames[2]))
         np.testing.assert_array_equal(
-            np.asarray(sig.SignatureV4Renderer(rows, 1.5).frame_image(.45)), frames[0])
+            np.asarray(sig.SignatureV4Renderer(rows, 1.5, texture_profile="control").frame_image(.45)), frames[0])
         with self.assertRaises(ValueError):
             sig.SignatureV4Renderer(rows, 1.5, texture_profile="invalid")
+
+    def test_light_slow_default_holds_three_video_frames_and_preserves_geometry(self):
+        rows = [{"w": "ПОТЁРТОСТЬ", "s": .1, "e": .9}]
+        slow = sig.SignatureV4Renderer(rows, 1.5)
+        fast = sig.SignatureV4Renderer(rows, 1.5, texture_profile="light")
+        self.assertEqual((slow.texture_coverage, slow.texture_fps), (.03, 10.0))
+        self.assertEqual((fast.texture_coverage, fast.texture_fps), (.03, 15.0))
+        frames = [np.asarray(slow.frame_image(n/30)) for n in (12, 13, 14, 15)]
+        np.testing.assert_array_equal(frames[0], frames[1])
+        np.testing.assert_array_equal(frames[0], frames[2])
+        self.assertFalse(np.array_equal(frames[0], frames[3]))
+        np.testing.assert_array_equal(frames[0][:, :, 3], frames[3][:, :, 3])
+        self.assertEqual(slow.word_positions(.4), fast.word_positions(.4))
 
     def test_texture_is_deterministic_moves_and_stays_inside_glyph_alpha(self):
         rows = [{"w": "ПОТЁРТОСТЬ", "s": .10, "e": .80}]
@@ -107,7 +121,7 @@ class SignatureV4Tests(unittest.TestCase):
 
     def test_clustered_chipped_ink_moves_after_reveal_without_alpha_change(self):
         rows = [{"w": "ПОТЁРТОСТЬ", "s": .10, "e": .90}]
-        renderer = sig.SignatureV4Renderer(rows, 1.5)
+        renderer = sig.SignatureV4Renderer(rows, 1.5, texture_profile="control")
         a = np.asarray(renderer.frame_image(.35))
         b = np.asarray(renderer.frame_image(.65))
         np.testing.assert_array_equal(a[:, :, 3], b[:, :, 3])

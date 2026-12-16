@@ -27,12 +27,16 @@ FONT_PATH = Path(__file__).resolve().parent / "fonts" / FONT_FILE
 COLORS = {"white": "#F5F5F5", "signature_yellow": "#FFD84D"}
 DEFAULT_POSITION = dict(v3.DEFAULT_POSITION)
 TEXTURE_SEED = SEED
-TEXTURE_COVERAGE = COVERAGE
 TEXTURE_STYLE = STYLE
+# Keep the measured calibration variants reproducible. The user selected
+# light coverage and requested a slower exposure cadence.
+TEXTURE_PROFILES = {"control": COVERAGE, "moderate": .06, "light": .03, "light_slow": .03}
+TEXTURE_PROFILE_FPS = {"control": TEXTURE_FPS, "moderate": TEXTURE_FPS,
+                       "light": TEXTURE_FPS, "light_slow": 10.0}
+DEFAULT_TEXTURE_PROFILE = "light_slow"
+TEXTURE_COVERAGE = TEXTURE_PROFILES[DEFAULT_TEXTURE_PROFILE]
+TEXTURE_UPDATE_RATE = TEXTURE_PROFILE_FPS[DEFAULT_TEXTURE_PROFILE]
 TEXTURE_INTENSITY = TEXTURE_COVERAGE  # legacy metadata key
-TEXTURE_UPDATE_RATE = TEXTURE_FPS
-TEXTURE_PROFILES = {"control": .09, "moderate": .06, "light": .03}
-DEFAULT_TEXTURE_PROFILE = "control"
 ENTRANCE_MS = 120
 OUTLINE_PX = 3
 SPACING = 12.0  # minimum visible gap in final 1080px output, after scaling
@@ -273,6 +277,7 @@ class SignatureV4Renderer:
             raise ValueError("Unknown Signature texture profile")
         self.texture_profile = texture_profile
         self.texture_coverage = TEXTURE_PROFILES[texture_profile]
+        self.texture_fps = TEXTURE_PROFILE_FPS[texture_profile]
         self.measure = measure
         self.groups = list(v3._groups(v3._words(self.rows, self.duration)))
         self.windows = group_windows(self.rows, self.duration)
@@ -412,7 +417,7 @@ class SignatureV4Renderer:
             left, top = min(b[0] for b in boxes), min(b[1] for b in boxes)
             right, bottom = max(b[2] for b in boxes), max(b[3] for b in boxes)
             self._ink_field = ChippedInk((bottom - top, right - left), seed=self.seed,
-                                         coverage=self.texture_coverage)
+                                         coverage=self.texture_coverage, texture_fps=self.texture_fps)
             self._ink_origin = (left, top)
             self._ink_group_index = group_index
         return self._ink_field, self._ink_origin

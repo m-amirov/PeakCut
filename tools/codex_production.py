@@ -335,7 +335,8 @@ def inspect_media(args):
                      "media_changed_during_inspection")
     report={"media_sha256":actual,"time_space":"output" if args.clip else "source",
             "start":a,"end":b,"frame_times":times,"contact":str(dest/"contact.jpg"),
-            "audio":str(dest/"audio.wav"),"acceptance":"NOT_RUN"}
+            "audio":str(dest/"audio.wav"),"contact_sha256":sha(dest/"contact.jpg"),
+            "audio_sha256":sha(dest/"audio.wav"),"acceptance":"NOT_RUN"}
     write(dest/"inspection.json",report)
     return report
 
@@ -583,6 +584,34 @@ def render(args):
             "clips":results}
 
 
+def review_inspections(root,answer,actual,duration):
+    ids=answer.get("inspection_ids",[])
+    contract.require(isinstance(ids,list) and len(ids)<=24 and
+                     all(isinstance(i,str) and contract.ID.fullmatch(i) for i in ids),
+                     "review_inspection_ids")
+    ranges=[]
+    for name in set(ids):
+        folder=root/"inspection"/name
+        contract.require(root in folder.resolve().parents,"inspection_path_escape")
+        row=read(folder/"inspection.json")
+        contract.require(row.get("media_sha256")==actual and row.get("time_space")=="output" and
+                         row.get("contact_sha256")==sha(folder/"contact.jpg") and
+                         row.get("audio_sha256")==sha(folder/"audio.wav"),"inspection_binding_mismatch")
+        a,b=row.get("start"),row.get("end")
+        contract.require(contract.number(a) and contract.number(b) and
+                         0<=a<b<=duration+.001,"inspection_interval")
+        ranges.append((a,b))
+    merged=[]
+    for a,b in sorted(ranges):
+        if merged and a<=merged[-1][1]+.01:
+            merged[-1]=(merged[-1][0],max(b,merged[-1][1]))
+        else:
+            merged.append((a,b))
+    complete=len(merged)==1 and merged[0][0]<=.01 and merged[0][1]>=duration-.01
+    return {"status":"COMPLETE" if complete else "INCOMPLETE","intervals":merged,
+            "inspection_ids":sorted(set(ids)),"visual_or_listening_proof":False}
+
+
 def review(args):
     root,m=load_workspace(args,verify=False)
     folder=revision_path(root,args.clip,args.revision)
@@ -591,6 +620,10 @@ def review(args):
     contract.require(t["output_sha256"]==actual and t["source_sha256"]==m["source_sha256"],"technical_report_binding")
     answer=read(args.review)
     result=contract.validate_review(actual,t["duration"],t["technical_status"],answer)
+    coverage=review_inspections(root,answer,actual,t["duration"])
+    result["inspection_coverage"]=coverage
+    if result["status"]=="REVIEW_ACCEPTED" and coverage["status"]!="COMPLETE":
+        result.update(status="BLOCKED",reason="output_inspection_coverage_incomplete")
     # A missing listening review may be completed later without rerendering.
     # Preserve the full history and atomically replace only the latest pointer.
     reviews=folder/"reviews"

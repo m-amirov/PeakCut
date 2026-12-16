@@ -60,6 +60,14 @@ class CaptionPixelIntegrityTests(unittest.TestCase):
         base = np.array(base_image.convert("RGB").resize((540,960)))
         self.assertEqual(cap.measure_frame(base, final, self.overlay())["status"], "PASS")
 
+    def test_unmeasured_entrance_word_does_not_override_measured_word(self):
+        self.assertEqual(cap._word_integrity([
+            {"status": "PASS"}, {"status": "NOT_MEASURED"}
+        ]), "PASS")
+        self.assertEqual(cap._word_integrity([
+            {"status": "PASS"}, {"status": "FAIL"}
+        ]), "FAIL")
+
     def test_real_ffmpeg_positive_negative_and_stale_evidence(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

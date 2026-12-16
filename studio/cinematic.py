@@ -13541,6 +13541,7 @@ def signature_preview_spec() -> dict:
     """Return the complete contract that identifies the browser preview bytes."""
     return {
         "cache_version": SIGNATURE_PREVIEW_CACHE_VERSION,
+        "layout_version": signature_captions_v4.LAYOUT_VERSION,
         "renderer": signature_captions_v4.VERSION,
         "texture_style": signature_captions_v4.TEXTURE_STYLE,
         "texture_seed": signature_captions_v4.TEXTURE_SEED,

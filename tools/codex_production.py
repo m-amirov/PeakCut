@@ -649,7 +649,8 @@ def caption_proof(args):
                          240<=p["y"]-h/2 and p["y"]+h/2<=1680,
                          "caption_proof_block_outside_safe_area")
     renderer=sig.SignatureV4Renderer(words,duration,
-        seed=int(data.get("texture_seed") or sig.TEXTURE_SEED),positions=positions)
+        seed=int(data.get("texture_seed") or sig.TEXTURE_SEED),positions=positions,
+        texture_profile=args.texture_profile)
     base_frames=decoded.read_frames(base,indices)
     old_frames=decoded.read_frames(old,indices)
     dest=root/"caption-proofs"/args.name
@@ -678,6 +679,8 @@ def caption_proof(args):
             "previous_output_sha256":t["output_sha256"],"timeline_sha256":sha(timeline),
             "layout_version":getattr(sig,"LAYOUT_VERSION",sig.VERSION),
             "positions":{str(k):v for k,v in sorted(positions.items())},
+            "texture_profile":renderer.texture_profile,"texture_coverage":renderer.texture_coverage,
+            "texture_fps":sig.TEXTURE_UPDATE_RATE,
             "sample_count":len(pages),"pages":pages,"directory":str(dest),
             "visual_status":"NOT_RUN","caption_semantic_status":"NOT_RUN",
             "listening_status":"NOT_RUN","production_rendered":False}
@@ -885,6 +888,7 @@ def main(argv=None):
     q=command("caption-proof",caption_proof);q.add_argument("--clip",required=True)
     q.add_argument("--revision",type=int,default=2);q.add_argument("--name",required=True)
     q.add_argument("--times",nargs="+",type=float,required=True);q.add_argument("--positions")
+    q.add_argument("--texture-profile",choices=("control","moderate","light"),default="control")
     q=command("catalog",catalog);q.add_argument("--start",type=float,required=True);q.add_argument("--end",type=float,required=True)
     q=command("inspect",inspect_media);q.add_argument("--name",required=True);q.add_argument("--start",type=float,required=True)
     q.add_argument("--end",type=float,required=True);q.add_argument("--frames",type=int,default=12)

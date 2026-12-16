@@ -11964,6 +11964,7 @@ def _compare_caption_frames(with_captions: Path, without_captions: Path | None,
                          and isinstance(row.get("position"), dict)}
             renderer = signature_captions_v4.SignatureV4Renderer(
                 words, native_duration, seed=int(data.get("texture_seed") or signature_captions_v4.TEXTURE_SEED),
+                texture_profile=data.get("texture_profile", "control"),
                 positions=positions)
             return caption_pixel_integrity.compare(without_captions, with_captions, captions_timeline,
                                                    renderer, native_frame_count, native_fps)
@@ -13331,6 +13332,7 @@ def _render_signature_v4_layer(base: Path, output: Path, plan: dict, timeline: P
                  and isinstance(row.get("position"), dict)}
     renderer = signature_captions_v4.SignatureV4Renderer(
         words, duration, seed=int(data.get("texture_seed") or signature_captions_v4.TEXTURE_SEED),
+                texture_profile=data.get("texture_profile", "control"),
         positions=positions)
     frame_count = int((plan.get("semantic_timeline") or {}).get("total_frames") or
                       round(duration * FPS))
@@ -13513,9 +13515,10 @@ def _render_signature_v4_layer(base: Path, output: Path, plan: dict, timeline: P
     report = {
         "version": signature_captions_v4.VERSION,
         "status": "PASS", "engine": "rgba_stream", "seed": renderer.seed,
-        "texture_intensity": signature_captions_v4.TEXTURE_INTENSITY,
+        "texture_intensity": renderer.texture_coverage,
         "texture_style": signature_captions_v4.TEXTURE_STYLE,
-        "texture_coverage": signature_captions_v4.TEXTURE_COVERAGE,
+        "texture_profile": renderer.texture_profile,
+        "texture_coverage": renderer.texture_coverage,
         "texture_update_rate": signature_captions_v4.TEXTURE_UPDATE_RATE,
         "word_entrance_ms": signature_captions_v4.ENTRANCE_MS,
         "frames_rendered": frame_count, "frame_accounting": "exact_output_frame_count",

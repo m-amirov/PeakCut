@@ -31,6 +31,8 @@ TEXTURE_COVERAGE = COVERAGE
 TEXTURE_STYLE = STYLE
 TEXTURE_INTENSITY = TEXTURE_COVERAGE  # legacy metadata key
 TEXTURE_UPDATE_RATE = TEXTURE_FPS
+TEXTURE_PROFILES = {"control": .09, "moderate": .06, "light": .03}
+DEFAULT_TEXTURE_PROFILE = "control"
 ENTRANCE_MS = 120
 OUTLINE_PX = 3
 SPACING = 12.0  # minimum visible gap in final 1080px output, after scaling
@@ -262,10 +264,15 @@ class SignatureV4Renderer:
     """Cache glyph masks/layout and yield one transparent frame at a time."""
 
     def __init__(self, rows: list[dict], duration: float, *, seed: int = TEXTURE_SEED,
-                 measure=_measure, positions: dict | None = None):
+                 measure=_measure, positions: dict | None = None,
+                 texture_profile: str = DEFAULT_TEXTURE_PROFILE):
         self.rows = [dict(row) for row in rows or []]
         self.duration = max(0.0, float(duration))
         self.seed = int(seed)
+        if texture_profile not in TEXTURE_PROFILES:
+            raise ValueError("Unknown Signature texture profile")
+        self.texture_profile = texture_profile
+        self.texture_coverage = TEXTURE_PROFILES[texture_profile]
         self.measure = measure
         self.groups = list(v3._groups(v3._words(self.rows, self.duration)))
         self.windows = group_windows(self.rows, self.duration)
@@ -404,7 +411,8 @@ class SignatureV4Renderer:
                 boxes.append((left, top, left + glyph.fill.width, top + glyph.fill.height))
             left, top = min(b[0] for b in boxes), min(b[1] for b in boxes)
             right, bottom = max(b[2] for b in boxes), max(b[3] for b in boxes)
-            self._ink_field = ChippedInk((bottom - top, right - left), seed=self.seed)
+            self._ink_field = ChippedInk((bottom - top, right - left), seed=self.seed,
+                                         coverage=self.texture_coverage)
             self._ink_origin = (left, top)
             self._ink_group_index = group_index
         return self._ink_field, self._ink_origin

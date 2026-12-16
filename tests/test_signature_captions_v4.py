@@ -76,6 +76,22 @@ class SignatureV4Tests(unittest.TestCase):
                          "BLOCK_TOO_LARGE")
         self.assertEqual(sig.LAYOUT_VERSION, "reference-typography-v44")
 
+    def test_texture_profiles_preserve_geometry_and_alpha(self):
+        rows = [{"w": "ПОТЁРТОСТЬ", "s": .1, "e": .9}]
+        renderers = [sig.SignatureV4Renderer(rows, 1.5, texture_profile=p)
+                     for p in ("control", "moderate", "light")]
+        frames = [np.asarray(r.frame_image(.45)) for r in renderers]
+        self.assertEqual([r.texture_coverage for r in renderers], [.09, .06, .03])
+        for r, frame in zip(renderers[1:], frames[1:]):
+            self.assertEqual(r.word_positions(.45), renderers[0].word_positions(.45))
+            np.testing.assert_array_equal(frame[:, :, 3], frames[0][:, :, 3])
+        self.assertFalse(np.array_equal(frames[0], frames[1]))
+        self.assertFalse(np.array_equal(frames[1], frames[2]))
+        np.testing.assert_array_equal(
+            np.asarray(sig.SignatureV4Renderer(rows, 1.5).frame_image(.45)), frames[0])
+        with self.assertRaises(ValueError):
+            sig.SignatureV4Renderer(rows, 1.5, texture_profile="invalid")
+
     def test_texture_is_deterministic_moves_and_stays_inside_glyph_alpha(self):
         rows = [{"w": "ПОТЁРТОСТЬ", "s": .10, "e": .80}]
         a = sig.SignatureV4Renderer(rows, 1.5, seed=19).frame_image(.35)

@@ -353,11 +353,20 @@ def approved_music(track):
             and url.scheme=="https" and (host=="pixabay.com" or host.endswith(".pixabay.com")))
 
 
+def library_rows():
+    # The normal library getter synchronizes NCS entries and can write the
+    # music index. Native production only reads existing imported metadata.
+    from studio import cinematic
+    path=cinematic.MUSIC_INDEX
+    rows=read(path) if path.is_file() else []
+    contract.require(isinstance(rows,list),"music_library_index_invalid")
+    return [row for row in rows if isinstance(row,dict)]
+
+
 def music_catalog(args):
     load_workspace(args,verify=False)
-    from studio import cinematic
     return {"tracks":[{k:track.get(k) for k in ("id","title","artist","duration","analysis","license")}
-                      for track in cinematic._library() if approved_music(track)],
+                      for track in library_rows() if approved_music(track)],
             "rights_status":"NOT_RUN","content_id_note":"library metadata, not claim clearance"}
 
 
@@ -366,13 +375,17 @@ def local_music(clip,duration):
         return None,None
     from studio import cinematic
     spec=clip["music"]
-    track=cinematic._library_track(spec["track_id"])
+    matches=[row for row in library_rows() if row.get("id")==spec["track_id"]]
+    contract.require(len(matches)==1,"local_music_track_not_unique")
+    track=matches[0]
     license=track.get("license") or {}
     contract.require(approved_music(track),"music_license_or_content_id_unconfirmed")
     path=cinematic._track_path(track)
     data=probe(path)
     contract.require(float(data["format"]["duration"])>=spec["offset"]+duration-.01,"music_window_unavailable")
-    return path,{"track_id":spec["track_id"],"sha256":sha(path),"license":license,
+    track_sha=sha(path)
+    contract.require(not track.get("sha256") or track["sha256"]==track_sha,"music_file_hash_mismatch")
+    return path,{"track_id":spec["track_id"],"sha256":track_sha,"license":license,
                  "offset":spec["offset"],"gain_db":spec["gain_db"]}
 
 
@@ -442,7 +455,9 @@ def make_base(root,m,clip,report,music_path,encoder):
 def caption_plan(clip,words,rep,m):
     from studio import caption_display,signature_captions_v4 as sig
     mapped=contract.map_words(clip,words)
-    display=caption_display.apply_confirmed_corrections(mapped,clip.get("caption_corrections",[]))
+    corrections=[{**row,"provenance":{"source_audio_verified":True,"evidence":row["evidence"]}}
+                 for row in clip.get("caption_corrections",[])]
+    display=caption_display.apply_confirmed_corrections(mapped,corrections)
     display=caption_display.clean_words(display,language=m["language"],preserve_profanity=True)
     contract.require(clip["story_type"]!="dialogue" or bool(display),"dialogue_caption_empty")
     positions={int(k):v for k,v in clip.get("caption_positions",{}).items()}

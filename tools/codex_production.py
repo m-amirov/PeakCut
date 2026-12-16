@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import sys
 import time
+from urllib.parse import urlparse
 
 from studio import codex_production as contract
 
@@ -58,7 +59,6 @@ def source_info(path):
     video=next((x for x in data["streams"] if x.get("codec_type")=="video"
                 and not (x.get("disposition") or {}).get("attached_pic")),None)
     contract.require(video is not None and video.get("width") and video.get("height"),"no_video")
-    contract.require(data["streams"][0] is not None,"no_streams")
     # V1 refuses anamorphic, rotated and attached-picture-first sources rather
     # than silently applying wrong source-space crop geometry.
     contract.require(video.get("sample_aspect_ratio") in (None,"N/A","0:1","1:1"),"unsupported_sar")
@@ -85,7 +85,12 @@ def initialize(args):
     contract.require(source.is_file() and root not in source.parents,"workspace_must_not_contain_source")
     duration,video,tracks=source_info(source)
     contract.require(0<=args.audio_ordinal<len(tracks),"select_existing_audio_ordinal")
-    manifest={"version":contract.VERSION,"source":str(source),"source_sha256":sha(source),
+    source_stat=source.stat()
+    source_digest=sha(source)
+    contract.require(source.stat().st_size==source_stat.st_size and
+                     source.stat().st_mtime_ns==source_stat.st_mtime_ns,"source_changed_during_hash")
+    manifest={"version":contract.VERSION,"source":str(source),"source_sha256":source_digest,
+              "source_size":source_stat.st_size,"source_mtime_ns":source_stat.st_mtime_ns,
               "duration":duration,"width":video["width"],"height":video["height"],
               "audio_ordinal":args.audio_ordinal,"audio_track":tracks[args.audio_ordinal],
               "audio_tracks":tracks,"language":args.language,"requested_count":args.count}
@@ -98,6 +103,9 @@ def load_workspace(args, verify=True):
     root=Path(args.workspace).resolve(strict=True)
     m=read(root/"manifest.json")
     contract.require(m.get("version")==contract.VERSION,"workspace_version")
+    stat=Path(m["source"]).stat()
+    contract.require(stat.st_size==m["source_size"] and stat.st_mtime_ns==m["source_mtime_ns"],
+                     "source_stat_changed")
     if verify:
         contract.require(sha(m["source"])==m["source_sha256"],"source_changed")
     return root,m
@@ -184,7 +192,9 @@ def scenes(args):
 
 
 def catalog(args):
-    root,m=load_workspace(args)
+    # Read-only views of already bound caches need not rehash a large film
+    # every five minutes. Render and extraction still hash the exact source.
+    root,m=load_workspace(args,verify=False)
     words=words_for(root,m)
     a,b=args.start,min(args.end,m["duration"])
     contract.require(0<=a<b and b-a<=600,"catalog_page_max_600_seconds")
@@ -199,8 +209,68 @@ def catalog(args):
         rows.append({"start":l,"end":r,"text":" ".join(w["w"] for w in block),
                      "words":[{k:w.get(k) for k in ("word_id","w","s","e")} for w in block],
                      "scenes":[s for s in cuts["scenes"] if s["end"]>l and s["start"]<r]})
-    return {"source_sha256":m["source_sha256"],"manifest_digest":contract.digest(m),
+    result={"source_sha256":m["source_sha256"],"manifest_digest":contract.digest(m),
             "speech_digest":contract.digest(words),"start":a,"end":b,"blocks":rows}
+    pages=root/"catalog"
+    pages.mkdir(exist_ok=True)
+    name=contract.digest({"start":a,"end":b})[:20]+".json"
+    target=pages/name
+    if not target.exists():
+        write(target,result)
+    else:
+        contract.require(read(target)==result,"catalog_cache_mismatch")
+    return result
+
+
+def catalog_coverage(root,m,words):
+    """Report generated pages, never claim the agent actually read them."""
+    ranges=[]
+    speech_digest=contract.digest(words)
+    for path in (root/"catalog").glob("*.json"):
+        row=read(path)
+        if (row.get("manifest_digest")==contract.digest(m) and
+                row.get("speech_digest")==speech_digest and
+                contract.number(row.get("start")) and contract.number(row.get("end")) and
+                0<=row["start"]<row["end"]<=m["duration"]):
+            ranges.append((row["start"],row["end"]))
+    merged=[]
+    for a,b in sorted(ranges):
+        if merged and a<=merged[-1][1]+.01:
+            merged[-1]=(merged[-1][0],max(b,merged[-1][1]))
+        else:
+            merged.append((a,b))
+    complete=len(merged)==1 and merged[0][0]<=.01 and merged[0][1]>=m["duration"]-.01
+    return {"generated_pages":len(ranges),"covered_ranges":merged,
+            "source_duration":m["duration"],"status":"COMPLETE" if complete else "INCOMPLETE",
+            "agent_read_status":"NOT_MEASURED"}
+
+
+def admit(root,m,edl,words):
+    result=contract.validate_edl(m,edl,words,expected_count=m["requested_count"])
+    result["catalog_coverage"]=catalog_coverage(root,m,words)
+    contract.require(result["catalog_coverage"]["status"]=="COMPLETE","full_source_catalog_incomplete")
+    return result
+
+
+def status(args):
+    root,m=load_workspace(args,verify=False)
+    result={"manifest":m,"speech_status":"NOT_RUN","scene_status":"NOT_RUN","renders":[]}
+    if (root/"speech.json").is_file():
+        words=words_for(root,m)
+        result["speech_status"]="INDEXED"
+        result["catalog"]=catalog_coverage(root,m,words)
+    if (root/"scenes.json").is_file():
+        result["scene_status"]="PROPOSALS"
+    for folder in sorted((root/"renders").glob("*/r*")):
+        row={"clip":folder.parent.name,"revision":folder.name,
+             "technical_status":"INCOMPLETE","review_status":"NOT_RUN"}
+        if (folder/"technical.json").is_file():
+            t=read(folder/"technical.json")
+            row.update(technical_status=t["technical_status"],output_sha256=t["output_sha256"])
+        if (folder/"review-result.json").is_file():
+            row["review_status"]=read(folder/"review-result.json")["status"]
+        result["renders"].append(row)
+    return result
 
 
 def revision_path(root,cid,revision):
@@ -247,11 +317,34 @@ def inspect_media(args):
     sheet.save(dest/"contact.jpg",quality=90)
     run(["ffmpeg","-v","error","-ss",f"{a:.6f}","-i",path,"-t",f"{b-a:.6f}",
          "-map",audio_map,"-vn","-ac","1","-ar","16000",dest/"audio.wav"],timeout=120)
-    report={"media_sha256":sha(path),"time_space":"output" if args.clip else "source",
+    actual=sha(path)
+    contract.require(actual==(report["output_sha256"] if args.clip else m["source_sha256"]),
+                     "media_changed_during_inspection")
+    report={"media_sha256":actual,"time_space":"output" if args.clip else "source",
             "start":a,"end":b,"frame_times":times,"contact":str(dest/"contact.jpg"),
             "audio":str(dest/"audio.wav"),"acceptance":"NOT_RUN"}
     write(dest/"inspection.json",report)
     return report
+
+
+def approved_music(track):
+    from studio import cinematic
+    license=track.get("license") or {}
+    url=urlparse(str(license.get("source_url") or track.get("source_url") or ""))
+    host=(url.hostname or "").lower()
+    return (cinematic._music_automatic_allowed(track) and license.get("status")=="confirmed"
+            and license.get("confirmed_by_user") is True
+            and str(license.get("content_id") or "unknown").lower() in
+                ("known","not_registered","unregistered","none","clear")
+            and url.scheme=="https" and (host=="pixabay.com" or host.endswith(".pixabay.com")))
+
+
+def music_catalog(args):
+    load_workspace(args,verify=False)
+    from studio import cinematic
+    return {"tracks":[{k:track.get(k) for k in ("id","title","artist","duration","analysis","license")}
+                      for track in cinematic._library() if approved_music(track)],
+            "rights_status":"NOT_RUN","content_id_note":"library metadata, not claim clearance"}
 
 
 def local_music(clip,duration):
@@ -261,11 +354,7 @@ def local_music(clip,duration):
     spec=clip["music"]
     track=cinematic._library_track(spec["track_id"])
     license=track.get("license") or {}
-    contract.require(cinematic._music_automatic_allowed(track) and license.get("status")=="confirmed"
-                     and license.get("confirmed_by_user") is True and
-                     str(license.get("content_id") or "unknown").lower() in ("known","not_registered","unregistered","none","clear")
-                     and "pixabay.com" in str(license.get("source_url") or track.get("source_url") or "").lower(),
-                     "music_license_or_content_id_unconfirmed")
+    contract.require(approved_music(track),"music_license_or_content_id_unconfirmed")
     path=cinematic._track_path(track)
     data=probe(path)
     contract.require(float(data["format"]["duration"])>=spec["offset"]+duration-.01,"music_window_unavailable")
@@ -333,20 +422,99 @@ def make_base(root,m,clip,report,music_path,encoder):
     run(args)
 
 
+def caption_plan(clip,words,rep,m):
+    from studio import caption_display,signature_captions_v4 as sig
+    mapped=contract.map_words(clip,words)
+    display=caption_display.apply_confirmed_corrections(mapped,clip.get("caption_corrections",[]))
+    display=caption_display.clean_words(display,language=m["language"],preserve_profanity=True)
+    contract.require(clip["story_type"]!="dialogue" or bool(display),"dialogue_caption_empty")
+    positions={int(k):v for k,v in clip.get("caption_positions",{}).items()}
+    layouts=sig.group_layouts(display,rep["duration"])
+    placement=sig.default_placement_rows(display,rep["duration"],positions=positions)
+    for i,p in positions.items():
+        contract.require(0<=i<len(layouts),"unknown_caption_group")
+        w,h=layouts[i]["block_width"],layouts[i]["block_height"]
+        contract.require(44<=p["x"]-w/2 and p["x"]+w/2<=1036 and
+                         240<=p["y"]-h/2 and p["y"]+h/2<=1680,"caption_block_outside_safe_area")
+    return {"words":display,"source_words":mapped,"render_policy":sig.VERSION,
+            "layout_version":getattr(sig,"LAYOUT_VERSION",sig.VERSION),
+            "texture_seed":sig.TEXTURE_SEED,"caption_placement":{"groups":placement},
+            "language":m["language"],"semantic_acceptance":"NOT_RUN"}
+
+
+def plan_captions(args):
+    root,m=load_workspace(args,verify=False)
+    words=words_for(root,m)
+    edl=read(args.edl)
+    admission=admit(root,m,edl,words)
+    for clip,rep in zip(edl["clips"],admission["clips"]):
+        if clip["id"]==args.clip:
+            return caption_plan(clip,words,rep,m)
+    raise ValueError("clip_not_in_edl")
+
+
+def recheck(args):
+    """Bounded alternate ASR evidence, not an automatic caption rewrite."""
+    root,m=load_workspace(args)
+    words=words_for(root,m)
+    a,b=args.start,args.end
+    contract.require(0<=a<b<=m["duration"] and b-a<=20,"recheck_budget")
+    from studio import fetch_model,transcribe
+    import numpy as np
+    contract.require(fetch_model.known(m["language"]) and transcribe.model_ready(m["language"]),
+                     "local_asr_model_missing_no_download")
+    transcribe.REMOTE=""
+    dest=root/"rechecks"/args.name
+    contract.require(contract.ID.fullmatch(args.name) and root in dest.resolve().parents,"recheck_id")
+    dest.mkdir(parents=True,exist_ok=False)
+    wav=dest/"source.wav"
+    run(["ffmpeg","-v","error","-ss",f"{a:.6f}","-i",m["source"],"-t",f"{b-a:.6f}",
+         "-map",f"0:a:{m['audio_ordinal']}","-vn","-ac","1","-ar","16000",wav],timeout=120)
+    import wave
+    with wave.open(str(wav),"rb") as stream:
+        samples=np.frombuffer(stream.readframes(stream.getnframes()),dtype="<i2")
+    alternative=transcribe.transcribe(samples,lang=m["language"])
+    result={"source_sha256":m["source_sha256"],"speech_digest":contract.digest(words),
+            "audio_sha256":sha(wav),"start":a,"end":b,"model":transcribe.model_provenance(m["language"]),
+            "canonical_words":[w for w in words if w["s"]<b and w["e"]>a],
+            "alternate_words":[{**w,"s":round(a+w["s"],3),"e":round(min(b,a+w["e"]),3)}
+                               for w in alternative if a+w["s"]<b],
+            "status":"REVIEW_REQUIRED","listening_status":"NOT_RUN","automatic_rewrites":0}
+    write(dest/"recheck.json",result)
+    return result
+
+
+def check_other_renders(root,edl,target_id):
+    # Prevent a new revision from overlapping the actual latest accepted or
+    # blocked draft of another clip through an inconsistent revised batch EDL.
+    clips={c["id"]:c for c in edl["clips"]}
+    for other in (root/"renders").glob("*"):
+        if not other.is_dir() or other.name==target_id:
+            continue
+        candidates=[p for p in other.glob("r*") if (p/"technical.json").is_file()]
+        if not candidates:
+            continue
+        latest=max(candidates,key=lambda p:p.name)
+        contract.require(other.name in clips and
+                         contract.digest(read(latest/"clip.json"))==contract.digest(clips[other.name]),
+                         "edl_other_clip_does_not_match_existing_draft")
+
+
 def render(args):
     root,m=load_workspace(args)
     words=words_for(root,m)
     edl=read(args.edl)
-    admission=contract.validate_edl(m,edl,words,expected_count=m["requested_count"])
+    admission=admit(root,m,edl,words)
     selected=[(clip,rep) for clip,rep in zip(edl["clips"],admission["clips"])
               if not args.clip or clip["id"]==args.clip]
     contract.require(bool(selected),"clip_not_in_edl")
     contract.require(args.revision==0 or bool(args.clip),"repair_one_clip_at_a_time")
-    from studio import cinematic,caption_display,signature_captions_v4 as sig
+    from studio import cinematic
     results=[]
     for clip,rep in selected:
         started=time.monotonic()
         folder=revision_path(root,clip["id"],args.revision)
+        check_other_renders(root,edl,clip["id"])
         if args.revision:
             prior=revision_path(root,clip["id"],args.revision-1)
             previous=read(prior/"review-result.json")
@@ -357,22 +525,10 @@ def render(args):
         # Keep each revision, including failed attempts. Never overwrite MP4.
         folder.mkdir(parents=True,exist_ok=False)
         write(folder/"clip.json",clip);write(folder/"edl.json",edl);write(folder/"admission.json",rep)
-        mapped=contract.map_words(clip,words)
-        display=caption_display.apply_confirmed_corrections(mapped,clip.get("caption_corrections",[]))
-        display=caption_display.clean_words(display,language=m["language"],preserve_profanity=True)
-        contract.require(clip["story_type"]!="dialogue" or bool(display),"dialogue_caption_empty")
-        positions={int(k):v for k,v in clip.get("caption_positions",{}).items()}
-        layouts=sig.group_layouts(display,rep["duration"])
-        for i,p in positions.items():
-            contract.require(0<=i<len(layouts),"unknown_caption_group")
-            w,h=layouts[i]["block_width"],layouts[i]["block_height"]
-            contract.require(44<=p["x"]-w/2 and p["x"]+w/2<=1036 and
-                             240<=p["y"]-h/2 and p["y"]+h/2<=1680,"caption_block_outside_safe_area")
-        placement=sig.default_placement_rows(display,rep["duration"],positions=positions)
+        captions=caption_plan(clip,words,rep,m)
+        display=captions["words"]
         timeline=folder/"captions-timeline.json"
-        write(timeline,{"words":display,"source_words":mapped,"render_policy":sig.VERSION,
-                        "texture_seed":sig.TEXTURE_SEED,"caption_placement":{"groups":placement},
-                        "language":m["language"],"semantic_acceptance":"NOT_RUN"})
+        write(timeline,captions)
         music_path,music=local_music(clip,rep["duration"])
         make_base(folder,m,clip,rep,music_path,args.encoder)
         base=folder/"base.mp4"
@@ -411,8 +567,17 @@ def review(args):
     contract.require(t["output_sha256"]==actual and t["source_sha256"]==m["source_sha256"],"technical_report_binding")
     answer=read(args.review)
     result=contract.validate_review(actual,t["duration"],t["technical_status"],answer)
-    write(folder/"review-answer.json",answer)
-    write(folder/"review-result.json",result)
+    # A missing listening review may be completed later without rerendering.
+    # Preserve the full history and atomically replace only the latest pointer.
+    reviews=folder/"reviews"
+    reviews.mkdir(exist_ok=True)
+    sequence=1+len(list(reviews.glob("review-*.json")))
+    result["reviewer_mode"]=answer.get("reviewer_mode","self_review")
+    contract.require(result["reviewer_mode"] in ("self_review","independent_agent","human"),
+                     "invalid_reviewer_mode")
+    write(reviews/f"review-{sequence:04d}.json",{"answer":answer,"result":result})
+    from studio import speech_index
+    speech_index.atomic_write(folder/"review-result.json",result)
     return result
 
 
@@ -426,13 +591,18 @@ def main(argv=None):
     q.add_argument("--language",required=True);q.add_argument("--count",type=int,choices=range(1,7),default=5)
     q=command("index",index_source);q.add_argument("--reuse");q.add_argument("--coverage")
     command("scenes",scenes)
+    command("status",status)
+    command("music-catalog",music_catalog)
+    q=command("recheck",recheck);q.add_argument("--name",required=True);q.add_argument("--start",type=float,required=True)
+    q.add_argument("--end",type=float,required=True)
+    q=command("caption-plan",plan_captions);q.add_argument("--edl",required=True);q.add_argument("--clip",required=True)
     q=command("catalog",catalog);q.add_argument("--start",type=float,required=True);q.add_argument("--end",type=float,required=True)
     q=command("inspect",inspect_media);q.add_argument("--name",required=True);q.add_argument("--start",type=float,required=True)
     q.add_argument("--end",type=float,required=True);q.add_argument("--frames",type=int,default=12)
     q.add_argument("--clip");q.add_argument("--revision",type=int,default=0)
     def validate(args):
         root,m=load_workspace(args)
-        return contract.validate_edl(m,read(args.edl),words_for(root,m),expected_count=m["requested_count"])
+        return admit(root,m,read(args.edl),words_for(root,m))
     q=command("validate",validate);q.add_argument("--edl",required=True)
     q=command("render",render);q.add_argument("--edl",required=True);q.add_argument("--clip")
     q.add_argument("--revision",type=int,default=0);q.add_argument("--encoder",choices=("libx264","h264_nvenc"),default="libx264")

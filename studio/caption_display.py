@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+import math
 import hashlib
 import json
 
@@ -161,7 +162,66 @@ def review_suspect_words(words: list[dict], *, language: str = "") -> dict:
             findings.append({"kind": reason, "text": raw, "word_id": row.get("word_id"),
                              "start": row.get("s"), "end": row.get("e"),
                              "required_action": "verify_against_source_audio"})
-    return {"version": "caption-semantic-triage-v1",
+    return {"version": "caption-semantic-triage-v2",
             "status": "REVIEW_REQUIRED" if findings else "NO_MECHANICAL_FLAGS",
-            "findings": findings, "semantic_acceptance": "NOT_RUN",
-            "listening_acceptance": "NOT_RUN", "automatic_rewrites": 0}
+            "findings": findings, "audio_review_windows": audio_review_windows(words, findings),
+            "semantic_acceptance": "NOT_RUN", "listening_acceptance": "NOT_RUN",
+            "automatic_rewrites": 0}
+
+
+def audio_review_windows(words, findings=()):
+    """Export bounded output-time phrases for local listening/re-recognition.
+
+    Even a fluent-looking phrase may be wrong. Mechanical flags prioritize
+    windows but never eliminate the requirement to compare speech and text.
+    No confidence is invented and no word is rewritten.
+    """
+    flagged_ids = {str(row["word_id"]) for row in findings if row.get("word_id")}
+    flagged_times = {(row.get("start"), row.get("end")) for row in findings}
+    windows, group = [], []
+    def flush():
+        if not group:
+            return
+        reasons = set()
+        for row in group:
+            if (str(row.get("word_id") or "") in flagged_ids or
+                    (row.get("s"), row.get("e")) in flagged_times):
+                reasons.add("mechanical_flag")
+            if row.get("conflicting_alternatives"):
+                reasons.add("asr_alternatives")
+            confidence = row.get("confidence")
+            if (type(confidence) in (float, int) and math.isfinite(confidence) and
+                    0 <= confidence < .6):
+                reasons.add("low_reported_confidence")
+        windows.append({
+            "start": group[0]["s"], "end": max(row["e"] for row in group),
+            "text": " ".join(str(row.get("w") or "") for row in group),
+            "word_ids": [str(row.get("word_id") or "") for row in group],
+            "source_words": [{key: row.get(key) for key in
+                              ("word_id", "w", "s", "e", "source_s", "source_e", "source_segment")}
+                             for row in group],
+            "priority": "HIGH" if reasons else "NORMAL",
+            "reasons": sorted(reasons), "status": "NOT_RUN",
+        })
+        group.clear()
+    rows = []
+    for row in words or []:
+        if not isinstance(row, dict):
+            continue
+        try:
+            start, end = float(row["s"]), float(row["e"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not math.isfinite(start) or not math.isfinite(end) or not 0 <= start < end:
+            continue
+        rows.append({**row, "s": start, "e": end})
+    for row in sorted(rows, key=lambda row: (row["s"], row["e"])):
+        if group and (row["e"] - group[0]["s"] > 5.0 or
+                      row["s"] - group[-1]["e"] > .8 or
+                      row.get("source_segment") != group[-1].get("source_segment")):
+            flush()
+        group.append(row)
+        if str(row.get("w") or "").endswith((".", "!", "?", "…")):
+            flush()
+    flush()
+    return windows

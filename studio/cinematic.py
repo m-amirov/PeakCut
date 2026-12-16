@@ -12961,8 +12961,9 @@ def _smart_story_caption_placement_v4(plan: dict, options: dict, data: dict,
     for index, window in enumerate(windows):
         layout = layouts[index] if index < len(layouts) else {}
         prior = positions.get(index, stable)
-        selected = signature_captions_v4.choose_position(samples_by_group.get(index) or [], prior,
-                                                         layout=layout)
+        placement_evidence = signature_captions_v4.placement_evidence(
+            samples_by_group.get(index) or [], prior, layout=layout)
+        selected = placement_evidence["position"]
         changed = selected != prior
         positions[index] = selected
         stable = selected
@@ -12972,7 +12973,9 @@ def _smart_story_caption_placement_v4(plan: dict, options: dict, data: dict,
                "line_sizes": [max(line.get("word_sizes") or [line.get("size")])
                               for line in layout.get("lines") or []],
                "min_scale": layout.get("min_scale"), "changed": changed,
-               "sample_face_count": len(samples_by_group.get(index) or []),
+               "sample_face_count": placement_evidence["face_count"],
+               "face_overlap_status": placement_evidence["status"],
+               "max_face_overlap_px2": placement_evidence["max_overlap_px2"],
                "evidence": "existing_smart_reframe_source_space_to_output_space"}
         placement_rows.append(row)
         if changed:
@@ -12986,6 +12989,8 @@ def _smart_story_caption_placement_v4(plan: dict, options: dict, data: dict,
                                      "status": "EXISTING_SMART_REFRAME_EVIDENCE",
                                      "group_count": len(windows),
                                      "sampled_group_count": len(samples_by_group),
+                                     "unresolved_groups": [row["index"] for row in placement_rows
+                                                           if row["face_overlap_status"] != "SAMPLED_CLEAR"],
                                      "groups": placement_rows, "moved_groups": moved,
                                      "artistic_acceptance": "NOT_RUN"}}
     try:
@@ -13549,6 +13554,7 @@ def signature_preview_spec() -> dict:
     """Return the complete contract that identifies the browser preview bytes."""
     return {
         "cache_version": SIGNATURE_PREVIEW_CACHE_VERSION,
+        "layout_version": signature_captions_v4.LAYOUT_VERSION,
         "renderer": signature_captions_v4.VERSION,
         "texture_style": signature_captions_v4.TEXTURE_STYLE,
         "texture_seed": signature_captions_v4.TEXTURE_SEED,
@@ -13820,8 +13826,15 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
         saved_anchor = (external_anchor or crop_meta.get("crop_anchor") or {})
         anchor_class = str(saved_anchor.get("anchor_class") or crop_meta.get("anchor_class") or "")
         context_anchor = anchor_class == "context_face"
-        crop_verified = bool(saved_anchor and saved_anchor.get("actual_safe_vertical"))
-        subject_aware = bool(cinematic_story_plan and story_visual_contract and options.get("smart_reframe")
+        # Explicit, shot-local offline review repairs must not be overwritten
+        # by a stale saved anchor or a second automatic crop decision.
+        reviewed_crop = bool(agentic_editor.enabled() and cinematic_story_plan and
+                             str(options.get("story_arc_mode") or "").lower() == "story_first" and
+                             not active_speaker_plan and not external_anchor and not require_target and
+                             isinstance(crop_meta.get("editorial_correction"), dict) and
+                             crop_meta["editorial_correction"].get("basis") == "source_frame_review")
+        crop_verified = bool(not reviewed_crop and saved_anchor and saved_anchor.get("actual_safe_vertical"))
+        subject_aware = bool(not reviewed_crop and cinematic_story_plan and story_visual_contract and options.get("smart_reframe")
                              and not external_anchor and not require_target and
                              seg.get("visual_subject_role") in subject_framing_v2.FACE_ROLES)
         zoom = float(crop_meta.get("zoom") or 1.0) if not external_anchor else 1.0
@@ -13859,7 +13872,16 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
         preserve_story_context = bool(cinematic_story_plan and story_visual_contract and not external_anchor
                                       and not require_target and seg.get("visual_subject_role") in
                                       subject_framing_v3.CONTEXT_ROLES)
-        if saved_anchor and (external_anchor or crop_verified) and not subject_aware:
+        if reviewed_crop:
+            center_x = float(crop_meta["center_x"])
+            center_y = float(crop_meta["center_y"])
+            trajectory = []
+            crop_reason = "offline source-frame review: explicit static crop"
+            crop_details["composition_status"] = "REVIEWED_CROP_NOT_DECODED_VERIFIED"
+            crop_details["subject_framing_v3"] = {
+                "version": subject_framing_v3.VERSION,
+                "context_policy": "explicit_offline_review_no_identity_credit"}
+        elif saved_anchor and (external_anchor or crop_verified) and not subject_aware:
             saved_center = saved_anchor.get("crop_anchor_center") or [center_x, center_y]
             center_x, center_y = float(saved_center[0]), float(saved_center[1])
             trajectory = saved_anchor.get("trajectory") or []
@@ -14015,10 +14037,12 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
                                  "foreground_geometry": foreground_geometry,
                                  "target_subject": crop_meta.get("target_subject") or {},
                                  "anchor_class": anchor_class or "target_character",
-                                 "identity_status": ((seg.get("visual_subject_evidence") or {}).get("status")
+                                 "composition_status": crop_details.get("composition_status", "NOT_MEASURED"),
+                                 "identity_status": ("NOT_CONFIRMED" if reviewed_crop else
+                                                     (seg.get("visual_subject_evidence") or {}).get("status")
                                                      if cinematic_story_plan else
                                                      (external_anchor or {}).get("identity_status", "NOT_MEASURED")),
-                                 "identity_credited": ((seg.get("visual_subject_role") == "speaking_subject" and
+                                 "identity_credited": (False if reviewed_crop else (seg.get("visual_subject_role") == "speaking_subject" and
                                                         (seg.get("visual_subject_evidence") or {}).get("status") == "CONFIRMED" and
                                                         (not subject_aware or (crop_details.get("subject_framing_v2") or {}).get(
                                                             "status") == "SAMPLED_PATH_PROVEN"))
@@ -14034,7 +14058,7 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
                                  "source_bars": crop_meta.get("source_bars") or saved_anchor.get("source_bars")})
         eq = f"eq=contrast={grading[0]:.3f}:saturation={grading[1]:.3f}:brightness={grading[2]:.3f}" if options["color_grading"] and options.get("effect_color_grading", True) else "null"
         effect_options = dict(options)
-        effect_options["effect_micro_zoom"] = bool(not subject_aware and options.get("effect_micro_zoom") and
+        effect_options["effect_micro_zoom"] = bool(not reviewed_crop and not subject_aware and options.get("effect_micro_zoom") and
                                                    (crop_verified or crop_mode in STRICT_VERTICAL_MODES) and
                                                    crop_meta.get("zoom_safe", True))
         effect_graph, effect_row = cinematic_finishing.effect_filter(effect_options,
@@ -14056,7 +14080,7 @@ def render_plan(source: Path, music_path: Path | None, plan: dict, options: dict
             new_graph, visual_row = visual_editing.segment_effects(
                 visual_profile, plan, seg, segment_options, trajectory=trajectory,
                 render_trajectory=reserve_trajectory, width=source_info["width"], height=source_info["height"],
-                fps=FPS, base_crop_safe=bool(not subject_aware and render_trajectory and crop_meta.get("zoom_safe", True)
+                fps=FPS, base_crop_safe=bool(not reviewed_crop and not subject_aware and render_trajectory and crop_meta.get("zoom_safe", True)
                     and not safe_letterbox and not adaptive_foreground
                     and not crop_details.get("source_letterbox_detected")
                     and cinematic_contract.trajectory_crop_safe(trajectory, source_info["width"], source_info["height"])),
@@ -15773,8 +15797,10 @@ def _agentic_repair_plan(job: dict, plan: dict, options: dict, defects: list[dic
         if not isinstance(repair, dict) or repair.get("kind") != defect.get("kind"):
             raise ValueError("agentic_repair_kind_mismatch")
         try:
-            if abs(float(repair.get("start")) - float(defect.get("start"))) > 0.001 or \
-                    abs(float(repair.get("end")) - float(defect.get("end"))) > 0.001:
+            repair_start, repair_end = float(repair.get("start")), float(repair.get("end"))
+            if not all(math.isfinite(value) for value in (repair_start, repair_end)) or \
+                    abs(repair_start - float(defect.get("start"))) > 0.001 or \
+                    abs(repair_end - float(defect.get("end"))) > 0.001:
                 raise ValueError("agentic_repair_interval_mismatch")
         except (TypeError, ValueError):
             raise ValueError("agentic_repair_interval_mismatch")
@@ -15793,6 +15819,10 @@ def _agentic_repair_plan(job: dict, plan: dict, options: dict, defects: list[dic
                 current = by_id.get(str(correction["word_id"]))
                 if current is None or str(current.get("w") or "") != str(correction.get("source_text") or ""):
                     raise ValueError("caption_repair_source_word_mismatch")
+                word_start, word_end = float(current["s"]), float(current["e"])
+                if (not all(math.isfinite(value) for value in (word_start, word_end)) or
+                        not word_start < word_end or word_end <= repair_start or word_start >= repair_end):
+                    raise ValueError("caption_repair_word_outside_interval")
             corrected = caption_display.apply_confirmed_corrections(words, corrections)
             if corrected == words:
                 raise ValueError("caption_repair_made_no_change")

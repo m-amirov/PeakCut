@@ -111,6 +111,21 @@ class AgenticEditorTests(unittest.TestCase):
                                           repair_intervals=lambda path, defects: path)
         self.assertEqual(result["reason"], "repair_must_preserve_previous_output")
 
+    def test_caption_repair_cannot_modify_unrelated_interval_or_use_nan(self):
+        timeline = self.root / "captions-timeline.json"
+        original = {"words": [{"w": "ошибка", "s": 7.0, "e": 7.5, "word_id": "w1"}]}
+        timeline.write_text(json.dumps(original, ensure_ascii=False), encoding="utf-8")
+        defect = {"kind": "caption", "start": 2.0, "end": 3.0}
+        repair = {**defect, "source_audio_verified": True,
+                  "corrections": [{"word_id": "w1", "source_text": "ошибка",
+                                   "display_text": "верно"}]}
+        with self.assertRaisesRegex(ValueError, "caption_repair_word_outside_interval"):
+            cinematic._agentic_repair_plan({"dir": str(self.root)}, {}, {}, [defect], [repair], 1)
+        self.assertEqual(json.loads(timeline.read_text(encoding="utf-8")), original)
+        repair["start"] = float("nan")
+        with self.assertRaisesRegex(ValueError, "agentic_repair_interval_mismatch"):
+            cinematic._agentic_repair_plan({"dir": str(self.root)}, {}, {}, [defect], [repair], 1)
+
     def test_caption_triage_does_not_invent_or_delete_words(self):
         rows = [{"w": "Я", "s": 0, "e": .2}, {"w": "Ч!", "s": .2, "e": .3},
                 {"w": "В", "s": .3, "e": .4}, {"w": "ФБР", "s": .4, "e": .6}]

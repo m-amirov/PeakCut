@@ -341,16 +341,25 @@ def inspect_media(args):
     return report
 
 
-def approved_music(track):
+def music_exclusion_reasons(track):
     from studio import cinematic
     license=track.get("license") or {}
     url=urlparse(str(license.get("source_url") or track.get("source_url") or ""))
     host=(url.hostname or "").lower()
-    return (cinematic._music_automatic_allowed(track) and license.get("status")=="confirmed"
-            and license.get("confirmed_by_user") is True
-            and str(license.get("content_id") or "unknown").lower() in
-                ("known","not_registered","unregistered","none","clear")
-            and url.scheme=="https" and (host=="pixabay.com" or host.endswith(".pixabay.com")))
+    reasons=[]
+    if not cinematic._music_automatic_allowed(track):
+        reasons.append("native_auto_policy")
+    if license.get("status")!="confirmed" or license.get("confirmed_by_user") is not True:
+        reasons.append("license_not_confirmed")
+    if str(license.get("content_id") or "unknown").lower() not in ("known","not_registered","unregistered","none","clear"):
+        reasons.append("content_id_not_eligible")
+    if not (url.scheme=="https" and (host=="pixabay.com" or host.endswith(".pixabay.com"))):
+        reasons.append("pixabay_provenance_missing")
+    return reasons
+
+
+def approved_music(track):
+    return not music_exclusion_reasons(track)
 
 
 def library_rows():
@@ -365,8 +374,17 @@ def library_rows():
 
 def music_catalog(args):
     load_workspace(args,verify=False)
-    return {"tracks":[{k:track.get(k) for k in ("id","title","artist","duration","analysis","license")}
-                      for track in library_rows() if approved_music(track)],
+    from studio import cinematic
+    rows=library_rows()
+    tracks=[];excluded=[]
+    for track in rows:
+        reasons=music_exclusion_reasons(track)
+        if reasons:
+            excluded.append({"id":track.get("id"),"title":track.get("title"),"reasons":reasons})
+        else:
+            tracks.append({k:track.get(k) for k in ("id","title","artist","duration","analysis","license")})
+    return {"tracks":tracks,"excluded":excluded,"library_count":len(rows),
+            "library_index_exists":cinematic.MUSIC_INDEX.is_file(),
             "rights_status":"NOT_RUN","content_id_note":"library metadata, not claim clearance"}
 
 

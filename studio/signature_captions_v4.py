@@ -237,7 +237,7 @@ def placement_evidence(samples, previous=None, block_width=None, block_height=No
 
 def choose_position(samples, previous=None, block_width=None, block_height=None, *, layout=None):
     return placement_evidence(samples, previous, block_width, block_height,
-                              layout=layout)["position"]}
+                              layout=layout)["position"]
 
 
 def build_ass(rows, duration: float, measure, *, positions=None) -> str:

@@ -13341,6 +13341,7 @@ def _render_signature_v4_layer(base: Path, output: Path, plan: dict, timeline: P
                "-s", "1080x1920", "-r", str(FPS), "-i", "-",
                "-filter_complex", "[0:v][1:v]overlay=shortest=1:format=auto[v]",
                 "-map", "[v]", "-map", "0:a?", "-frames:v", str(frame_count),
+                "-t", f"{duration:.6f}",
                 "-c:v", "libx264", "-preset", "medium", "-crf", "19",
                 "-pix_fmt", "yuv420p", "-r", str(FPS), "-fps_mode", "cfr",
                 "-c:a", "copy", "-movflags", "+faststart", "-progress", "pipe:1", str(output)]

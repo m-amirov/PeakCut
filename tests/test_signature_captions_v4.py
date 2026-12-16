@@ -268,7 +268,9 @@ class SignatureV4Tests(unittest.TestCase):
             subprocess.run([
                 "ffmpeg", "-y", "-v", "error", "-f", "lavfi",
                 "-i", "color=c=black:s=1080x1920:r=30:d=1.5",
-                "-c:v", "libx264", "-pix_fmt", "yuv420p", str(base),
+                "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000",
+                "-t", "1.5", "-shortest", "-c:v", "libx264", "-c:a", "aac",
+                "-pix_fmt", "yuv420p", str(base),
             ], check=True)
             rows = [{"w": "Привет", "s": .20, "e": .55}, {"w": "WORLD", "s": .70, "e": 1.05}]
             timeline.write_text(json.dumps({
@@ -290,6 +292,10 @@ class SignatureV4Tests(unittest.TestCase):
                                                         native_duration=1.5, native_frame_count=45)
             self.assertEqual(missing["status"], "FAIL", missing)
             subprocess.run(["ffmpeg", "-v", "error", "-i", str(output), "-f", "null", "-"], check=True)
+            probe = json.loads(subprocess.check_output([
+                "ffprobe", "-v", "error", "-show_format", "-of", "json", str(output),
+            ], text=True, encoding="utf-8"))
+            self.assertAlmostEqual(float(probe["format"]["duration"]), 1.5, delta=0.02)
             frame = root / "frame.png"
             subprocess.run(["ffmpeg", "-y", "-v", "error", "-ss", "0.8", "-i", str(output), "-frames:v", "1", str(frame)], check=True)
             pixels = np.asarray(Image.open(frame).convert("RGB"))

@@ -602,6 +602,89 @@ def caption_plan(clip,words,rep,m):
             "language":m["language"],"semantic_acceptance":"NOT_RUN"}
 
 
+def caption_proof(args):
+    """Compare old MP4 with candidate native RGBA on its exact saved base.
+
+    This is bounded decoded-frame evidence, not a new production render,
+    automatic face-safe placement, or transcript/listening acceptance.
+    """
+    from PIL import Image, ImageDraw
+    from studio import decoded_frame_evidence as decoded, signature_captions_v4 as sig
+    root,m=load_workspace(args,verify=False)
+    folder=revision_path(root,args.clip,args.revision)
+    t=read(folder/"technical.json")
+    base,old=folder/"base.mp4",folder/"result.mp4"
+    contract.require(t["source_sha256"]==m["source_sha256"] and
+                     sha(base)==t["base_sha256"] and sha(old)==t["output_sha256"],
+                     "caption_proof_media_binding")
+    timeline=folder/"captions-timeline.json"
+    previous=read(folder/"caption-pixel-comparison.json")
+    contract.require(previous.get("timeline_sha256")==sha(timeline),
+                     "caption_proof_timeline_binding")
+    data=read(timeline)
+    words=data["words"]
+    frames=t["frames"]; duration=t["duration"]
+    contract.require(type(frames) is int and frames>0 and
+                     t["fps"]==30 and abs(duration-frames/30)<.001,
+                     "caption_proof_frame_clock")
+    contract.require(0<len(args.times)<=decoded.MAX_FRAMES and
+                     all(contract.number(x) and 0<=x<duration for x in args.times),
+                     "caption_proof_sample_budget")
+    indices=sorted({min(frames-1,round(x*30)) for x in args.times})
+    positions={int(row["index"]):dict(row["position"])
+               for row in data["caption_placement"]["groups"]}
+    if args.positions:
+        override=read(args.positions)
+        contract.require(isinstance(override,dict),"caption_proof_positions")
+        for key,p in override.items():
+            contract.require(isinstance(key,str) and key.isdigit() and isinstance(p,dict) and
+                             type(p.get("x")) is int and type(p.get("y")) is int,
+                             "caption_proof_position")
+            positions[int(key)]=p
+    layouts=sig.group_layouts(words,duration)
+    for i,p in positions.items():
+        contract.require(0<=i<len(layouts),"unknown_caption_group")
+        w,h=layouts[i]["block_width"],layouts[i]["block_height"]
+        contract.require(44<=p["x"]-w/2 and p["x"]+w/2<=1036 and
+                         240<=p["y"]-h/2 and p["y"]+h/2<=1680,
+                         "caption_proof_block_outside_safe_area")
+    renderer=sig.SignatureV4Renderer(words,duration,
+        seed=int(data.get("texture_seed") or sig.TEXTURE_SEED),positions=positions)
+    base_frames=decoded.read_frames(base,indices)
+    old_frames=decoded.read_frames(old,indices)
+    dest=root/"caption-proofs"/args.name
+    contract.require(contract.ID.fullmatch(args.name) and root in dest.resolve().parents,
+                     "caption_proof_id")
+    dest.mkdir(parents=True,exist_ok=False)
+    pages=[]
+    for n in indices:
+        original=Image.fromarray(base_frames[n]).convert("RGBA")
+        overlay=renderer.frame_image(n/30).resize(original.size,Image.Resampling.LANCZOS)
+        candidate=Image.alpha_composite(original,overlay)
+        w,h=original.size
+        sheet=Image.new("RGB",(w*3,h+32),"#151515")
+        sheet.paste(Image.fromarray(old_frames[n]),(0,32))
+        sheet.paste(original.convert("RGB"),(w,32))
+        sheet.paste(candidate.convert("RGB"),(w*2,32))
+        draw=ImageDraw.Draw(sheet)
+        for i,label in enumerate(("Saved final MP4","Saved caption-free base","Candidate native RGBA (preview)")):
+            draw.text((i*w+8,8),f"{n/30:.3f}s | {label}",fill="white")
+        path=dest/f"frame-{n:05d}.png";sheet.save(path)
+        bbox=overlay.getchannel("A").getbbox()
+        pages.append({"file":path.name,"sha256":sha(path),"frame_index":n,
+                      "time":n/30,"overlay_alpha_bounds_preview_px":list(bbox) if bbox else None})
+    result={"status":"PREVIEW_ONLY","clip_id":args.clip,"revision":args.revision,
+            "source_sha256":m["source_sha256"],"base_sha256":t["base_sha256"],
+            "previous_output_sha256":t["output_sha256"],"timeline_sha256":sha(timeline),
+            "layout_version":getattr(sig,"LAYOUT_VERSION",sig.VERSION),
+            "positions":{str(k):v for k,v in sorted(positions.items())},
+            "sample_count":len(pages),"pages":pages,"directory":str(dest),
+            "visual_status":"NOT_RUN","caption_semantic_status":"NOT_RUN",
+            "listening_status":"NOT_RUN","production_rendered":False}
+    write(dest/"proof.json",result)
+    return result
+
+
 def plan_captions(args):
     root,m=load_workspace(args,verify=False)
     words=words_for(root,m)
@@ -799,6 +882,9 @@ def main(argv=None):
     q.add_argument("--end",type=float,required=True)
     q=command("caption-plan",plan_captions);q.add_argument("--edl",required=True);q.add_argument("--clip",required=True)
     q=command("framing-preview",framing_preview);q.add_argument("--edl",required=True);q.add_argument("--clip",required=True)
+    q=command("caption-proof",caption_proof);q.add_argument("--clip",required=True)
+    q.add_argument("--revision",type=int,default=2);q.add_argument("--name",required=True)
+    q.add_argument("--times",nargs="+",type=float,required=True);q.add_argument("--positions")
     q=command("catalog",catalog);q.add_argument("--start",type=float,required=True);q.add_argument("--end",type=float,required=True)
     q=command("inspect",inspect_media);q.add_argument("--name",required=True);q.add_argument("--start",type=float,required=True)
     q.add_argument("--end",type=float,required=True);q.add_argument("--frames",type=int,default=12)

@@ -75,7 +75,8 @@ def source_info(path):
         tags=x.get("tags") or {}
         tracks.append({"audio_ordinal":i,"index":x["index"],"language":str(tags.get("language") or "").lower(),
                        "title":str(tags.get("title") or tags.get("handler_name") or "")[:160],
-                       "codec":x.get("codec_name",""),"channels":x.get("channels","")})
+                       "codec":x.get("codec_name",""),"channels":x.get("channels",""),
+                       "start_time":x.get("start_time"),"duration":x.get("duration")})
     return duration,video,tracks
 
 
@@ -85,6 +86,14 @@ def initialize(args):
     contract.require(source.is_file() and root not in source.parents,"workspace_must_not_contain_source")
     duration,video,tracks=source_info(source)
     contract.require(0<=args.audio_ordinal<len(tracks),"select_existing_audio_ordinal")
+    track=tracks[args.audio_ordinal]
+    # Do not silently erase material A/V stream start offsets by resetting
+    # their PTS independently. V1 supports near-aligned source streams.
+    vstart=video.get("start_time")
+    astart=track.get("start_time")
+    if vstart not in (None,"N/A") and astart not in (None,"N/A"):
+        contract.require(abs(float(vstart)-float(astart))<=1/contract.FPS,
+                         "unsupported_source_audio_offset")
     source_stat=source.stat()
     source_digest=sha(source)
     contract.require(source.stat().st_size==source_stat.st_size and
@@ -133,7 +142,11 @@ def index_source(args):
         coverage=read(args.coverage) if args.coverage else None
         proof=speech_proof(m,index,coverage)
         if coverage is not None:
-            write(root/"speech-coverage.json",coverage)
+            coverage_path=root/"speech-coverage.json"
+            if coverage_path.exists():
+                contract.require(read(coverage_path)==coverage,"speech_coverage_changed")
+            else:
+                write(coverage_path,coverage)
     else:
         import numpy as np
         from studio import transcribe,fetch_model
@@ -387,7 +400,9 @@ def make_base(root,m,clip,report,music_path,encoder):
     for i,shot in enumerate(clip["shots"]):
         a,b=shot["start_frame"],shot["end_frame"]
         duration=(b-a)/30
-        args+=["-ss",f"{a/30:.9f}","-t",f"{duration:.9f}","-i",m["source"]]
+        # Give the CFR filter a small decoding tail; exact video and audio
+        # trims below own the output clock. Bound threads per input decoder.
+        args+=["-threads","2","-ss",f"{a/30:.9f}","-t",f"{duration+.15:.9f}","-i",m["source"]]
         crop=cinematic_contract.crop_filter(shot["center_x"],shot["center_y"])
         graphs.append(f"[{i}:v:0]setpts=PTS-STARTPTS,fps=30,trim=end_frame={b-a},setpts=N/30/TB,"
                       f"scale=1080:1920:force_original_aspect_ratio=increase:force_divisible_by=2:flags=lanczos,"
@@ -400,10 +415,11 @@ def make_base(root,m,clip,report,music_path,encoder):
     audio="[voice]"
     if music_path:
         i=len(labels); music=clip["music"]
-        args+=["-ss",f"{music['offset']:.6f}","-t",f"{duration:.9f}","-i",music_path]
+        args+=["-threads","2","-ss",f"{music['offset']:.6f}","-t",f"{duration:.9f}","-i",music_path]
         graphs+=["[voice]asplit=2[original][side]",
                  f"[{i}:a:0]aresample=48000,aformat=channel_layouts=stereo,asetpts=N/SR/TB,"
-                 f"volume={music['gain_db']:.3f}dB[bed]",
+                 f"volume={music['gain_db']:.3f}dB,afade=t=in:st=0:d=0.15,"
+                 f"afade=t=out:st={duration-.4:.6f}:d=0.4[bed]",
                  "[bed][side]sidechaincompress=threshold=0.03:ratio=6:attack=15:release=300[ducked]",
                  "[original][ducked]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95[aout]"]
         audio="[aout]"
@@ -525,6 +541,11 @@ def render(args):
         # Keep each revision, including failed attempts. Never overwrite MP4.
         folder.mkdir(parents=True,exist_ok=False)
         write(folder/"clip.json",clip);write(folder/"edl.json",edl);write(folder/"admission.json",rep)
+        metadata=clip.get("publication") or {}
+        write(folder/"publication-draft.json",{"title":clip["title"],
+              "description":metadata.get("description",""),"tags":metadata.get("tags",[]),
+              "metadata_status":"DRAFT" if metadata else "INCOMPLETE",
+              "rights_status":"NOT_RUN","publication_status":"NOT_RUN"})
         captions=caption_plan(clip,words,rep,m)
         display=captions["words"]
         timeline=folder/"captions-timeline.json"
@@ -543,6 +564,9 @@ def render(args):
             shutil.copyfile(base,result);layer=None;pixels={"status":"NOT_APPLICABLE"}
         write(folder/"caption-pixel-comparison.json",pixels)
         measured=measure_video(result,rep["frames"])
+        contract.require(sha(m["source"])==m["source_sha256"],"source_changed_during_render")
+        if music_path:
+            contract.require(sha(music_path)==music["sha256"],"music_changed_during_render")
         technical={"technical_status":"PASS" if pixels["status"] in
                    (("PASS",) if display else ("NOT_APPLICABLE",)) else "BLOCKED",
                    **measured,"output_sha256":sha(result),"base_sha256":sha(base),

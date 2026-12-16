@@ -9,6 +9,62 @@ import unittest
 from tools import codex_production as tool
 
 
+class CodexNativeArtifactTests(unittest.TestCase):
+    def test_catalog_coverage_requires_source_bound_complete_pages(self):
+        from studio import codex_production as c
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            (root/"catalog").mkdir()
+            m={"duration":60.0}
+            words=[{"word_id":"w","w":"text","s":1.0,"e":1.2}]
+            page={"manifest_digest":c.digest(m),"speech_digest":c.digest(words),
+                  "start":0.0,"end":30.0}
+            tool.write(root/"catalog"/"a.json",page)
+            self.assertEqual(tool.catalog_coverage(root,m,words)["status"],"INCOMPLETE")
+            tool.write(root/"catalog"/"b.json",{**page,"start":30.0,"end":60.0})
+            result=tool.catalog_coverage(root,m,words)
+            self.assertEqual(result["status"],"COMPLETE")
+            self.assertEqual(result["agent_read_status"],"NOT_MEASURED")
+
+    def test_output_inspections_reject_stale_hash_and_require_coverage(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            for name,start,end in (("a",0.,20.),("b",20.,32.)):
+                folder=root/"inspection"/name
+                folder.mkdir(parents=True)
+                (folder/"contact.jpg").write_bytes(b"fixture-image")
+                (folder/"audio.wav").write_bytes(b"fixture-audio")
+                tool.write(folder/"inspection.json",{"media_sha256":"output-hash",
+                    "time_space":"output","start":start,"end":end,
+                    "contact_sha256":tool.sha(folder/"contact.jpg"),"audio_sha256":tool.sha(folder/"audio.wav")})
+            self.assertEqual(tool.review_inspections(root,{"inspection_ids":["a"]},
+                             "output-hash",32.)["status"],"INCOMPLETE")
+            result=tool.review_inspections(root,{"inspection_ids":["a","b"]},"output-hash",32.)
+            self.assertEqual(result["status"],"COMPLETE")
+            self.assertFalse(result["visual_or_listening_proof"])
+            with self.assertRaisesRegex(ValueError,"inspection_binding_mismatch"):
+                tool.review_inspections(root,{"inspection_ids":["a"]},"stale-output",32.)
+            (root/"inspection"/"a"/"audio.wav").write_bytes(b"changed")
+            with self.assertRaisesRegex(ValueError,"inspection_binding_mismatch"):
+                tool.review_inspections(root,{"inspection_ids":["a"]},"output-hash",32.)
+
+    def test_revision_limit_and_other_render_binding(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            with self.assertRaisesRegex(ValueError,"repair_limit"):
+                tool.revision_path(root,"clip-01",3)
+            with self.assertRaisesRegex(ValueError,"clip_id"):
+                tool.revision_path(root,"../escape",0)
+            folder=tool.revision_path(root,"clip-02",0)
+            folder.mkdir(parents=True)
+            clip={"id":"clip-02","shots":[1]}
+            tool.write(folder/"clip.json",clip)
+            tool.write(folder/"technical.json",{})
+            tool.check_other_renders(root,{"clips":[clip]},"clip-01")
+            with self.assertRaisesRegex(ValueError,"edl_other_clip_does_not_match_existing_draft"):
+                tool.check_other_renders(root,{"clips":[{"id":"clip-02","shots":[2]}]},"clip-01")
+
+
 @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg unavailable")
 class CodexNativeMediaTests(unittest.TestCase):
     def test_exact_cfr_frames_and_selected_audio_after_discontinuous_cuts(self):

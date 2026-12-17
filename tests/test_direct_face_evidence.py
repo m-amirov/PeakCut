@@ -31,6 +31,31 @@ class IndependentFaceTests(unittest.TestCase):
         wide={"x":.1,"y":.2,"w":.7,"h":.4}
         self.assertIsNone(f.center_candidate(shot,[wide],m["width"],m["height"]))
 
+    def test_measured_trajectory_contains_every_sample(self):
+        from studio import direct_reframe as r
+        shot={"start_frame":100,"end_frame":161,"center_x":.5,"center_y":.5}
+        samples=[{"source_frame":100+i,"faces":[{"id":0,"box":{
+                  "x":.2+i*.006,"y":.3,"w":.1,"h":.3}}]} for i in range(0,61,6)]
+        result=f.trajectory_candidate(shot,samples,1920,1080)
+        self.assertEqual(result["status"],"TRAJECTORY_CANDIDATE_REVIEW_REQUIRED")
+        self.assertLessEqual(len(result["crop_keyframes"]),r.MAX_KEYS)
+        candidate={**shot,**{k:result[k] for k in ("center_x","center_y","crop_keyframes")}}
+        for sample in samples:
+            rect=r.visible_rect(candidate,sample["source_frame"]-100,1920,1080)
+            self.assertTrue(r.check_box(sample["faces"][0]["box"],rect))
+
+    def test_trajectory_rejects_fast_jump_missing_face_and_ambiguity(self):
+        shot={"start_frame":100,"end_frame":107,"center_x":.5,"center_y":.5}
+        rows=[{"source_frame":100,"faces":[{"id":0,"box":{"x":.1,"y":.3,"w":.1,"h":.3}}]},
+              {"source_frame":106,"faces":[{"id":0,"box":{"x":.8,"y":.3,"w":.1,"h":.3}}]}]
+        self.assertEqual(f.trajectory_candidate(shot,rows,1920,1080)["reason"],"motion_budget_exceeded")
+        rows[1]["faces"].append({"id":1,"box":{"x":.12,"y":.3,"w":.1,"h":.3}})
+        self.assertEqual(f.trajectory_candidate(shot,rows,1920,1080)["reason"],"ambiguous_faces_require_selection")
+        self.assertEqual(f.trajectory_candidate(shot,rows,1920,1080,{100:[0],106:[1]})["status"],
+                         "STATIC_CANDIDATE_REVIEW_REQUIRED")
+        rows[1]["faces"]=[]
+        self.assertEqual(f.trajectory_candidate(shot,rows,1920,1080)["reason"],"missing_face_detection")
+
     def test_detector_geometry_not_crop_center_guess(self):
         m,c,p,r,e=self.fixture()
         self.assertEqual(f.validate(m,c,p,r,e,"hash")["selected_face_boxes"],1)

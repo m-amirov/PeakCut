@@ -62,6 +62,128 @@ def shot_candidates(clip,rows,width,height):
     return results
 
 
+TRAJECTORY_VERSION = "measured-face-trajectory-v1"
+# Conservative editorial movement budget, in portrait viewport widths/heights
+# per second, not a measured identity or continuous-motion guarantee.
+MAX_VIEWPORTS_PER_SECOND = .85
+
+
+def trajectory_candidate(shot, samples, width, height, selections=None):
+    """Fit bounded, shot-local centers to measured face containment intervals.
+
+    No inferred identity association. Multi-face samples require explicit
+    selection for every sample of that shot. Never rewrite the EDL here.
+    """
+    def blocked(reason):
+        return {"status":"BLOCKED","reason":reason,"identity_tracking":"NOT_PROVEN"}
+    samples=sorted(samples,key=lambda r:r["source_frame"])
+    frames=[r["source_frame"]-shot["start_frame"] for r in samples]
+    n=shot["end_frame"]-shot["start_frame"]
+    if not frames or frames[0]!=0 or frames[-1]!=n-1 or any(
+            b<=a or b-a>STEP for a,b in zip(frames,frames[1:])):
+        return blocked("incomplete_sample_coverage")
+    if any(not row["faces"] for row in samples):
+        return blocked("missing_face_detection")
+    if selections is None and any(len(row["faces"])!=1 for row in samples):
+        return blocked("ambiguous_faces_require_selection")
+    if selections is not None and set(selections)!={r["source_frame"] for r in samples}:
+        return blocked("selection_coverage")
+    boxes=[]
+    for row in samples:
+        if selections is None:
+            selected=row["faces"]
+        else:
+            ids=selections[row["source_frame"]]
+            by_id={f["id"]:f for f in row["faces"]}
+            if (not isinstance(ids,list) or not ids or any(type(i) is not int or i not in by_id for i in ids)
+                    or len(ids)!=len(set(ids))):
+                return blocked("invalid_face_selection")
+            selected=[by_id[i] for i in ids]
+        boxes.append([f["box"] for f in selected])
+    base={k:v for k,v in shot.items() if k!="crop_keyframes"}
+    l,t,r,b=framing.visible_rect(base,0,width,height)
+    spans=(r-l,b-t)
+    bounds=[]
+    for group in boxes:
+        rects=[]
+        for axis,span in zip(("x","y"),spans):
+            size="w" if axis=="x" else "h"
+            margin=span*.025
+            low=max(span/2,max(box[axis]+box[size]+min(margin,max(0.,1-box[axis]-box[size]))-span/2 for box in group))
+            high=min(1-span/2,min(box[axis]-min(margin,box[axis])+span/2 for box in group))
+            if low>high+1e-9:
+                return blocked("selected_faces_cannot_fit")
+            rects.append((low,max(low,high)))
+        bounds.append(rects)
+    # First try a static center that fits the union. Otherwise constrain each
+    # axis by forward reachable intervals and choose a feasible backward path.
+    static=center_candidate(base,[box for group in boxes for box in group],width,height)
+    if static:
+        candidate={**base,"center_x":static["center_x"],"center_y":static["center_y"]}
+        if all(framing.check_box(box,framing.visible_rect(candidate,frame,width,height))
+               for frame,group in zip(frames,boxes) for box in group):
+            return {"status":"STATIC_CANDIDATE_REVIEW_REQUIRED",
+                    "center_x":candidate["center_x"],"center_y":candidate["center_y"],
+                    "crop_keyframes":None,"sample_count":len(samples),
+                    "identity_tracking":"NOT_PROVEN","continuous_motion_acceptance":"NOT_RUN"}
+    axes=[]
+    for axis,span in enumerate(spans):
+        reachable=[bounds[0][axis]]
+        for i in range(1,len(frames)):
+            delta=MAX_VIEWPORTS_PER_SECOND*span*(frames[i]-frames[i-1])/30
+            lo,hi=bounds[i][axis]
+            prev=reachable[-1]
+            lo=max(lo,prev[0]-delta);hi=min(hi,prev[1]+delta)
+            if lo>hi+1e-9:
+                return blocked("motion_budget_exceeded")
+            reachable.append((lo,max(lo,hi)))
+        path=[0.]*len(frames)
+        path[-1]=sum(reachable[-1])/2
+        for i in range(len(frames)-2,-1,-1):
+            delta=MAX_VIEWPORTS_PER_SECOND*span*(frames[i+1]-frames[i])/30
+            lo,hi=reachable[i]
+            lo=max(lo,path[i+1]-delta);hi=min(hi,path[i+1]+delta)
+            if lo>hi+1e-9:
+                return blocked("motion_budget_exceeded")
+            path[i]=min(max(path[i+1],lo),max(lo,hi))
+        axes.append(path)
+    points=[{"frame":f,"center_x":axes[0][i],"center_y":axes[1][i]} for i,f in enumerate(frames)]
+    # Remove redundant keys only when the replacement straight segment remains
+    # in the feasible corridor at EVERY measured intermediate sample.
+    retained=list(range(len(frames)))
+    j=1
+    while j<len(retained)-1:
+        a,c=retained[j-1],retained[j+1]
+        safe=True
+        for i in range(a+1,c):
+            frac=(frames[i]-frames[a])/(frames[c]-frames[a])
+            for axis in (0,1):
+                value=axes[axis][a]+frac*(axes[axis][c]-axes[axis][a])
+                lo,hi=bounds[i][axis]
+                if not lo-1e-9<=value<=hi+1e-9:
+                    safe=False
+                    break
+            if not safe:
+                break
+        if safe:
+            retained.pop(j)
+            j=max(1,j-1)
+        else:
+            j+=1
+    if not 2<=len(retained)<=framing.MAX_KEYS:
+        return blocked("keyframe_budget_exceeded")
+    keys=[points[i] for i in retained]
+    candidate={**base,"center_x":keys[0]["center_x"],"center_y":keys[0]["center_y"],
+               "crop_keyframes":keys}
+    for frame,group in zip(frames,boxes):
+        rect=framing.visible_rect(candidate,frame,width,height)
+        if not all(framing.check_box(box,rect) for box in group):
+            return blocked("interpolated_containment_failed")
+    return {"status":"TRAJECTORY_CANDIDATE_REVIEW_REQUIRED","center_x":candidate["center_x"],
+            "center_y":candidate["center_y"],"crop_keyframes":keys,"sample_count":len(samples),
+            "identity_tracking":"NOT_PROVEN","continuous_motion_acceptance":"NOT_RUN"}
+
+
 def measure(shot,frame,width,height,boxes):
     rect=framing.visible_rect(shot,frame,width,height)
     faces=[]

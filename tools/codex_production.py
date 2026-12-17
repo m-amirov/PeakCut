@@ -685,7 +685,7 @@ def face_evidence(args):
             "status":result["status"],"counts":counts,"sample_count":len(rows)}
 
 
-def verify_face_review(root,m,clip,preview,review):
+def read_face_evidence(root,m,clip,preview):
     from studio import direct_face_evidence as face,cinematic
     folder=root/"framing-previews"/preview["key"]
     dest=folder/"independent-faces"
@@ -700,7 +700,64 @@ def verify_face_review(root,m,clip,preview,review):
             file=dest/row[name]
             contract.require(dest.resolve() in file.resolve().parents and file.is_file() and
                              sha(file)==row[hash_key],"independent_face_image_changed")
-    return face.validate(m,clip,preview,review,evidence,sha(path))
+    contract.require(evidence.get("version")==face.VERSION and
+                     evidence.get("preview_key")==preview["key"] and
+                     evidence.get("source_sha256")==m["source_sha256"] and
+                     evidence.get("clip_id")==clip["id"],"face_evidence_binding")
+    expected={(i,s["start_frame"]+f) for i,(s,frames) in
+              enumerate(zip(clip["shots"],face.sample_frames(clip,preview))) for f in frames}
+    rows=evidence["samples"]
+    contract.require(len(rows)==len(expected) and {face.key(row) for row in rows}==expected,
+                     "face_evidence_dense_coverage")
+    return evidence,sha(path)
+
+
+def verify_face_review(root,m,clip,preview,review):
+    from studio import direct_face_evidence as face
+    evidence,digest=read_face_evidence(root,m,clip,preview)
+    return face.validate(m,clip,preview,review,evidence,digest)
+
+
+def face_trajectory(args):
+    from studio import direct_face_evidence as face
+    root,m=load_workspace(args)
+    words=words_for(root,m);edl=read(args.edl);admission=admit(root,m,edl,words)
+    selected=next(((c,r) for c,r in zip(edl["clips"],admission["clips"]) if c["id"]==args.clip),None)
+    contract.require(selected is not None,"clip_not_in_edl")
+    clip,rep=selected
+    _,_,key=preview_inputs(root,m,clip,words,rep)
+    preview=verify_framing_preview(root,key)
+    evidence,digest=read_face_evidence(root,m,clip,preview)
+    choices={}
+    if args.selection:
+        selection=read(args.selection)
+        contract.require(selection.get("face_evidence_sha256")==digest,
+                         "face_selection_binding")
+        expected={(row["shot"],row["source_frame"]) for row in evidence["samples"]}
+        seen=set()
+        for row in selection["samples"]:
+            k=(row["shot"],row["source_frame"])
+            contract.require(type(k[0]) is int and type(k[1]) is int and k in expected and k not in seen and
+                             isinstance(row.get("reason"),str) and bool(row["reason"].strip()),
+                             "face_selection_invalid")
+            seen.add(k)
+            choices.setdefault(k[0],{})[k[1]]=row["face_ids"]
+    results=[]
+    for i,shot in enumerate(clip["shots"]):
+        samples=[row for row in evidence["samples"] if row["shot"]==i]
+        result=face.trajectory_candidate(shot,samples,m["width"],m["height"],choices.get(i))
+        results.append({"shot":i,"start_frame":shot["start_frame"],"end_frame":shot["end_frame"],**result})
+    report={"version":face.TRAJECTORY_VERSION,"status":"PROPOSALS_REVIEW_REQUIRED",
+            "source_sha256":m["source_sha256"],"edl_digest":admission["edl_digest"],
+            "face_evidence_sha256":digest,"selection_sha256":sha(args.selection) if args.selection else None,
+            "clip_id":clip["id"],"shots":results,"automatic_edl_changes":0,
+            "identity_tracking":"NOT_PROVEN","continuous_motion_acceptance":"NOT_RUN"}
+    contract.require(contract.ID.fullmatch(args.name),"trajectory_report_id")
+    dest=root/"face-trajectories"/args.name
+    contract.require(root in dest.resolve().parents,"workspace_path_escape")
+    dest.mkdir(parents=True,exist_ok=False)
+    write(dest/"report.json",report)
+    return report
 
 
 def framing_approve(args):
@@ -1352,6 +1409,8 @@ def main(argv=None):
     q.add_argument("--clip",required=True);q.add_argument("--name",required=True)
     q=command("framing-preview",framing_preview);q.add_argument("--edl",required=True);q.add_argument("--clip",required=True)
     q=command("face-evidence",face_evidence);q.add_argument("--edl",required=True);q.add_argument("--clip",required=True)
+    q=command("face-trajectory",face_trajectory);q.add_argument("--edl",required=True)
+    q.add_argument("--clip",required=True);q.add_argument("--name",required=True);q.add_argument("--selection")
     q=command("framing-approve",framing_approve);q.add_argument("--edl",required=True);q.add_argument("--clip",required=True);q.add_argument("--review",required=True)
     q=command("caption-proof",caption_proof);q.add_argument("--clip",required=True)
     q.add_argument("--revision",type=int,default=2);q.add_argument("--name",required=True)

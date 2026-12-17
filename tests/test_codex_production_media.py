@@ -142,6 +142,24 @@ class CodexNativeArtifactTests(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg unavailable")
 class CodexNativeMediaTests(unittest.TestCase):
+    def test_moving_crop_preview_matches_full_cfr_chain(self):
+        shot={"start_frame":300,"end_frame":391,"center_x":.30,"center_y":.5,
+              "crop_keyframes":[{"frame":0,"center_x":.30,"center_y":.5},
+                                {"frame":90,"center_x":.65,"center_y":.5}]}
+        prefix="fps=30,trim=end_frame=91,setpts=N/30/TB,"
+        select="select='eq(n,0)+eq(n,15)+eq(n,45)+eq(n,90)'"
+        chain=tool.crop_chain(shot)
+        def hashes(graph):
+            p=tool.run(["ffmpeg","-v","error","-filter_threads","2","-f","lavfi","-i",
+                        "testsrc2=size=320x180:rate=24000/1001:duration=3.2",
+                        "-vf",graph,"-fps_mode","passthrough","-frames:v","4","-f","framemd5","-"])
+            return [line.rsplit(",",1)[-1].strip() for line in p.stdout.decode().splitlines()
+                    if line and not line.startswith("#")]
+        full=hashes(prefix+chain+","+select)
+        sparse=hashes(prefix+select+","+chain)
+        self.assertEqual(full,sparse)
+        self.assertEqual(len(set(full)),4)
+
     def test_exact_cfr_frames_and_selected_audio_after_discontinuous_cuts(self):
         with tempfile.TemporaryDirectory(prefix="peakcut-native-production-") as directory:
             root=Path(directory)

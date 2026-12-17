@@ -544,6 +544,16 @@ def framing_preview(args):
             "clip_id":clip["id"],"sample_count":len(rows),"pages":pages,
             "review_status":"NOT_RUN","directory":str(target)}
     write(target/"preview.json",result)
+    # The template deliberately has no approved boxes or composition flags.
+    # It is a convenient exact sample ledger, not machine-generated evidence.
+    template={"version":direct_reframe.VERSION,"preview_key":key,
+              "preview_sha256":sha(target/"preview.json"),
+              "all_pages_reviewed":False,"reviewer_mode":"self_review",
+              "samples":[{"shot":row["shot"],"source_frame":row["source_frame"],
+                          "composition":"UNREVIEWED","evidence":"","targets":[],
+                          "page":page["file"],"crop_rect_normalized":row["crop_rect_normalized"]}
+                         for page in pages for row in page["samples"]]}
+    write(target/"framing-review-template.json",template)
     return result
 
 

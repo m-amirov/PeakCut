@@ -670,6 +670,7 @@ def face_evidence(args):
             "source_sha256":m["source_sha256"],"model_sha256":model_sha,
             "model":model.name,"opencv_version":cv2.__version__,"clip_id":clip["id"],
             "samples":rows,"counts":counts,"sample_step_frames":face.STEP,
+            "shot_candidates":face.shot_candidates(clip,rows,m["width"],m["height"]),
             "identity_tracking":"NOT_PROVEN","continuous_motion_acceptance":"NOT_RUN"}
     write(dest/"report.json",result)
     regular={(r["shot"],r["source_frame"]) for page in preview["pages"] for r in page["samples"]}

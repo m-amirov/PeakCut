@@ -33,12 +33,42 @@ def iou(a,b):
     return area/union if union>0 else 0.
 
 
+def center_candidate(shot,boxes,width,height):
+    """Propose a static centre from the measured union, never from the old crop."""
+    if not boxes:
+        return None
+    l=min(b["x"] for b in boxes);r=max(b["x"]+b["w"] for b in boxes)
+    t=min(b["y"] for b in boxes);d=max(b["y"]+b["h"] for b in boxes)
+    candidate={k:v for k,v in shot.items() if k!="crop_keyframes"}
+    candidate.update(center_x=(l+r)/2,center_y=(t+d)/2)
+    rect=framing.visible_rect(candidate,0,width,height)
+    if not all(framing.check_box(box,rect) for box in boxes):
+        return None
+    return {"center_x":candidate["center_x"],"center_y":candidate["center_y"],
+            "status":"SAMPLED_GEOMETRY_CANDIDATE","identity_tracking":"NOT_PROVEN"}
+
+
+def shot_candidates(clip,rows,width,height):
+    results=[]
+    for i,shot in enumerate(clip["shots"]):
+        samples=[row for row in rows if row["shot"]==i]
+        single=bool(samples) and all(len(row["faces"])==1 for row in samples)
+        candidate=center_candidate(shot,[r["faces"][0]["box"] for r in samples],
+                                   width,height) if single else None
+        results.append({"shot":i,"sample_count":len(samples),
+                        "all_samples_single_face":single,"static_candidate":candidate,
+                        "status":"CANDIDATE_REVIEW_REQUIRED" if candidate else
+                        "NO_STATIC_CANDIDATE_OR_AMBIGUOUS"})
+    return results
+
+
 def measure(shot,frame,width,height,boxes):
     rect=framing.visible_rect(shot,frame,width,height)
     faces=[]
     for i,box in enumerate(boxes):
         safe=framing.check_box(box,rect)
-        faces.append({"id":i,"box":box,"contained":safe})
+        faces.append({"id":i,"box":box,"contained":safe,
+                      "center_candidate":center_candidate(shot,[box],width,height)})
     return {"crop_rect_normalized":list(rect),"faces":faces,
             "risk":("NO_FACE_DETECTED" if not faces else
                     "MULTIPLE_FACES" if len(faces)>1 else

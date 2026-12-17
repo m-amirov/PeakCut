@@ -18,6 +18,19 @@ class IndependentFaceTests(unittest.TestCase):
                       {"subject":"speaker","kind":"face","face_id":0,"box":box}]}]}
         return m,clip,preview,review,evidence
 
+    def test_measured_face_center_candidate_repairs_wrong_static_center(self):
+        m,c,p,r,e=self.fixture()
+        box={"x":.73,"y":.3,"w":.1,"h":.3}
+        shot=c["shots"][0]
+        measured=f.measure(shot,0,m["width"],m["height"],[box])
+        self.assertFalse(measured["faces"][0]["contained"])
+        candidate=measured["faces"][0]["center_candidate"]
+        self.assertAlmostEqual(candidate["center_x"],.78)
+        corrected={**shot,"center_x":candidate["center_x"],"center_y":candidate["center_y"]}
+        self.assertTrue(f.measure(corrected,0,m["width"],m["height"],[box])["faces"][0]["contained"])
+        wide={"x":.1,"y":.2,"w":.7,"h":.4}
+        self.assertIsNone(f.center_candidate(shot,[wide],m["width"],m["height"]))
+
     def test_detector_geometry_not_crop_center_guess(self):
         m,c,p,r,e=self.fixture()
         self.assertEqual(f.validate(m,c,p,r,e,"hash")["selected_face_boxes"],1)

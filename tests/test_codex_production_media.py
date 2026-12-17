@@ -142,6 +142,39 @@ class CodexNativeArtifactTests(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg unavailable")
 class CodexNativeMediaTests(unittest.TestCase):
+    def test_editor_preview_source_and_crop_use_selected_original_audio(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from studio import editor_preview as workshop
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);source=root/"source.mkv"
+            tool.run(["ffmpeg","-v","error","-f","lavfi","-i",
+                      "testsrc2=size=320x180:rate=30:duration=1",
+                      "-f","lavfi","-i","sine=frequency=300:duration=1:sample_rate=48000",
+                      "-f","lavfi","-i","sine=frequency=900:duration=1:sample_rate=48000",
+                      "-map","0:v","-map","1:a","-map","2:a","-c:v","libx264","-c:a","pcm_s16le",source])
+            m={"source":str(source),"source_sha256":tool.sha(source),"duration":1.,"audio_ordinal":1}
+            wide={"id":"source","view":"source","start_frame":0,"end_frame":12,"intent":"fixture"}
+            crop={**wide,"id":"crop","view":"compare","center_x":.4,"center_y":.5,
+                  "visual_finish":{"preset":"off"}}
+            plan={"version":workshop.VERSION,"source_sha256":m["source_sha256"],
+                  "audio_ordinal":1,"shots":[wide,crop]}
+            path=root/"plan.json";tool.write(path,plan)
+            args=SimpleNamespace(plan=str(path),name="draft",step=6)
+            with patch.object(tool,"load_workspace",return_value=(root,m)):
+                result=tool.editor_preview(args)
+            self.assertEqual(result["status"],"DRAFT_PREVIEW_ONLY")
+            self.assertFalse((root/"renders").exists())
+            for shot in result["shots"]:
+                self.assertEqual(shot["frames"],12)
+                video=root/"editor-previews"/"draft"/shot["preview_file"]
+                pcm=tool.run(["ffmpeg","-v","error","-i",video,"-map","0:a:0",
+                              "-ac","1","-ar","48000","-f","s16le","-"]).stdout
+                samples=array.array("h");samples.frombytes(pcm)
+                crossings=sum(a<0<=b for a,b in zip(samples,samples[1:]))
+                self.assertGreater(crossings/(len(samples)/48000),750)
+                self.assertEqual(shot["full_decode"],"PASS")
+
     def test_visual_finish_mirror_is_after_crop_and_preserves_frame_clock(self):
         shot={"start_frame":0,"end_frame":6,"center_x":.35,"center_y":.5,
               "visual_finish":{"preset":"off"}}

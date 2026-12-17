@@ -486,6 +486,90 @@ def crop_chain(shot):
     return ",".join(chain)
 
 
+def editor_preview_graph(shot,audio_ordinal):
+    n=shot["end_frame"]-shot["start_frame"]
+    prefix=f"[0:v:0]setpts=PTS-STARTPTS,fps=30,trim=end_frame={n},setpts=N/30/TB"
+    wide="scale=640:384:force_original_aspect_ratio=decrease,pad=640:384:(ow-iw)/2:(oh-ih)/2,setsar=1"
+    if shot["view"]=="compare":
+        video=(prefix+",split=2[w][c];[w]"+wide+"[wide];[c]"+
+               crop_chain(shot)+",scale=216:384,setsar=1[crop];[wide][crop]hstack=inputs=2[v]")
+    else:
+        video=prefix+","+wide+",format=yuv420p[v]"
+    audio=(f"[0:a:{audio_ordinal}]aresample=48000,aformat=channel_layouts=stereo,"
+           f"atrim=end_sample={n*1600},asetpts=N/SR/TB[a]")
+    return video+";"+audio
+
+
+def editor_preview(args):
+    """Explore alternative shot compositions before a final story EDL exists."""
+    from studio import editor_preview as workshop
+    from PIL import Image,ImageDraw
+    root,m=load_workspace(args)
+    plan=read(args.plan)
+    result=workshop.validate_plan(m,plan,args.step)
+    plan_digest=contract.digest(plan)
+    contract.require(contract.ID.fullmatch(args.name),"editor_preview_name")
+    dest=root/"editor-previews"/args.name
+    contract.require(root in dest.resolve().parents,"workspace_path_escape")
+    dest.mkdir(parents=True,exist_ok=False)
+    write(dest/"plan.json",plan)
+    reports=[]
+    for shot in plan["shots"]:
+        a,b=shot["start_frame"],shot["end_frame"];n=b-a
+        folder=dest/shot["id"];folder.mkdir()
+        video=folder/"preview.mp4"
+        graph=editor_preview_graph(shot,m["audio_ordinal"])
+        (folder/"filter.txt").write_text(graph,encoding="utf-8")
+        run(["ffmpeg","-v","error","-nostdin","-threads","2","-ss",f"{a/30:.9f}",
+             "-t",f"{n/30+.15:.9f}","-i",m["source"],"-filter_complex_threads","2",
+             "-filter_complex",graph,"-map","[v]","-map","[a]","-frames:v",str(n),
+             "-t",f"{n/30:.9f}","-c:v","libx264","-preset","veryfast","-crf","20",
+             "-pix_fmt","yuv420p","-c:a","aac","-b:a","128k","-movflags","+faststart",video],timeout=180)
+        data=probe(video,count=True)
+        v=next(x for x in data["streams"] if x["codec_type"]=="video")
+        au=[x for x in data["streams"] if x["codec_type"]=="audio"]
+        expected_width=856 if shot["view"]=="compare" else 640
+        contract.require(int(v["nb_read_frames"])==n and int(v["width"])==expected_width and
+                         int(v["height"])==384 and v["avg_frame_rate"]=="30/1" and
+                         v["codec_name"]=="h264" and len(au)==1 and au[0]["codec_name"]=="aac" and
+                         abs(float(au[0]["duration"])-n/30)<=.067,"editor_preview_media_clock")
+        run(["ffmpeg","-v","error","-xerror","-i",video,"-map","0:v:0","-map","0:a:0",
+             "-f","null","-"],timeout=120)
+        frames=workshop.sample_frames(n,args.step)
+        select="+".join(f"eq(n,{frame})" for frame in frames)
+        run(["ffmpeg","-v","error","-i",video,"-vf",f"select='{select}'",
+             "-an","-fps_mode","passthrough","-frames:v",str(len(frames)),
+             "-q:v","2",folder/"frame-%04d.jpg"],timeout=120)
+        paths=sorted(folder.glob("frame-*.jpg"))
+        contract.require(len(paths)==len(frames),"editor_preview_sample_count")
+        pages=[]
+        for start in range(0,len(frames),3):
+            part=list(zip(frames[start:start+3],paths[start:start+3]))
+            sheet=Image.new("RGB",(expected_width,410*len(part)),"#151515")
+            draw=ImageDraw.Draw(sheet);rows=[]
+            for j,(frame,path) in enumerate(part):
+                with Image.open(path) as im:sheet.paste(im,(0,j*410))
+                draw.text((8,j*410+389),
+                          f"{shot['id']} | source frame {a+frame} ({(a+frame)/30:.3f}s) | preview {frame/30:.3f}s",
+                          fill="white")
+                rows.append({"source_frame":a+frame,"preview_frame":frame,
+                             "file":path.name,"sha256":sha(path)})
+            page=folder/f"page-{start//3:03d}.jpg";sheet.save(page,quality=92)
+            pages.append({"file":page.name,"sha256":sha(page),"samples":rows})
+        reports.append({"id":shot["id"],"view":shot["view"],"start_frame":a,"end_frame":b,
+                        "frames":n,"preview_file":str(video.relative_to(dest).as_posix()),
+                        "preview_sha256":sha(video),"filter_sha256":sha(folder/"filter.txt"),
+                        "audio_ordinal":m["audio_ordinal"],"pages":pages,"full_decode":"PASS",
+                        "production_admission":"NOT_RUN","artistic_acceptance":"NOT_RUN"})
+    contract.require(sha(m["source"])==m["source_sha256"] and
+                     contract.digest(read(args.plan))==plan_digest,"editor_preview_input_changed")
+    result.update(source_sha256=m["source_sha256"],manifest_digest=contract.digest(m),
+                  plan_digest=plan_digest,shots=reports,directory=str(dest),
+                  native_caption_layer="NOT_APPLIED",music="NOT_APPLIED")
+    write(dest/"report.json",result)
+    return result
+
+
 def framing_samples(clip,scene_starts,caption_windows):
     """Output frame clock, including both sides of detected source cuts."""
     rows=[];cursor=0
@@ -1481,6 +1565,8 @@ def main(argv=None):
     q=command("caption-plan",plan_captions);q.add_argument("--edl",required=True);q.add_argument("--clip",required=True)
     q=command("music-rhythm",music_rhythm);q.add_argument("--edl",required=True)
     q.add_argument("--clip",required=True);q.add_argument("--name",required=True)
+    q=command("editor-preview",editor_preview);q.add_argument("--plan",required=True)
+    q.add_argument("--name",required=True);q.add_argument("--step",type=int,choices=(3,6,15,30),default=15)
     q=command("framing-preview",framing_preview);q.add_argument("--edl",required=True);q.add_argument("--clip",required=True)
     q=command("face-evidence",face_evidence);q.add_argument("--edl",required=True);q.add_argument("--clip",required=True)
     q=command("face-trajectory",face_trajectory);q.add_argument("--edl",required=True)

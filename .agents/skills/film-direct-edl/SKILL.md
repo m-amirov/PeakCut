@@ -3,6 +3,16 @@ name: film-direct-edl
 description: Create and validate Codex Native Production V1 source-bound EDLs, shot-local framing decisions and bounded revisions for movie Shorts.
 ---
 
+## Current production mode — Codex as Video Editor V1
+
+Codex owns all creative and editorial decisions from source discovery to final cut: story, hook, shot choice, pacing, source-cut boundaries, speaker/reaction focus, static/dynamic crop keyframes, subtitle corrections based on actual audio evidence, caption positions, music selection/offset/levels, supported visual finishing, and revision decisions. PeakCut is the instrument layer, not a competing director. Use automated tools where they help, not as the primary source of editorial decisions. A BLOCKED solver or association proposal does not veto an alternative independently measured, editor-authored crop or a better source angle. YuNet independent geometry, actual preview/render evidence, source/word binding, approved caption style, music eligibility and final admission remain required; no false boxes, fabricated identity, fake listening, or disabling gates. SFace and measured trajectory proposals are optional aids, not prerequisites for a manually authored trajectory. If required faces cannot be verified under the existing final gate, choose a better source plan or retain BLOCKED.
+
+Use the new pre-EDL workshop to inspect and audition short source intervals and alternative framing without first committing to a complete story EDL. Codex may use temporary local scripts, FFmpeg and available local tools for creative exploration in a unique workspace; never silently patch production code, add dependencies, use paid services or publish as part of editing. Experimental effects or alternate renderers must be clearly labeled diagnostics and cannot inherit native production acceptance. Preserve source, caches, historical drafts and rights evidence. Full native production still goes through the shared deterministic renderer and its exact checks. Do not promise human-equivalent full-motion viewing or listening when not available. Use a separate reviewer context if available; otherwise disclose self-review.
+
+The previous Holiday/transfer/association benchmarks are frozen historical diagnostic work, not ongoing prerequisites for this editor-led pilot. Do not repeat them or tune models in this task. Resume one new cross-episode pilot, one clip only first, with deliberate shot selection and cheap pre-render experimentation. No new algorithm development unless a concrete tool defect blocks production. Measure outcome, elapsed time, number of draft shots/alternatives and actual repairs; prefer a useful clip over a larger stack of reports.
+
+See docs/codex-as-video-editor-v1.md for the shot workshop.
+
 Read docs/codex-native-production-v1.md for the real CLI and example contract. Use catalog and inspect, not guessed source time. Edit source-time normalized 30fps frame ticks; output timeline is the sum of selected frame spans. Keep source chronology and no overlap across clips. At an editorially meaningful point cite a canonical word ID or observed source frame for each beat. Do not pad, speed up, repeat, or create a generic scene extract. For each shot specify an intentional visual subject and source-frame crop evidence. Preserve a safe fullscreen crop, use source-context/reaction where needed; if impossible report unresolved, do not switch to unrelated faces. Validate before render. Never infer artistic quality from EDL admission.
 
 Run framing-preview for every clip; inspect all pages including both sides of scene proposals and each caption group. Split at verified source cuts and select a distinct crop center or shot-local trajectory; do not pan across cuts. Do not select only comfortable representative frames. If full-width footage cannot retain key objects or interacting subjects in fullscreen crop, choose a different moment or report unresolved. No arbitrary center default as evidence.
@@ -47,7 +57,7 @@ Optional per-shot punch_zoom (1.0–1.08) and punch_zoom_reason allow a small fi
 
 ## Independent source-face geometry (The Holiday regression)
 
-The Holiday r2 exposed crop-centered invented/narrow review boxes. Freeze all three revisions. Before any new production pilot, benchmark the existing EDL on source frames only; do not extend its repair limit. Use the existing bundled YuNet model with strict inference, no download, no silent Haar fallback. Run framing-preview if needed, then:
+The Holiday r2 exposed crop-centered invented/narrow review boxes. Freeze all three revisions. The completed historical benchmark used the existing EDL on source frames only; do not extend its repair limit. Use the existing bundled YuNet model with strict inference, no download, no silent Haar fallback. Run framing-preview if needed, then:
 
     python -m tools.codex_production face-evidence --workspace $w --edl $edl --clip clip-01
 

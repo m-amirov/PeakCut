@@ -94,7 +94,7 @@ def review_html(manifest):
 <audio controls preload="none" src="{html.escape(row['core_file'],quote=True)}"></audio>
 <label>Что действительно слышно в точном интервале
 <textarea id="t{i}" rows="3" maxlength="4000"></textarea></label>
-<label><input id="n{i}" type="checkbox"> Разборчивой речи в интервале нет</label>
+<label><input id="n{i}" type="checkbox"> В интервале действительно нет речи (не отмечать для неразборчивой речи)</label>
 <label><input id="c{i}" type="checkbox"> Прослушал и подтверждаю транскрипцию</label>
 </section>""")
     return """<!doctype html><html lang="ru"><head><meta charset="utf-8">

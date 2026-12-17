@@ -178,6 +178,66 @@ def validate_edl(manifest, edl, words, *, expected_count=None):
             "clips":reports,"editorial_status":"NOT_RUN","render_status":"NOT_RUN"}
 
 
+STORY_EDIT_POLICY = "cross-episode-story-first-v1"
+# Conservative anti-scene-extract floor, not a semantic scene detector.
+MIN_EPISODE_GAP_FRAMES = 8 * FPS
+MIN_EPISODE_RETAINED_FRAMES = 3 * FPS
+
+
+def story_blocks(shots):
+    """Collapse adjacent and nearby source fragments into narrative candidates.
+
+    Camera cuts and small dialogue trims cannot manufacture episode diversity.
+    Source order is checked by the mechanical EDL validator before this call.
+    """
+    blocks = []
+    for shot in shots:
+        a, b = shot["start_frame"], shot["end_frame"]
+        if blocks and a - blocks[-1]["end_frame"] < MIN_EPISODE_GAP_FRAMES:
+            blocks[-1]["end_frame"] = b
+            blocks[-1]["retained_frames"] += b-a
+        else:
+            blocks.append({"start_frame":a,"end_frame":b,"retained_frames":b-a})
+    return blocks
+
+
+def validate_story_edit(clip):
+    """Require source-separated, purposeful multi-episode assembly, not merely four beat labels."""
+    blocks = story_blocks(clip["shots"])
+    substantial = [i for i,b in enumerate(blocks) if b["retained_frames"] >= MIN_EPISODE_RETAINED_FRAMES]
+    require(len(substantial)>=2,"story_edit_single_episode_or_token_insert:"+clip["id"])
+    evidence = clip.get("story_edit")
+    require(isinstance(evidence,dict) and evidence.get("policy")==STORY_EDIT_POLICY and
+            text(evidence.get("premise")) and text(evidence.get("cross_episode_payoff")),
+            "story_edit_evidence_required:"+clip["id"])
+    rows = evidence.get("episodes")
+    require(isinstance(rows,list) and len(rows)==len(blocks),"story_edit_episode_count")
+    episodes = set()
+    for block,row in zip(blocks,rows):
+        require(isinstance(row,dict) and row.get("start_frame")==block["start_frame"] and
+                row.get("end_frame")==block["end_frame"],"story_edit_episode_binding")
+        for key in ("episode","function","connection","source_evidence"):
+            require(text(row.get(key)),"story_edit_missing_"+key)
+        label=" ".join(row["episode"].casefold().split())
+        require(label not in episodes,"story_edit_repeated_episode")
+        episodes.add(label)
+    def block_for(role):
+        frame=clip["beats"][role]["source_frame"]
+        return next((i for i,b in enumerate(blocks) if b["start_frame"]<=frame<b["end_frame"]),None)
+    hook,payoff=block_for("hook"),block_for("payoff")
+    require(hook in substantial and payoff in substantial and hook!=payoff,
+            "story_edit_hook_payoff_same_episode_or_token_insert")
+    retained=sum(b["retained_frames"] for b in blocks)
+    span=blocks[-1]["end_frame"]-blocks[0]["start_frame"]
+    return {"policy":STORY_EDIT_POLICY,"status":"STRUCTURAL_PASS",
+            "source_blocks":blocks,"substantial_episode_count":len(substantial),
+            "source_span_seconds":span/FPS,"retained_seconds":retained/FPS,
+            "omitted_source_seconds":(span-retained)/FPS,
+            "hook_episode_index":hook,"payoff_episode_index":payoff,
+            "semantic_episode_distinctness":"REVIEW_REQUIRED",
+            "editorial_acceptance":"NOT_RUN"}
+
+
 def map_words(clip, words):
     """Map original words through continuous source runs, preserving canonical IDs."""
     runs, cursor = [],0

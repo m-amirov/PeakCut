@@ -258,8 +258,11 @@ def catalog_coverage(root,m,words):
             "agent_read_status":"NOT_MEASURED"}
 
 
-def admit(root,m,edl,words):
+def admit(root,m,edl,words,*,require_story_edit=True):
     result=contract.validate_edl(m,edl,words,expected_count=m["requested_count"])
+    if require_story_edit:
+        for clip,rep in zip(edl["clips"],result["clips"]):
+            rep["story_edit"]=contract.validate_story_edit(clip)
     result["catalog_coverage"]=catalog_coverage(root,m,words)
     contract.require(result["catalog_coverage"]["status"]=="COMPLETE","full_source_catalog_incomplete")
     return result
@@ -351,8 +354,13 @@ def music_exclusion_reasons(track):
         reasons.append("native_auto_policy")
     if license.get("status")!="confirmed" or license.get("confirmed_by_user") is not True:
         reasons.append("license_not_confirmed")
-    if str(license.get("content_id") or "unknown").lower() not in ("known","not_registered","unregistered","none","clear"):
+    # Preserve the observed status from restored Pixabay provenance. This is
+    # not a guarantee of future claim clearance. Ambiguous "known" is not
+    # equivalent to an observed non-registration.
+    if str(license.get("content_id") or "unknown").lower() not in ("not_registered_observed","not_registered","unregistered","none","clear"):
         reasons.append("content_id_not_eligible")
+    if not isinstance(track.get("sha256"),str) or not re.fullmatch(r"[a-fA-F0-9]{64}",track["sha256"]):
+        reasons.append("music_file_sha_missing")
     if not (url.scheme=="https" and (host=="pixabay.com" or host.endswith(".pixabay.com"))):
         reasons.append("pixabay_provenance_missing")
     return reasons
@@ -379,12 +387,23 @@ def music_catalog(args):
     tracks=[];excluded=[]
     for track in rows:
         reasons=music_exclusion_reasons(track)
+        if not reasons:
+            try:
+                path=cinematic._track_path(track)
+                if sha(path).lower()!=track["sha256"].lower():
+                    reasons.append("music_file_hash_mismatch")
+            except (OSError,ValueError):
+                reasons.append("music_file_unavailable")
         if reasons:
-            excluded.append({"id":track.get("id"),"title":track.get("title"),"reasons":reasons})
+            excluded.append({"id":track.get("id"),"title":track.get("title"),"reasons":reasons,
+                             "license_status":(track.get("license") or {}).get("status"),
+                             "content_id":(track.get("license") or {}).get("content_id"),
+                             "automatic_selection_allowed":(track.get("license") or {}).get("automatic_selection_allowed")})
         else:
             tracks.append({k:track.get(k) for k in ("id","title","artist","duration","analysis","license")})
     return {"tracks":tracks,"excluded":excluded,"library_count":len(rows),
             "library_index_exists":cinematic.MUSIC_INDEX.is_file(),
+            "eligible_count":len(tracks),"selection_status":"AVAILABLE" if tracks else "BLOCKED_NO_ELIGIBLE_MUSIC",
             "rights_status":"NOT_RUN","content_id_note":"library metadata, not claim clearance"}
 
 
@@ -402,7 +421,7 @@ def local_music(clip,duration):
     data=probe(path)
     contract.require(float(data["format"]["duration"])>=spec["offset"]+duration-.01,"music_window_unavailable")
     track_sha=sha(path)
-    contract.require(not track.get("sha256") or track["sha256"]==track_sha,"music_file_hash_mismatch")
+    contract.require(track["sha256"].lower()==track_sha,"music_file_hash_mismatch")
     return path,{"track_id":spec["track_id"],"sha256":track_sha,"license":license,
                  "offset":spec["offset"],"gain_db":spec["gain_db"]}
 
@@ -694,7 +713,7 @@ def plan_captions(args):
     root,m=load_workspace(args,verify=False)
     words=words_for(root,m)
     edl=read(args.edl)
-    admission=admit(root,m,edl,words)
+    admission=admit(root,m,edl,words,require_story_edit=False)
     for clip,rep in zip(edl["clips"],admission["clips"]):
         if clip["id"]==args.clip:
             return caption_plan(clip,words,rep,m)
@@ -738,7 +757,7 @@ def speech_audit(args):
     import numpy as np
     import wave
     root,m=load_workspace(args)
-    words=words_for(root,m);edl=read(args.edl);admit(root,m,edl,words)
+    words=words_for(root,m);edl=read(args.edl);admit(root,m,edl,words,require_story_edit=False)
     clip=next((c for c in edl["clips"] if c["id"]==args.clip),None)
     contract.require(clip is not None,"clip_not_in_edl")
     contract.require(fetch_model.known(m["language"]) and transcribe.model_ready(m["language"]),
@@ -998,6 +1017,13 @@ def render(args):
     contract.require(bool(selected),"clip_not_in_edl")
     contract.require(args.revision==0 or bool(args.clip),"repair_one_clip_at_a_time")
     from studio import cinematic
+    # Fail before creating any revision folder or encoding video. Absence of
+    # eligible music must be surfaced, not silently converted to No Music.
+    music_inputs={}
+    for clip,rep in selected:
+        contract.require(clip.get("music") is not None or getattr(args,"allow_no_music",False),
+                         "music_required_explicit_user_opt_out:"+clip["id"])
+        music_inputs[clip["id"]]=local_music(clip,rep["duration"])
     results=[]
     for clip,rep in selected:
         started=time.monotonic()
@@ -1024,7 +1050,7 @@ def render(args):
         display=captions["words"]
         timeline=folder/"captions-timeline.json"
         write(timeline,captions)
-        music_path,music=local_music(clip,rep["duration"])
+        music_path,music=music_inputs[clip["id"]]
         make_base(folder,m,clip,rep,music_path,args.encoder)
         base=folder/"base.mp4"
         base_measure=measure_video(base,rep["frames"])
@@ -1041,7 +1067,9 @@ def render(args):
         contract.require(sha(m["source"])==m["source_sha256"],"source_changed_during_render")
         if music_path:
             contract.require(sha(music_path)==music["sha256"],"music_changed_during_render")
-        technical={"technical_status":"PASS" if pixels["status"] in
+        technical={"story_edit":rep["story_edit"],
+                   "music_selection_status":"LICENSED_LIBRARY_TRACK" if music_path else "EXPLICIT_NO_MUSIC",
+                   "technical_status":"PASS" if pixels["status"] in
                    (("PASS",) if display else ("NOT_APPLICABLE",)) else "BLOCKED",
                    **measured,"output_sha256":sha(result),"base_sha256":sha(base),
                    "edl_digest":admission["edl_digest"],"source_sha256":m["source_sha256"],
@@ -1152,6 +1180,7 @@ def main(argv=None):
         return admit(root,m,read(args.edl),words_for(root,m))
     q=command("validate",validate);q.add_argument("--edl",required=True)
     q=command("render",render);q.add_argument("--edl",required=True);q.add_argument("--clip")
+    q.add_argument("--allow-no-music",action="store_true",help="Only with explicit user approval; never an automatic fallback")
     q.add_argument("--revision",type=int,default=0);q.add_argument("--encoder",choices=("libx264","h264_nvenc"),default="libx264")
     q=command("review",review);q.add_argument("--clip",required=True);q.add_argument("--revision",type=int,default=0)
     q.add_argument("--review",required=True)

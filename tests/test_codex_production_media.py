@@ -10,6 +10,23 @@ from tools import codex_production as tool
 
 
 class CodexNativeArtifactTests(unittest.TestCase):
+    def test_pixabay_observed_status_is_not_registered_or_unknown(self):
+        from studio import cinematic
+        from unittest.mock import patch
+        track={"id":"pixabay-example","sha256":"a"*64,"license":{
+            "status":"confirmed","confirmed_by_user":True,
+            "source_url":"https://pixabay.com/music/example-123/",
+            "content_id":"not_registered_observed","automatic_selection_allowed":True}}
+        self.assertTrue(tool.approved_music(track))
+        for status in ("registered","claimed","blocked","unknown","known"):
+            with self.subTest(status=status):
+                row={**track,"license":{**track["license"],"content_id":status}}
+                self.assertIn("content_id_not_eligible",tool.music_exclusion_reasons(row))
+        for key,value in (("confirmed_by_user",False),("automatic_selection_allowed",False)):
+            row={**track,"license":{**track["license"],key:value}}
+            self.assertFalse(tool.approved_music(row))
+        self.assertFalse(tool.approved_music({**track,"sha256":""}))
+
     def test_caption_proof_rejects_stale_base_before_decode(self):
         from types import SimpleNamespace
         from unittest.mock import patch

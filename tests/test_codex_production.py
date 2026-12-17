@@ -23,6 +23,39 @@ class CodexProductionContractTests(unittest.TestCase):
     def check(self,edl=None):
         return c.validate_edl(self.m,edl or self.edl,self.words,expected_count=2)
 
+    def test_story_edit_rejects_contiguous_or_near_contiguous_scene(self):
+        clip=copy.deepcopy(self.edl["clips"][0])
+        with self.assertRaisesRegex(ValueError,"single_episode"):
+            c.validate_story_edit(clip)
+        shot=clip["shots"][0]
+        clip["shots"]=[{**shot,"end_frame":450},{**shot,"start_frame":451}]
+        with self.assertRaisesRegex(ValueError,"single_episode"):
+            c.validate_story_edit(clip)
+
+    def test_story_edit_requires_substantial_separate_hook_and_payoff(self):
+        clip=copy.deepcopy(self.edl["clips"][0]); shot=clip["shots"][0]
+        clip["shots"]=[{**shot,"end_frame":450},{**shot,"start_frame":720,"end_frame":1230}]
+        clip["beats"]["payoff"]["source_frame"]=900
+        with self.assertRaisesRegex(ValueError,"evidence_required"):
+            c.validate_story_edit(clip)
+        clip["story_edit"]={"policy":c.STORY_EDIT_POLICY,"premise":"promise",
+             "cross_episode_payoff":"consequence", "episodes":[
+                {"start_frame":0,"end_frame":450,"episode":"promise at home",
+                 "function":"hook","connection":"sets conflict","source_evidence":"observed promise"},
+                {"start_frame":720,"end_frame":1230,"episode":"consequence at work",
+                 "function":"payoff","connection":"reveals consequence","source_evidence":"observed result"}]}
+        result=c.validate_story_edit(clip)
+        self.assertEqual(result["substantial_episode_count"],2)
+        self.assertEqual(result["retained_seconds"],32)
+        self.assertEqual(result["omitted_source_seconds"],9)
+        self.assertEqual(result["semantic_episode_distinctness"],"REVIEW_REQUIRED")
+        clip["beats"]["payoff"]["source_frame"]=420
+        with self.assertRaisesRegex(ValueError,"hook_payoff_same_episode"):
+            c.validate_story_edit(clip)
+        clip["shots"][1]["end_frame"]=750
+        with self.assertRaisesRegex(ValueError,"token_insert"):
+            c.validate_story_edit(clip)
+
     def test_exact_frame_count_and_distinct_clips(self):
         report=self.check()
         self.assertEqual(report["status"],"ADMISSIBLE")

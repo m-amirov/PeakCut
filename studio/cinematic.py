@@ -1534,7 +1534,7 @@ def _license(meta: dict) -> dict:
             "type": str(meta.get("license_type") or "")[:160], "source_url": str(meta.get("source_url") or "")[:500],
             "license_url": str(meta.get("license_url") or "")[:500], "text": str(meta.get("license_text") or "")[:5000],
             "attribution": str(meta.get("attribution") or "")[:1000], "allowed_platforms": [str(x).lower()[:30] for x in platforms[:20]],
-            "content_id": str(meta.get("content_id_status") or "unknown") if meta.get("content_id_status") in ("known", "unknown", "registered", "blocked", "claimed") else "unknown",
+            "content_id": str(meta.get("content_id_status") or "unknown") if meta.get("content_id_status") in ("known", "unknown", "registered", "blocked", "claimed", "not_registered_observed") else "unknown",
             "automatic_selection_allowed": bool(automatic)}
 
 

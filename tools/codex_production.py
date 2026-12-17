@@ -426,6 +426,40 @@ def local_music(clip,duration):
                  "offset":spec["offset"],"gain_db":spec["gain_db"]}
 
 
+def music_rhythm(args):
+    from studio import direct_rhythm
+    import numpy as np
+    root,m=load_workspace(args,verify=False)
+    words=words_for(root,m);edl=read(args.edl);admission=admit(root,m,edl,words)
+    selected=next(((c,r) for c,r in zip(edl["clips"],admission["clips"]) if c["id"]==args.clip),None)
+    contract.require(selected is not None,"clip_not_in_edl")
+    clip,rep=selected
+    path,music=local_music(clip,rep["duration"])
+    contract.require(path is not None,"rhythm_requires_eligible_music")
+    duration=rep["duration"];offset=music["offset"]
+    track_duration=float(probe(path)["format"]["duration"])
+    left=max(0.,offset-4);right=min(track_duration,offset+duration+4)
+    contract.require(0<right-left<=direct_rhythm.MAX_SECONDS,"rhythm_audio_budget")
+    pcm=run(["ffmpeg","-v","error","-nostdin","-ss",f"{left:.9f}","-i",path,
+             "-t",f"{right-left:.9f}","-map","0:a:0","-vn","-ac","1","-ar",str(direct_rhythm.RATE),
+             "-f","f32le","-"],timeout=120).stdout
+    samples=np.frombuffer(pcm,dtype="<f4")
+    actual=len(samples)/direct_rhythm.RATE
+    contract.require(abs(actual-(right-left))<=.1,"rhythm_audio_duration")
+    markers=[{**row,"seconds":round(left+row["seconds"],6)} for row in direct_rhythm.onsets(samples)]
+    result=direct_rhythm.compare_offsets(direct_rhythm.cut_times(clip),markers,offset,track_duration,duration)
+    contract.require(sha(path)==music["sha256"],"rhythm_track_changed")
+    result.update(source_sha256=m["source_sha256"],edl_digest=admission["edl_digest"],
+                  clip_id=clip["id"],music=music,decoded_start=left,decoded_seconds=actual,
+                  pcm_sha256=hashlib.sha256(pcm).hexdigest(),markers=markers)
+    contract.require(contract.ID.fullmatch(args.name),"rhythm_report_id")
+    dest=root/"music-rhythm"/args.name
+    contract.require(root in dest.resolve().parents,"workspace_path_escape")
+    dest.mkdir(parents=True,exist_ok=False)
+    write(dest/"report.json",result)
+    return result
+
+
 def measure_video(path,frames):
     data=probe(path,count=True)
     videos=[s for s in data["streams"] if s["codec_type"]=="video"]
@@ -446,7 +480,8 @@ def measure_video(path,frames):
 
 def crop_chain(shot):
     from studio import direct_reframe,direct_finishing
-    chain=["scale=1080:1920:force_original_aspect_ratio=increase:force_divisible_by=2:flags=lanczos",
+    sw,sh=direct_reframe.scale_geometry(shot)
+    chain=[f"scale={sw}:{sh}:force_original_aspect_ratio=increase:force_divisible_by=2:flags=lanczos",
            direct_reframe.crop_filter(shot),"setsar=1",*direct_finishing.filters(shot),"format=yuv420p"]
     return ",".join(chain)
 
@@ -476,7 +511,7 @@ def preview_key(m,clip,captions,scenes):
     from studio import signature_captions_v4 as sig
     return contract.digest({"source":m["source_sha256"],"clip":clip,"captions":captions,
         "scenes":scenes,"crop_chains":[crop_chain(s) for s in clip["shots"]],
-        "renderer":getattr(sig,"LAYOUT_VERSION",sig.VERSION),"preview_version":3})
+        "renderer":getattr(sig,"LAYOUT_VERSION",sig.VERSION),"preview_version":4})
 
 
 def preview_inputs(root,m,clip,words,rep):
@@ -1112,7 +1147,9 @@ def render(args):
             contract.require(sha(music_path)==music["sha256"],"music_changed_during_render")
         from studio import direct_finishing
         technical={"story_edit":rep["story_edit"],"framing_approval":framing_approval,
-                   "visual_finish":[direct_finishing.report(shot) for shot in clip["shots"]],
+                   "visual_finish":[{**direct_finishing.report(shot),
+                       "punch_zoom":shot.get("punch_zoom",1.0),
+                       "punch_zoom_reason":shot.get("punch_zoom_reason")} for shot in clip["shots"]],
                    "music_selection_status":"ELIGIBLE_LIBRARY_TRACK" if music_path else "EXPLICIT_NO_MUSIC",
                    "technical_status":"PASS" if pixels["status"] in
                    (("PASS",) if display else ("NOT_APPLICABLE",)) else "BLOCKED",
@@ -1211,6 +1248,8 @@ def main(argv=None):
     q.add_argument("--audit",required=True);q.add_argument("--independent",required=True)
     q.add_argument("--name",required=True);q.add_argument("--reference",required=True)
     q=command("caption-plan",plan_captions);q.add_argument("--edl",required=True);q.add_argument("--clip",required=True)
+    q=command("music-rhythm",music_rhythm);q.add_argument("--edl",required=True)
+    q.add_argument("--clip",required=True);q.add_argument("--name",required=True)
     q=command("framing-preview",framing_preview);q.add_argument("--edl",required=True);q.add_argument("--clip",required=True)
     q=command("framing-approve",framing_approve);q.add_argument("--edl",required=True);q.add_argument("--clip",required=True);q.add_argument("--review",required=True)
     q=command("caption-proof",caption_proof);q.add_argument("--clip",required=True)

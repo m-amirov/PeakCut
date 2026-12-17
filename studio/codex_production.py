@@ -97,6 +97,7 @@ def validate_edl(manifest, edl, words, *, expected_count=None):
             # use the same normalized source clock as the native renderer.
             from . import direct_reframe
             direct_reframe.keyframes(shot)
+            direct_reframe.zoom_factor(shot)
             from . import direct_finishing
             direct_finishing.settings(shot)
             require(shot.get("mode", "crop") == "crop", "fullscreen_crop_only")

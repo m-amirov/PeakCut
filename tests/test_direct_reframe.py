@@ -45,6 +45,17 @@ class DirectReframeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"target_clipped"):
             r.validate_review(m,{"shots":[static]},preview,review,"sha")
 
+    def test_punch_zoom_uses_tighter_containment(self):
+        shot=self.shot()
+        box={"x":.157,"y":.3,"w":.1,"h":.2}
+        self.assertTrue(r.check_box(box,r.visible_rect(shot,0,1920,1080)))
+        shot.update(punch_zoom=1.08,punch_zoom_reason="Reaction emphasis")
+        self.assertFalse(r.check_box(box,r.visible_rect(shot,0,1920,1080)))
+        self.assertEqual(r.scale_geometry(shot),(1168,2074))
+        shot.pop("punch_zoom_reason")
+        with self.assertRaisesRegex(ValueError,"reason_required"):
+            r.zoom_factor(shot)
+
     def test_wide_subject_cannot_fit(self):
         shot=self.shot()
         rect=r.visible_rect(shot,0,1920,1080)

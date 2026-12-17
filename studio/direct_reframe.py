@@ -71,9 +71,30 @@ def crop_filter(shot):
             f":y='clip(in_h*{y}-out_h/2,0,in_h-out_h)'")
 
 
+def zoom_factor(shot):
+    value=shot.get("punch_zoom",1.0)
+    require(number(value) and 1.0<=value<=1.08,"punch_zoom_range")
+    if value>1:
+        reason=shot.get("punch_zoom_reason")
+        require(isinstance(reason,str) and bool(reason.strip()),"punch_zoom_reason_required")
+    return float(value)
+
+
+def scale_geometry(shot):
+    # Keep both target dimensions even and scale the original before crop.
+    z=zoom_factor(shot)
+    return math.ceil(1080*z/2)*2,math.ceil(1920*z/2)*2
+
+
 def visible_rect(shot, frame, width, height):
     require(number(width) and number(height) and width>0 and height>0,"source_geometry_required")
-    w,h=min(1.,1080*height/(1920*width)),min(1.,1920*width/(1080*height))
+    sw,sh=scale_geometry(shot)
+    scale=max(sw/width,sh/height)
+    # Conservative rounding: allow at most two extra source-scale pixels
+    # per axis from FFmpeg force_divisible_by=2.
+    w,h=min(1.,1080/(width*scale+2)),min(1.,1920/(height*scale+2))
+    if zoom_factor(shot)==1.0:
+        w,h=min(1.,1080*height/(1920*width)),min(1.,1920*width/(1080*height))
     cx,cy=center_at(shot,frame)
     x=max(0.,min(1.-w,cx-w/2));y=max(0.,min(1.-h,cy-h/2))
     return x,y,x+w,y+h

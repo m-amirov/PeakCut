@@ -44,22 +44,37 @@ Illustrative shape only; numbers and IDs must be obtained from actual catalog an
           "hook": {"source_frame": 3000, "reason": "actual hook", "word_ids": ["actual-id"]},
           "setup": {"source_frame": 3120, "reason": "actual context", "word_ids": ["actual-id"]},
           "escalation": {"source_frame": 3400, "reason": "actual escalation", "word_ids": ["actual-id"]},
-          "payoff": {"source_frame": 3900, "reason": "actual payoff", "word_ids": ["actual-id"]}
+          "payoff": {"source_frame": 5400, "reason": "actual later payoff", "word_ids": ["actual-later-id"]}
         },
         "shots": [{
-          "start_frame": 3000, "end_frame": 3960, "center_x": 0.5, "center_y": 0.5,
-          "intent": "source-bound subject/reaction",
+          "start_frame": 3000, "end_frame": 3480, "center_x": 0.5, "center_y": 0.5,
+          "intent": "source-bound premise",
+          "framing_evidence": "inspect artifact and frame times"
+        }, {
+          "start_frame": 5100, "end_frame": 5580, "center_x": 0.5, "center_y": 0.5,
+          "intent": "source-bound consequence",
           "framing_evidence": "inspect artifact and frame times"
         }],
+        "story_edit": {
+          "policy": "cross-episode-story-first-v1",
+          "premise": "actual connecting premise",
+          "cross_episode_payoff": "actual later consequence",
+          "episodes": [
+            {"start_frame": 3000, "end_frame": 3480, "episode": "earlier situation",
+             "function": "premise", "connection": "establishes cause", "source_evidence": "actual inspection"},
+            {"start_frame": 5100, "end_frame": 5580, "episode": "later situation",
+             "function": "payoff", "connection": "reveals consequence", "source_evidence": "actual inspection"}
+          ]
+        },
         "caption_corrections": [],
         "caption_positions": {},
-        "music": null
+        "music": {"track_id": "actual-eligible-library-id", "offset": 0, "gain_db": -24}
       }]
     }
 
 Catalog supplies manifest/speech digests. A visual beat without word IDs needs visual_evidence. Adjacent camera cuts preserve continuous words; removed intervals may not split words. Distinct clips cannot overlap source intervals. Maximum 24 shots per clip, 6 clips per batch, 30–60s exact frame budget. Each shot has a static crop center, no identity claim. If a safe fullscreen crop is geometrically impossible, reject or mark unresolved; no implicit blur/background fallback. Source with unsupported SAR/rotation is blocked.
 
-Use recheck on an original-source interval of at most 20 seconds to save a second local ASR hypothesis and original WAV. This is REVIEW_REQUIRED, not a confirmed rewrite. Use caption-plan before render to inspect exact native group indices, bounds and mapped words. Caption correction rows: word_id, source_text, action (replace/remove), display_text for replace, source_audio_verified=true, evidence citing actual source audio. Native renderer consumes only mapped display words; canonical source index remains unchanged. Optional caption_positions keys are native group indices (stringified) with integer x/y in 1080x1920 output coordinates; full measured block must fit safe area for explicit position. Use native caption-timeline group data and source/output contact sheets; no automatic face detection in this CLI. Default renderer is main's Signature V4 (not unmerged V4.4). No promise of reference parity. Music: null or {track_id, offset, gain_db} referencing existing local library. music-catalog reads existing imported library metadata without syncing or modifying the index. The music file hash must match existing metadata when present. Require confirmed Pixabay provenance, eligible license and explicit non-unknown Content ID policy; choose null if not proved. Final audio includes original speech and sidechain ducked music when admitted; compare listening. No rights determination.
+Use recheck on an original-source interval of at most 20 seconds to save a second local ASR hypothesis and original WAV. This is REVIEW_REQUIRED, not a confirmed rewrite. Use caption-plan before render to inspect exact native group indices, bounds and mapped words. Caption correction rows: word_id, source_text, action (replace/remove), display_text for replace, source_audio_verified=true, evidence citing actual source audio. Native renderer consumes only mapped display words; canonical source index remains unchanged. Optional caption_positions keys are native group indices (stringified) with integer x/y in 1080x1920 output coordinates; full measured block must fit safe area for explicit position. Use native caption-timeline group data and source/output contact sheets; no automatic face detection in this CLI. Default renderer on this branch is Signature V4.4 Light Slow (3%, 10 FPS). No promise of reference parity. Music: {track_id, offset, gain_db} referencing an eligible existing local library track. music-catalog reads imported metadata without modifying the index. The file hash must match recorded SHA-256. Require confirmed Pixabay provenance, license and eligible Content ID observation. Missing eligible music blocks normal rendering; null requires explicit user authorization and --allow-no-music. Final audio includes original speech and sidechain ducked music when admitted; compare listening. No rights determination.
 
 ## Evidence and repair
 
@@ -107,7 +122,7 @@ A declared caption PASS with listening other than PASS is downgraded to NOT_RUN 
 
 ## Texture calibration
 
-Candidate profiles: control 9%, moderate 6%, light 3%. Default stays control; all share the same seeded field, 15 FPS exposures, typography, positions and alpha. Coverage is a field quantile, not a guaranteed fraction of visible dark glyph pixels. Use caption-proof --texture-profile moderate (or light), separate names and identical times/positions. Native comparison demos may set texture_profile in a separate copied demo timeline; the native renderer and paired pixel verifier use that profile and record it in evidence. Never edit production timelines or exceed revision limits. No profile is approved solely by these tests.
+Candidate profiles: control 9%, moderate 6%, light 3%. Historical calibration profiles retain the same seeded field, 15 FPS exposures, typography, positions and alpha. The current default is light_slow (3%, 10 FPS). Coverage is a field quantile, not a guaranteed fraction of visible dark glyph pixels. Use caption-proof --texture-profile moderate (or light), separate names and identical times/positions. Native comparison demos may set texture_profile in a separate copied demo timeline; the native renderer and paired pixel verifier use that profile and record it in evidence. Never edit production timelines or exceed revision limits. No profile is approved solely by these tests.
 
 ## Selected texture and retained-speech audit
 

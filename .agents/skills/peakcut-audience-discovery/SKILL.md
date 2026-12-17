@@ -15,3 +15,5 @@ Own candidate selection, not final montage or viewer acceptance. Read current st
 6. Evaluate against a small fixed, diverse source set with known positives and hard negatives (noise without payoff, late punchline, context-dependent joke, near duplicate). Compare old/new ranked candidates with blind review; record false positives, missed moments and coverage. Do not equate an AI score with retention or actual views.
 
 Handoff: ranked candidate windows and rationale to peakcut-cinematic-direction. Use peakcut-reference-analysis only when reference evidence exists; use peakcut-viewer-judgment for independent comparison. No runtime change or paid request is authorized by this skill alone.
+
+For film production, shortlist cross-episode stories, not isolated scenes. For each candidate identify separate source situations and exact intervals for premise, development/contrast, and later payoff; explain causal or thematic connection and how it remains understandable without film context. Search across the whole film. Reject a single-scene extract even when it is funny or has a local payoff. Never claim different camera angles as different episodes.

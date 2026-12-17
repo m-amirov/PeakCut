@@ -10,9 +10,26 @@ from tools import codex_production as tool
 
 
 class CodexNativeArtifactTests(unittest.TestCase):
-    def test_pixabay_observed_status_is_not_registered_or_unknown(self):
-        from studio import cinematic
+    def test_render_refuses_no_music_before_creating_revision(self):
+        from types import SimpleNamespace
         from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            clip={"id":"clip-01","music":None}
+            edl={"clips":[clip]}
+            admission={"clips":[{"duration":32.0}]}
+            args=SimpleNamespace(clip=None,revision=0,edl="fixture",allow_no_music=False)
+            with patch.object(tool,"load_workspace",return_value=(root,{})), \
+                 patch.object(tool,"words_for",return_value=[]), \
+                 patch.object(tool,"read",return_value=edl), \
+                 patch.object(tool,"admit",return_value=admission), \
+                 patch.object(tool,"make_base") as encode:
+                with self.assertRaisesRegex(ValueError,"music_required_explicit_user_opt_out"):
+                    tool.render(args)
+                encode.assert_not_called()
+            self.assertFalse((root/"renders").exists())
+
+    def test_pixabay_observed_status_is_not_registered_or_unknown(self):
         track={"id":"pixabay-example","sha256":"a"*64,"license":{
             "status":"confirmed","confirmed_by_user":True,
             "source_url":"https://pixabay.com/music/example-123/",

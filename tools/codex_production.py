@@ -1068,7 +1068,7 @@ def render(args):
         if music_path:
             contract.require(sha(music_path)==music["sha256"],"music_changed_during_render")
         technical={"story_edit":rep["story_edit"],
-                   "music_selection_status":"LICENSED_LIBRARY_TRACK" if music_path else "EXPLICIT_NO_MUSIC",
+                   "music_selection_status":"ELIGIBLE_LIBRARY_TRACK" if music_path else "EXPLICIT_NO_MUSIC",
                    "technical_status":"PASS" if pixels["status"] in
                    (("PASS",) if display else ("NOT_APPLICABLE",)) else "BLOCKED",
                    **measured,"output_sha256":sha(result),"base_sha256":sha(base),

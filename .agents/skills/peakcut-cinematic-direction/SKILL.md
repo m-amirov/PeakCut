@@ -14,3 +14,5 @@ Own the story arc and edit decisions after discovery. Inspect current studio/cin
 - Verify representative start, cuts, payoff and end in the exact rendered MP4 if available. Use actual playback and listening where possible; ffprobe/decode and contact sheets establish different facts, not artistic approval.
 
 Handoff to peakcut-asr-dialogue or peakcut-smart-reframe for specialist changes; use peakcut-viewer-judgment for independent review. Preserve existing tests and gates; do not add blanket gates for artistic preferences.
+
+Mandatory current product direction: Cross-Episode Story First (AGENTS.md). Assemble at least two genuinely distinct narrative situations from the same film, preferably three or more, linked by a premise, escalation/contrast and a payoff in another episode. A single scene with many camera cuts or shortened pauses is not a finished production edit. Never manufacture temporal gaps or unrelated inserts. Use eligible Pixabay music as part of finishing unless the user explicitly opts out. For native direct EDL use the executable gate; do not assume the standard planner has been upgraded by this rule alone.

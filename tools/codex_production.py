@@ -522,8 +522,9 @@ def editor_preview(args):
         (folder/"filter.txt").write_text(graph,encoding="utf-8")
         run(["ffmpeg","-v","error","-nostdin","-threads","2","-ss",f"{a/30:.9f}",
              "-t",f"{n/30+.15:.9f}","-i",m["source"],"-filter_complex_threads","2",
-             "-filter_complex",graph,"-map","[v]","-map","[a]","-frames:v",str(n),
-             "-t",f"{n/30:.9f}","-c:v","libx264","-preset","veryfast","-crf","20",
+             "-filter_complex",graph,"-map","[v]","-map","[a]",
+             "-t",f"{n/30:.9f}","-r","30","-fps_mode","cfr",
+             "-c:v","libx264","-preset","veryfast","-crf","20",
              "-pix_fmt","yuv420p","-c:a","aac","-b:a","128k","-movflags","+faststart",video],timeout=180)
         data=probe(video,count=True)
         v=next(x for x in data["streams"] if x["codec_type"]=="video")
@@ -531,7 +532,8 @@ def editor_preview(args):
         expected_width=856 if shot["view"]=="compare" else 640
         contract.require(int(v["nb_read_frames"])==n and int(v["width"])==expected_width and
                          int(v["height"])==384 and v["avg_frame_rate"]=="30/1" and
-                         v["codec_name"]=="h264" and len(au)==1 and au[0]["codec_name"]=="aac" and
+                         v["codec_name"]=="h264" and abs(float(v["duration"])-n/30)<=.001 and
+                         len(au)==1 and au[0]["codec_name"]=="aac" and
                          abs(float(au[0]["duration"])-n/30)<=.067,"editor_preview_media_clock")
         run(["ffmpeg","-v","error","-xerror","-i",video,"-map","0:v:0","-map","0:a:0",
              "-f","null","-"],timeout=120)

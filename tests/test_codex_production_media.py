@@ -149,16 +149,19 @@ class CodexNativeMediaTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root=Path(directory);source=root/"source.mkv"
             tool.run(["ffmpeg","-v","error","-f","lavfi","-i",
-                      "testsrc2=size=320x180:rate=30:duration=1",
+                      "testsrc2=size=320x180:rate=24000/1001:duration=1",
                       "-f","lavfi","-i","sine=frequency=300:duration=1:sample_rate=48000",
                       "-f","lavfi","-i","sine=frequency=900:duration=1:sample_rate=48000",
                       "-map","0:v","-map","1:a","-map","2:a","-c:v","libx264","-c:a","pcm_s16le",source])
             m={"source":str(source),"source_sha256":tool.sha(source),"duration":1.,"audio_ordinal":1}
-            wide={"id":"source","view":"source","start_frame":0,"end_frame":12,"intent":"fixture"}
+            wide={"id":"source","view":"source","start_frame":7,"end_frame":19,"intent":"fixture"}
             crop={**wide,"id":"crop","view":"compare","center_x":.4,"center_y":.5,
                   "visual_finish":{"preset":"off"}}
+            moving={**crop,"id":"moving","crop_keyframes":[
+                {"frame":0,"center_x":.4,"center_y":.5},
+                {"frame":11,"center_x":.6,"center_y":.5}]}
             plan={"version":workshop.VERSION,"source_sha256":m["source_sha256"],
-                  "audio_ordinal":1,"shots":[wide,crop]}
+                  "audio_ordinal":1,"shots":[wide,crop,moving]}
             path=root/"plan.json";tool.write(path,plan)
             args=SimpleNamespace(plan=str(path),name="draft",step=6)
             with patch.object(tool,"load_workspace",return_value=(root,m)):

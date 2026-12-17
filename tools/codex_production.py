@@ -456,7 +456,7 @@ def framing_samples(clip,scene_starts,caption_windows):
     for shot in clip["shots"]:
         a,b=shot["start_frame"],shot["end_frame"]; n=b-a
         frames={0,n//2,n-1,*range(0,n,30)}
-        frames.update(k["frame"] for k in shot.get("crop_keyframes",[]))
+        frames.update(k["frame"] for k in (shot.get("crop_keyframes") or []))
         for start in scene_starts:
             if a/30<=start<b/30:
                 i=round(start*30)-a

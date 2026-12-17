@@ -731,6 +731,7 @@ def face_trajectory(args):
     choices={}
     if args.selection:
         selection=read(args.selection)
+        contract.require(selection.get("status")!="UNREVIEWED","association_selection_requires_review")
         contract.require(selection.get("face_evidence_sha256")==digest,
                          "face_selection_binding")
         expected={(row["shot"],row["source_frame"]) for row in evidence["samples"]}
@@ -757,6 +758,79 @@ def face_trajectory(args):
     contract.require(root in dest.resolve().parents,"workspace_path_escape")
     dest.mkdir(parents=True,exist_ok=False)
     write(dest/"report.json",report)
+    return report
+
+
+def face_associate(args):
+    from studio import cinematic,direct_face_evidence as face,direct_subject_association as association
+    import cv2
+    root,m=load_workspace(args)
+    words=words_for(root,m);edl=read(args.edl);admission=admit(root,m,edl,words)
+    selected=next(((c,r) for c,r in zip(edl["clips"],admission["clips"]) if c["id"]==args.clip),None)
+    contract.require(selected is not None,"clip_not_in_edl")
+    clip,rep=selected
+    _,_,key=preview_inputs(root,m,clip,words,rep)
+    preview=verify_framing_preview(root,key)
+    evidence,digest=read_face_evidence(root,m,clip,preview)
+    anchors=read(args.anchors);anchors_sha=sha(args.anchors)
+    contract.require(anchors.get("face_evidence_sha256")==digest,"association_anchor_binding")
+    by_shot={}
+    for row in anchors["anchors"]:
+        i=row["shot"]
+        contract.require(type(i) is int and 0<=i<len(clip["shots"]) and
+                         isinstance(row.get("reason"),str) and bool(row["reason"].strip()),
+                         "association_anchor_invalid")
+        by_shot.setdefault(i,[]).append(row)
+    contract.require(bool(by_shot) and all(1<=len(v)<=association.MAX_ANCHORS for v in by_shot.values()),
+                     "association_anchor_count")
+    model=cinematic.FACE_RECOGNITION_MODEL_PATH
+    contract.require(model.is_file(),"association_sface_model_unavailable")
+    model_sha=sha(model)
+    extract=association.feature_extractor(cinematic.FACE_MODEL_PATH,model)
+    folder=root/"framing-previews"/key/"independent-faces"
+    results=[];selection=[]
+    for i,shot in enumerate(clip["shots"]):
+        if i not in by_shot:
+            results.append({"shot":i,"status":"NOT_REQUESTED"});continue
+        samples=[row for row in evidence["samples"] if row["shot"]==i]
+        features={}
+        for row in samples:
+            try:
+                features[row["source_frame"]]=extract(folder/row["source_file"],row["faces"])
+            except (cv2.error,ValueError):
+                features[row["source_frame"]]={}
+        proposal=association.associate(samples,features,by_shot[i])
+        result={"shot":i,**proposal}
+        if proposal["status"]=="ASSOCIATION_PROPOSAL_REVIEW_REQUIRED":
+            choices={r["source_frame"]:[r["face_id"]] for r in proposal["decisions"]}
+            trajectory=face.trajectory_candidate(shot,samples,m["width"],m["height"],choices)
+            result["trajectory"]=trajectory
+            if trajectory["status"]!="BLOCKED":
+                selection.extend({"shot":i,"source_frame":frame,"face_ids":ids,
+                                  "reason":"UNREVIEWED anchor-associated proposal; inspect actual target before use"}
+                                 for frame,ids in choices.items())
+        results.append(result)
+    contract.require(sha(model)==model_sha and sha(args.anchors)==anchors_sha,
+                     "association_inputs_changed")
+    # Recheck source/model/image provenance after inference; no silent stale
+    # artifacts or changed report accepted.
+    _,after=read_face_evidence(root,m,clip,preview)
+    contract.require(after==digest and sha(m["source"])==m["source_sha256"],
+                     "association_inputs_changed")
+    report={"version":association.VERSION,"status":"PROPOSALS_REVIEW_REQUIRED",
+            "source_sha256":m["source_sha256"],"edl_digest":admission["edl_digest"],
+            "face_evidence_sha256":digest,"anchors_sha256":anchors_sha,"sface_model_sha256":model_sha,
+            "opencv_version":cv2.__version__,"clip_id":clip["id"],"shots":results,
+            "min_cosine":association.MIN_COSINE,"min_margin":association.MIN_MARGIN,
+            "automatic_edl_changes":0,"identity_tracking":"NOT_PROVEN",
+            "continuous_motion_acceptance":"NOT_RUN"}
+    contract.require(contract.ID.fullmatch(args.name),"association_report_id")
+    dest=root/"face-associations"/args.name
+    contract.require(root in dest.resolve().parents,"workspace_path_escape")
+    dest.mkdir(parents=True,exist_ok=False)
+    write(dest/"report.json",report)
+    write(dest/"selection-proposal.json",{"status":"UNREVIEWED",
+          "face_evidence_sha256":digest,"samples":selection})
     return report
 
 
@@ -1411,6 +1485,8 @@ def main(argv=None):
     q=command("face-evidence",face_evidence);q.add_argument("--edl",required=True);q.add_argument("--clip",required=True)
     q=command("face-trajectory",face_trajectory);q.add_argument("--edl",required=True)
     q.add_argument("--clip",required=True);q.add_argument("--name",required=True);q.add_argument("--selection")
+    q=command("face-associate",face_associate);q.add_argument("--edl",required=True)
+    q.add_argument("--clip",required=True);q.add_argument("--name",required=True);q.add_argument("--anchors",required=True)
     q=command("framing-approve",framing_approve);q.add_argument("--edl",required=True);q.add_argument("--clip",required=True);q.add_argument("--review",required=True)
     q=command("caption-proof",caption_proof);q.add_argument("--clip",required=True)
     q.add_argument("--revision",type=int,default=2);q.add_argument("--name",required=True)

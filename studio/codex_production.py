@@ -97,6 +97,8 @@ def validate_edl(manifest, edl, words, *, expected_count=None):
             # use the same normalized source clock as the native renderer.
             from . import direct_reframe
             direct_reframe.keyframes(shot)
+            from . import direct_finishing
+            direct_finishing.settings(shot)
             require(shot.get("mode", "crop") == "crop", "fullscreen_crop_only")
             require(shot.get("speed", 1) == 1, "no_retiming")
             require(not any(overlaps((a, b), old) for old in all_intervals), "cross_clip_source_overlap")

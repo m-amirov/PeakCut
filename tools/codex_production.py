@@ -445,9 +445,10 @@ def measure_video(path,frames):
 
 
 def crop_chain(shot):
-    from studio import direct_reframe
-    return ("scale=1080:1920:force_original_aspect_ratio=increase:force_divisible_by=2:flags=lanczos,"
-            +direct_reframe.crop_filter(shot)+",setsar=1,format=yuv420p")
+    from studio import direct_reframe,direct_finishing
+    chain=["scale=1080:1920:force_original_aspect_ratio=increase:force_divisible_by=2:flags=lanczos",
+           direct_reframe.crop_filter(shot),"setsar=1",*direct_finishing.filters(shot),"format=yuv420p"]
+    return ",".join(chain)
 
 
 def framing_samples(clip,scene_starts,caption_windows):
@@ -475,7 +476,7 @@ def preview_key(m,clip,captions,scenes):
     from studio import signature_captions_v4 as sig
     return contract.digest({"source":m["source_sha256"],"clip":clip,"captions":captions,
         "scenes":scenes,"crop_chains":[crop_chain(s) for s in clip["shots"]],
-        "renderer":getattr(sig,"LAYOUT_VERSION",sig.VERSION),"preview_version":2})
+        "renderer":getattr(sig,"LAYOUT_VERSION",sig.VERSION),"preview_version":3})
 
 
 def preview_inputs(root,m,clip,words,rep):
@@ -1109,7 +1110,9 @@ def render(args):
         contract.require(sha(m["source"])==m["source_sha256"],"source_changed_during_render")
         if music_path:
             contract.require(sha(music_path)==music["sha256"],"music_changed_during_render")
+        from studio import direct_finishing
         technical={"story_edit":rep["story_edit"],"framing_approval":framing_approval,
+                   "visual_finish":[direct_finishing.report(shot) for shot in clip["shots"]],
                    "music_selection_status":"ELIGIBLE_LIBRARY_TRACK" if music_path else "EXPLICIT_NO_MUSIC",
                    "technical_status":"PASS" if pixels["status"] in
                    (("PASS",) if display else ("NOT_APPLICABLE",)) else "BLOCKED",

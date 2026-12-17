@@ -445,9 +445,9 @@ def measure_video(path,frames):
 
 
 def crop_chain(shot):
-    from studio import cinematic_contract
+    from studio import direct_reframe
     return ("scale=1080:1920:force_original_aspect_ratio=increase:force_divisible_by=2:flags=lanczos,"
-            +cinematic_contract.crop_filter(shot["center_x"],shot["center_y"])+",setsar=1,format=yuv420p")
+            +direct_reframe.crop_filter(shot)+",setsar=1,format=yuv420p")
 
 
 def framing_samples(clip,scene_starts,caption_windows):
@@ -455,7 +455,8 @@ def framing_samples(clip,scene_starts,caption_windows):
     rows=[];cursor=0
     for shot in clip["shots"]:
         a,b=shot["start_frame"],shot["end_frame"]; n=b-a
-        frames={0,n//2,n-1,*range(0,n,60)}
+        frames={0,n//2,n-1,*range(0,n,30)}
+        frames.update(k["frame"] for k in shot.get("crop_keyframes",[]))
         for start in scene_starts:
             if a/30<=start<b/30:
                 i=round(start*30)-a
@@ -466,7 +467,7 @@ def framing_samples(clip,scene_starts,caption_windows):
                 frames.add(i)
         rows.append(sorted(frames))
         cursor+=n
-    contract.require(sum(map(len,rows))<=180,"framing_preview_sample_budget")
+    contract.require(sum(map(len,rows))<=240,"framing_preview_sample_budget")
     return rows
 
 
@@ -474,7 +475,7 @@ def preview_key(m,clip,captions,scenes):
     from studio import signature_captions_v4 as sig
     return contract.digest({"source":m["source_sha256"],"clip":clip,"captions":captions,
         "scenes":scenes,"crop_chains":[crop_chain(s) for s in clip["shots"]],
-        "renderer":getattr(sig,"LAYOUT_VERSION",sig.VERSION),"preview_version":1})
+        "renderer":getattr(sig,"LAYOUT_VERSION",sig.VERSION),"preview_version":2})
 
 
 def preview_inputs(root,m,clip,words,rep):
@@ -501,6 +502,7 @@ def framing_preview(args):
     positions={row["index"]:row["position"] for row in captions["caption_placement"]["groups"]}
     renderer=sig.SignatureV4Renderer(captions["words"],rep["duration"],positions=positions)
     samples=framing_samples(clip,[s["start"] for s in scenes["scenes"]],renderer.windows)
+    from studio import direct_reframe
     cursor=0;rows=[]
     for i,(shot,frames) in enumerate(zip(clip["shots"],samples)):
         a,b=shot["start_frame"],shot["end_frame"];n=b-a
@@ -527,7 +529,9 @@ def framing_preview(args):
             row.paste(pair,(0,0));row.paste(crop.convert("RGB"),(856,0))
             ImageDraw.Draw(row).text((8,389),
                  f"shot {i} | source {(a+frame)/30:.3f}s | output {(cursor+frame)/30:.3f}s | full / crop / caption preview",fill="white")
-            rows.append((row,{"shot":i,"source_frame":a+frame,"output_frame":cursor+frame}))
+            rect=direct_reframe.visible_rect(shot,frame,m["width"],m["height"])
+            rows.append((row,{"shot":i,"source_frame":a+frame,"output_frame":cursor+frame,
+                              "crop_rect_normalized":list(rect)}))
         cursor+=n
     pages=[]
     for start in range(0,len(rows),3):
@@ -553,6 +557,32 @@ def verify_framing_preview(root,key):
         path=target/page["file"]
         contract.require(path.parent==target and path.is_file() and sha(path)==page["sha256"],
                          "framing_preview_hash_mismatch")
+    return result
+
+
+def framing_approve(args):
+    from studio import direct_reframe
+    root,m=load_workspace(args,verify=False)
+    words=words_for(root,m);edl=read(args.edl);admission=admit(root,m,edl,words)
+    selected=next(((c,r) for c,r in zip(edl["clips"],admission["clips"]) if c["id"]==args.clip),None)
+    contract.require(selected is not None,"clip_not_in_edl")
+    clip,rep=selected
+    _,_,key=preview_inputs(root,m,clip,words,rep)
+    preview=verify_framing_preview(root,key)
+    dest=root/"framing-previews"/key
+    review=read(args.review)
+    result=direct_reframe.validate_review(m,clip,preview,review,sha(dest/"preview.json"))
+    write(dest/"framing-review.json",review)
+    return result
+
+
+def require_framing_approval(root,m,clip,preview):
+    from studio import direct_reframe
+    folder=root/"framing-previews"/preview["key"]
+    path=folder/"framing-review.json"
+    contract.require(path.is_file(),"framing_approval_required")
+    result=direct_reframe.validate_review(m,clip,preview,read(path),sha(folder/"preview.json"))
+    result["review_sha256"]=sha(path)
     return result
 
 
@@ -1031,6 +1061,7 @@ def render(args):
         check_other_renders(root,edl,clip["id"])
         captions,_,key=preview_inputs(root,m,clip,words,rep)
         preview=verify_framing_preview(root,key)
+        framing_approval=require_framing_approval(root,m,clip,preview)
         if args.revision:
             prior=revision_path(root,clip["id"],args.revision-1)
             previous=read(prior/"review-result.json")
@@ -1047,6 +1078,7 @@ def render(args):
               "metadata_status":"DRAFT" if metadata else "INCOMPLETE",
               "rights_status":"NOT_RUN","publication_status":"NOT_RUN"})
         write(folder/"framing-preview-reference.json",preview)
+        write(folder/"framing-approval-reference.json",framing_approval)
         display=captions["words"]
         timeline=folder/"captions-timeline.json"
         write(timeline,captions)
@@ -1067,7 +1099,7 @@ def render(args):
         contract.require(sha(m["source"])==m["source_sha256"],"source_changed_during_render")
         if music_path:
             contract.require(sha(music_path)==music["sha256"],"music_changed_during_render")
-        technical={"story_edit":rep["story_edit"],
+        technical={"story_edit":rep["story_edit"],"framing_approval":framing_approval,
                    "music_selection_status":"ELIGIBLE_LIBRARY_TRACK" if music_path else "EXPLICIT_NO_MUSIC",
                    "technical_status":"PASS" if pixels["status"] in
                    (("PASS",) if display else ("NOT_APPLICABLE",)) else "BLOCKED",
@@ -1167,6 +1199,7 @@ def main(argv=None):
     q.add_argument("--name",required=True);q.add_argument("--reference",required=True)
     q=command("caption-plan",plan_captions);q.add_argument("--edl",required=True);q.add_argument("--clip",required=True)
     q=command("framing-preview",framing_preview);q.add_argument("--edl",required=True);q.add_argument("--clip",required=True)
+    q=command("framing-approve",framing_approve);q.add_argument("--edl",required=True);q.add_argument("--clip",required=True);q.add_argument("--review",required=True)
     q=command("caption-proof",caption_proof);q.add_argument("--clip",required=True)
     q.add_argument("--revision",type=int,default=2);q.add_argument("--name",required=True)
     q.add_argument("--times",nargs="+",type=float,required=True);q.add_argument("--positions")

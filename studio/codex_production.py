@@ -93,8 +93,10 @@ def validate_edl(manifest, edl, words, *, expected_count=None):
                     "shot_editorial_evidence_missing")
             cx, cy = shot.get("center_x"), shot.get("center_y")
             require(number(cx) and number(cy) and 0 <= cx <= 1 and 0 <= cy <= 1, "invalid_crop_center")
-            # V1 has one explicit static fullscreen crop per shot. Split at
-            # real source cuts, or add measured shot-local repairs, not pans.
+            # Keep all motion shot-local. A trajectory is optional and must
+            # use the same normalized source clock as the native renderer.
+            from . import direct_reframe
+            direct_reframe.keyframes(shot)
             require(shot.get("mode", "crop") == "crop", "fullscreen_crop_only")
             require(shot.get("speed", 1) == 1, "no_retiming")
             require(not any(overlaps((a, b), old) for old in all_intervals), "cross_clip_source_overlap")

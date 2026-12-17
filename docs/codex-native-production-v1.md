@@ -124,3 +124,13 @@ No dependencies or weights are installed by this feature. Provision a local CTra
     python -m tools.codex_production independent-speech --workspace $w --audit speech-c05-v1 --name independent-c05 --model-dir <local-ct2-model-directory> --device cpu
 
 Reuses the original downmix WAVs from existing speech-audit artifacts, verifies hashes and source/index bindings, and defaults to disputed windows (maximum 12 / 240 seconds). Specify --windows with zero-based indices for a fixed benchmark. Reports Whisper words with source timestamps and differences, never applies corrections. Optional --reference JSON: {"audit_sha256":"...", "windows":[{"index":0,"human_listened":true,"text":"human transcript of exact core only","evidence":"reviewer and interval"}]}. Aggregate WER/CER use identical reference windows and summed errors/denominators; references are user attestations, not verified by software. No acceptance or improvement claim without real reference evidence. Do not feed existing ASR as a prompt to the independent recognizer.
+
+## Human reference without another inference
+
+    python -m tools.codex_production speech-reference-pack --workspace $w --audit speech-c05-v1 --independent cpu-c05-v1-final --name ref-c05 --windows 0 2
+
+Open the emitted review.html locally. Listen to the context and exact PCM core. Transcribe only the core; leave unclear or incomplete windows unchecked. The offline page hides ASR hypotheses and exports a partial reference.json with explicit human attestations. No automatic corrections.
+
+    python -m tools.codex_production speech-reference-score --workspace $w --audit speech-c05-v1 --independent cpu-c05-v1-final --name scored-c05 --reference <downloaded-reference.json>
+
+Scores existing hypotheses, not a new inference; report and audit hashes, core intervals and source audio hashes must match. Scores apply only to attested reference windows. Neither the HTML form nor metric calculation proves a human actually listened. No automatic release or source modifications.

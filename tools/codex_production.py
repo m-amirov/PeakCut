@@ -898,6 +898,80 @@ def independent_speech(args):
     return report
 
 
+def reference_inputs(args):
+    from studio import independent_asr, speech_quality
+    root,m=load_workspace(args,verify=False)
+    words=words_for(root,m)
+    contract.require(contract.ID.fullmatch(args.audit) and contract.ID.fullmatch(args.independent),
+                     "reference_artifact_id")
+    audit_dir=root/"speech-audits"/args.audit
+    report_dir=root/"independent-speech"/args.independent
+    contract.require(root in audit_dir.resolve().parents and root in report_dir.resolve().parents,
+                     "reference_artifact_path")
+    audit_path=audit_dir/"speech-audit.json"; report_path=report_dir/"report.json"
+    audit=read(audit_path);report=read(report_path)
+    audit_sha=sha(audit_path);report_sha=sha(report_path)
+    contract.require(report.get("version")==independent_asr.VERSION and
+                     audit.get("version")==speech_quality.VERSION and
+                     report["audit_sha256"]==audit_sha and
+                     report["source_sha256"]==audit["source_sha256"]==m["source_sha256"] and
+                     report["speech_digest"]==audit["speech_digest"]==contract.digest(words) and
+                     report["edl_digest"]==audit["edl_digest"] and
+                     report["clip_id"]==audit["clip_id"] and
+                     audit["audio_ordinal"]==m["audio_ordinal"],"reference_source_binding")
+    return root,audit_dir,audit,report,audit_sha,report_sha
+
+
+def speech_reference_pack(args):
+    from studio import speech_reference as reference
+    root,audit_dir,audit,report,audit_sha,report_sha=reference_inputs(args)
+    rows=reference.select_rows(report,args.windows)
+    pending=[]
+    for row in rows:
+        i=row["index"];original=audit["windows"][i];p=original["passes"][0]
+        a,b=row["start"],row["end"];l,r=p["context_start"],p["context_end"]
+        wav=audit_dir/p["audio"]
+        contract.require(a==original["window"]["start"] and b==original["window"]["end"] and
+                         0<=l<=a<b<=r and b-a<=12.001 and r-l<=18 and
+                         p["mode"]=="downmix_context" and
+                         wav.resolve().parent==audit_dir.resolve() and
+                         sha(wav)==p["audio_sha256"]==row["audio_sha256"],
+                         "reference_audio_binding")
+        pending.append((i,a,b,l,wav,row["audio_sha256"]))
+    dest=root/"speech-references"/args.name
+    contract.require(contract.ID.fullmatch(args.name) and root in dest.resolve().parents,
+                     "reference_pack_id")
+    dest.mkdir(parents=True,exist_ok=False)
+    pages=[]
+    for i,a,b,l,wav,digest in pending:
+        context=f"window-{i:02d}-context.wav";core=f"window-{i:02d}-core.wav"
+        shutil.copyfile(wav,dest/context)
+        contract.require(sha(dest/context)==digest,"reference_context_copy_changed")
+        seconds=reference.crop_core(dest/context,dest/core,l,a,b)
+        pages.append({"index":i,"start":a,"end":b,"audio_sha256":digest,
+                      "context_file":context,"core_file":core,
+                      "core_sha256":sha(dest/core),"core_seconds":seconds})
+    manifest={"version":reference.VERSION,"status":"AWAITING_HUMAN_REFERENCE",
+              "report_sha256":report_sha,"audit_sha256":audit_sha,"clip_id":report["clip_id"],
+              "windows":pages,"listening_status":"NOT_RUN","automatic_rewrites":0}
+    write(dest/"manifest.json",manifest)
+    (dest/"review.html").write_text(reference.review_html(manifest),encoding="utf-8")
+    return {**manifest,"review_page":str(dest/"review.html")}
+
+
+def speech_reference_score(args):
+    from studio import speech_reference as reference
+    root,_,_,report,audit_sha,report_sha=reference_inputs(args)
+    result=reference.score_saved(report,read(args.reference),report_sha,audit_sha)
+    dest=root/"speech-reference-scores"/args.name
+    contract.require(contract.ID.fullmatch(args.name) and root in dest.resolve().parents,
+                     "reference_score_id")
+    dest.mkdir(parents=True,exist_ok=False)
+    result["reference_sha256"]=sha(args.reference)
+    write(dest/"score.json",result)
+    return result
+
+
 def check_other_renders(root,edl,target_id):
     # Prevent a new revision from overlapping the actual latest accepted or
     # blocked draft of another clip through an inconsistent revised batch EDL.
@@ -1057,6 +1131,12 @@ def main(argv=None):
     q.add_argument("--audit",required=True);q.add_argument("--name",required=True)
     q.add_argument("--model-dir",required=True);q.add_argument("--device",choices=("cpu","cuda"),default="cpu")
     q.add_argument("--windows",nargs="+",type=int);q.add_argument("--reference")
+    q=command("speech-reference-pack",speech_reference_pack)
+    q.add_argument("--audit",required=True);q.add_argument("--independent",required=True)
+    q.add_argument("--name",required=True);q.add_argument("--windows",nargs="+",type=int)
+    q=command("speech-reference-score",speech_reference_score)
+    q.add_argument("--audit",required=True);q.add_argument("--independent",required=True)
+    q.add_argument("--name",required=True);q.add_argument("--reference",required=True)
     q=command("caption-plan",plan_captions);q.add_argument("--edl",required=True);q.add_argument("--clip",required=True)
     q=command("framing-preview",framing_preview);q.add_argument("--edl",required=True);q.add_argument("--clip",required=True)
     q=command("caption-proof",caption_proof);q.add_argument("--clip",required=True)

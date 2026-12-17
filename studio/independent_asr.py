@@ -33,6 +33,7 @@ def model_manifest(path):
 
 def load_model(path, device="cpu"):
     root, files = model_manifest(path)
+    sizes = {name: (root / name).stat().st_size for name in files}
     if device not in ("cpu", "cuda"):
         raise ValueError("unsupported_asr_device")
     # No model IDs, fallback downloads, remote transcription or implicit
@@ -53,6 +54,7 @@ def load_model(path, device="cpu"):
     return model, {"engine":"faster-whisper","device":device,"compute_type":compute,
                    "faster_whisper_version":getattr(faster_whisper,"__version__","unknown"),
                    "ctranslate2_version":ctranslate2.__version__,"files_sha256":files,
+                   "files_size_bytes":sizes,
                    "beam_size":5,"condition_on_previous_text":False,"vad_filter":False}
 
 

@@ -14,6 +14,7 @@ class IndependentAsrTests(unittest.TestCase):
             root, manifest = a.model_manifest(d)
             self.assertEqual(root,Path(d).resolve())
             self.assertEqual(set(manifest),set(a.REQUIRED_MODEL_FILES))
+            self.assertTrue(all(isinstance(value,str) and len(value)==64 for value in manifest.values()))
 
     def test_word_character_metrics_and_weighted_denominator(self):
         one=a.score("Ещё два слова!", "еще слово")

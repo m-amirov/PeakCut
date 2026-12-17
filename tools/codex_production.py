@@ -859,9 +859,12 @@ def independent_speech(args):
     contract.require(contract.ID.fullmatch(args.name) and root in dest.resolve().parents and
                      not dest.exists(),"independent_output_id")
     language={"rus":"ru","eng":"en"}.get(m["language"],m["language"])
+    load_started=time.perf_counter()
     model,metadata=verifier.load_model(args.model_dir,args.device)
+    model_load_seconds=time.perf_counter()-load_started
     dest.mkdir(parents=True,exist_ok=False)
     results=[];metrics={k:[] for k in ("canonical","pass_1","pass_2","whisper")}
+    inference_started=time.perf_counter()
     for i,row,wav,l,r in selected:
         a,b=row["window"]["start"],row["window"]["end"]
         alternative=quality.select_core(verifier.recognize(model,wav,language,l,r),a,b)
@@ -877,6 +880,7 @@ def independent_speech(args):
                 metrics[k].append(v)
         write(dest/f"window-{i:02d}.json",result)
         results.append(result)
+    inference_seconds=time.perf_counter()-inference_started
     contract.require(sha(audit_path)==audit_sha and sha(m["source"])==m["source_sha256"] and
                      contract.digest(words_for(root,m))==audit["speech_digest"],
                      "independent_source_or_audit_changed")
@@ -884,6 +888,9 @@ def independent_speech(args):
             "source_sha256":m["source_sha256"],"speech_digest":audit["speech_digest"],
             "edl_digest":audit["edl_digest"],"clip_id":audit["clip_id"],"model":metadata,
             "decoded_seconds":round(seconds,3),"windows":results,
+            "performance":{"model_load_seconds":round(model_load_seconds,3),
+                           "inference_seconds":round(inference_seconds,3),
+                           "inference_rtf":round(inference_seconds/seconds,6) if seconds else None},
             "reference_window_count":len(refs),"reference_status":"USER_ATTESTED" if refs else "NOT_RUN",
             "metrics":{k:verifier.aggregate(v) for k,v in metrics.items()} if refs else None,
             "listening_status":"NOT_RUN","semantic_acceptance":"NOT_RUN","automatic_rewrites":0}

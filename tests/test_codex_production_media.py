@@ -142,6 +142,30 @@ class CodexNativeArtifactTests(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg unavailable")
 class CodexNativeMediaTests(unittest.TestCase):
+    def test_visual_finish_mirror_is_after_crop_and_preserves_frame_clock(self):
+        shot={"start_frame":0,"end_frame":6,"center_x":.35,"center_y":.5,
+              "visual_finish":{"preset":"off"}}
+        mirrored={**shot,"visual_finish":{"preset":"off","mirror":True,
+                  "mirror_reason":"test fixture",
+                  "mirror_review":{"source_text_clear":True,"screen_direction_safe":True,
+                      "character_continuity_safe":True,"asymmetric_details_safe":True}}}
+        def hashes(chain):
+            result=tool.run(["ffmpeg","-v","error","-filter_threads","2","-f","lavfi","-i",
+                             "testsrc2=size=320x180:rate=30:duration=0.2",
+                             "-vf",chain,"-frames:v","6","-f","framemd5","-"])
+            return [line.rsplit(",",1)[-1].strip() for line in result.stdout.decode().splitlines()
+                    if line and not line.startswith("#")]
+        plain=hashes(tool.crop_chain(shot))
+        actual=hashes(tool.crop_chain(mirrored))
+        expected=hashes(tool.crop_chain(shot)+",hflip")
+        self.assertEqual(len(actual),6)
+        self.assertEqual(actual,expected)
+        self.assertNotEqual(actual,plain)
+        graded=hashes(tool.crop_chain({**shot,"visual_finish":{"preset":"emotional",
+                         "intensity":40,"sharpen":.2,"vignette":True,"grain":True}}))
+        self.assertEqual(len(graded),6)
+        self.assertNotEqual(graded,plain)
+
     def test_moving_crop_preview_matches_full_cfr_chain(self):
         shot={"start_frame":300,"end_frame":391,"center_x":.30,"center_y":.5,
               "crop_keyframes":[{"frame":0,"center_x":.30,"center_y":.5},

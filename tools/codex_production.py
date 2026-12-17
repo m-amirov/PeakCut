@@ -606,6 +606,102 @@ def verify_framing_preview(root,key):
     return result
 
 
+def face_evidence(args):
+    """Measure faces on the uncropped decoded source, never on a proposed crop."""
+    from studio import cinematic,editorial_direction_v22,direct_face_evidence as face
+    from PIL import Image,ImageDraw
+    import cv2
+    root,m=load_workspace(args)
+    words=words_for(root,m);edl=read(args.edl);admission=admit(root,m,edl,words)
+    selected=next(((c,r) for c,r in zip(edl["clips"],admission["clips"]) if c["id"]==args.clip),None)
+    contract.require(selected is not None,"clip_not_in_edl")
+    clip,rep=selected
+    _,_,key=preview_inputs(root,m,clip,words,rep)
+    preview=verify_framing_preview(root,key)
+    parent=root/"framing-previews"/key
+    model=cinematic.FACE_MODEL_PATH
+    detect=editorial_direction_v22.strict_face_detector(model)
+    model_sha=sha(model)
+    dest=parent/"independent-faces"
+    contract.require(not dest.exists(),"face_evidence_exists_use_existing_report")
+    dest.mkdir()
+    rows=[];cursor=0
+    width=max(2,min(960,m["width"])//2*2)
+    for i,(shot,frames) in enumerate(zip(clip["shots"],face.sample_frames(clip,preview))):
+        a,b=shot["start_frame"],shot["end_frame"];n=b-a
+        folder=dest/f"shot-{i:02d}";folder.mkdir()
+        select="+".join(f"eq(n,{frame})" for frame in frames)
+        vf=(f"setpts=PTS-STARTPTS,fps=30,trim=end_frame={n},setpts=N/30/TB,"
+            f"select='{select}',scale={width}:-2:flags=lanczos,setsar=1")
+        run(["ffmpeg","-v","error","-nostdin","-threads","2","-ss",f"{a/30:.9f}",
+             "-t",f"{n/30+.15:.9f}","-i",m["source"],"-map","0:v:0","-vf",vf,
+             "-an","-fps_mode","passthrough","-frames:v",str(len(frames)),"-q:v","2",
+             folder/"source-%04d.jpg"],timeout=180)
+        paths=sorted(folder.glob("source-*.jpg"))
+        contract.require(len(paths)==len(frames),"independent_face_frame_count")
+        for frame,path in zip(frames,paths):
+            with Image.open(path) as image:
+                full=image.convert("RGB")
+            boxes=detect(full)
+            row=face.measure(shot,frame,m["width"],m["height"],boxes)
+            row.update(shot=i,source_frame=a+frame,output_frame=cursor+frame,
+                       source_file=str(path.relative_to(dest).as_posix()),source_sha256=sha(path))
+            w,h=full.size;draw=ImageDraw.Draw(full)
+            l,t,r,d=row["crop_rect_normalized"]
+            draw.rectangle((l*w,t*h,r*w,d*h),outline="white",width=3)
+            for box in row["faces"]:
+                x,y,bw,bh=(box["box"][k] for k in ("x","y","w","h"))
+                color="lime" if box["contained"] else "red"
+                draw.rectangle((x*w,y*h,(x+bw)*w,(y+bh)*h),outline=color,width=3)
+                draw.text((x*w,y*h),str(box["id"]),fill=color)
+            annotated=path.with_name(path.name.replace("source-","annotated-"))
+            full.save(annotated,quality=90)
+            row.update(annotated_file=str(annotated.relative_to(dest).as_posix()),
+                       annotated_sha256=sha(annotated))
+            rows.append(row)
+        cursor+=n
+    contract.require(sha(m["source"])==m["source_sha256"] and sha(model)==model_sha,
+                     "face_evidence_source_or_model_changed")
+    counts={}
+    for row in rows:
+        counts[row["risk"]]=counts.get(row["risk"],0)+1
+    result={"version":face.VERSION,"status":"MEASURED_REVIEW_REQUIRED",
+            "preview_key":key,"preview_sha256":sha(parent/"preview.json"),
+            "source_sha256":m["source_sha256"],"model_sha256":model_sha,
+            "model":model.name,"opencv_version":cv2.__version__,"clip_id":clip["id"],
+            "samples":rows,"counts":counts,"sample_step_frames":face.STEP,
+            "identity_tracking":"NOT_PROVEN","continuous_motion_acceptance":"NOT_RUN"}
+    write(dest/"report.json",result)
+    regular={(r["shot"],r["source_frame"]) for page in preview["pages"] for r in page["samples"]}
+    template={"face_evidence_sha256":sha(dest/"report.json"),
+              "dense_face_reviews":[{"shot":r["shot"],"source_frame":r["source_frame"],
+                    "composition":"UNREVIEWED","evidence":"","targets":[],
+                    "annotated_file":r["annotated_file"]}
+                    for r in rows if (r["shot"],r["source_frame"]) not in regular and
+                    r["risk"]!="SOLE_FACE_CONTAINED"]}
+    write(dest/"review-addon-template.json",template)
+    return {"report":str(dest/"report.json"),"report_sha256":sha(dest/"report.json"),
+            "status":result["status"],"counts":counts,"sample_count":len(rows)}
+
+
+def verify_face_review(root,m,clip,preview,review):
+    from studio import direct_face_evidence as face,cinematic
+    folder=root/"framing-previews"/preview["key"]
+    dest=folder/"independent-faces"
+    path=dest/"report.json"
+    contract.require(path.is_file(),"independent_face_evidence_required")
+    evidence=read(path)
+    contract.require(evidence["preview_sha256"]==sha(folder/"preview.json") and
+                     evidence["model_sha256"]==sha(cinematic.FACE_MODEL_PATH),
+                     "independent_face_evidence_stale")
+    for row in evidence["samples"]:
+        for name,hash_key in (("source_file","source_sha256"),("annotated_file","annotated_sha256")):
+            file=dest/row[name]
+            contract.require(dest.resolve() in file.resolve().parents and file.is_file() and
+                             sha(file)==row[hash_key],"independent_face_image_changed")
+    return face.validate(m,clip,preview,review,evidence,sha(path))
+
+
 def framing_approve(args):
     from studio import direct_reframe
     root,m=load_workspace(args,verify=False)
@@ -618,6 +714,7 @@ def framing_approve(args):
     dest=root/"framing-previews"/key
     review=read(args.review)
     result=direct_reframe.validate_review(m,clip,preview,review,sha(dest/"preview.json"))
+    result["independent_faces"]=verify_face_review(root,m,clip,preview,review)
     write(dest/"framing-review.json",review)
     return result
 
@@ -627,7 +724,9 @@ def require_framing_approval(root,m,clip,preview):
     folder=root/"framing-previews"/preview["key"]
     path=folder/"framing-review.json"
     contract.require(path.is_file(),"framing_approval_required")
-    result=direct_reframe.validate_review(m,clip,preview,read(path),sha(folder/"preview.json"))
+    review=read(path)
+    result=direct_reframe.validate_review(m,clip,preview,review,sha(folder/"preview.json"))
+    result["independent_faces"]=verify_face_review(root,m,clip,preview,review)
     result["review_sha256"]=sha(path)
     return result
 
@@ -1251,6 +1350,7 @@ def main(argv=None):
     q=command("music-rhythm",music_rhythm);q.add_argument("--edl",required=True)
     q.add_argument("--clip",required=True);q.add_argument("--name",required=True)
     q=command("framing-preview",framing_preview);q.add_argument("--edl",required=True);q.add_argument("--clip",required=True)
+    q=command("face-evidence",face_evidence);q.add_argument("--edl",required=True);q.add_argument("--clip",required=True)
     q=command("framing-approve",framing_approve);q.add_argument("--edl",required=True);q.add_argument("--clip",required=True);q.add_argument("--review",required=True)
     q=command("caption-proof",caption_proof);q.add_argument("--clip",required=True)
     q.add_argument("--revision",type=int,default=2);q.add_argument("--name",required=True)

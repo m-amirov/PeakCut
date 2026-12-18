@@ -5,6 +5,15 @@ from studio import direct_face_evidence as f
 
 
 class IndependentFaceTests(unittest.TestCase):
+    def test_select_expression_compacts_dense_regular_samples(self):
+        frames=set(range(0,660,6))|{659,52,179,311}
+        expression=f.select_expression(sorted(frames),660)
+        self.assertIn("not(mod(n,6))",expression)
+        self.assertIn("eq(n,659)",expression)
+        self.assertIn("eq(n,179)",expression)
+        self.assertNotIn("eq(n,0)",expression)
+        self.assertLess(len(expression),200)
+
     def fixture(self):
         shot={"start_frame":100,"end_frame":107,"center_x":.5,"center_y":.5}
         clip={"shots":[shot]};m={"source_sha256":"source","width":1920,"height":1080}

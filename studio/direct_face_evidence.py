@@ -13,6 +13,23 @@ STEP = 6
 MAX_SAMPLES = 600
 
 
+def select_expression(frames, frame_count):
+    """Keep the exact dense sample set without a giant FFmpeg expression.
+
+    The regular six-frame cadence is represented by ``mod``; only preview
+    extras are emitted as explicit terms.  This avoids Windows/FFmpeg filter
+    parser and allocation failures on long shots while retaining every sample.
+    """
+    regular = set(range(0, frame_count, STEP))
+    selected = set(frames)
+    if any(type(frame) is not int or frame < 0 or frame >= frame_count for frame in selected):
+        raise ValueError("invalid_face_sample_frame")
+    extras = sorted(selected - regular)
+    terms = [f"not(mod(n,{STEP}))"]
+    terms.extend(f"eq(n,{frame})" for frame in extras)
+    return "+".join(terms)
+
+
 def sample_frames(clip,preview):
     frames=[set(range(0,s["end_frame"]-s["start_frame"],STEP))|
             {s["end_frame"]-s["start_frame"]-1} for s in clip["shots"]]

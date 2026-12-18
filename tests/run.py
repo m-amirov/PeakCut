@@ -60,6 +60,7 @@ def main() -> int:
                 ("profile-aware Story music finishing and unified captions", ["tests/test_editing_profile.py", "tests/test_editing_profile_integration.py", "tests/test_signature_captions.py", "tests/test_profile_editing_v2.py", "tests/test_signature_captions_v21.py", "tests/test_signature_captions_v21_render.py", "tests/test_signature_captions_v3.py"]),
                 ("Signature V4 clustered chipped ink and native render", ["tests/test_chipped_ink.py", "tests/test_signature_captions_v4.py"]),
                 ("Codex Native Production direct EDL and media contracts", ["tests/test_codex_production.py", "tests/test_codex_production_media.py", "tests/test_speech_quality.py", "tests/test_independent_asr.py", "tests/test_speech_reference.py", "tests/test_direct_reframe.py", "tests/test_direct_finishing.py", "tests/test_direct_rhythm.py", "tests/test_direct_face_evidence.py", "tests/test_direct_subject_association.py", "tests/test_editor_preview.py"]),
+                ("Codex Video Editor app-server adapter contracts", ["tests/test_codex_editor.py"]),
                 ("cinematic render resilience and audio-only rebalance", ["tests/test_cinematic_render_resilience.py"]),
                 ("source-bound story ranking and batch selection", ["tests/test_story_ranking.py", "tests/test_viral_scene_intelligence.py", "tests/test_whole_story_intelligence.py"]),
                 ("Semantic Movie Understanding V1 and Narrative Discovery V3", ["tests/test_semantic_movie_understanding.py", "tests/test_narrative_discovery.py"]),

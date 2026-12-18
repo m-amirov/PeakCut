@@ -609,7 +609,7 @@ def preview_inputs(root,m,clip,words,rep):
 
 def framing_preview(args):
     from PIL import Image,ImageDraw
-    from studio import signature_captions_v4 as sig
+    from studio import signature_captions_v4 as sig, direct_face_evidence as face
     root,m=load_workspace(args)
     words=words_for(root,m);edl=read(args.edl);admission=admit(root,m,edl,words)
     selected=next(((c,r) for c,r in zip(edl["clips"],admission["clips"]) if c["id"]==args.clip),None)
@@ -629,7 +629,7 @@ def framing_preview(args):
     for i,(shot,frames) in enumerate(zip(clip["shots"],samples)):
         a,b=shot["start_frame"],shot["end_frame"];n=b-a
         folder=target/f"shot-{i:02d}";folder.mkdir()
-        select="+".join(f"eq(n,{frame})" for frame in frames)
+        select=face.select_expression(frames,n)
         graph=(f"[0:v:0]setpts=PTS-STARTPTS,fps=30,trim=end_frame={n},setpts=N/30/TB,"
                f"select='{select}',split=2[w][c];"
                "[w]scale=640:384:force_original_aspect_ratio=decrease,"
@@ -716,7 +716,7 @@ def face_evidence(args):
     for i,(shot,frames) in enumerate(zip(clip["shots"],face.sample_frames(clip,preview))):
         a,b=shot["start_frame"],shot["end_frame"];n=b-a
         folder=dest/f"shot-{i:02d}";folder.mkdir()
-        select="+".join(f"eq(n,{frame})" for frame in frames)
+        select=face.select_expression(frames,n)
         vf=(f"setpts=PTS-STARTPTS,fps=30,trim=end_frame={n},setpts=N/30/TB,"
             f"select='{select}',scale={width}:-2:flags=lanczos,setsar=1")
         run(["ffmpeg","-v","error","-nostdin","-threads","2","-ss",f"{a/30:.9f}",

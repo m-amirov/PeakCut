@@ -25,7 +25,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Redirect
 from . import admin as admins
 from . import campaigns, discover
 from . import account, load, shortcut, updates
-from . import (accounts, ai, alerts, auth, brain, cinematic, cinematic_api, config, creators, ctx, db, jobs, live, media, posting,
+from . import (accounts, ai, alerts, auth, brain, cinematic, cinematic_api, codex_editor, codex_editor_api, config, creators, ctx, db, jobs, live, media, posting,
                profiles, render, safe, templates, transcribe, usage)
 
 from . import tools as _tools  # noqa: E402
@@ -97,6 +97,7 @@ def _startup():
         threading.Thread(target=lambda: _quiet(fetch_model.ensure), daemon=True).start()
     jobs.start()
     cinematic.start()
+    codex_editor.start()
     from . import storage
     storage.cleanup_temporary(automatic=True)
     live.start()
@@ -133,7 +134,7 @@ class Gate:
             # Only the upload may be big. Everything else is a small form, and is cut off at 256 KB whatever its
             # headers claim, so nobody can fill the server's memory by posting junk (signed in or not).
             piece = method == "PUT" and path.startswith("/api/upload/")
-            cinematic_upload = path in ("/api/cinematic/upload", "/api/music/import", "/api/music/upload")
+            cinematic_upload = path in ("/api/cinematic/upload", "/api/music/import", "/api/music/upload", "/api/codex-editor/jobs")
             cap = ((min(config.MAX_UPLOAD_MB, config.UPLOAD_PART_MB) if piece else config.MAX_UPLOAD_MB) + 8) * 1024 * 1024 \
                 if path == "/api/upload" or cinematic_upload or piece else 256 * 1024
             if method == "POST" and path.endswith("/logo") and path.startswith(("/api/my-campaigns/", "/api/creators/")):
@@ -147,7 +148,7 @@ class Gate:
                         discarded = await receive()
                         if discarded["type"] != "http.request" or not discarded.get("more_body"):
                             break
-                    return await deny(413, f"That file is too big. The limit is {config.MAX_UPLOAD_MB} MB." if path in ("/api/upload", "/api/cinematic/upload", "/api/music/import", "/api/music/upload")
+                    return await deny(413, f"That file is too big. The limit is {config.MAX_UPLOAD_MB} MB." if path in ("/api/upload", "/api/cinematic/upload", "/api/music/import", "/api/music/upload", "/api/codex-editor/jobs")
                                       else "That logo is too big. The limit is 25 MB." if path.endswith("/logo") else "That request is too large.")
             except ValueError:
                 return await deny(400, "Bad request.")
@@ -588,6 +589,8 @@ def _nothing_running() -> bool:
     if live.active():
         return False
     if cinematic.any_running():
+        return False
+    if codex_editor.any_running():
         return False
     for j in jobs.all_jobs():
         if j["status"] in ("queued", "running") or any(k.get("status") in ("queued", "rendering") for k in j.get("clips", [])):
@@ -2720,6 +2723,7 @@ def _wait_for_port(seconds: int = 40):
 
 
 app.include_router(cinematic_api.router)
+app.include_router(codex_editor_api.router)
 
 
 def main():

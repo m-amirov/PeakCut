@@ -1,6 +1,14 @@
 # Codex as Video Editor V1
 
-This is the current experimental direct-production workflow on PR #16, not the web UI or standard planner. Read AGENTS.md and the existing film-production, film-direct-edl, film-caption-audio and film-output-review skills. The editor makes all creative decisions; deterministic local tools provide media, measurement and rendering. Existing final gates stay unchanged.
+This is the experimental direct-production workflow exposed by the standalone **Codex Video Editor V1** screen. Read AGENTS.md and the existing film-production, film-direct-edl, film-caption-audio and film-output-review skills. The editor makes all creative decisions; deterministic local tools provide media, measurement and rendering. Existing final gates stay unchanged, and the automatic Cinematic Edit remains a separate mode.
+
+## PeakCut integration
+
+The screen at `/app/codex-editor` creates a separate job under the signed-in user's `codex-editor/<job-id>/production` directory. It preserves the original through the existing canonical SHA-256/NTFS source store, accepts a saved source or a local upload, bounds the request to 1–6 clips and 30–60 seconds, and records the explicit music choice. It never calls the automatic AI Director.
+
+PeakCut starts the installed local `codex app-server --listen stdio://` through `studio.codex_editor`. The adapter uses the user's existing Codex authorization and the documented JSON-RPC `initialize`, `thread/start`/`thread/resume` and `turn/start` flow. Command/file approvals remain visible in the UI and require an explicit decision; no authentication, sandbox or approval bypass is used. Streamed events are persisted as `codex-events.jsonl` and condensed logs, while the job stores actual stage timings, thread id, cache reuse, cancellation and resume state.
+
+Codex is instructed to inspect the whole source, author and validate the cross-episode direct EDL, run the existing local ASR/detectors/FFmpeg/Signature V4.4/music gates, inspect actual MP4s, and apply only evidence-backed targeted repairs. Technical export, artistic review, listening verification and publication approval are stored as independent states. A technically valid MP4 can be exported while the other states are `NOT_RUN`; publication is not triggered by this mode.
 
 ## Shot workshop
 
@@ -34,4 +42,4 @@ Source view: 640×384 letterboxed original; comparison view: 640×384 original a
 4. Compose the final EDL with real story/shot evidence and run the existing validate, framing-preview, face-evidence and framing-approve gates. Recompute final evidence after changes. No EDL-free diagnostic can satisfy production admission. No forced solver success or fabricated face boxes.
 5. Native render one draft, review actual output, repair at most twice. Compare against references, retain limitations and rights/publication NOT_RUN. Do not continue more clips until user reviews the pilot.
 
-No new models, autonomous Codex API invocation, UI integration or automatic quality claims are introduced by this workflow.
+The adapter does not add a model or a second media pipeline. It is a local product integration for the existing direct workflow; it does not make automatic quality claims and does not convert technical checks into artistic, listening or publication acceptance.

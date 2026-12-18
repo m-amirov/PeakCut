@@ -2290,6 +2290,7 @@ textarea.cpg-in{height:auto;padding:8px 12px;resize:vertical}.cpg-in:focus{borde
 
 <script src="/assets/gradient-ascii.js"></script>
 <script src="/assets/cinematic-ui.js"></script>
+<script src="/assets/codex-editor.js"></script>
 <script>
 /* ============================================================ helpers */
 const $ = (s, r = document) => r.querySelector(s);
@@ -2362,7 +2363,7 @@ const ic = n => `<svg viewBox="0 0 256 256" aria-hidden="true">${I[n]}</svg>`;
 // that has not been translated yet.
 let UI_LOCALE = "ru";
 const RU = {
-  "nav.home": "Главная", "nav.videos": "Все видео", "nav.cinematic": "Кинематографический монтаж",
+  "nav.home": "Главная", "nav.videos": "Все видео", "nav.cinematic": "Кинематографический монтаж", "nav.codex": "Codex Video Editor · экспериментальный",
   "nav.streamers": "Стримеры", "nav.campaigns": "Кампании", "nav.schedule": "Расписание",
   "nav.styles": "Стили", "nav.settings": "Настройки", "nav.ai": "ИИ", "nav.updates": "Что нового",
   "nav.your_streamers": "Ваши стримеры", "nav.new_streamer": "Новый стример", "nav.owner": "Владелец",
@@ -2373,7 +2374,7 @@ const RU = {
   "shell.subtitle.ai": "Ваш ИИ-сервис, ключ и история использования ИИ.",
   "shell.subtitle.campaigns": "Бренды платят за просмотры.", "shell.subtitle.discover": "Клипы из эфира круглосуточно.",
   "shell.subtitle.schedule": "Когда ваши клипы будут опубликованы.", "shell.subtitle.library": "Все видео и записи.",
-  "shell.subtitle.cinematic": "Создавайте вертикальный монтаж из локального видео и разрешённой музыки.",
+  "shell.subtitle.cinematic": "Создавайте вертикальный монтаж из локального видео и разрешённой музыки.", "shell.subtitle.codex": "Экспериментальный режим: Codex управляет историей, EDL, кадрированием, субтитрами, музыкой и точечными исправлениями.",
   "shell.subtitle.settings": "Профиль, безопасность, приложения и ИИ.", "shell.subtitle.styles": "Как выглядят ваши клипы.",
   "shell.morning": "Доброе утро", "shell.afternoon": "Добрый день", "shell.evening": "Добрый вечер",
   "shell.settings_short": "Ключ ИИ и подключённые приложения",
@@ -3158,6 +3159,7 @@ function drawShell() {  const nav = (v, icon, label, extra = "") => `<button cla
                    redo && trn("shell.remaking_clips", redo, "clips being made again in {n} video(s)")].filter(Boolean).join(", ");
       return w ? `<span class="working" title="${tip}"><i></i>${w} ${tr("status.working", "working")}</span>` : S.jobs.length ? `<span class="count">${S.jobs.length}</span>` : ""; })()) +
     nav("cinematic", navIc("film", "cinematic"), tr("nav.cinematic", "Cinematic Edit"), S.ce.jobs.some(j => ["queued", "running"].includes(j.status)) ? `<span class="working" title="${tr("cinematic.in_progress", "Cinematic edit in progress")}"><i></i></span>` : "") +
+    nav("codex", navIc("film", "codex"), tr("nav.codex", "Codex Video Editor"), window.CodexEditorUI?.hasActive?.() ? `<span class="working" title="Codex production in progress"><i></i></span>` : "") +
     nav("discover", navIc("radio", "discover"), tr("nav.streamers", "Streamers"), S.creators.length ? `<span class="count" title="${tr("nav.your_streamers", "Your streamers")}">${S.creators.length}</span>` : "") +
     nav("campaigns", navIc("money", "campaigns"), tr("nav.campaigns", "Campaigns"), S.mc.list.length ? `<span class="count" title="${tr("nav.campaigns", "Your campaigns")}">${S.mc.list.length}</span>` : "") +
     (postSoon() ? "" : nav("schedule", navIc("cal", "schedule"), tr("nav.schedule", "Schedule"), schDot())) +
@@ -3177,7 +3179,7 @@ function drawShell() {  const nav = (v, icon, label, extra = "") => `<button cla
       <button class="icon-btn bell" data-act="bell" title="${tr("common.notifications", "Notifications")}" aria-label="${tr("common.notifications", "Notifications")}${S.status.unread ? `, ${S.status.unread} ${tr("common.new", "new")}` : ""}" aria-haspopup="dialog">${ic("bell")}${S.status.unread ? `<span class="dotn">${S.status.unread > 9 ? "9+" : S.status.unread}</span>` : ""}</button></div>` : ""));
   const c = creator();
   const recording = S.creators.filter(x => x.live_job).length;
-  let title = {overview:tr("nav.home", "Home"), library:tr("nav.videos", "All videos"), cinematic:tr("nav.cinematic", "Cinematic Edit"), settings:tr("nav.settings", "Settings"), styles:tr("nav.styles", "Styles"), usage:tr("nav.ai", "AI"), discover:tr("nav.streamers", "Streamers"), campaigns:tr("nav.campaigns", "Campaigns"), schedule:tr("nav.schedule", "Schedule"), updates:tr("nav.updates", "What's new")}[S.view] || "", sub = "", act = "";
+  let title = {overview:tr("nav.home", "Home"), library:tr("nav.videos", "All videos"), cinematic:tr("nav.cinematic", "Cinematic Edit"), codex:tr("nav.codex", "Codex Video Editor"), settings:tr("nav.settings", "Settings"), styles:tr("nav.styles", "Styles"), usage:tr("nav.ai", "AI"), discover:tr("nav.streamers", "Streamers"), campaigns:tr("nav.campaigns", "Campaigns"), schedule:tr("nav.schedule", "Schedule"), updates:tr("nav.updates", "What's new")}[S.view] || "", sub = "", act = "";
   if (S.view === "usage") sub = tr("shell.subtitle.ai", "Your AI service and key, and what the AI has been used for.");
   if (S.view === "campaigns") sub = tr("shell.subtitle.campaigns", "Brands pay you per view.");
   if (S.view === "discover") sub = tr("shell.subtitle.discover", "Clipped live, 24/7.");
@@ -3185,6 +3187,7 @@ function drawShell() {  const nav = (v, icon, label, extra = "") => `<button cla
   if (S.view === "overview") sub = `${greeting()}. ${S.creators.length} ${UI_LOCALE === "ru" ? "стример" : "streamer"}${S.creators.length === 1 ? "" : UI_LOCALE === "ru" ? "ов" : "s"}${recording ? `, ${recording} ${UI_LOCALE === "ru" ? "в эфире" : "recording now"}` : ""}.`;
   if (S.view === "library") sub = tr("shell.subtitle.library", "Every video and recording.");
   if (S.view === "cinematic") sub = tr("shell.subtitle.cinematic", "Create a vertical music edit from your local video and licensed music library.");
+  if (S.view === "codex") sub = tr("shell.subtitle.codex", "Experimental mode: Codex controls story, EDL, framing, captions, music and targeted repairs.");
   if (S.view === "settings") sub = tr("shell.subtitle.settings", "Profile, security, apps and AI.");
   if (S.view === "styles") sub = tr("shell.subtitle.styles", "How your clips look.");
   let pic = "", subHtml = null, tabs = "";
@@ -4250,7 +4253,7 @@ async function refreshCinematicJobs() {
     if ($("#ce_jobs") === target) ceJobsConnectionError(tr("cinematic.connection_error", "Could not refresh cinematic edits. Showing the last valid state."));
   }
 }
-const ROUTES = {overview: "", library: "videos", cinematic: "cinematic", settings: "settings", usage: "ai", styles: "styles", discover: "live", campaigns: "campaigns", schedule: "schedule", updates: "updates"};
+const ROUTES = {overview: "", library: "videos", cinematic: "cinematic", codex: "codex-editor", settings: "settings", usage: "ai", styles: "styles", discover: "live", campaigns: "campaigns", schedule: "schedule", updates: "updates"};
 function pathFor(v, tab) {
   if (v.startsWith("c:")) return `/app/creators/${encodeURIComponent(v.slice(2))}${tab && tab !== "clips" ? "/" + tab : ""}`;
   if (v === "settings") return "/app/settings" + (tab ? "/" + tab : "");
@@ -4300,6 +4303,7 @@ function go(v, tab, fromHistory) {
   if (v === "overview") { view.innerHTML = `<div id="homeLive"></div><div id="homeCamps"></div><div id="ov"></div>`; drawHomeLive(); loadHomeLive(); drawHomeCamps(); if (!S.cp.rows || Date.now() - (S.cp.at || 0) > 600000) loadCampaigns(); }
   else if (v === "library") view.innerHTML = `<div id="add"></div><div id="jobs"></div>`;
   else if (v === "cinematic") { view.innerHTML = `<div id="cinematic"></div>`; drawCinematic(); loadCinematic(); }
+  else if (v === "codex") { view.innerHTML = `<div id="codex-editor"></div>`; window.CodexEditorUI?.mount?.(); }
   else if (v === "settings") view.innerHTML = `<div id="sform"></div>`;
   else if (v === "usage") { view.innerHTML = `<div id="aikey"></div><div id="usage"></div>`; drawAiKey(); loadUsage(); }
   else if (v === "styles") view.innerHTML = `<div class="sty-page" id="setbody"><div class="set-load">Loading…</div></div>`;
@@ -6972,6 +6976,7 @@ function render() {
   if (S.view === "overview") drawHomeLive();
   if ($("#clog")) drawLog();
   if (D.jid) drawClipDlg(false);
+  if (S.view === "codex") window.CodexEditorUI?.render?.();
 }
 async function tick() {
   try {
@@ -7746,6 +7751,7 @@ $("#main").addEventListener("scroll", () => $(".topbar").classList.toggle("stuck
   setInterval(async () => { try { const previous = UI_LOCALE; S.status = await api("/api/status"); setUiLocale(S.status.locale || "ru"); drawShell(); if (S.view === "overview") drawOverview(); if (previous !== UI_LOCALE && S.view === "settings") drawSettings(); checkNew(); checkRelease(); } catch {} }, 15000);
   setInterval(() => { if (S.view === "schedule" && !document.hidden && !$("#formdlg").open && !$("#schdlg").open) loadSchedule(); }, 30000);   // posts going out, views coming in
   setInterval(() => { if (S.view === "cinematic" && !document.hidden) refreshCinematicJobs(); }, 2000);
+  setInterval(() => { if (S.view === "codex" && !document.hidden) window.CodexEditorUI?.refresh?.(); }, 2000);
   if (S.view !== "overview" && S.view !== "discover") Promise.all([loadFamous(), loadLive()]).then(drawShell);
   setInterval(() => { if (!document.hidden && S.view !== "overview" && S.view !== "discover") Promise.all([loadFamous(), loadLive()]).then(drawShell); }, 180000);
 })();

@@ -73,12 +73,14 @@ def _renderer_contract(renderer, frame_count, fps):
     groups = getattr(renderer, "groups", []) or []
     return {
         "renderer_version": signature.VERSION,
+        "layout_version": getattr(signature, "LAYOUT_VERSION", signature.VERSION),
         "integrity_version": VERSION,
         "renderer_class": f"{renderer.__class__.__module__}.{renderer.__class__.__qualname__}",
         "texture_seed": int(getattr(renderer, "seed", signature.TEXTURE_SEED)),
         "texture_style": signature.TEXTURE_STYLE,
-        "texture_coverage": signature.TEXTURE_COVERAGE,
-        "texture_update_rate": signature.TEXTURE_UPDATE_RATE,
+        "texture_profile": getattr(renderer, "texture_profile", signature.DEFAULT_TEXTURE_PROFILE),
+        "texture_coverage": getattr(renderer, "texture_coverage", signature.TEXTURE_COVERAGE),
+        "texture_update_rate": getattr(renderer, "texture_fps", signature.TEXTURE_UPDATE_RATE),
         "entrance_ms": signature.ENTRANCE_MS,
         "duration": round(float(getattr(renderer, "duration", 0.0)), 9),
         "frame_clock": {"frame_count": int(frame_count), "fps": round(float(fps), 9)},
@@ -104,6 +106,13 @@ def _word_rows(renderer, group_index):
         return [{"text": str(word[0]), "start": round(float(word[1]), 9),
                  "end": round(float(word[2]), 9)} for word in groups[group_index]]
     return []
+
+
+def _word_integrity(word_results):
+    """Treat an entrance word with no measurable ink as unmeasured, not missing."""
+    measured = [item for item in word_results if item.get("status") == "PASS"]
+    failed = [item for item in word_results if item.get("status") == "FAIL"]
+    return "FAIL" if failed else "PASS" if measured else "NOT_MEASURED"
 
 
 def measure_frame(base, final, overlay, *, outside_overlay=None, check_outside=True,
@@ -183,6 +192,9 @@ def compare(base_path, final_path, timeline_path, renderer, frame_count, fps):
                                      **word_result})
             placement = (renderer.group_position(row["group_index"])
                          if hasattr(renderer, "group_position") else dict(signature.DEFAULT_POSITION))
+            unmeasured_words = sum(item.get("status") == "NOT_MEASURED"
+                                   for item in word_results)
+            word_integrity = _word_integrity(word_results)
             row.update({**frame_result, "frame_index": n,
                         "decoded_timestamp": round(timestamp, 9),
                         "raw_words": words, "active_word_count": len(active),
@@ -190,9 +202,8 @@ def compare(base_path, final_path, timeline_path, renderer, frame_count, fps):
                                                  "word_count": len(active),
                                                  "native_alpha_values": "recorded_per_frame"},
                         "caption_placement": placement, "word_results": word_results,
-                        "word_integrity": "PASS" if (not words or word_results and
-                        all(item["status"] == "PASS" for item in word_results)) else
-                        "NOT_MEASURED" if not word_results else "FAIL"})
+                        "word_integrity": "PASS" if not words else word_integrity,
+                        "unmeasured_word_count": unmeasured_words})
             if row["status"] == "PASS" and row["word_integrity"] != "PASS":
                 row["status"] = "FAIL"
         passed = sum(row["status"] == "PASS" for row in rows)

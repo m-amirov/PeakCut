@@ -7,6 +7,7 @@ exposures rather than a smooth brightness gradient.
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -26,15 +27,24 @@ FONT_PATH = Path(__file__).resolve().parent / "fonts" / FONT_FILE
 COLORS = {"white": "#F5F5F5", "signature_yellow": "#FFD84D"}
 DEFAULT_POSITION = dict(v3.DEFAULT_POSITION)
 TEXTURE_SEED = SEED
-TEXTURE_COVERAGE = COVERAGE
 TEXTURE_STYLE = STYLE
+# Keep the measured calibration variants reproducible. The user selected
+# light coverage and requested a slower exposure cadence.
+TEXTURE_PROFILES = {"control": COVERAGE, "moderate": .06, "light": .03, "light_slow": .03}
+TEXTURE_PROFILE_FPS = {"control": TEXTURE_FPS, "moderate": TEXTURE_FPS,
+                       "light": TEXTURE_FPS, "light_slow": 10.0}
+DEFAULT_TEXTURE_PROFILE = "light_slow"
+TEXTURE_COVERAGE = TEXTURE_PROFILES[DEFAULT_TEXTURE_PROFILE]
+TEXTURE_UPDATE_RATE = TEXTURE_PROFILE_FPS[DEFAULT_TEXTURE_PROFILE]
 TEXTURE_INTENSITY = TEXTURE_COVERAGE  # legacy metadata key
-TEXTURE_UPDATE_RATE = TEXTURE_FPS
 ENTRANCE_MS = 120
-OUTLINE_PX = 4
+OUTLINE_PX = 3
 SPACING = 12.0  # minimum visible gap in final 1080px output, after scaling
-MAX_WIDTH = v3.MAX_WIDTH
-MAX_HEIGHT = v3.MAX_HEIGHT
+LAYOUT_VERSION = "reference-typography-v44"
+# The square reference edits use short compact blocks, not full-width titles.
+# Map that visual hierarchy to the portrait canvas without changing timestamps.
+MAX_WIDTH = 560
+MAX_HEIGHT = 390
 _OUTLINE = (16, 16, 16)
 
 
@@ -52,15 +62,16 @@ def _rgb(value: str) -> tuple[int, int, int]:
 
 def _word_factor(text: str, accented: bool) -> float:
     if accented:
-        return 1.08
+        return 0.84
     token = "".join(char for char in str(text).upper() if char.isalnum())
-    return 0.95 if len(token) <= 3 else 1.0
+    return 0.52 if len(token) <= 3 else 0.59
 
 
 def layout_group(group, measure=_measure, *, available_width: float = MAX_WIDTH) -> dict:
     """Use V3.1's stable line choice and add bounded per-word sizing."""
     available_width = max(1.0, min(float(available_width), MAX_WIDTH - 24))
-    base = v3.layout_group(group, measure, available_width=available_width)
+    base = v3.layout_group(group, lambda text, size: measure(text, size * 0.68),
+                           available_width=available_width)
 
     def outline_width(text, size):
         box = ImageFont.truetype(str(FONT_PATH), int(size)).getbbox(text, stroke_width=OUTLINE_PX)
@@ -77,7 +88,7 @@ def layout_group(group, measure=_measure, *, available_width: float = MAX_WIDTH)
         gaps = max(0, len(words) - 1) * SPACING
         budget = max(1.0, available_width - gaps - 2 * len(words))
         width = sum(widths)
-        scale = min(float(source.get("scale") or 1.0), budget / max(width, 1.0))
+        scale = min(1.0, budget / max(width, 1.0))
         if scale < v3.MIN_SCALE:
             # Keep whole words and readable glyph proportions.  Reduce the
             # selected word sizes before allowing x compression below V3's
@@ -93,7 +104,8 @@ def layout_group(group, measure=_measure, *, available_width: float = MAX_WIDTH)
     # Keep the approved accent colouring, but form a compact cluster when the
     # actual raster bounds fit. This makes the V4 spacing contract observable
     # on short phrases without changing long-line compression behavior.
-    if (len(lines) > 1 and all(len(line.get("words") or []) == 1 for line in lines)):
+    if (len(lines) > 1 and
+            all(len(line.get("words") or []) == 1 for line in lines)):
         merged_width = sum(float(line.get("width") or 0) for line in lines) + (len(lines) - 1) * SPACING
         if merged_width <= available_width:
             words = [line["words"][0] for line in lines]
@@ -114,12 +126,21 @@ def layout_group(group, measure=_measure, *, available_width: float = MAX_WIDTH)
             word[0], stroke_width=OUTLINE_PX)[1] + outline_pad * 2
         for word, size in zip(line["words"], line["word_sizes"])), default=max_size)
                     for line in lines]
-    line_step = max(94.0, max(line_heights, default=max_size) + 2.0)
+    # Reference phrases are stacked tightly, with the largest line defining
+    # a shared left edge. Use measured heights so descenders never collide.
+    line_gap = 2.0
+    content_height = sum(line_heights) + line_gap * max(0, len(lines) - 1)
+    cursor = -content_height / 2.0
+    centers = []
+    for height in line_heights:
+        centers.append(cursor + height / 2.0)
+        cursor += height + line_gap
+    line_step = max(64.0, max(line_heights, default=max_size) + line_gap)
     block_width = max((line["output_width"] for line in lines), default=0.0) + 24
-    block_height = max(line_heights, default=max_size) + line_step * max(0, len(lines) - 1) + 34
-    return {**base, "lines": lines, "block_width": block_width,
+    block_height = content_height + 34
+    return {**base, "layout_version": LAYOUT_VERSION, "lines": lines, "block_width": block_width,
             "max_width": block_width - 24,
-            "block_height": block_height, "line_step": line_step,
+            "block_height": block_height, "line_step": line_step, "line_centers": centers,
             "min_scale": min(line["scale"] for line in lines) if lines else 1.0}
 
 
@@ -151,17 +172,86 @@ def default_placement_rows(rows, duration: float, positions: dict | None = None,
     return result
 
 
+def placement_evidence(samples, previous=None, block_width=None, block_height=None, *, layout=None):
+    """Find a fixed group anchor outside measured face regions.
+
+    A single valid observation is useful but never proves the whole group.
+    Worst-case intersection takes precedence over average overlap/movement.
+    A positive intersection or no observations remains explicitly unresolved.
+    Coordinates and measured layout bounds are in 1080x1920 output space.
+    """
+    if isinstance(layout, dict):
+        block_width = layout.get("block_width", block_width)
+        block_height = layout.get("block_height", block_height)
+    width = max(1.0, float(block_width or MAX_WIDTH))
+    height = max(1.0, float(block_height or MAX_HEIGHT))
+    prior = v3._position(previous or DEFAULT_POSITION)
+    xlo, xhi = math.ceil(44 + width / 2), math.floor(1036 - width / 2)
+    ylo, yhi = math.ceil(240 + height / 2), math.floor(1680 - height / 2)
+    if xlo > xhi or ylo > yhi:
+        return {"position": prior, "status": "BLOCK_TOO_LARGE", "face_count": 0,
+                "max_overlap_px2": None}
+    def clamp(x, y):
+        return (max(xlo, min(xhi, int(round(x)))),
+                max(ylo, min(yhi, int(round(y)))))
+    faces = []
+    for sample in samples or []:
+        for box in sample or []:
+            try:
+                x, y, w, h = (float(box[key]) for key in ("x", "y", "w", "h"))
+            except (KeyError, TypeError, ValueError):
+                continue
+            if (all(math.isfinite(v) for v in (x, y, w, h)) and
+                    0 <= x < 1 and 0 <= y < 1 and w > 0 and h > 0 and
+                    x + w <= 1.1 and y + h <= 1.1):
+                faces.append((x * 1080 - 30, y * 1920 - 54,
+                              (x + w) * 1080 + 30, (y + h) * 1920 + 78))
+    anchor = clamp(prior["x"], prior["y"])
+    if not faces:
+        return {"position": {"x": anchor[0], "y": anchor[1]},
+                "status": "NOT_MEASURED", "face_count": 0, "max_overlap_px2": None}
+    xs = {xlo, xhi, anchor[0], 540}
+    ys = {ylo, yhi, anchor[1], 700, 1094, 1450}
+    for left, top, right, bottom in faces:
+        xs.update((math.floor(left - width / 2), math.ceil(right + width / 2)))
+        ys.update((math.floor(top - height / 2), math.ceil(bottom + height / 2)))
+    # Bound work for long tracks while retaining extrema and regular coverage.
+    def bounded(values, lo, hi):
+        values = sorted({max(lo, min(hi, v)) for v in values})
+        if len(values) <= 32:
+            return values
+        return [values[round(i * (len(values)-1) / 31)] for i in range(32)]
+    candidates = {clamp(x, y) for x in bounded(xs, xlo, xhi)
+                  for y in bounded(ys, ylo, yhi)}
+    candidates.add(anchor)
+    candidates.update(clamp(p["x"], p["y"]) for p in v3.POSITION_CANDIDATES)
+    def score(candidate):
+        x, y = candidate
+        left, right = x - width / 2, x + width / 2
+        top, bottom = y - height / 2, y + height / 2
+        overlaps = [max(0.0, min(right, fx1) - max(left, fx0)) *
+                    max(0.0, min(bottom, fy1) - max(top, fy0))
+                    for fx0, fy0, fx1, fy1 in faces]
+        return (max(overlaps), sum(overlaps),
+                math.hypot(x - anchor[0], y - anchor[1]), x, y)
+    best = min(candidates, key=score)
+    overlap = score(best)[0]
+    return {"position": {"x": best[0], "y": best[1]},
+            "status": "SAMPLED_CLEAR" if overlap == 0 else "OVERLAP_UNRESOLVED",
+            "face_count": len(faces), "max_overlap_px2": round(overlap, 3)}
+
+
 def choose_position(samples, previous=None, block_width=None, block_height=None, *, layout=None):
-    """Reuse V3's conservative position candidates and hysteresis behavior."""
-    return v3.choose_position(samples, previous or DEFAULT_POSITION,
-                              block_width, block_height, layout=layout)
+    return placement_evidence(samples, previous, block_width, block_height,
+                              layout=layout)["position"]
 
 
 def build_ass(rows, duration: float, measure, *, positions=None) -> str:
     """Write a diagnostic-compatible ASS; V4 rendering never burns this file."""
     from . import signature_captions_v3
     ass = signature_captions_v3.build_ass(rows, duration, measure, positions=positions)
-    return "; PeakCut Signature V4 diagnostic ASS; native output uses RGBA stream\n" + ass
+    return ("; PeakCut Signature V4 diagnostic ASS; native output uses RGBA stream\n"
+            f"; Native layout: {LAYOUT_VERSION}\n" + ass)
 
 
 @dataclass(frozen=True)
@@ -178,10 +268,16 @@ class SignatureV4Renderer:
     """Cache glyph masks/layout and yield one transparent frame at a time."""
 
     def __init__(self, rows: list[dict], duration: float, *, seed: int = TEXTURE_SEED,
-                 measure=_measure, positions: dict | None = None):
+                 measure=_measure, positions: dict | None = None,
+                 texture_profile: str = DEFAULT_TEXTURE_PROFILE):
         self.rows = [dict(row) for row in rows or []]
         self.duration = max(0.0, float(duration))
         self.seed = int(seed)
+        if texture_profile not in TEXTURE_PROFILES:
+            raise ValueError("Unknown Signature texture profile")
+        self.texture_profile = texture_profile
+        self.texture_coverage = TEXTURE_PROFILES[texture_profile]
+        self.texture_fps = TEXTURE_PROFILE_FPS[texture_profile]
         self.measure = measure
         self.groups = list(v3._groups(v3._words(self.rows, self.duration)))
         self.windows = group_windows(self.rows, self.duration)
@@ -259,8 +355,11 @@ class SignatureV4Renderer:
                      for glyph in glyphs]
             widths = [box[2] - box[0] for box in boxes]
             total = sum(widths) + max(0, len(glyphs) - 1) * SPACING
-            x = int(round(float(position["x"]) - total / 2.0))
-            line_y = float(position["y"]) + (line_index - (len(layout["lines"]) - 1) / 2) * float(layout["line_step"])
+            # Anchor the whole phrase, not each individual line. Already revealed
+            # words must never move when later lines become visible.
+            block_ink_width = max(total, float(layout["block_width"]) - 24)
+            x = int(round(float(position["x"]) - block_ink_width / 2.0))
+            line_y = float(position["y"]) + float(layout["line_centers"][line_index])
             accent_words = line.get("accent_words") or {}
             for local_index, (word, glyph, box, width) in enumerate(zip(words, glyphs, boxes, widths)):
                 original_index = int(line.get("start_index") or 0) + local_index
@@ -317,7 +416,8 @@ class SignatureV4Renderer:
                 boxes.append((left, top, left + glyph.fill.width, top + glyph.fill.height))
             left, top = min(b[0] for b in boxes), min(b[1] for b in boxes)
             right, bottom = max(b[2] for b in boxes), max(b[3] for b in boxes)
-            self._ink_field = ChippedInk((bottom - top, right - left), seed=self.seed)
+            self._ink_field = ChippedInk((bottom - top, right - left), seed=self.seed,
+                                         coverage=self.texture_coverage, texture_fps=self.texture_fps)
             self._ink_origin = (left, top)
             self._ink_group_index = group_index
         return self._ink_field, self._ink_origin
@@ -359,6 +459,6 @@ __all__ = [
     "VERSION", "FONT", "FONT_FILE", "FONT_LICENSE", "FONT_LICENSE_FILE", "COLORS",
     "TEXTURE_SEED", "TEXTURE_INTENSITY", "TEXTURE_COVERAGE", "TEXTURE_STYLE",
     "TEXTURE_UPDATE_RATE", "ENTRANCE_MS",
-    "DEFAULT_POSITION", "group_windows", "group_layouts", "layout_group",
+    "DEFAULT_POSITION", "LAYOUT_VERSION", "group_windows", "group_layouts", "layout_group",
     "default_placement_rows", "choose_position", "build_ass", "SignatureV4Renderer",
 ]

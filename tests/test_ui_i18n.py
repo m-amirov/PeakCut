@@ -67,6 +67,11 @@ check("Signature preview has progressive reveal and reduced-motion behavior",
 check("V4.3 preview uses the native content-addressed RGBA layer",
       'id="ce_signature_layer"' in form and '/api/cinematic/signature-preview' in HTML and
       'cache:"no-store"' in HTML and 'preview.contract?.renderer' in HTML)
+check("native Signature preview status uses the returned texture contract",
+      "preview.contract.texture_coverage" in HTML and
+      "preview.contract.texture_update_rate" in HTML and
+      "покрытие 9% · 15 FPS" not in HTML and
+      "9% coverage · 15 FPS" not in HTML)
 check("legacy CSS V4 brightness simulation is removed",
       "ceGrunge" not in HTML and "linear-gradient(115deg,#f5f5f5" not in HTML)
 font_response = server.caption_font("Montserrat-Black.ttf")

@@ -1534,7 +1534,7 @@ def _license(meta: dict) -> dict:
             "type": str(meta.get("license_type") or "")[:160], "source_url": str(meta.get("source_url") or "")[:500],
             "license_url": str(meta.get("license_url") or "")[:500], "text": str(meta.get("license_text") or "")[:5000],
             "attribution": str(meta.get("attribution") or "")[:1000], "allowed_platforms": [str(x).lower()[:30] for x in platforms[:20]],
-            "content_id": str(meta.get("content_id_status") or "unknown") if meta.get("content_id_status") in ("known", "unknown", "registered", "blocked", "claimed") else "unknown",
+            "content_id": str(meta.get("content_id_status") or "unknown") if meta.get("content_id_status") in ("known", "unknown", "registered", "blocked", "claimed", "not_registered_observed") else "unknown",
             "automatic_selection_allowed": bool(automatic)}
 
 
@@ -9196,6 +9196,7 @@ def _caption_render_metadata(plan: dict, options: dict) -> dict:
                              "font_license_file": renderer.FONT_LICENSE_FILE})
         if renderer is signature_captions_v4:
             metadata.update({"render_engine": "rgba_stream", "texture_seed": signature_captions_v4.TEXTURE_SEED,
+                             "texture_profile": signature_captions_v4.DEFAULT_TEXTURE_PROFILE,
                              "texture_intensity": signature_captions_v4.TEXTURE_INTENSITY,
                              "texture_style": signature_captions_v4.TEXTURE_STYLE,
                              "texture_coverage": signature_captions_v4.TEXTURE_COVERAGE,
@@ -11964,6 +11965,7 @@ def _compare_caption_frames(with_captions: Path, without_captions: Path | None,
                          and isinstance(row.get("position"), dict)}
             renderer = signature_captions_v4.SignatureV4Renderer(
                 words, native_duration, seed=int(data.get("texture_seed") or signature_captions_v4.TEXTURE_SEED),
+                texture_profile=data.get("texture_profile", signature_captions_v4.DEFAULT_TEXTURE_PROFILE),
                 positions=positions)
             return caption_pixel_integrity.compare(without_captions, with_captions, captions_timeline,
                                                    renderer, native_frame_count, native_fps)
@@ -13331,6 +13333,7 @@ def _render_signature_v4_layer(base: Path, output: Path, plan: dict, timeline: P
                  and isinstance(row.get("position"), dict)}
     renderer = signature_captions_v4.SignatureV4Renderer(
         words, duration, seed=int(data.get("texture_seed") or signature_captions_v4.TEXTURE_SEED),
+                texture_profile=data.get("texture_profile", signature_captions_v4.DEFAULT_TEXTURE_PROFILE),
         positions=positions)
     frame_count = int((plan.get("semantic_timeline") or {}).get("total_frames") or
                       round(duration * FPS))
@@ -13341,6 +13344,7 @@ def _render_signature_v4_layer(base: Path, output: Path, plan: dict, timeline: P
                "-s", "1080x1920", "-r", str(FPS), "-i", "-",
                "-filter_complex", "[0:v][1:v]overlay=shortest=1:format=auto[v]",
                 "-map", "[v]", "-map", "0:a?", "-frames:v", str(frame_count),
+                "-t", f"{duration:.6f}",
                 "-c:v", "libx264", "-preset", "medium", "-crf", "19",
                 "-pix_fmt", "yuv420p", "-r", str(FPS), "-fps_mode", "cfr",
                 "-c:a", "copy", "-movflags", "+faststart", "-progress", "pipe:1", str(output)]
@@ -13512,10 +13516,11 @@ def _render_signature_v4_layer(base: Path, output: Path, plan: dict, timeline: P
     report = {
         "version": signature_captions_v4.VERSION,
         "status": "PASS", "engine": "rgba_stream", "seed": renderer.seed,
-        "texture_intensity": signature_captions_v4.TEXTURE_INTENSITY,
+        "texture_intensity": renderer.texture_coverage,
         "texture_style": signature_captions_v4.TEXTURE_STYLE,
-        "texture_coverage": signature_captions_v4.TEXTURE_COVERAGE,
-        "texture_update_rate": signature_captions_v4.TEXTURE_UPDATE_RATE,
+        "texture_profile": renderer.texture_profile,
+        "texture_coverage": renderer.texture_coverage,
+        "texture_update_rate": renderer.texture_fps,
         "word_entrance_ms": signature_captions_v4.ENTRANCE_MS,
         "frames_rendered": frame_count, "frame_accounting": "exact_output_frame_count",
         "duration": round(duration, 6), "glyph_cache_size": renderer.glyph_cache_size,
@@ -13541,6 +13546,8 @@ def signature_preview_spec() -> dict:
     """Return the complete contract that identifies the browser preview bytes."""
     return {
         "cache_version": SIGNATURE_PREVIEW_CACHE_VERSION,
+        "layout_version": signature_captions_v4.LAYOUT_VERSION,
+        "texture_profile": signature_captions_v4.DEFAULT_TEXTURE_PROFILE,
         "renderer": signature_captions_v4.VERSION,
         "texture_style": signature_captions_v4.TEXTURE_STYLE,
         "texture_seed": signature_captions_v4.TEXTURE_SEED,

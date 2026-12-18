@@ -27,9 +27,10 @@ class SignatureV4Tests(unittest.TestCase):
         self.assertEqual(sig.FONT_LICENSE_FILE, "OFL-oswald.txt")
         self.assertEqual(sig.COLORS, {"white": "#F5F5F5", "signature_yellow": "#FFD84D"})
         self.assertEqual(sig.TEXTURE_STYLE, "chipped_ink_clustered_c")
-        self.assertEqual(sig.TEXTURE_COVERAGE, .09)
+        self.assertEqual(sig.TEXTURE_COVERAGE, .03)
         self.assertEqual(sig.TEXTURE_INTENSITY, sig.TEXTURE_COVERAGE)
-        self.assertEqual(sig.TEXTURE_UPDATE_RATE, 15.0)
+        self.assertEqual(sig.TEXTURE_UPDATE_RATE, 10.0)
+        self.assertEqual(sig.DEFAULT_TEXTURE_PROFILE, "light_slow")
         self.assertTrue((ROOT / "studio" / "fonts" / sig.FONT_FILE).is_file())
         self.assertTrue((ROOT / "studio" / "fonts" / sig.FONT_LICENSE_FILE).is_file())
 
@@ -50,6 +51,61 @@ class SignatureV4Tests(unittest.TestCase):
         self.assertGreater(renderer.ink_mask(.8).getbbox()[2], 0)
         self.assertGreater(renderer.glyph_cache_size, 0)
 
+    def test_v44_single_face_is_not_ignored_and_position_stays_in_safe_area(self):
+        prior = {"x": 540, "y": 1094}
+        face = {"x": .34, "y": .43, "w": .32, "h": .24}
+        result = sig.placement_evidence([[face]], prior, 420, 200)
+        self.assertEqual(result["status"], "SAMPLED_CLEAR")
+        self.assertEqual(result["max_overlap_px2"], 0)
+        self.assertEqual(result["face_count"], 1)
+        self.assertNotEqual(result["position"], prior)
+        self.assertGreaterEqual(result["position"]["x"] - 210, 44)
+        self.assertLessEqual(result["position"]["x"] + 210, 1036)
+        self.assertGreaterEqual(result["position"]["y"] - 100, 240)
+        self.assertLessEqual(result["position"]["y"] + 100, 1680)
+        self.assertEqual(result, sig.placement_evidence([[face]], prior, 420, 200))
+
+    def test_v44_no_face_evidence_or_no_safe_anchor_is_not_pass(self):
+        missing = sig.placement_evidence([], {"x": 540, "y": 1094}, 420, 200)
+        self.assertEqual(missing["status"], "NOT_MEASURED")
+        self.assertIsNone(missing["max_overlap_px2"])
+        blocked = sig.placement_evidence([[{"x": 0, "y": 0, "w": 1, "h": 1}]],
+                                         block_width=420, block_height=200)
+        self.assertEqual(blocked["status"], "OVERLAP_UNRESOLVED")
+        self.assertGreater(blocked["max_overlap_px2"], 0)
+        self.assertEqual(sig.placement_evidence([], block_width=1200)["status"],
+                         "BLOCK_TOO_LARGE")
+        self.assertEqual(sig.LAYOUT_VERSION, "reference-typography-v44")
+
+    def test_texture_profiles_preserve_geometry_and_alpha(self):
+        rows = [{"w": "ПОТЁРТОСТЬ", "s": .1, "e": .9}]
+        renderers = [sig.SignatureV4Renderer(rows, 1.5, texture_profile=p)
+                     for p in ("control", "moderate", "light")]
+        frames = [np.asarray(r.frame_image(.45)) for r in renderers]
+        self.assertEqual([r.texture_coverage for r in renderers], [.09, .06, .03])
+        for r, frame in zip(renderers[1:], frames[1:]):
+            self.assertEqual(r.word_positions(.45), renderers[0].word_positions(.45))
+            np.testing.assert_array_equal(frame[:, :, 3], frames[0][:, :, 3])
+        self.assertFalse(np.array_equal(frames[0], frames[1]))
+        self.assertFalse(np.array_equal(frames[1], frames[2]))
+        np.testing.assert_array_equal(
+            np.asarray(sig.SignatureV4Renderer(rows, 1.5, texture_profile="control").frame_image(.45)), frames[0])
+        with self.assertRaises(ValueError):
+            sig.SignatureV4Renderer(rows, 1.5, texture_profile="invalid")
+
+    def test_light_slow_default_holds_three_video_frames_and_preserves_geometry(self):
+        rows = [{"w": "ПОТЁРТОСТЬ", "s": .1, "e": .9}]
+        slow = sig.SignatureV4Renderer(rows, 1.5)
+        fast = sig.SignatureV4Renderer(rows, 1.5, texture_profile="light")
+        self.assertEqual((slow.texture_coverage, slow.texture_fps), (.03, 10.0))
+        self.assertEqual((fast.texture_coverage, fast.texture_fps), (.03, 15.0))
+        frames = [np.asarray(slow.frame_image(n/30)) for n in (12, 13, 14, 15)]
+        np.testing.assert_array_equal(frames[0], frames[1])
+        np.testing.assert_array_equal(frames[0], frames[2])
+        self.assertFalse(np.array_equal(frames[0], frames[3]))
+        np.testing.assert_array_equal(frames[0][:, :, 3], frames[3][:, :, 3])
+        self.assertEqual(slow.word_positions(.4), fast.word_positions(.4))
+
     def test_texture_is_deterministic_moves_and_stays_inside_glyph_alpha(self):
         rows = [{"w": "ПОТЁРТОСТЬ", "s": .10, "e": .80}]
         a = sig.SignatureV4Renderer(rows, 1.5, seed=19).frame_image(.35)
@@ -65,7 +121,7 @@ class SignatureV4Tests(unittest.TestCase):
 
     def test_clustered_chipped_ink_moves_after_reveal_without_alpha_change(self):
         rows = [{"w": "ПОТЁРТОСТЬ", "s": .10, "e": .90}]
-        renderer = sig.SignatureV4Renderer(rows, 1.5)
+        renderer = sig.SignatureV4Renderer(rows, 1.5, texture_profile="control")
         a = np.asarray(renderer.frame_image(.35))
         b = np.asarray(renderer.frame_image(.65))
         np.testing.assert_array_equal(a[:, :, 3], b[:, :, 3])
@@ -242,7 +298,9 @@ class SignatureV4Tests(unittest.TestCase):
             subprocess.run([
                 "ffmpeg", "-y", "-v", "error", "-f", "lavfi",
                 "-i", "color=c=black:s=1080x1920:r=30:d=1.5",
-                "-c:v", "libx264", "-pix_fmt", "yuv420p", str(base),
+                "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000",
+                "-t", "1.5", "-shortest", "-c:v", "libx264", "-c:a", "aac",
+                "-pix_fmt", "yuv420p", str(base),
             ], check=True)
             rows = [{"w": "Привет", "s": .20, "e": .55}, {"w": "WORLD", "s": .70, "e": 1.05}]
             timeline.write_text(json.dumps({
@@ -264,6 +322,10 @@ class SignatureV4Tests(unittest.TestCase):
                                                         native_duration=1.5, native_frame_count=45)
             self.assertEqual(missing["status"], "FAIL", missing)
             subprocess.run(["ffmpeg", "-v", "error", "-i", str(output), "-f", "null", "-"], check=True)
+            probe = json.loads(subprocess.check_output([
+                "ffprobe", "-v", "error", "-show_format", "-of", "json", str(output),
+            ], text=True, encoding="utf-8"))
+            self.assertAlmostEqual(float(probe["format"]["duration"]), 1.5, delta=0.02)
             frame = root / "frame.png"
             subprocess.run(["ffmpeg", "-y", "-v", "error", "-ss", "0.8", "-i", str(output), "-frames:v", "1", str(frame)], check=True)
             pixels = np.asarray(Image.open(frame).convert("RGB"))

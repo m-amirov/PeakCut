@@ -1,4 +1,4 @@
-"""Focused native Signature V4.3 browser-preview contract checks."""
+"""Focused native Signature browser-preview contract checks."""
 from __future__ import annotations
 
 import json
@@ -19,8 +19,9 @@ class SignaturePreviewTests(unittest.TestCase):
         spec = cinematic.signature_preview_spec()
         self.assertEqual(spec["renderer"], "peakcut-signature-v4")
         self.assertEqual(spec["texture_style"], "chipped_ink_clustered_c")
-        self.assertEqual(spec["texture_coverage"], .09)
-        self.assertEqual(spec["texture_update_rate"], 15.0)
+        self.assertEqual(spec["texture_profile"], "light_slow")
+        self.assertEqual(spec["texture_coverage"], .03)
+        self.assertEqual(spec["texture_update_rate"], 10.0)
         self.assertEqual(len(cinematic.signature_preview_cache_key()), 64)
         self.assertEqual(spec["rows"][-1]["e"], 5.10)
 
@@ -51,8 +52,8 @@ class SignaturePreviewTests(unittest.TestCase):
             self.assertEqual(report["status"], "PASS")
             self.assertEqual(report["engine"], "rgba_stream")
             self.assertEqual(report["texture_style"], "chipped_ink_clustered_c")
-            self.assertEqual(report["texture_coverage"], .09)
-            self.assertEqual(report["texture_update_rate"], 15.0)
+            self.assertEqual(report["texture_coverage"], .03)
+            self.assertEqual(report["texture_update_rate"], 10.0)
 
             probe = json.loads(subprocess.run([
                 "ffprobe", "-v", "error", "-c:v", "libvpx-vp9", "-show_streams", "-of", "json", str(output),

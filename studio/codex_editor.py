@@ -28,6 +28,12 @@ MAX_CLIPS = 6
 MIN_DURATION = 30
 MAX_DURATION = 60
 MAX_REPAIRS = 2
+STARTUP_TIMEOUT_SECONDS = 20.0
+EVENT_POLL_SECONDS = 0.25
+CANCEL_GRACE_SECONDS = 5.0
+PROCESS_TERMINATE_TIMEOUT_SECONDS = 2.0
+JOB_SAVE_RETRIES = 8
+JOB_SAVE_RETRY_DELAY_SECONDS = 0.05
 JOB_ROOT_NAME = "codex-editor"
 JOB_RE = re.compile(r"^[A-Za-z0-9_-]{8,80}$")
 APPROVAL_DECISIONS = {"accept", "acceptForSession", "decline", "cancel"}
@@ -38,19 +44,18 @@ _jobs: dict[tuple[str, str], dict] = {}
 _processes: dict[tuple[str, str], dict] = {}
 _worker: threading.Thread | None = None
 
-_STAGES = {
-    "queued": 0,
-    "source": 5,
-    "analysis": 18,
-    "stories": 32,
-    "edl": 43,
-    "framing": 55,
-    "captions": 64,
-    "music": 70,
-    "render": 82,
-    "review": 94,
-    "complete": 100,
+_STAGE_ORDER = ("queued", "source", "analysis", "stories", "edl", "framing", "captions", "music", "render", "review", "complete")
+_STAGE_PROGRESS = {name: round(index / (len(_STAGE_ORDER) - 1) * 100, 1)
+                   for index, name in enumerate(_STAGE_ORDER)}
+_COMMAND_STAGE = {
+    "init": "source", "index": "analysis", "scenes": "analysis", "catalog": "stories",
+    "story-edit": "stories", "edl": "edl", "validate": "edl", "framing-preview": "framing",
+    "framing-approve": "framing", "face-evidence": "framing", "face-trajectory": "framing",
+    "caption-proof": "captions", "speech-audit": "captions", "independent-asr": "captions",
+    "music-rhythm": "music", "render": "render", "inspect": "review", "review": "review",
+    "ffprobe": "review", "decode": "review",
 }
+_EVENT_EOF = object()
 
 
 def _now() -> float:
@@ -86,9 +91,20 @@ def _job_file(uid: str, jid: str) -> Path:
 def _save(job: dict):
     # Multiple app-server event threads and the cancel/approval HTTP handlers
     # can persist one job concurrently.  Serialize the replace-based JSON
-    # write so Windows never observes the shared .tmp file half-written.
+    # write so Windows never observes the shared .tmp file half-written.  A
+    # concurrent UI read can briefly keep job.json open without delete sharing;
+    # retry that transient sharing violation instead of losing the production
+    # turn after all of its expensive work has completed.
     with _lock:
-        _write(Path(job["dir"]) / "job.json", job)
+        path = Path(job["dir"]) / "job.json"
+        for attempt in range(JOB_SAVE_RETRIES):
+            try:
+                _write(path, job)
+                return
+            except PermissionError:
+                if attempt + 1 >= JOB_SAVE_RETRIES:
+                    raise
+                time.sleep(JOB_SAVE_RETRY_DELAY_SECONDS * (attempt + 1))
 
 
 def _public(job: dict) -> dict:
@@ -121,6 +137,8 @@ def _load_job(uid: str, jid: str) -> dict | None:
 
 
 def _load_all():
+    if not config.USERS_DIR.is_dir():
+        return
     for user in config.USERS_DIR.iterdir():
         if not user.is_dir():
             continue
@@ -131,8 +149,10 @@ def _load_all():
             if not isinstance(row, dict) or not JOB_RE.fullmatch(jid):
                 continue
             row.update(dir=str(path.parent), user=uid, id=jid)
-            if row.get("status") in {"queued", "running", "waiting_approval"}:
+            if row.get("status") in {"queued", "running", "waiting_approval", "cancelling"}:
+                previous_status = row.get("status")
                 row.update(status="interrupted", stage="Interrupted", error="PeakCut was restarted; resume is available.",
+                           recovered_from_status=previous_status, recovered_at=_now(), cancel_requested=False,
                            pending_approval=None, pending_approval_request=None)
                 _write(path, row)
             with _lock:
@@ -169,7 +189,7 @@ def start():
 
 def any_running() -> bool:
     with _lock:
-        return any(j.get("status") in {"queued", "running", "waiting_approval"} for j in _jobs.values())
+        return any(j.get("status") in {"queued", "running", "waiting_approval", "cancelling"} for j in _jobs.values())
 
 
 def list_jobs(uid: str) -> list[dict]:
@@ -191,7 +211,8 @@ def _source_row(uid: str, source_id: str) -> tuple[Path, dict] | None:
             if str(row["job"].get("id")) == wanted:
                 meta = row["job"].get("source") or {}
                 return row["path"], {"name": meta.get("name") or row["path"].name,
-                                      "source_id": source_id, "kind": "cinematic"}
+                                      "source_id": source_id, "kind": "cinematic",
+                                      "artifact_root": str(row["job"].get("codex_cache_root") or row["path"].parent)}
     if source_id.startswith("job:"):
         wanted = source_id.split(":", 1)[1]
         for row in jobs.all_jobs():
@@ -200,7 +221,8 @@ def _source_row(uid: str, source_id: str) -> tuple[Path, dict] | None:
             path = Path(str(row.get("source_path") or (row.get("source") or {}).get("path") or ""))
             if path.is_file():
                 return path, {"name": (row.get("source") or {}).get("name") or path.name,
-                              "source_id": source_id, "kind": "video"}
+                              "source_id": source_id, "kind": "video",
+                              "artifact_root": str(path.parent)}
     return None
 
 
@@ -332,15 +354,17 @@ def create_job(uid: str, incoming: Path | None, filename: str, source_id: str, o
         digest, canonical = cinematic._store_source_link(uid, Path(source), destination)
         job = {"id": jid, "user": uid, "dir": str(root), "kind": VERSION, "created": _now(), "updated": _now(),
                "status": "queued", "stage": "Queued", "progress": 0.0, "stage_times": {},
+               "progress_source": "queued", "cancel_requested": False, "token_usage": {},
                "started_at": None, "finished_at": None, "error": None, "warnings": [], "logs": [],
                "source": {"name": Path(filename or source.name).name[:180], "size": destination.stat().st_size,
                           "sha256": digest, "duration": round(float(source_info.get("duration") or 0), 3)},
-               "source_path": str(destination), "source_preserved": True, "workspace": str(production),
+               "source_path": str(destination), "source_artifact_root": str((selected[1].get("artifact_root") if selected else "") or ""),
+               "source_preserved": True, "workspace": str(production),
                "options": normalized, "cache_reused": False, "codex_thread_id": None, "codex_turn_id": None,
                "codex_cli_version": adapter_status().get("version", ""), "pending_approval": None,
                "pending_approval_request": None, "repair_count": 0, "outputs": [],
                "technical_acceptance": "NOT_RUN", "artistic_acceptance": "NOT_RUN",
-               "listening_acceptance": "NOT_RUN", "publication_acceptance": "NOT_RUN"}
+               "semantic_acceptance": "NOT_RUN", "listening_acceptance": "NOT_RUN", "publication_acceptance": "NOT_RUN"}
         _write(root / "request.json", {"version": VERSION, "source_sha256": digest, "options": normalized})
         _save(job)
         with _lock:
@@ -366,44 +390,97 @@ def _append_log(job: dict, message: str):
     _save(job)
 
 
-def _set_stage(job: dict, stage: str):
+def _set_stage(job: dict, stage: str, progress: float | None = None, progress_source: str | None = None):
     stage = stage or "analysis"
     previous = str(job.get("stage_key") or "")
     if previous == stage:
+        if progress is not None and float(progress) > float(job.get("progress") or 0):
+            job["progress"] = min(100.0, float(progress))
+            job["progress_source"] = progress_source or "app_server_reported_progress"
+            job["updated"] = _now()
+            _save(job)
+        return
+    if previous and stage in _STAGE_ORDER and previous in _STAGE_ORDER and _STAGE_ORDER.index(stage) < _STAGE_ORDER.index(previous):
         return
     now = _now()
     if previous:
         row = job.setdefault("stage_times", {}).setdefault(previous, {})
-        row.setdefault("started", row.get("started") or now)
+        active_started = float(row.pop("active_started", row.get("started") or now))
+        row.setdefault("started", row.get("started") or active_started)
         row["finished"] = now
-        row["seconds"] = round(max(0, now - row["started"]), 3)
+        row["seconds"] = round(float(row.get("seconds") or 0) + max(0, now - active_started), 3)
     job["stage_key"] = stage
     job["stage"] = stage.replace("_", " ").title()
-    job["progress"] = float(_STAGES.get(stage, job.get("progress") or 0))
-    job.setdefault("stage_times", {}).setdefault(stage, {"started": now})
+    if progress is None:
+        progress = _STAGE_PROGRESS.get(stage, job.get("progress") or 0)
+        progress_source = progress_source or "app_server_stage_milestone"
+    else:
+        progress_source = progress_source or "app_server_reported_progress"
+    job["progress"] = max(float(job.get("progress") or 0), min(100.0, float(progress)))
+    job["progress_source"] = progress_source
+    row = job.setdefault("stage_times", {}).setdefault(stage, {"started": now})
+    row.setdefault("started", now)
+    row["active_started"] = now
     job["updated"] = now
     _save(job)
 
 
-def _stage_from_text(text: str) -> str:
-    value = str(text or "").lower()
-    if any(x in value for x in ("ffprobe", "source_info", "init ", "initialize")):
-        return "source"
-    if any(x in value for x in ("index", "speech", "asr", "scene")):
-        return "analysis"
-    if any(x in value for x in ("catalog", "story", "episode", "premise", "edl")):
-        return "stories"
-    if any(x in value for x in ("face-evidence", "framing", "trajectory", "reframe", "crop")):
-        return "framing"
-    if any(x in value for x in ("caption", "subtitle", "independent-asr", "speech-audit")):
-        return "captions"
-    if any(x in value for x in ("music", "rhythm")):
-        return "music"
-    if any(x in value for x in ("render", "ffmpeg", "revision")):
-        return "render"
-    if any(x in value for x in ("review", "inspect", "decode", "ffprobe")):
-        return "review"
-    return "analysis"
+def _stage_from_command(command: str) -> str | None:
+    """Map an actual app-server command item, never free-form output text."""
+    raw = str(command or "").strip().lower()
+    first = re.split(r"\s+", raw, maxsplit=1)[0].strip("\"'")
+    executable = re.split(r"[\\/]", first)[-1]
+    direct = {"python", "python.exe", "py", "ffmpeg", "ffprobe", "codex", "codex.exe"}
+    wrappers = {"pwsh", "pwsh.exe", "powershell", "powershell.exe", "cmd", "cmd.exe"}
+    if executable not in direct and executable not in wrappers:
+        return None
+    if executable in wrappers:
+        # app-server reports the actual shell invocation as the command item.
+        # Only inspect the structured production module invocation inside that
+        # wrapper; do not infer a stage from arbitrary stdout text.
+        match = re.search(r"tools[._-]codex_production\s+([a-z0-9_.-]+)", raw)
+        if match:
+            return _COMMAND_STAGE.get(match.group(1))
+        return None
+    tokens = re.findall(r"[A-Za-z0-9_.-]+", raw)
+    for token in reversed(tokens):
+        if token in _COMMAND_STAGE:
+            return _COMMAND_STAGE[token]
+    return None
+
+
+def _reported_progress(params: dict, item: dict) -> float | None:
+    for owner in (params, item):
+        for key in ("progress", "fraction", "completion"):
+            value = owner.get(key) if isinstance(owner, dict) else None
+            if isinstance(value, (int, float)):
+                value = float(value)
+                if 0 <= value <= 1:
+                    return value * 100
+                if 0 <= value <= 100:
+                    return value
+    return None
+
+
+def _merge_token_usage(job: dict, usage: dict):
+    totals = job.setdefault("token_usage", {})
+    aliases = {
+        "totalTokens": "total_tokens", "inputTokens": "input_tokens", "outputTokens": "output_tokens",
+        "cachedInputTokens": "cached_input_tokens", "cacheWriteInputTokens": "cache_write_input_tokens",
+        "reasoningOutputTokens": "reasoning_output_tokens", "modelContextWindow": "model_context_window",
+    }
+
+    def merge(values: dict, prefix: str = ""):
+        for key, value in values.items():
+            if isinstance(value, (int, float)):
+                normalized = aliases.get(str(key), str(key))
+                totals[f"{prefix}{normalized}"] = value
+
+    for key, value in usage.items():
+        if isinstance(value, (int, float)):
+            merge({key: value})
+        elif isinstance(value, dict):
+            merge(value, "last_" if str(key) == "last" else "")
 
 
 def _prompt(job: dict, repair: dict | None = None, resume: bool = False) -> str:
@@ -424,6 +501,8 @@ Source SHA-256: {job['source']['sha256']}
 The requested production is {options['count']} standalone MP4 clips, each {options['min_duration']}–{options['max_duration']} seconds.
 Music: {options['music_source']} {options.get('music_track_id') or ''}
 Language: {options['language']}; source audio ordinal: {options['audio_ordinal']}.
+Matching read-only PeakCut source artifacts, if present, are at: {job.get('source_artifact_root') or 'not supplied for an upload'}
+Reuse only artifacts whose source SHA-256 exactly matches the source above; otherwise rebuild the missing artifact.
 
 Codex must perform the whole editorial process: inspect the full film, find genuinely distinct cross-episode stories,
 author the direct EDL, choose source-bound crops, check captions with independent ASR evidence, choose/align eligible
@@ -477,7 +556,7 @@ def _handle_event(job: dict, proc: dict, event: dict):
         return
     if _approval_event(job, proc, event):
         return
-    if event.get("id") and "result" in event:
+    if "id" in event and "result" in event:
         result = event.get("result") or {}
         if isinstance(result, dict):
             thread = result.get("thread") or {}
@@ -488,41 +567,102 @@ def _handle_event(job: dict, proc: dict, event: dict):
                 job["codex_turn_id"] = turn["id"]
     method = str(event.get("method") or "")
     params = event.get("params") or {}
+    if isinstance(params, dict):
+        usage = params.get("usage") or params.get("tokenUsage") or params.get("token_usage")
+        if isinstance(usage, dict):
+            _merge_token_usage(job, usage)
     if method in {"item/started", "item/completed", "command/started", "command/completed"}:
         item = params.get("item") if isinstance(params, dict) else {}
         item = item if isinstance(item, dict) else {}
         command = item.get("command") or item.get("scriptPath") or item.get("name")
         if not command and isinstance(params, dict):
             command = params.get("command")
-        # Do not infer progress from aggregated command output: a documentation
-        # page can mention every stage and would make the UI jump backwards.
-        if command:
-            _set_stage(job, _stage_from_text(str(command)))
+        stage = _stage_from_command(str(command or ""))
+        if stage:
+            reported = _reported_progress(params, item)
+            source = "app_server_reported_progress" if reported is not None else "app_server_stage_milestone"
+            previous = str(job.get("stage_key") or "")
+            if (previous in _STAGE_ORDER and stage in _STAGE_ORDER
+                    and _STAGE_ORDER.index(stage) < _STAGE_ORDER.index(previous)):
+                # Verification commands can legitimately run after render/music
+                # while the saved stage must remain monotonic.  Surface that
+                # late work as review instead of leaving the UI on an obsolete
+                # earlier stage or trusting free-form command output.
+                stage = "review"
+                reported = max(float(reported or 0), _STAGE_PROGRESS["review"])
+                source = "app_server_late_verification"
+            _set_stage(job, stage, reported if method.endswith("completed") else None, source)
     if method.endswith("/completed") or method in {"error", "turn/failed"}:
         _append_log(job, (params.get("message") if isinstance(params, dict) else "") or method)
     if method == "turn/completed":
         turn = params.get("turn") if isinstance(params, dict) else {}
         status = str((turn or {}).get("status") or params.get("status") or "completed")
         proc["turn_status"] = status
+        proc["turn_completed"] = True
+        proc["turn_succeeded"] = status.lower() in {"completed", "success", "succeeded"}
     if method in {"error", "turn/failed"}:
         proc["error"] = str(params.get("message") or params.get("error") or "Codex turn failed")[:2000]
     job["updated"] = _now()
     _save(job)
 
 
+def _record_event(job: dict, event: dict):
+    with (Path(job["dir"]) / "codex-events.jsonl").open("a", encoding="utf-8") as events:
+        events.write(json.dumps(event, ensure_ascii=False, default=str) + "\n")
+
+
+def _stdout_reader(proc: subprocess.Popen, events: queue.Queue):
+    """Keep the blocking pipe read off the turn/cancel controller."""
+    try:
+        while True:
+            raw = proc.stdout.readline()
+            if not raw:
+                break
+            events.put(raw)
+    except (OSError, ValueError):
+        pass
+    finally:
+        events.put(_EVENT_EOF)
+
+
+def _decode_line(raw) -> str:
+    return raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
+
+
+def _terminate_process(proc: subprocess.Popen):
+    if proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+        proc.wait(timeout=PROCESS_TERMINATE_TIMEOUT_SECONDS)
+        return
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    try:
+        proc.kill()
+        proc.wait(timeout=PROCESS_TERMINATE_TIMEOUT_SECONDS)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
 def _run_codex_turn(job: dict, prompt: str, resume: bool = False):
     executable = _codex_executable()
     version = job.get("codex_cli_version") or ""
+    if job.get("cancel_requested"):
+        raise InterruptedError("Cancelled before Codex execution started.")
     proc = subprocess.Popen(_command(executable, "app-server", "--listen", "stdio://"), cwd=str(config.ROOT),
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    stdout_events: queue.Queue = queue.Queue()
     state = {"process": proc, "stdin_lock": threading.Lock(), "approval_wait": threading.Event(),
-             "cancelled": False, "turn_status": "", "error": None}
+             "cancelled": False, "turn_status": "", "turn_completed": False, "turn_succeeded": False,
+             "error": None, "event_queue": stdout_events, "stdout_eof": False,
+             "cancel_seen_at": None, "interrupt_sent": False}
     key = (job["user"], job["id"])
     with _lock:
         _processes[key] = state
-    stderr_thread = threading.Thread(target=_read_stderr, args=(job, proc), daemon=True)
-    stderr_thread.start()
+    threading.Thread(target=_stdout_reader, args=(proc, stdout_events), daemon=True).start()
+    threading.Thread(target=_read_stderr, args=(job, proc), daemon=True).start()
     request_id = 0
 
     def request(method: str, params: dict):
@@ -530,6 +670,43 @@ def _run_codex_turn(job: dict, prompt: str, resume: bool = False):
         request_id += 1
         _send(state, {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params})
         return request_id
+
+    def next_event(timeout: float):
+        try:
+            raw = stdout_events.get(timeout=max(0.0, timeout))
+        except queue.Empty:
+            return None
+        if raw is _EVENT_EOF:
+            state["stdout_eof"] = True
+            return _EVENT_EOF
+        line = _decode_line(raw).strip()
+        if not line:
+            return None
+        try:
+            event = json.loads(line)
+        except ValueError:
+            _append_log(job, line[-1000:])
+            return None
+        if isinstance(event, dict):
+            _record_event(job, event)
+            _handle_event(job, state, event)
+        return event
+
+    def check_cancel(thread_id: str | None):
+        if job.get("cancel_requested"):
+            state["cancelled"] = True
+        if not state.get("cancelled"):
+            return
+        if state["cancel_seen_at"] is None:
+            state["cancel_seen_at"] = time.monotonic()
+        if thread_id and job.get("codex_turn_id") and not state["interrupt_sent"]:
+            try:
+                request("turn/interrupt", {"threadId": thread_id, "turnId": job["codex_turn_id"]})
+            except OSError:
+                pass
+            state["interrupt_sent"] = True
+        if time.monotonic() - state["cancel_seen_at"] >= CANCEL_GRACE_SECONDS:
+            raise InterruptedError("Cancelled by the user; app-server produced no further events.")
 
     try:
         request("initialize", {"clientInfo": {"name": "peakcut", "title": "PeakCut Codex Video Editor", "version": VERSION},
@@ -539,75 +716,59 @@ def _run_codex_turn(job: dict, prompt: str, resume: bool = False):
             thread_request_id = request("thread/resume", {"threadId": job["codex_thread_id"]})
         else:
             thread_request_id = request("thread/start", {"cwd": str(config.ROOT), "approvalPolicy": "on-request", "sandbox": "workspace-write"})
-        input_item = {"type": "text", "text": prompt}
         thread_id = None
-        # The first thread response arrives asynchronously.  turn/start may be sent
-        # after it is observed; keeping this sequence explicit makes resume safe.
-        initialized = False
-        deadline = time.time() + 60
-        while time.time() < deadline and not thread_id:
-            line = proc.stdout.readline()
-            if not line:
-                break
-            try:
-                event = json.loads(line.decode("utf-8", "replace"))
-            except ValueError:
+        deadline = time.monotonic() + STARTUP_TIMEOUT_SECONDS
+        while not thread_id:
+            check_cancel(None)
+            if proc.poll() is not None:
+                raise RuntimeError("Codex app-server exited before returning a thread id.")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError(f"Codex app-server startup timed out after {STARTUP_TIMEOUT_SECONDS:.1f}s.")
+            event = next_event(min(EVENT_POLL_SECONDS, remaining))
+            if event is _EVENT_EOF:
+                raise RuntimeError("Codex app-server closed stdout before returning a thread id.")
+            if not isinstance(event, dict):
                 continue
-            _handle_event(job, state, event)
-            result = event.get("result") if isinstance(event, dict) else None
+            result = event.get("result") or {}
             if isinstance(result, dict) and (result.get("thread") or {}).get("id"):
                 thread_id = result["thread"]["id"]
-                job["codex_thread_id"] = thread_id
             if isinstance(result, dict) and result.get("id") and result.get("status") in {"active", "idle", "running"}:
                 thread_id = result["id"]
-                job["codex_thread_id"] = thread_id
-            params = event.get("params") if isinstance(event, dict) else {}
+            params = event.get("params") or {}
             if isinstance(params, dict):
                 thread_id = thread_id or params.get("threadId") or (params.get("thread") or {}).get("id")
-                if thread_id:
-                    job["codex_thread_id"] = thread_id
             if event.get("id") == thread_request_id and resume and not thread_id:
                 thread_id = job.get("codex_thread_id")
-            if event.get("method") == "initialized":
-                initialized = True
-        if not thread_id:
-            raise RuntimeError("Codex app-server did not return a thread id.")
-        request("turn/start", {"threadId": thread_id, "input": [input_item]})
+            if thread_id:
+                job["codex_thread_id"] = thread_id
+                _save(job)
+        check_cancel(thread_id)
+        request("turn/start", {"threadId": thread_id, "input": [{"type": "text", "text": prompt}]})
         while True:
-            if state.get("cancelled") and job.get("codex_turn_id"):
-                try:
-                    request("turn/interrupt", {"threadId": thread_id, "turnId": job["codex_turn_id"]})
-                except OSError:
-                    pass
-            line = proc.stdout.readline()
-            if not line:
-                break
-            try:
-                event = json.loads(line.decode("utf-8", "replace"))
-            except ValueError:
-                _append_log(job, line.decode("utf-8", "replace")[-1000:])
-                continue
-            with (Path(job["dir"]) / "codex-events.jsonl").open("a", encoding="utf-8") as events:
-                events.write(json.dumps(event, ensure_ascii=False, default=str) + "\n")
-            _handle_event(job, state, event)
-            if state.get("turn_status") or state.get("error"):
-                break
-        if state.get("cancelled"):
-            raise InterruptedError("Cancelled by the user.")
-        if state.get("error"):
-            raise RuntimeError(state["error"])
-        if state.get("turn_status") not in {"", "completed", "success", "succeeded"}:
-            raise RuntimeError(f"Codex turn ended with status {state['turn_status']}.")
+            check_cancel(thread_id)
+            if proc.poll() is not None:
+                if state.get("turn_succeeded"):
+                    break
+                raise RuntimeError("Codex app-server exited without a successful turn/completed event.")
+            event = next_event(EVENT_POLL_SECONDS)
+            if event is _EVENT_EOF:
+                if state.get("turn_succeeded"):
+                    break
+                raise RuntimeError("Codex app-server closed stdout without a successful turn/completed event.")
+            if state.get("error"):
+                if state.get("cancelled"):
+                    raise InterruptedError("Cancelled by the user; app-server interrupted the turn.")
+                raise RuntimeError(state["error"])
+            if state.get("turn_completed"):
+                if state.get("turn_succeeded"):
+                    break
+                if state.get("cancelled"):
+                    raise InterruptedError("Cancelled by the user; app-server interrupted the turn.")
+                raise RuntimeError(f"Codex turn ended with status {state.get('turn_status') or 'unknown'}.")
     finally:
         state["approval_wait"].set()
-        try:
-            proc.terminate()
-            proc.wait(timeout=8)
-        except (OSError, subprocess.TimeoutExpired):
-            try:
-                proc.kill()
-            except OSError:
-                pass
+        _terminate_process(proc)
         with _lock:
             _processes.pop(key, None)
         if version:
@@ -631,57 +792,93 @@ def _postflight(job: dict):
     technical_failures = []
     if not source.is_file() or _sha256(source) != job["source"]["sha256"]:
         technical_failures.append("source_changed")
-    for report_path in sorted(workspace.glob("renders/*/r*/technical.json")):
+    latest_reports: dict[str, Path] = {}
+    for report_path in workspace.glob("renders/*/r*/technical.json"):
+        clip = report_path.parent.parent.name
+        revision = report_path.parent.name
+        match = re.fullmatch(r"r(\d+)", revision)
+        if not match:
+            continue
+        current = latest_reports.get(clip)
+        if current is None or int(match.group(1)) > int(current.parent.name[1:]):
+            latest_reports[clip] = report_path
+    for report_path in sorted(latest_reports.values(), key=lambda path: path.parent.parent.name):
         report = _read(report_path, {})
         result = report_path.parent / "result.mp4"
         if not result.is_file():
             technical_failures.append(f"missing:{result.parent.name}/{result.parent.parent.name}")
             continue
         try:
+            technical_status = str(report.get("technical_status") or "NOT_RUN").upper()
+            if technical_status != "PASS":
+                technical_failures.append(f"technical_status:{result.parent.parent.name}/{result.parent.name}:{technical_status}")
             actual = _sha256(result)
             if actual != str(report.get("output_sha256") or ""):
                 technical_failures.append(f"hash:{result.name}")
             probe = media.probe(result)
             if not probe.get("duration") or not probe.get("width"):
                 technical_failures.append(f"probe:{result.name}")
+            duration = float(probe.get("duration") or 0)
+            if duration < float(job["options"]["min_duration"]) - 0.25 or duration > float(job["options"]["max_duration"]) + 0.25:
+                technical_failures.append(f"duration:{result.name}:{duration:.3f}")
             decode = subprocess.run(["ffmpeg", "-v", "error", "-i", str(result), "-f", "null", "-"],
                                     capture_output=True, text=True, timeout=900, check=False)
             if decode.returncode:
                 technical_failures.append(f"decode:{result.name}")
             outputs.append({"clip": report_path.parent.parent.name, "revision": report_path.parent.name,
                             "name": result.name, "path": str(result), "url": f"/media/codex-editor/{job['id']}/{result.relative_to(Path(job['dir'])).as_posix()}",
-                            "sha256": actual, "duration": float(probe.get("duration") or 0),
-                            "technical_status": report.get("technical_status", "NOT_RUN"),
+                            "sha256": actual, "duration": duration,
+                            "technical_status": technical_status,
+                            "artistic_status": str(report.get("artistic_status") or report.get("artistic_acceptance") or "NOT_RUN").upper(),
                             "visual_status": report.get("visual_status", "NOT_RUN"),
-                            "listening_status": report.get("listening_status", "NOT_RUN"),
-                            "publication_status": report.get("publication_status", "NOT_RUN")})
+                            "listening_status": str(report.get("listening_status") or report.get("listening_acceptance") or "NOT_RUN").upper(),
+                            "publication_status": str(report.get("publication_status") or report.get("publication_acceptance") or "NOT_RUN").upper(),
+                            "semantic_status": str(report.get("semantic_status") or report.get("semantic_acceptance") or "NOT_RUN").upper()})
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
             technical_failures.append(f"verify:{result.name}:{exc}")
     job["outputs"] = outputs
     expected = int(job["options"]["count"])
-    if len({x["clip"] for x in outputs}) < expected:
-        technical_failures.append(f"expected_{expected}_clips_got_{len({x['clip'] for x in outputs})}")
-    job["technical_acceptance"] = "PASS" if outputs and len(technical_failures) == 0 else "BLOCKED" if technical_failures else "NOT_RUN"
-    job["artistic_acceptance"] = "PASS" if any(x.get("artistic_status") == "PASS" for x in outputs) else "NOT_RUN"
-    job["listening_acceptance"] = "PASS" if any(x.get("listening_status") == "PASS" for x in outputs) else "NOT_RUN"
-    job["publication_acceptance"] = "PASS" if any(x.get("publication_status") == "PASS" for x in outputs) else "NOT_RUN"
+    clip_count = len({x["clip"] for x in outputs})
+    if clip_count != expected:
+        technical_failures.append(f"expected_{expected}_clips_got_{clip_count}")
+
+    def aggregate(key: str) -> str:
+        statuses = [str(x.get(key) or "NOT_RUN").upper() for x in outputs]
+        if not statuses or all(status == "NOT_RUN" for status in statuses):
+            return "NOT_RUN"
+        return "PASS" if len(statuses) == expected and all(status == "PASS" for status in statuses) else "BLOCKED"
+
+    job["technical_acceptance"] = "PASS" if outputs and not technical_failures else "BLOCKED" if technical_failures else "NOT_RUN"
+    job["artistic_acceptance"] = aggregate("artistic_status")
+    job["semantic_acceptance"] = aggregate("semantic_status")
+    job["listening_acceptance"] = aggregate("listening_status")
+    job["publication_acceptance"] = aggregate("publication_status")
     job["verification"] = {"ffprobe": "PASS" if outputs and not technical_failures else "BLOCKED",
                             "full_decode": "PASS" if outputs and not technical_failures else "BLOCKED",
+                            "current_revisions": {x["clip"]: x["revision"] for x in outputs},
                             "failures": technical_failures}
     job["warnings"] = sorted(set((job.get("warnings") or []) + technical_failures))
     return bool(outputs) and not technical_failures
 
 
 def _finish(job: dict, status: str, stage: str, error: str | None = None):
-    if job.get("stage_key"):
-        _set_stage(job, "complete" if status == "done" else "review")
-    job.update(status=status, stage=stage, error=(error or None), finished_at=_now(), updated=_now(),
+    if job.get("stage_key") and status == "done":
+        _set_stage(job, "complete")
+    elif job.get("stage_key") and status in {"error", "partial"}:
+        _set_stage(job, "review")
+    finished = _now()
+    started = float(job.get("started_at") or 0)
+    if started:
+        job["elapsed_seconds"] = round(max(0, finished - started), 3)
+    job.update(status=status, stage=stage, error=(error or None), finished_at=finished, updated=finished,
                pending_approval=None, pending_approval_request=None)
     _save(job)
 
 
 def _run_job(job: dict):
-    if job.get("status") == "cancelled":
+    if job.get("status") == "cancelled" or job.get("cancel_requested"):
+        if job.get("status") != "cancelled":
+            _finish(job, "cancelled", "Cancelled before execution", "Cancelled before Codex started.")
         return
     job.update(status="running", started_at=job.get("started_at") or _now(), error=None, finished_at=None)
     _set_stage(job, "source")
@@ -707,10 +904,13 @@ def cancel_job(uid: str, jid: str) -> dict:
     if job.get("status") not in {"queued", "running", "waiting_approval"}:
         raise ValueError("Only a running Codex production can be cancelled.")
     job["cancel_requested"] = True
-    job["status"] = "cancelling"
     key = (uid, jid)
     with _lock:
         proc = _processes.get(key)
+    if not proc and job.get("status") == "queued":
+        _finish(job, "cancelled", "Cancelled before execution", "Cancelled before Codex started.")
+        return _public(job)
+    job["status"] = "cancelling"
     if proc:
         proc["cancelled"] = True
         pending = job.get("pending_approval")
@@ -731,8 +931,10 @@ def resume_job(uid: str, jid: str) -> dict:
         raise FileNotFoundError(jid)
     if job.get("status") in {"queued", "running", "waiting_approval", "cancelling"}:
         raise ValueError("This Codex production is already active.")
-    job.update(status="queued", stage="Queued for safe resume", progress=min(float(job.get("progress") or 0), 95),
-               error=None, cancel_requested=False, finished_at=None, cache_reused=True, updated=_now())
+    job.update(status="queued", stage="Queued for safe resume", stage_key="queued",
+               progress=0.0, progress_source="resume_restart",
+               error=None, cancel_requested=False, finished_at=None, cache_reused=True,
+               resume_count=int(job.get("resume_count") or 0) + 1, updated=_now())
     _save(job)
     _queue.put(f"{uid}:{jid}")
     return _public(job)
@@ -774,7 +976,8 @@ def repair_job(uid: str, jid: str, instruction: str, clip_id: str = "") -> dict:
         raise ValueError("Describe one confirmed defect in 1–1600 characters.")
     job["repair_count"] = int(job.get("repair_count") or 0) + 1
     job["repair_request"] = {"instruction": text, "clip_id": str(clip_id or "")[:120]}
-    job.update(status="queued", stage="Queued targeted repair", progress=80, error=None, finished_at=None, updated=_now())
+    job.update(status="queued", stage="Queued targeted repair", progress=0.0,
+               progress_source="repair_restart", error=None, finished_at=None, updated=_now())
     _save(job)
     _queue.put(f"{uid}:{jid}")
     return _public(job)
